@@ -157,7 +157,9 @@ status and verification record; preserve any needed audit record first.
 
 After loading data, `apply-deferred` builds pending indexes before foreign keys.
 Its default foreign-key mode adds constraints without validating existing rows,
-then validates them; `direct` executes their original statements. Failed work can
+then validates them; foreign keys involving a partitioned table execute directly
+to preserve PostgreSQL's partition constraint state. `direct` executes the
+original statements. Failed work can
 be retried. Applying deferred work also checks migration history for failed or
 drifted migrations before executing anything. `deferred-status` reports pending and applied entries, and
 `verify-deferred` checks the deferred set against PostgreSQL catalogs and exits

@@ -595,7 +595,7 @@ async fn apply_foreign_key(
         let transaction = client.transaction().await?;
         let split = mode == FkMode::NotValidThenValidate
             && !was_not_valid
-            && !is_partitioned(&transaction, entry).await?;
+            && !involves_partitioned_table(&transaction, entry).await?;
         let sql = if split { &not_valid_sql } else { &entry.sql };
         let name = create_foreign_key(&transaction, entry, sql).await?;
         if !split {
@@ -618,18 +618,17 @@ async fn apply_foreign_key(
     Ok(applied)
 }
 
-async fn is_partitioned(
+async fn involves_partitioned_table(
     client: &impl tokio_postgres::GenericClient,
     entry: &DeferredEntry,
 ) -> Result<bool, SchemalaneError> {
-    let row = client
-        .query_opt(
-            "SELECT c.relkind = 'p' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = $1 AND c.relname = $2",
-            &[&entry.target_schema, &entry.relation_name],
-        )
-        .await?;
-    Ok(row.is_some_and(|row| row.get(0)))
+    let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
+    let reference = foreign_key_reference(&entry.sql)?;
+    let row = client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid IN (pg_catalog.to_regclass($1), pg_catalog.to_regclass($2)) AND relkind = 'p')",
+        &[&relation, &reference],
+    ).await?;
+    Ok(row.get(0))
 }
 
 async fn record_applied(

@@ -733,7 +733,7 @@ async fn foreign_key_catalog(
     let rows = client
         .query(
             "SELECT oid, conname::text AS name FROM pg_catalog.pg_constraint \
-             WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'f'",
+             WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'f' AND conparentid = 0",
             &[&relation_expression(entry)],
         )
         .await?;
@@ -816,7 +816,7 @@ pub(crate) async fn foreign_key_oid(
     entry: &DeferredEntry,
     name: &str,
 ) -> Result<u32, SchemalaneError> {
-    let row = client.query_opt("SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND conname = $2 AND contype = 'f'", &[&relation_expression(entry), &name]).await?;
+    let row = client.query_opt("SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND conname = $2 AND contype = 'f' AND conparentid = 0", &[&relation_expression(entry), &name]).await?;
     row.map(|row| row.get(0))
         .ok_or_else(|| SchemalaneError::Validation(format!("staged foreign key {name} is missing")))
 }

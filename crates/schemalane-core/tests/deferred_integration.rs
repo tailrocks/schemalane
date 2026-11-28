@@ -1393,11 +1393,7 @@ async fn copy_rows(
 fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
-    let (_temp, dir) = migrations(&[
-        ("V1__base.sql", V1),
-        ("V2__more.sql", V2),
-        ("V3__drop_note.sql", "ALTER TABLE child DROP COLUMN note;"),
-    ])?;
+    let (_temp, dir) = migrations(&[("V1__base.sql", V1), ("V2__more.sql", V2)])?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         let pool = create_pool(&db_url, 6)?;
@@ -1409,7 +1405,7 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
         // Phase 1: schema without deferred objects.
         let deferred = migrator(&dir, "bulk");
         let report = deferred.up_deferred(&pool, &policy).await?;
-        assert_eq!(report.applied.len(), 3);
+        assert_eq!(report.applied.len(), 2);
         let fks = strings(
             &pool,
             "SELECT conname::text FROM pg_constraint k JOIN pg_namespace n ON n.oid = k.connamespace WHERE n.nspname = 'bulk' AND k.contype = 'f'",
@@ -1477,6 +1473,13 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
         let verification = deferred.verify_deferred(&pool).await?;
         assert!(verification.ok, "{verification:#?}");
         assert!(verification.entries.iter().all(|e| e.exists && e.valid));
+
+        // A later column drop conservatively flushes pending objects. Apply it
+        // after the bulk-load phase so this test still exercises deferred work.
+        fs::write(dir.join("V3__drop_note.sql"), "ALTER TABLE child DROP COLUMN note;")?;
+        assert_eq!(migrator(&dir, "plain").up(&pool).await?.applied.len(), 1);
+        assert_eq!(migrator(&dir, "bulk").up(&pool).await?.applied.len(), 1);
+        assert_eq!(history_rows(&pool, "bulk").await?, history_rows(&pool, "plain").await?);
 
         // Same schema as a plain `up`: indexes and constraints.
         assert_eq!(
@@ -2176,6 +2179,39 @@ fn default_sequence_acl_rejects_sidecar_creation_atomically() -> TestResult {
             assert!(matches!(result, Err(SchemalaneError::Validation(_))), "{schema}: {result:?}");
             let marker = format!("{schema}.marker");
             assert!(client.query_one("SELECT pg_catalog.to_regclass($1) IS NULL", &[&marker]).await?.get::<_, bool>(0));
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unnamed_foreign_key_referencing_partitioned_table() -> TestResult {
+    for version in ["12", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+        for (i, suffix) in ["", "ALTER TABLE child DROP COLUMN extra;"].iter().enumerate() {
+            let sql = format!("CREATE TABLE parent(id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE p1 PARTITION OF parent FOR VALUES FROM (0) TO (10); CREATE TABLE p2 PARTITION OF parent FOR VALUES FROM (10) TO (20); CREATE TABLE child(id int, extra int); ALTER TABLE child ADD FOREIGN KEY(id) REFERENCES parent(id); {suffix}");
+            let (_temp, dir) = migrations(&[("V1__foreign_key.sql", &sql)])?;
+            let pool = create_pool(&db_url, 2)?;
+            let plain = format!("fk_plain_{i}");
+            migrator(&dir, &plain).up(&pool).await?;
+            let client = pool.get().await?;
+            let relation = format!("{plain}.child");
+            let row = client.query_one("SELECT count(*), count(*) FILTER (WHERE conparentid = 0) FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'f'", &[&relation]).await?;
+            assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (3, 1));
+            drop(client);
+            for (j, mode) in [FkMode::Direct, FkMode::NotValidThenValidate].into_iter().enumerate() {
+                let schema = format!("fk_deferred_{i}_{j}");
+                let runner = migrator(&dir, &schema);
+                runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+                runner.apply_deferred(&pool, &ApplyDeferredOptions::new().with_fk_mode(mode)).await?;
+                assert!(runner.verify_deferred(&pool).await?.ok);
+                assert_eq!(constraint_definitions(&pool, &schema).await?, constraint_definitions(&pool, &plain).await?);
+            }
         }
         Ok::<(), Box<dyn Error>>(())
     })?;
