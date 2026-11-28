@@ -81,7 +81,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
     ) -> Result<bool, SchemalaneError> {
         let row = client
             .query_one(
-                "SELECT to_regclass($1::text) IS NOT NULL AS exists, obj_description(to_regclass($1::text), 'pg_class') AS marker",
+                "SELECT pg_catalog.to_regclass($1::text) IS NOT NULL AS exists, pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') AS marker",
                 &[&self.qualified],
             )
             .await?;
@@ -117,7 +117,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         &self,
         client: &impl GenericClient,
     ) -> Result<usize, SchemalaneError> {
-        let row = client.query_one("SELECT obj_description(to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
+        let row = client.query_one("SELECT pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
         if row.get::<_, Option<bool>>(0) != Some(true) {
             return Ok(0);
         }
@@ -256,7 +256,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         expected_oid: Option<u32>,
     ) -> Result<DeferredEntry, SchemalaneError> {
         let lookup = format!(
-            "SELECT CASE WHEN d.\"kind\" = 'FOREIGN_KEY' THEN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = to_regclass(format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = 'f') ELSE (SELECT i.indexrelid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass(format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND c.relname = $2) END FROM {} d WHERE d.\"seq\" = $1",
+            "SELECT CASE WHEN d.\"kind\" = 'FOREIGN_KEY' THEN (SELECT k.oid FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = 'f') ELSE (SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND c.relname = $2) END FROM {} d WHERE d.\"seq\" = $1",
             self.qualified
         );
         let oid: Option<u32> = client

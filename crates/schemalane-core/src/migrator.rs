@@ -561,7 +561,7 @@ impl SchemalaneMigrator {
         loop {
             let session = OwnedSession::new(pool.get().await?);
             let acquired: bool = session
-                .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_id])
+                .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&lock_id])
                 .await?
                 .get(0);
             if acquired {
@@ -578,7 +578,7 @@ impl SchemalaneMigrator {
         result: Result<T, SchemalaneError>,
     ) -> Result<T, SchemalaneError> {
         let _ = session
-            .execute("SELECT pg_advisory_unlock($1)", &[&lock_id])
+            .execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&lock_id])
             .await;
         result
     }
@@ -760,12 +760,18 @@ impl SchemalaneMigrator {
     /// when binding parameters of `public.citext` columns.
     pub(crate) async fn set_search_path(&self, client: &Client) -> Result<(), SchemalaneError> {
         let original: String = client
-            .query_one("SELECT current_setting('search_path') AS path", &[])
+            .query_one(
+                "SELECT pg_catalog.current_setting('search_path') AS path",
+                &[],
+            )
             .await?
             .get("path");
         let new_path = format!("{}, {}", quote_ident(&self.config.schema), original);
         client
-            .execute("SELECT set_config('search_path', $1, false)", &[&new_path])
+            .execute(
+                "SELECT pg_catalog.set_config('search_path', $1, false)",
+                &[&new_path],
+            )
             .await?;
         Ok(())
     }

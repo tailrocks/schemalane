@@ -68,7 +68,7 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
     pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
         let row = client
             .query_one(
-                "SELECT to_regclass($1) IS NOT NULL AS exists",
+                "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists",
                 &[&self.qualified],
             )
             .await?;

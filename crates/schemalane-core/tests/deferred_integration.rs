@@ -24,6 +24,65 @@ type TestResult = Result<(), Box<dyn Error + 'static>>;
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn concurrent_preflight_ignores_application_pg_class() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__shadow.sql",
+        "CREATE SCHEMA shadow; CREATE TABLE shadow.pg_class(oid oid, relkind \"char\"); CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let options = ApplyDeferredOptions::new()
+            .with_concurrently(true)
+            .with_session_setting("search_path", "shadow, pg_catalog, bulk");
+        let report = deferred.apply_deferred(&pool, &options).await?;
+        assert_eq!(report.applied.len(), 1);
+        assert!(deferred.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_record_and_apply_ignore_shadowed_catalogs() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__shadow.sql",
+        "CREATE SCHEMA shadow; CREATE TABLE shadow.pg_class AS TABLE pg_catalog.pg_class WITH NO DATA; CREATE TABLE shadow.pg_index AS TABLE pg_catalog.pg_index WITH NO DATA; CREATE TABLE shadow.pg_constraint AS TABLE pg_catalog.pg_constraint WITH NO DATA; CREATE TABLE shadow.pg_namespace AS TABLE pg_catalog.pg_namespace WITH NO DATA; CREATE VIEW shadow.pg_stat_activity AS SELECT * FROM pg_catalog.pg_stat_activity WHERE false; CREATE VIEW shadow.pg_stat_progress_create_index AS SELECT * FROM pg_catalog.pg_stat_progress_create_index WHERE false; CREATE TABLE parent(a int PRIMARY KEY); CREATE TABLE child(a int); CREATE TABLE t(a int); SET search_path TO shadow, pg_catalog, bulk; ALTER TABLE bulk.child ADD CONSTRAINT child_fk FOREIGN KEY(a) REFERENCES bulk.parent(a); CREATE INDEX t_idx ON bulk.t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(deferred.deferred_status(&pool).await?.pending, 2);
+        let report = deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))
+            .await?;
+        assert_eq!(report.applied.len(), 2);
+        let verify_pool = create_pool(&db_url, 1)?;
+        let client = verify_pool.get().await?;
+        client
+            .batch_execute("SET search_path TO shadow, pg_catalog, bulk")
+            .await?;
+        drop(client);
+        let client = verify_pool.get().await?;
+        let path: String = client
+            .query_one("SELECT current_setting('search_path')", &[])
+            .await?
+            .get(0);
+        assert_eq!(path, "shadow, pg_catalog, bulk");
+        drop(client);
+        assert!(deferred.verify_deferred(&verify_pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partitioned_only_index_is_available_for_child_attachment() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;

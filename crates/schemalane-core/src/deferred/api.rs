@@ -294,10 +294,10 @@ impl SchemalaneMigrator {
         let row = if entry.kind.is_index() {
             client
                 .query_opt(
-                    "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_index i \
-                     JOIN pg_class c ON c.oid = i.indexrelid \
-                     JOIN pg_class r ON r.oid = i.indrelid \
-                     JOIN pg_namespace n ON n.oid = r.relnamespace \
+                    "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_catalog.pg_index i \
+                     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+                     JOIN pg_catalog.pg_class r ON r.oid = i.indrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
                      WHERE n.nspname = $1 AND r.relname = $2 AND c.relname = $3 AND c.oid = $4",
                     &[&schema, &entry.relation_name, &name, &entry.created_oid],
                 )
@@ -306,11 +306,11 @@ impl SchemalaneMigrator {
             let referenced = foreign_key_reference(&entry.sql)?;
             client
                 .query_opt(
-                    "SELECT k.convalidated AS valid FROM pg_constraint k \
-                     JOIN pg_class r ON r.oid = k.conrelid \
-                     JOIN pg_namespace n ON n.oid = r.relnamespace \
+                    "SELECT k.convalidated AS valid FROM pg_catalog.pg_constraint k \
+                     JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
                      WHERE n.nspname = $1 AND r.relname = $2 AND k.conname = $3 \
-                     AND k.contype = 'f' AND k.confrelid = to_regclass($4) AND k.oid = $5",
+                     AND k.contype = 'f' AND k.confrelid = pg_catalog.to_regclass($4) AND k.oid = $5",
                     &[
                         &schema,
                         &entry.relation_name,
@@ -337,7 +337,7 @@ async fn preflight_concurrent_index_targets(
         .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
         .collect();
     let rows = client.query(
-        "SELECT target.name, c.relkind::text FROM unnest($1::text[]) WITH ORDINALITY AS target(name, ordinal) LEFT JOIN pg_class c ON c.oid = to_regclass(target.name) ORDER BY target.ordinal",
+        "SELECT target.name, c.relkind::text FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS target(name, ordinal) LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) ORDER BY target.ordinal",
         &[&targets],
     ).await?;
     for row in rows {
@@ -409,7 +409,7 @@ async fn apply_concurrent_index(
     let worker = crate::migrator::OwnedSession::new(pool.get().await?);
     apply_session_settings(&worker, &options.session_settings).await?;
     use_entry_search_path(&*worker, &entry.search_path).await?;
-    let backend = worker.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_stat_activity WHERE pid = pg_backend_pid()", &[]).await?;
+    let backend = worker.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
     let sql = index_sql(&entry.sql, true)?;
@@ -430,7 +430,7 @@ async fn apply_concurrent_index(
     // Prime the statistics snapshot before the worker starts; every later poll must refresh it.
     blocker
         .query_one(
-            "SELECT count(*) FROM pg_stat_progress_create_index WHERE pid = $1",
+            "SELECT count(*) FROM pg_catalog.pg_stat_progress_create_index WHERE pid = $1",
             &[&pid],
         )
         .await?;
@@ -440,9 +440,9 @@ async fn apply_concurrent_index(
     let observation: Result<Option<u32>, SchemalaneError> = async {
         for _ in 0..600 {
             if builder.is_finished() { break; }
-            blocker.batch_execute("SELECT pg_stat_clear_snapshot()").await?;
+            blocker.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
             if let Some(row) = blocker.query_opt(
-                "SELECT p.index_relid FROM pg_stat_progress_create_index p JOIN pg_stat_activity a ON a.pid = p.pid WHERE p.pid = $1 AND p.relid = to_regclass($2) AND p.phase = 'waiting for writers before build' AND p.index_relid <> 0 AND extract(epoch FROM a.backend_start)::float8 = $3",
+                "SELECT p.index_relid FROM pg_catalog.pg_stat_progress_create_index p JOIN pg_catalog.pg_stat_activity a ON a.pid = p.pid WHERE p.pid = $1 AND p.relid = pg_catalog.to_regclass($2) AND p.phase = 'waiting for writers before build' AND p.index_relid <> 0 AND extract(epoch FROM a.backend_start)::float8 = $3",
                 &[&pid, &relation, &backend_start],
             ).await? {
                 let oid: u32 = row.get(0);
@@ -464,7 +464,7 @@ async fn apply_concurrent_index(
         if !builder.is_finished() {
             let cancelled = if recovered {
                 blocker
-                    .query_opt("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start])
+                    .query_opt("SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start])
                     .await
                     .ok()
                     .flatten()
@@ -474,7 +474,7 @@ async fn apply_concurrent_index(
             };
             if !cancelled {
                 let terminated = if recovered {
-                    blocker.query_opt("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start]).await.ok().flatten().is_some_and(|row| row.get::<_, bool>(0))
+                    blocker.query_opt("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start]).await.ok().flatten().is_some_and(|row| row.get::<_, bool>(0))
                 } else {
                     false
                 };
@@ -528,7 +528,7 @@ async fn finish_concurrent_index(
         ))
         .await?;
     let row = transaction.query_opt(
-        "SELECT c.relname::text, (i.indisvalid AND i.indisready) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = $1 AND i.indrelid = to_regclass($2)",
+        "SELECT c.relname::text, (i.indisvalid AND i.indisready) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = $1 AND i.indrelid = pg_catalog.to_regclass($2)",
         &[&oid, &relation],
     ).await?;
     let Some(row) = row else {
@@ -595,7 +595,7 @@ async fn is_partitioned(
 ) -> Result<bool, SchemalaneError> {
     let row = client
         .query_opt(
-            "SELECT c.relkind = 'p' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+            "SELECT c.relkind = 'p' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname = $1 AND c.relname = $2",
             &[&entry.target_schema, &entry.relation_name],
         )
@@ -638,7 +638,10 @@ async fn apply_session_settings(
 ) -> Result<(), SchemalaneError> {
     for (name, value) in settings {
         client
-            .execute("SELECT set_config($1, $2, false)", &[name, value])
+            .execute(
+                "SELECT pg_catalog.set_config($1, $2, false)",
+                &[name, value],
+            )
             .await?;
     }
     Ok(())

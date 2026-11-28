@@ -87,7 +87,7 @@ impl Deferral<'_> {
             } else {
                 crate::ident::qualified_table(&relation.schemaname, &relation.relname)
             };
-            let immediate: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' OR (relkind = 'p' AND $2) FROM pg_class WHERE oid = to_regclass($1)), FALSE)", &[&name, &(!relation.inh)]).await?.get(0);
+            let immediate: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' OR (relkind = 'p' AND $2) FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)), FALSE)", &[&name, &(!relation.inh)]).await?.get(0);
             if immediate {
                 due.extend(
                     self.pending
@@ -143,7 +143,7 @@ impl Deferral<'_> {
             return Ok(());
         }
         let original_path: String = client
-            .query_one("SELECT current_setting('search_path')", &[])
+            .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
             .get(0);
         for entry in &due {
@@ -203,13 +203,13 @@ impl Deferral<'_> {
         );
         let context = client
             .query_one(
-                "SELECT CASE WHEN $3 THEN COALESCE($2, current_schema()::text) ELSE \
-                 (SELECT n.nspname::text FROM pg_class c \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.oid = to_regclass($1)) END, \
-                 array_to_string(ARRAY(SELECT quote_ident(visible_schema) \
-                 FROM unnest(current_schemas(false)) AS visible_schema), ', '), \
-                 (SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass($1))",
+                "SELECT CASE WHEN $3 THEN COALESCE($2, pg_catalog.current_schema()::text) ELSE \
+                 (SELECT n.nspname::text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.oid = pg_catalog.to_regclass($1)) END, \
+                 pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(visible_schema) \
+                 FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) AS visible_schema), ', '), \
+                 (SELECT c.relkind::text FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1))",
                 &[&relation, &first.relation_schema, &is_create_table],
             )
             .await?;
@@ -321,7 +321,7 @@ async fn bind_entry_relations(
                     && reference.relname == entry.relation_name
                     && (reference.schemaname.is_empty() || reference.schemaname == target_schema);
                 let row = client.query_opt(
-                    "SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1)",
+                    "SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = pg_catalog.to_regclass($1)",
                     &[&relation],
                 ).await?;
                 let resolved = row.map(|row| row.get::<_, String>(0));
@@ -329,7 +329,7 @@ async fn bind_entry_relations(
                     target_schema.to_owned()
                 } else if self_reference {
                     let path: Vec<String> = client
-                        .query_one("SELECT current_schemas(true)::text[]", &[])
+                        .query_one("SELECT pg_catalog.current_schemas(true)::text[]", &[])
                         .await?
                         .get(0);
                     let target_pos = path.iter().position(|schema| schema == target_schema);
@@ -372,7 +372,10 @@ pub(crate) async fn use_entry_search_path(
     path: &str,
 ) -> Result<(), SchemalaneError> {
     client
-        .execute("SELECT set_config('search_path', $1, false)", &[&path])
+        .execute(
+            "SELECT pg_catalog.set_config('search_path', $1, false)",
+            &[&path],
+        )
         .await?;
     Ok(())
 }
@@ -472,8 +475,8 @@ pub(crate) async fn index_catalog(
         .query(
             "SELECT c.oid, c.relname::text AS name, \
              (i.indisvalid AND i.indisready) AS valid \
-             FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
-             WHERE i.indrelid = to_regclass($1)",
+             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+             WHERE i.indrelid = pg_catalog.to_regclass($1)",
             &[&relation_expression(entry)],
         )
         .await?;
@@ -552,8 +555,8 @@ async fn foreign_key_catalog(
 ) -> Result<Vec<(u32, String)>, SchemalaneError> {
     let rows = client
         .query(
-            "SELECT oid, conname::text AS name FROM pg_constraint \
-             WHERE conrelid = to_regclass($1) AND contype = 'f'",
+            "SELECT oid, conname::text AS name FROM pg_catalog.pg_constraint \
+             WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'f'",
             &[&relation_expression(entry)],
         )
         .await?;
@@ -636,7 +639,7 @@ pub(crate) async fn foreign_key_oid(
     entry: &DeferredEntry,
     name: &str,
 ) -> Result<u32, SchemalaneError> {
-    let row = client.query_opt("SELECT oid FROM pg_constraint WHERE conrelid = to_regclass($1) AND conname = $2 AND contype = 'f'", &[&relation_expression(entry), &name]).await?;
+    let row = client.query_opt("SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND conname = $2 AND contype = 'f'", &[&relation_expression(entry), &name]).await?;
     row.map(|row| row.get(0))
         .ok_or_else(|| SchemalaneError::Validation(format!("staged foreign key {name} is missing")))
 }
