@@ -157,6 +157,10 @@ impl SchemalaneMigrator {
             let deferred_repository = self.deferred_repository();
             self.ensure_target_schema(client).await?;
             self.set_search_path(client).await?;
+            if defer.is_some() {
+                deferred_repository.validate_namespace(client).await?;
+                deferred_repository.validate_history(client, &self.config.history_table).await?;
+            }
             history_repository.ensure_table(client).await?;
             let installed_by = self.resolve_installed_by(client).await?;
             let history = history_repository.load(client).await?;
@@ -387,6 +391,12 @@ impl SchemalaneMigrator {
             let deferred_repository = self.deferred_repository();
             self.reset_target_schema(client).await?;
             self.set_search_path(client).await?;
+            if defer.is_some() {
+                deferred_repository.validate_namespace(client).await?;
+                deferred_repository
+                    .validate_history(client, &self.config.history_table)
+                    .await?;
+            }
             history_repository.ensure_table(client).await?;
             observer.on_run_planned(&build_status_report(
                 &self.config.schema,
@@ -605,6 +615,12 @@ impl SchemalaneMigrator {
             {
                 return Err(SchemalaneError::Validation(format!(
                     "deferred entry {} has no matching successful history or its migration changed after it was recorded",
+                    entry.seq
+                )));
+            }
+            if !crate::deferred::matches_origin(entry, migration.expect("checked above"))? {
+                return Err(SchemalaneError::Validation(format!(
+                    "deferred entry {} does not match its migration statement",
                     entry.seq
                 )));
             }

@@ -27,6 +27,10 @@ fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Bo
 
     tokio::runtime::Runtime::new()?.block_on(async {
         let pool = create_pool(&db_url)?;
+        pool.get()
+            .await?
+            .batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            .await?;
         let mut migrator =
             SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(dir.path()));
         let policy = DeferPolicy::default().with_unique_indexes(true);

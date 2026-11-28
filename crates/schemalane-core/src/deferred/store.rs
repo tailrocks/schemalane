@@ -11,16 +11,18 @@ use crate::ident::{bounded_name, qualified_table, quote_ident};
 pub(crate) struct DeferredRepository {
     qualified: String,
     table: String,
+    schema: String,
 }
 
 impl DeferredRepository {
-    const COLUMNS: &'static str = "\"seq\", \"version\", \"migration_checksum\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"resolved_name\", \"sql\", \"status\", \"applied_on\"::text AS \"applied_on\", \"execution_time\", \"flushed\", \"idents\", \"staged_oid\", \"created_oid\", \"index_started\", \"index_oid\", \"search_path\", \"target_schema\"";
+    const COLUMNS: &'static str = "\"seq\", \"version\", \"migration_checksum\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"resolved_name\", \"sql\", \"status\", \"applied_on\"::text AS \"applied_on\", \"execution_time\", \"flushed\", \"idents\", \"staged_oid\", \"created_oid\", \"index_started\", \"index_oid\", \"search_path\", \"target_schema\", \"semantic_settings\"";
 
     pub(crate) fn new(schema: &str, history_table: &str) -> Self {
         let table = bounded_name(history_table, "_deferred");
         Self {
             qualified: qualified_table(schema, &table),
             table,
+            schema: schema.to_owned(),
         }
     }
 
@@ -32,6 +34,7 @@ impl DeferredRepository {
         &self,
         client: &impl GenericClient,
     ) -> Result<(), SchemalaneError> {
+        self.validate_namespace(client).await?;
         if self.exists(client).await? {
             return Ok(());
         }
@@ -63,6 +66,7 @@ CREATE TABLE {table} (\
 \"index_started\" BOOLEAN NOT NULL DEFAULT FALSE,\
 \"index_oid\" OID,\
 \"search_path\" TEXT NOT NULL,\
+\"semantic_settings\" TEXT[] NOT NULL,\
 \"target_schema\" TEXT NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"seq\"),\
 CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")\
@@ -75,13 +79,56 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
+    pub(crate) async fn validate_namespace(
+        &self,
+        client: &impl GenericClient,
+    ) -> Result<(), SchemalaneError> {
+        let row = client.query_opt("SELECT (n.nspowner = (current_user::pg_catalog.regrole)::oid OR (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'pg_database_owner') AND (SELECT datdba FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) = (current_user::pg_catalog.regrole)::oid)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a WHERE a.grantee <> n.nspowner AND a.privilege_type = 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = $1", &[&self.schema]).await?;
+        if row.is_none_or(|row| row.get::<_, Option<bool>>(0) != Some(true)) {
+            return Err(SchemalaneError::Validation(format!(
+                "schema {} is not trusted for deferred metadata (check owner and CREATE privileges)",
+                self.schema
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn validate_history(
+        &self,
+        client: &impl GenericClient,
+        history: &str,
+    ) -> Result<(), SchemalaneError> {
+        let name = qualified_table(&self.schema, history);
+        let row = client.query_one("SELECT c.oid IS NULL OR (c.relkind = 'r' AND c.relowner = (current_user::pg_catalog.regrole)::oid AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a WHERE a.grantee <> c.relowner) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE a.attrelid = c.oid AND x.grantee <> c.relowner)) FROM (SELECT pg_catalog.to_regclass($1::text) AS oid) target LEFT JOIN pg_catalog.pg_class c ON c.oid = target.oid", &[&name]).await?;
+        if !row.get::<_, bool>(0) {
+            return Err(SchemalaneError::Validation(format!(
+                "{name} is not a trusted migration history relation"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn exists(
         &self,
         client: &impl GenericClient,
     ) -> Result<bool, SchemalaneError> {
+        self.validate_namespace(client).await?;
         let row = client
             .query_one(
-                "SELECT pg_catalog.to_regclass($1::text) IS NOT NULL AS exists, pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') AS marker",
+                "SELECT c.oid IS NOT NULL AS exists, pg_catalog.obj_description(c.oid, 'pg_class') AS marker, \
+                 COALESCE(c.relkind = 'r' AND c.relowner = (current_user::pg_catalog.regrole)::oid \
+                 AND (n.nspowner = (current_user::pg_catalog.regrole)::oid OR \
+                   (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'pg_database_owner') \
+                    AND (SELECT datdba FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) = (current_user::pg_catalog.regrole)::oid)) \
+                 AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a WHERE a.grantee <> n.nspowner AND a.privilege_type = 'CREATE') \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a WHERE a.grantee <> c.relowner) \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE a.attrelid = c.oid AND x.grantee <> c.relowner), FALSE) AS trusted \
+                 FROM (SELECT pg_catalog.to_regclass($1::text) AS oid) target \
+                 LEFT JOIN pg_catalog.pg_class c ON c.oid = target.oid \
+                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
                 &[&self.qualified],
             )
             .await?;
@@ -90,6 +137,12 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         if exists && marker.as_deref() != Some("schemalane deferred sidecar v1") {
             return Err(SchemalaneError::Validation(format!(
                 "{} exists but is not a Schemalane deferred sidecar",
+                self.qualified
+            )));
+        }
+        if exists && !row.get::<_, bool>("trusted") {
+            return Err(SchemalaneError::Validation(format!(
+                "{} is not a trusted deferred sidecar (check owner, schema, privileges, rules, and triggers)",
                 self.qualified
             )));
         }
@@ -121,6 +174,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         if row.get::<_, Option<bool>>(0) != Some(true) {
             return Ok(0);
         }
+        self.exists(client).await?;
         let query = format!(
             "SELECT count(*) AS pending FROM {} WHERE \"status\" = 'pending'",
             self.qualified
@@ -137,7 +191,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         entry: &NewEntry,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "INSERT INTO {} AS existing (\"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"sql\", \"installed_by\", \"idents\", \"search_path\", \"target_schema\", \"migration_checksum\") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT (\"script\", \"statement_ordinal\", \"item_ordinal\") DO UPDATE SET \"sql\" = existing.\"sql\" WHERE (existing.\"version\", existing.\"kind\", existing.\"relation_schema\", existing.\"relation_name\", existing.\"referenced_relation\", existing.\"object_name\", existing.\"sql\", existing.\"idents\", existing.\"search_path\", existing.\"target_schema\", existing.\"migration_checksum\") IS NOT DISTINCT FROM (EXCLUDED.\"version\", EXCLUDED.\"kind\", EXCLUDED.\"relation_schema\", EXCLUDED.\"relation_name\", EXCLUDED.\"referenced_relation\", EXCLUDED.\"object_name\", EXCLUDED.\"sql\", EXCLUDED.\"idents\", EXCLUDED.\"search_path\", EXCLUDED.\"target_schema\", EXCLUDED.\"migration_checksum\") RETURNING \"seq\"",
+            "INSERT INTO {} AS existing (\"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"sql\", \"installed_by\", \"idents\", \"search_path\", \"target_schema\", \"migration_checksum\", \"semantic_settings\") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (\"script\", \"statement_ordinal\", \"item_ordinal\") DO UPDATE SET \"sql\" = existing.\"sql\" WHERE (existing.\"version\", existing.\"kind\", existing.\"relation_schema\", existing.\"relation_name\", existing.\"referenced_relation\", existing.\"object_name\", existing.\"sql\", existing.\"idents\", existing.\"search_path\", existing.\"target_schema\", existing.\"migration_checksum\", existing.\"semantic_settings\") IS NOT DISTINCT FROM (EXCLUDED.\"version\", EXCLUDED.\"kind\", EXCLUDED.\"relation_schema\", EXCLUDED.\"relation_name\", EXCLUDED.\"referenced_relation\", EXCLUDED.\"object_name\", EXCLUDED.\"sql\", EXCLUDED.\"idents\", EXCLUDED.\"search_path\", EXCLUDED.\"target_schema\", EXCLUDED.\"migration_checksum\", EXCLUDED.\"semantic_settings\") RETURNING \"seq\"",
             self.qualified
         );
         let kind = entry.kind.as_str();
@@ -160,6 +214,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
                     &origin.search_path,
                     &origin.target_schema,
                     &origin.checksum,
+                    &origin.semantic_settings,
                 ],
             )
             .await?;
@@ -296,6 +351,7 @@ pub(crate) struct Origin<'a> {
     pub(crate) item_ordinal: i32,
     pub(crate) installed_by: &'a str,
     pub(crate) search_path: &'a str,
+    pub(crate) semantic_settings: &'a [String],
     pub(crate) target_schema: &'a str,
     pub(crate) checksum: Option<i32>,
 }
@@ -321,6 +377,7 @@ fn entry_from_row(row: &Row) -> Result<DeferredEntry, SchemalaneError> {
         execution_time_ms: row.get("execution_time"),
         flushed: row.get("flushed"),
         idents: row.get("idents"),
+        semantic_settings: row.get("semantic_settings"),
         staged_oid: row.get("staged_oid"),
         created_oid: row.get("created_oid"),
         migration_checksum: row.get("migration_checksum"),

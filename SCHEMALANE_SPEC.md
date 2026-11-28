@@ -124,6 +124,22 @@ because it can remain invalid until its child indexes are attached.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.
+Deferred commands require a schema owned by the migration role, with no `CREATE`
+grant to other roles. The PostgreSQL `pg_database_owner` schema owner is accepted
+when the migration role owns the database. History and sidecar tables must be
+ordinary tables owned by the migration role, without grants to other roles, row
+security, user triggers, or rewrite rules. Roles that can assume the migration
+role and database superusers remain trusted. Pending entries must match their
+migration statement and contain exactly one SQL statement.
+Migration files and schemas used by their search paths must also be trusted.
+Checksums detect migration drift; they are not cryptographic authentication.
+Schemalane records the search path and the values of `DateStyle`, `IntervalStyle`,
+`TimeZone`, `standard_conforming_strings`, `backslash_quote`,
+`default_text_search_config`, and `xmloption` with each deferred statement.
+It restores those values when executing the statement. Other session settings and
+session-dependent functions are not captured and must be stable across sessions.
+Sidecars created by earlier builds lack these settings and cannot be replayed by
+this version. Apply them with the build that created them before upgrading.
 
 After loading data, `apply-deferred` builds pending indexes before foreign keys.
 Its default foreign-key mode adds constraints without validating existing rows,
@@ -137,6 +153,8 @@ apply it first or continue with `up --defer`.
 Concurrent deferred builds require PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index OID while the build is
 in progress, then checks that identity under a table lock before marking it applied.
+Calls to `apply_deferred` that share a connection pool run one at a time, even when
+they target different schemas. This leaves a connection available for the worker.
 Before starting any concurrent builds, Schemalane rejects missing targets and
 partitioned parents; PostgreSQL cannot build an index concurrently on a partitioned
 parent. Other execution failures can still leave earlier entries applied.

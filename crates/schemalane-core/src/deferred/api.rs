@@ -2,13 +2,14 @@
 
 use deadpool_postgres::Pool;
 use futures_util::StreamExt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 use tokio_postgres::Client;
 
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    index_catalog, index_sql, use_entry_search_path, validate_foreign_key,
+    index_catalog, index_sql, use_entry_context, validate_foreign_key,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -18,6 +19,24 @@ use crate::execute::millis_i32;
 use crate::{
     MigrationObserver, NoopMigrationObserver, RunReport, SchemalaneError, SchemalaneMigrator,
 };
+
+// A concurrent build needs a coordinator and a worker. Reserve the pool for
+// one apply before acquiring either, including for different migration targets.
+fn apply_pool_lock(pool: &Pool) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<usize, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let key = std::ptr::from_ref(pool.manager()) as usize;
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 impl SchemalaneMigrator {
     pub(crate) fn deferred_repository(&self) -> DeferredRepository {
@@ -115,9 +134,13 @@ impl SchemalaneMigrator {
         let options = options.clone();
         // The task owns its coordinator session until every worker has completed, even
         // when the caller drops its future with writes still in flight.
-        tokio::spawn(async move { migrator.apply_deferred_locked(&pool, &options).await })
-            .await
-            .map_err(|error| SchemalaneError::Internal(format!("deferred apply task: {error}")))?
+        tokio::spawn(async move {
+            let lock = apply_pool_lock(&pool);
+            let _guard = lock.lock().await;
+            migrator.apply_deferred_locked(&pool, &options).await
+        })
+        .await
+        .map_err(|error| SchemalaneError::Internal(format!("deferred apply task: {error}")))?
     }
 
     async fn apply_deferred_locked(
@@ -130,6 +153,10 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             self.set_search_path(client).await?;
+            repository.validate_namespace(client).await?;
+            repository
+                .validate_history(client, &self.config.history_table)
+                .await?;
             let history = self.history_repository();
             if history.exists(client).await? {
                 let migrations = self.discover_migrations()?;
@@ -373,7 +400,7 @@ async fn apply_index(
     concurrently: bool,
 ) -> Result<DeferredEntry, SchemalaneError> {
     let started = Instant::now();
-    use_entry_search_path(client, &entry.search_path).await?;
+    use_entry_context(client, entry).await?;
     if entry.index_started {
         return finish_concurrent_index(client, repository, entry, started).await;
     }
@@ -393,7 +420,7 @@ async fn apply_concurrent_index(
     options: &ApplyDeferredOptions,
 ) -> Result<DeferredEntry, SchemalaneError> {
     let started = Instant::now();
-    use_entry_search_path(client, &entry.search_path).await?;
+    use_entry_context(client, entry).await?;
     if entry.index_started {
         return finish_concurrent_index(client, repository, entry, started).await;
     }
@@ -408,7 +435,7 @@ async fn apply_concurrent_index(
     }
     let worker = crate::migrator::OwnedSession::new(pool.get().await?);
     apply_session_settings(&worker, &options.session_settings).await?;
-    use_entry_search_path(&*worker, &entry.search_path).await?;
+    use_entry_context(&*worker, entry).await?;
     let backend = worker.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
@@ -557,7 +584,7 @@ async fn apply_foreign_key(
     mode: FkMode,
 ) -> Result<DeferredEntry, SchemalaneError> {
     let started = Instant::now();
-    use_entry_search_path(client, &entry.search_path).await?;
+    use_entry_context(client, entry).await?;
     let (not_valid_sql, was_not_valid) = fk_not_valid_sql(&entry.sql)?;
     let mut staged = entry.clone();
     let name = if let Some(name) = &entry.resolved_name {

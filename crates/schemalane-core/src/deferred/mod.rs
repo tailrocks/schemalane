@@ -15,7 +15,7 @@ mod store;
 use serde::Serialize;
 
 pub(crate) use classify::entries_to_flush;
-pub(crate) use run::{Deferral, Prepared};
+pub(crate) use run::{Deferral, Prepared, matches_origin};
 pub(crate) use store::DeferredRepository;
 
 use crate::SchemalaneError;
@@ -198,6 +198,8 @@ pub struct DeferredEntry {
     pub(crate) index_oid: Option<u32>,
     #[serde(skip)]
     pub(crate) search_path: String,
+    #[serde(skip)]
+    pub(crate) semantic_settings: Vec<String>,
     #[serde(skip)]
     pub(crate) target_schema: String,
 }

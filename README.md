@@ -53,6 +53,11 @@ parents or missing tables before starting any index build.
 Applying deferred work also checks migration history for failures and drift before
 executing the deferred set. Schemalane detects sidecar name collisions and rejects
 changed deferred statements or replaced staged foreign keys on retry.
+Deferred commands require a trusted schema and metadata tables owned by the
+migration role. The specification describes the ownership and grant requirements.
+Deferred statements retain their original search path and common PostgreSQL
+parsing settings, including `DateStyle`. See the specification for the settings
+captured and the limits on session-dependent functions.
 See the [specification](SCHEMALANE_SPEC.md) for options and lifecycle details.
 
 ## Testing

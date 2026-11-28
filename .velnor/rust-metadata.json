@@ -65,6 +65,7 @@
               "manifest": null,
               "features": [
                 "rt",
+                "sync",
                 "time"
               ]
             },
@@ -406,7 +407,7 @@
     "Cargo.toml": "155a2c2f345847ee9888fc06a858c955134b8c85882b57cf05a6edde2ae061f4",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
     "crates/schemalane-cli/Cargo.toml": "b15d8b221eb8fa46784068acef3471bb0d4116b30ce731c023045311c2413c06",
-    "crates/schemalane-core/Cargo.toml": "c57c55f843dabde6fe14ca99ca25acf13149fabed53c1e40758785fb2e7f6bd0",
+    "crates/schemalane-core/Cargo.toml": "51d8f139491b526403e58ef085eaa09adeecabdb7014bee7fc8157846d4c44e8",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"

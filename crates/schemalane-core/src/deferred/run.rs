@@ -146,8 +146,9 @@ impl Deferral<'_> {
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
             .get(0);
+        let original_settings = semantic_settings(client).await?;
         for entry in &due {
-            use_entry_search_path(client, &entry.search_path).await?;
+            use_entry_context(client, entry).await?;
             let started = std::time::Instant::now();
             let resolved = if entry.kind.is_index() {
                 if entry.index_started {
@@ -169,6 +170,7 @@ impl Deferral<'_> {
                 .await?;
             self.pending.retain(|pending| pending.seq != entry.seq);
         }
+        set_semantic_settings(client, &original_settings).await?;
         use_entry_search_path(client, &original_path).await?;
         Ok(())
     }
@@ -241,6 +243,7 @@ impl Deferral<'_> {
             return Ok(Prepared::Run(statement.sql.clone()));
         };
         let search_path: String = context.get(1);
+        let settings = semantic_settings(client).await?;
         for entry in &mut classified.deferred {
             if !bind_entry_relations(client, entry, &target_schema, is_create_table).await? {
                 if held_here {
@@ -260,6 +263,7 @@ impl Deferral<'_> {
                 item_ordinal: i32::try_from(item).unwrap_or(i32::MAX),
                 installed_by: self.installed_by,
                 search_path: &search_path,
+                semantic_settings: &settings,
                 target_schema: &target_schema,
                 checksum: self.checksum,
             };
@@ -367,6 +371,57 @@ fn relation_expression(entry: &DeferredEntry) -> String {
     crate::ident::qualified_table(&entry.target_schema, &entry.relation_name)
 }
 
+const SEMANTIC_SETTINGS: &[&str] = &[
+    "DateStyle",
+    "IntervalStyle",
+    "TimeZone",
+    "standard_conforming_strings",
+    "backslash_quote",
+    "default_text_search_config",
+    "xmloption",
+];
+
+async fn semantic_settings(client: &impl GenericClient) -> Result<Vec<String>, SchemalaneError> {
+    let mut settings = Vec::with_capacity(SEMANTIC_SETTINGS.len());
+    for name in SEMANTIC_SETTINGS {
+        settings.push(
+            client
+                .query_one("SELECT pg_catalog.current_setting($1)", &[name])
+                .await?
+                .get(0),
+        );
+    }
+    Ok(settings)
+}
+
+async fn set_semantic_settings(
+    client: &impl GenericClient,
+    settings: &[String],
+) -> Result<(), SchemalaneError> {
+    if settings.len() != SEMANTIC_SETTINGS.len() {
+        return Err(SchemalaneError::Validation(
+            "invalid deferred semantic settings".to_owned(),
+        ));
+    }
+    for (name, value) in SEMANTIC_SETTINGS.iter().zip(settings) {
+        client
+            .execute(
+                "SELECT pg_catalog.set_config($1, $2, false)",
+                &[name, value],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn use_entry_context(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+) -> Result<(), SchemalaneError> {
+    set_semantic_settings(client, &entry.semantic_settings).await?;
+    use_entry_search_path(client, &entry.search_path).await
+}
+
 pub(crate) async fn use_entry_search_path(
     client: &impl GenericClient,
     path: &str,
@@ -381,10 +436,15 @@ pub(crate) async fn use_entry_search_path(
 }
 
 fn parse_statement(sql: &str) -> Result<NodeEnum, SchemalaneError> {
-    pg_query::parse(sql, 0)
-        .map_err(|error| {
-            SchemalaneError::Internal(format!("deferred statement does not parse: {error}"))
-        })?
+    let parsed = pg_query::parse(sql, 0).map_err(|error| {
+        SchemalaneError::Internal(format!("deferred statement does not parse: {error}"))
+    })?;
+    if parsed.protobuf.stmts.len() != 1 {
+        return Err(SchemalaneError::Validation(
+            "deferred SQL must contain exactly one statement".to_owned(),
+        ));
+    }
+    parsed
         .protobuf
         .stmts
         .into_iter()
@@ -399,6 +459,102 @@ fn deparse(node: &NodeEnum) -> Result<String, SchemalaneError> {
         .map_err(|error| {
             SchemalaneError::Internal(format!("failed to deparse a deferred statement: {error}"))
         })
+}
+
+/// Check a persisted entry against its migration, allowing only the schema
+/// qualification added when it was recorded.
+pub(crate) fn matches_origin(
+    entry: &DeferredEntry,
+    migration: &crate::discovery::DiscoveredMigration,
+) -> Result<bool, SchemalaneError> {
+    let crate::discovery::MigrationSource::SqlFile { content, .. } = &migration.source else {
+        return Ok(false);
+    };
+    let Some(statement_index) = entry
+        .statement_ordinal
+        .checked_sub(1)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(item_index) = usize::try_from(entry.item_ordinal).ok() else {
+        return Ok(false);
+    };
+    let statements = crate::sql_analysis::parse_sql_migration(content)?;
+    let Some(statement) = statements.get(statement_index) else {
+        return Ok(false);
+    };
+    let classified = classify(statement, DeferPolicy::default().with_unique_indexes(true))?;
+    let Some(expected) = classified.deferred.get(item_index) else {
+        return Ok(false);
+    };
+    if entry.version != migration.version_text
+        || entry.kind != expected.kind
+        || entry.relation_schema != expected.relation_schema
+        || entry.relation_name != expected.relation_name
+        || entry.referenced_relation != expected.referenced_relation
+        || entry.object_name != expected.object_name
+        || entry.idents != expected.idents
+    {
+        return Ok(false);
+    }
+    let mut expected_node = parse_statement(&expected.sql)?;
+    let actual_node = parse_statement(&entry.sql)?;
+    match (&mut expected_node, &actual_node) {
+        (NodeEnum::IndexStmt(expected), NodeEnum::IndexStmt(actual)) => {
+            let (Some(expected), Some(actual)) = (&mut expected.relation, &actual.relation) else {
+                return Ok(false);
+            };
+            if actual.schemaname != entry.target_schema
+                || (!expected.schemaname.is_empty() && expected.schemaname != actual.schemaname)
+            {
+                return Ok(false);
+            }
+            expected.schemaname.clone_from(&actual.schemaname);
+        }
+        (NodeEnum::AlterTableStmt(expected), NodeEnum::AlterTableStmt(actual)) => {
+            let (Some(expected_relation), Some(actual_relation)) =
+                (&mut expected.relation, &actual.relation)
+            else {
+                return Ok(false);
+            };
+            if actual_relation.schemaname != entry.target_schema
+                || (!expected_relation.schemaname.is_empty()
+                    && expected_relation.schemaname != actual_relation.schemaname)
+            {
+                return Ok(false);
+            }
+            expected_relation
+                .schemaname
+                .clone_from(&actual_relation.schemaname);
+            for (expected_cmd, actual_cmd) in expected.cmds.iter_mut().zip(&actual.cmds) {
+                if let (
+                    Some(NodeEnum::AlterTableCmd(expected_cmd)),
+                    Some(NodeEnum::AlterTableCmd(actual_cmd)),
+                ) = (&mut expected_cmd.node, &actual_cmd.node)
+                    && let (
+                        Some(NodeEnum::Constraint(expected_fk)),
+                        Some(NodeEnum::Constraint(actual_fk)),
+                    ) = (
+                        expected_cmd.def.as_mut().and_then(|n| n.node.as_mut()),
+                        actual_cmd.def.as_ref().and_then(|n| n.node.as_ref()),
+                    )
+                    && let (Some(expected_ref), Some(actual_ref)) =
+                        (&mut expected_fk.pktable, &actual_fk.pktable)
+                {
+                    if actual_ref.schemaname.is_empty()
+                        || (!expected_ref.schemaname.is_empty()
+                            && expected_ref.schemaname != actual_ref.schemaname)
+                    {
+                        return Ok(false);
+                    }
+                    expected_ref.schemaname.clone_from(&actual_ref.schemaname);
+                }
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(deparse(&expected_node)? == deparse(&actual_node)?)
 }
 
 pub(crate) fn foreign_key_reference(sql: &str) -> Result<String, SchemalaneError> {

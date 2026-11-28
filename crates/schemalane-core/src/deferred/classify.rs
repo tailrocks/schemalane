@@ -447,13 +447,9 @@ pub(crate) fn entries_to_flush<'a>(
             pending.iter().collect()
         }
         NodeEnum::RenameStmt(rename) if rename.rename_type == ObjectType::ObjectColumn as i32 => {
-            let relation = rename
-                .relation
-                .as_ref()
-                .map(|relation| relation.relname.as_str());
-            relation.map_or_else(Vec::new, |relation| {
-                entries_using_column(pending, relation, &rename.subname)
-            })
+            // PostgreSQL propagates a parent column rename to descendants. The
+            // parsed name alone cannot identify every affected deferred object.
+            pending.iter().collect()
         }
         NodeEnum::AlterTableStmt(_)
         | NodeEnum::CommentStmt(_)
@@ -575,6 +571,8 @@ fn flush_for_alter_table<'a>(
         };
         if cmd.subtype == AlterTableType::AtAddColumn as i32
             || cmd.subtype == AlterTableType::AtAlterColumnType as i32
+            || matches!(cmd.def.as_ref().and_then(|def| def.node.as_ref()),
+                Some(NodeEnum::Constraint(constraint)) if constraint.contype == ConstrType::ConstrCheck as i32)
         {
             due.extend(pending.iter().filter(|entry| {
                 entry.kind == DeferredKind::ForeignKey || entry.kind == DeferredKind::UniqueIndex
@@ -710,6 +708,7 @@ mod tests {
             created_oid: None,
             migration_checksum: None,
             index_started: false,
+            semantic_settings: Vec::new(),
             index_oid: None,
             search_path: String::new(),
             target_schema: String::new(),
@@ -889,8 +888,8 @@ mod tests {
         assert_eq!(flush("ALTER INDEX idx_other RENAME TO idx_o2"), ["other"]);
         assert_eq!(flush("ALTER TABLE t DROP COLUMN a"), ["t"]);
         assert_eq!(flush("ALTER TABLE t DROP COLUMN unrelated").len(), 0);
-        assert_eq!(flush("ALTER TABLE t RENAME COLUMN a TO b"), ["t"]);
-        assert_eq!(flush("ALTER TABLE t RENAME COLUMN z TO y").len(), 0);
+        assert_eq!(flush("ALTER TABLE t RENAME COLUMN a TO b"), ["t", "other"]);
+        assert_eq!(flush("ALTER TABLE t RENAME COLUMN z TO y"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t OWNER TO someone"), ["t"]);
         assert_eq!(flush("ALTER TABLE t ALTER COLUMN a TYPE bigint"), ["t"]);
         assert_eq!(flush("DROP TABLE t"), ["t"]);
