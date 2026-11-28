@@ -2147,3 +2147,38 @@ fn sidecar_sequence_grants_are_rejected() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn default_sequence_acl_rejects_sidecar_creation_atomically() -> TestResult {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[("V1__plain.sql", "CREATE TABLE marker(id int);")])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE ROLE default_acl_fixture NOLOGIN; ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO default_acl_fixture").await?;
+        drop(client);
+        for (schema, fresh) in [("default_acl_fresh", true), ("default_acl_up", false)] {
+            let runner = migrator(&dir, schema);
+            let result = if fresh {
+                runner.fresh_deferred(&pool, true, &DeferPolicy::default()).await
+            } else {
+                runner.up_deferred(&pool, &DeferPolicy::default()).await
+            };
+            let client = pool.get().await?;
+            let name = format!("{schema}.flyway_schema_history_deferred");
+            let sidecar_exists: bool = client.query_one("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&name]).await?.get(0);
+            assert!(!sidecar_exists, "{schema}: untrusted sidecar committed; result {result:?}");
+            let sequence = format!("{schema}.flyway_schema_history_deferred_seq_seq");
+            assert!(client.query_one("SELECT pg_catalog.to_regclass($1) IS NULL", &[&sequence]).await?.get::<_, bool>(0));
+            assert!(matches!(result, Err(SchemalaneError::Validation(_))), "{schema}: {result:?}");
+            let marker = format!("{schema}.marker");
+            assert!(client.query_one("SELECT pg_catalog.to_regclass($1) IS NULL", &[&marker]).await?.get::<_, bool>(0));
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    }
+    Ok(())
+}

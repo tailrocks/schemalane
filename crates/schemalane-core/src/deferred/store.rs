@@ -1,6 +1,6 @@
 //! The sidecar table that records deferred statements.
 
-use tokio_postgres::{GenericClient, Row};
+use tokio_postgres::{Client, GenericClient, Row};
 
 use super::classify::NewEntry;
 use super::{DeferredEntry, DeferredKind, DeferredStatus};
@@ -30,12 +30,11 @@ impl DeferredRepository {
         &self.table
     }
 
-    pub(crate) async fn ensure_table(
-        &self,
-        client: &impl GenericClient,
-    ) -> Result<(), SchemalaneError> {
-        self.validate_namespace(client).await?;
-        if self.exists(client).await? {
+    pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
+        let transaction = client.transaction().await?;
+        self.validate_namespace(&transaction).await?;
+        if self.exists(&transaction).await? {
+            transaction.commit().await?;
             return Ok(());
         }
         let ddl = format!(
@@ -75,7 +74,14 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             pk = quote_ident(&bounded_name(&self.table, "_pk")),
             origin = quote_ident(&bounded_name(&self.table, "_origin_uq")),
         );
-        client.batch_execute(&ddl).await?;
+        transaction.batch_execute(&ddl).await?;
+        if !self.exists(&transaction).await? {
+            return Err(SchemalaneError::Validation(format!(
+                "{} was not created as a trusted deferred sidecar",
+                self.qualified
+            )));
+        }
+        transaction.commit().await?;
         Ok(())
     }
 
