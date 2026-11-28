@@ -5,7 +5,7 @@ use tokio_postgres::{GenericClient, Row};
 use super::classify::NewEntry;
 use super::{DeferredEntry, DeferredKind, DeferredStatus};
 use crate::SchemalaneError;
-use crate::ident::{qualified_table, quote_ident};
+use crate::ident::{bounded_name, qualified_table, quote_ident};
 
 /// Owns every SQL statement touching the deferred-statement table.
 pub(crate) struct DeferredRepository {
@@ -14,25 +14,33 @@ pub(crate) struct DeferredRepository {
 }
 
 impl DeferredRepository {
-    const COLUMNS: &'static str = "\"seq\", \"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"resolved_name\", \"sql\", \"status\", \"applied_on\"::text AS \"applied_on\", \"execution_time\", \"flushed\", \"idents\"";
+    const COLUMNS: &'static str = "\"seq\", \"version\", \"migration_checksum\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"resolved_name\", \"sql\", \"status\", \"applied_on\"::text AS \"applied_on\", \"execution_time\", \"flushed\", \"idents\", \"staged_oid\", \"created_oid\", \"index_started\", \"index_oid\", \"search_path\", \"target_schema\"";
 
     pub(crate) fn new(schema: &str, history_table: &str) -> Self {
-        let table = format!("{history_table}_deferred");
+        let table = bounded_name(history_table, "_deferred");
         Self {
             qualified: qualified_table(schema, &table),
             table,
         }
     }
 
+    pub(crate) fn table_name(&self) -> &str {
+        &self.table
+    }
+
     pub(crate) async fn ensure_table(
         &self,
         client: &impl GenericClient,
     ) -> Result<(), SchemalaneError> {
+        if self.exists(client).await? {
+            return Ok(());
+        }
         let ddl = format!(
             "\
-CREATE TABLE IF NOT EXISTS {table} (\
+CREATE TABLE {table} (\
 \"seq\" BIGINT GENERATED ALWAYS AS IDENTITY,\
 \"version\" VARCHAR(50) NOT NULL,\
+\"migration_checksum\" INTEGER,\
 \"script\" VARCHAR(1000) NOT NULL,\
 \"statement_ordinal\" INTEGER NOT NULL,\
 \"item_ordinal\" INTEGER NOT NULL,\
@@ -49,13 +57,19 @@ CREATE TABLE IF NOT EXISTS {table} (\
 \"applied_on\" TIMESTAMP,\
 \"execution_time\" INTEGER,\
 \"flushed\" BOOLEAN NOT NULL DEFAULT FALSE,\
-\"idents\" TEXT[] NOT NULL DEFAULT '{}',\
+\"idents\" TEXT[] NOT NULL DEFAULT '{{}}',\
+\"staged_oid\" OID,\
+\"created_oid\" OID,\
+\"index_started\" BOOLEAN NOT NULL DEFAULT FALSE,\
+\"index_oid\" OID,\
+\"search_path\" TEXT NOT NULL,\
+\"target_schema\" TEXT NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"seq\"),\
 CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")\
-)",
+); COMMENT ON TABLE {table} IS 'schemalane deferred sidecar v1'",
             table = self.qualified,
-            pk = quote_ident(&format!("{}_pk", self.table)),
-            origin = quote_ident(&format!("{}_origin_uq", self.table)),
+            pk = quote_ident(&bounded_name(&self.table, "_pk")),
+            origin = quote_ident(&bounded_name(&self.table, "_origin_uq")),
         );
         client.batch_execute(&ddl).await?;
         Ok(())
@@ -67,11 +81,19 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
     ) -> Result<bool, SchemalaneError> {
         let row = client
             .query_one(
-                "SELECT to_regclass($1::text) IS NOT NULL AS exists",
+                "SELECT to_regclass($1::text) IS NOT NULL AS exists, obj_description(to_regclass($1::text), 'pg_class') AS marker",
                 &[&self.qualified],
             )
             .await?;
-        Ok(row.get("exists"))
+        let exists: bool = row.get("exists");
+        let marker: Option<String> = row.get("marker");
+        if exists && marker.as_deref() != Some("schemalane deferred sidecar v1") {
+            return Err(SchemalaneError::Validation(format!(
+                "{} exists but is not a Schemalane deferred sidecar",
+                self.qualified
+            )));
+        }
+        Ok(exists)
     }
 
     /// Loads every entry in execution order; an absent table means no entries.
@@ -95,7 +117,8 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         &self,
         client: &impl GenericClient,
     ) -> Result<usize, SchemalaneError> {
-        if !self.exists(client).await? {
+        let row = client.query_one("SELECT obj_description(to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
+        if row.get::<_, Option<bool>>(0) != Some(true) {
             return Ok(0);
         }
         let query = format!(
@@ -114,12 +137,12 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         entry: &NewEntry,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "INSERT INTO {} (\"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"sql\", \"installed_by\", \"idents\") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (\"script\", \"statement_ordinal\", \"item_ordinal\") DO NOTHING",
+            "INSERT INTO {} AS existing (\"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"sql\", \"installed_by\", \"idents\", \"search_path\", \"target_schema\", \"migration_checksum\") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT (\"script\", \"statement_ordinal\", \"item_ordinal\") DO UPDATE SET \"sql\" = existing.\"sql\" WHERE (existing.\"version\", existing.\"kind\", existing.\"relation_schema\", existing.\"relation_name\", existing.\"referenced_relation\", existing.\"object_name\", existing.\"sql\", existing.\"idents\", existing.\"search_path\", existing.\"target_schema\", existing.\"migration_checksum\") IS NOT DISTINCT FROM (EXCLUDED.\"version\", EXCLUDED.\"kind\", EXCLUDED.\"relation_schema\", EXCLUDED.\"relation_name\", EXCLUDED.\"referenced_relation\", EXCLUDED.\"object_name\", EXCLUDED.\"sql\", EXCLUDED.\"idents\", EXCLUDED.\"search_path\", EXCLUDED.\"target_schema\", EXCLUDED.\"migration_checksum\") RETURNING \"seq\"",
             self.qualified
         );
         let kind = entry.kind.as_str();
-        client
-            .execute(
+        let row = client
+            .query_opt(
                 &sql,
                 &[
                     &origin.version,
@@ -134,9 +157,92 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
                     &entry.sql,
                     &origin.installed_by,
                     &entry.idents,
+                    &origin.search_path,
+                    &origin.target_schema,
+                    &origin.checksum,
                 ],
             )
             .await?;
+        if row.is_none() {
+            return Err(SchemalaneError::Validation(format!(
+                "deferred statement at {}:{}:{} changed after it was recorded",
+                origin.script, origin.statement_ordinal, origin.item_ordinal
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_migration(
+        &self,
+        client: &impl GenericClient,
+        script: &str,
+        checksum: Option<i32>,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE \"script\" = $1 AND \"migration_checksum\" IS DISTINCT FROM $2)",
+            self.qualified
+        );
+        let differs: bool = client.query_one(&sql, &[&script, &checksum]).await?.get(0);
+        if differs {
+            return Err(SchemalaneError::Validation(format!(
+                "deferred statement in {script} changed after it was recorded"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn record_staged_foreign_key(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        name: &str,
+        oid: u32,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"resolved_name\" = $2, \"staged_oid\" = $3 WHERE \"seq\" = $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &name, &oid]).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_index_start(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"index_started\" = TRUE WHERE \"seq\" = $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq]).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_index_oid(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        oid: u32,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"index_oid\" = $2 WHERE \"seq\" = $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &oid]).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn reset_unstarted_index(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"index_started\" = FALSE WHERE \"seq\" = $1 AND \"index_oid\" IS NULL",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq]).await?;
         Ok(())
     }
 
@@ -147,15 +253,38 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         resolved_name: Option<&str>,
         execution_time_ms: i32,
         flushed: bool,
-    ) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = now(), \"resolved_name\" = $2, \"execution_time\" = $3, \"flushed\" = $4 WHERE \"seq\" = $1",
+        expected_oid: Option<u32>,
+    ) -> Result<DeferredEntry, SchemalaneError> {
+        let lookup = format!(
+            "SELECT CASE WHEN d.\"kind\" = 'FOREIGN_KEY' THEN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = to_regclass(format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = 'f') ELSE (SELECT i.indexrelid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass(format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND c.relname = $2) END FROM {} d WHERE d.\"seq\" = $1",
             self.qualified
         );
-        client
-            .execute(&sql, &[&seq, &resolved_name, &execution_time_ms, &flushed])
+        let oid: Option<u32> = client
+            .query_one(&lookup, &[&seq, &resolved_name])
+            .await?
+            .get(0);
+        let oid = oid.ok_or_else(|| {
+            SchemalaneError::Validation(format!(
+                "created object for deferred entry {seq} is missing"
+            ))
+        })?;
+        if expected_oid.is_some_and(|expected| oid != expected) {
+            return Err(SchemalaneError::Validation(format!(
+                "created index for deferred entry {seq} was replaced"
+            )));
+        }
+        let sql = format!(
+            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = now(), \"resolved_name\" = $2, \"execution_time\" = $3, \"flushed\" = $4, \"created_oid\" = $5 WHERE \"seq\" = $1 RETURNING {}",
+            self.qualified,
+            Self::COLUMNS,
+        );
+        let row = client
+            .query_one(
+                &sql,
+                &[&seq, &resolved_name, &execution_time_ms, &flushed, &oid],
+            )
             .await?;
-        Ok(())
+        entry_from_row(&row)
     }
 }
 
@@ -166,6 +295,9 @@ pub(crate) struct Origin<'a> {
     pub(crate) statement_ordinal: i32,
     pub(crate) item_ordinal: i32,
     pub(crate) installed_by: &'a str,
+    pub(crate) search_path: &'a str,
+    pub(crate) target_schema: &'a str,
+    pub(crate) checksum: Option<i32>,
 }
 
 fn entry_from_row(row: &Row) -> Result<DeferredEntry, SchemalaneError> {
@@ -189,5 +321,12 @@ fn entry_from_row(row: &Row) -> Result<DeferredEntry, SchemalaneError> {
         execution_time_ms: row.get("execution_time"),
         flushed: row.get("flushed"),
         idents: row.get("idents"),
+        staged_oid: row.get("staged_oid"),
+        created_oid: row.get("created_oid"),
+        migration_checksum: row.get("migration_checksum"),
+        index_started: row.get("index_started"),
+        index_oid: row.get("index_oid"),
+        search_path: row.get("search_path"),
+        target_schema: row.get("target_schema"),
     })
 }

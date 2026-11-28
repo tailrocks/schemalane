@@ -37,6 +37,13 @@ where
         SqlTransactionMode::Transactional => {
             let transaction = client.transaction().await?;
             for (index, statement) in statements.iter().enumerate() {
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+                    && let Err(error) = deferral.flush_for(&transaction, Some(node)).await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
                 if let Err(error) = run_statement(
                     &transaction,
                     statement,
@@ -65,6 +72,11 @@ where
         }
         SqlTransactionMode::NonTransactional => {
             for (index, statement) in statements.iter().enumerate() {
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+                {
+                    flush_pending_in_transaction(client, deferral, Some(node)).await?;
+                }
                 run_statement(
                     &*client,
                     statement,
@@ -198,20 +210,46 @@ where
 pub(crate) async fn execute_rust_migration(
     client: &mut Client,
     migration: &RustMigrationExecutor,
-) -> Result<(), tokio_postgres::Error> {
-    match migration.transaction_mode() {
-        RustTransactionMode::NoTransaction => migration.up(client).await,
-        RustTransactionMode::Transaction => {
-            client.batch_execute("BEGIN").await?;
-            match migration.up(client).await {
-                Ok(()) => client.batch_execute("COMMIT").await,
-                Err(error) => {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    Err(error)
-                }
-            }
+    deferral: Option<&mut Deferral<'_>>,
+) -> Result<(), SchemalaneError> {
+    if migration.transaction_mode() == RustTransactionMode::NoTransaction {
+        if let Some(deferral) = deferral {
+            flush_pending_in_transaction(client, deferral, None).await?;
         }
+        return Ok(migration.up(client).await?);
     }
+    client.batch_execute("BEGIN").await?;
+    let result = async {
+        if let Some(deferral) = deferral {
+            deferral.flush_for(client, None).await?;
+        }
+        migration.up(client).await?;
+        Ok(())
+    }
+    .await;
+    if result.is_ok() {
+        client.batch_execute("COMMIT").await?;
+    } else {
+        let _ = client.batch_execute("ROLLBACK").await;
+    }
+    result
+}
+
+async fn flush_pending_in_transaction(
+    client: &mut Client,
+    deferral: &mut Deferral<'_>,
+    node: Option<&pg_query::NodeEnum>,
+) -> Result<(), SchemalaneError> {
+    if deferral.pending.is_empty() {
+        return Ok(());
+    }
+    let transaction = client.transaction().await?;
+    if let Err(error) = deferral.flush_for(&transaction, node).await {
+        let _ = transaction.rollback().await;
+        return Err(error);
+    }
+    transaction.commit().await?;
+    Ok(())
 }
 
 #[expect(

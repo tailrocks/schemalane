@@ -55,7 +55,7 @@ pub enum SchemalaneError {
     PendingMigrations(usize),
     /// A plain run was requested while deferred statements are still pending.
     #[error(
-        "{0} deferred statement(s) are pending; run `apply_deferred` first or keep using `up_deferred`"
+        "{0} deferred statement(s) are pending; run `migrate apply-deferred` first or keep using `migrate up --defer`"
     )]
     DeferredPending(usize),
     /// An embedded migration-crate subprocess returned a nonzero exit code.

@@ -34,6 +34,24 @@ Schemalane CLI supports:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate apply-deferred`
+- `schemalane migrate deferred-status`
+- `schemalane migrate verify-deferred`
+
+For bulk loads, `schemalane migrate up --defer` postpones secondary indexes and
+foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,
+then `schemalane migrate verify-deferred` to check the resulting objects. Use
+`deferred-status` to inspect progress. `fresh --defer` offers the same workflow
+when recreating a schema. Unique indexes are deferred only with
+`--defer-unique-indexes`; doing so postpones uniqueness enforcement during the load.
+Concurrent application requires PostgreSQL 12 or newer and at least two pool
+connections. Schemalane records the creating backend's index identity before the
+build finishes and checks it before marking the entry applied. An interrupted build
+whose identity could not be captured requires manual inspection before retrying.
+Applying deferred work also checks migration history for failures and drift before
+executing the deferred set. Schemalane detects sidecar name collisions and rejects
+changed deferred statements or replaced staged foreign keys on retry.
+See the [specification](SCHEMALANE_SPEC.md) for options and lifecycle details.
 
 ## Testing
 

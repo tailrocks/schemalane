@@ -1,7 +1,7 @@
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
-    MigrationState, RustMigrationExecutor, RustTransactionMode, SchemalaneConfig, SchemalaneError,
-    SchemalaneMigrator, derive_advisory_lock_id,
+    DeferPolicy, MigrationState, RustMigrationExecutor, RustTransactionMode, SchemalaneConfig,
+    SchemalaneError, SchemalaneMigrator, derive_advisory_lock_id,
 };
 use std::error::Error;
 use std::fs;
@@ -9,6 +9,63 @@ use std::path::Path;
 use tempfile::TempDir;
 use testcontainers_modules::{postgres::Postgres, testcontainers::runners::SyncRunner};
 use tokio_postgres::NoTls;
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Box<dyn Error>> {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let dir = TempDir::new()?;
+    write_migration(
+        dir.path(),
+        "V1__base.sql",
+        "CREATE TABLE parent (id int); CREATE UNIQUE INDEX parent_uq ON parent (id);
+         CREATE TABLE child (parent_id int REFERENCES parent (id));
+         CREATE INDEX child_idx ON child (parent_id);
+         CREATE INDEX child_rust_idx ON child (parent_id DESC);",
+    )?;
+
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url)?;
+        let mut migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(dir.path()));
+        let policy = DeferPolicy::default().with_unique_indexes(true);
+        migrator.up_deferred(&pool, &policy).await?;
+        assert!(matches!(
+            migrator.plan_up(&pool).await,
+            Err(SchemalaneError::DeferredPending(3))
+        ));
+
+        write_migration(
+            dir.path(),
+            "V2__write.sql",
+            "INSERT INTO parent VALUES (1); INSERT INTO child VALUES (1);
+             COMMENT ON INDEX child_idx IS 'set by SQL';",
+        )?;
+        write_rust_migration(dir.path(), "V3__comment.rs")?;
+        migrator.register_rust_migration(
+            "V3__comment.rs",
+            RustMigrationExecutor::new(|client| {
+                Box::pin(client.batch_execute("COMMENT ON INDEX child_rust_idx IS 'set by Rust'"))
+            }),
+        );
+        migrator.up_deferred(&pool, &policy).await?;
+        write_migration(
+            dir.path(),
+            "V4__another.sql",
+            "CREATE TABLE another (parent_id int REFERENCES parent (id));",
+        )?;
+        write_migration(dir.path(), "V5__vacuum.sql", "VACUUM parent;")?;
+        migrator.up_deferred(&pool, &policy).await?;
+        let status = migrator.deferred_status(&pool).await?;
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.applied, 5);
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        assert!(migrator.plan_up(&pool).await?.migrations.is_empty());
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires Docker daemon"]

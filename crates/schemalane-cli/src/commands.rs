@@ -3,15 +3,15 @@ use std::time::Instant;
 
 use deadpool_postgres::Pool;
 use owo_colors::{OwoColorize, Stream, Style};
-use schemalane_core::{SchemalaneError, SchemalaneMigrator, should_fail_on_pending};
+use schemalane_core::{DeferPolicy, SchemalaneError, SchemalaneMigrator, should_fail_on_pending};
 
 use crate::args::{MigrateCommand, StatusFormat};
 use crate::connect::{create_pool, format_postgres_target};
 use crate::observer::CliProgressObserver;
 use crate::prompt::prompt_yes_no;
-use crate::render::{Verbosity, sanitize_terminal};
 use crate::render::{
-    print_branding, print_error_diagnostics, print_status_overview, print_status_table,
+    Verbosity, deferred_state, print_branding, print_deferred_table, print_error_diagnostics,
+    print_status_overview, print_status_table, sanitize_terminal, verified_deferred_state,
 };
 
 pub(crate) async fn connect_with_feedback(
@@ -68,11 +68,15 @@ pub(crate) async fn run_db_command(
     verbosity: Verbosity,
 ) -> Result<(), SchemalaneError> {
     match command {
-        MigrateCommand::Up { dry_run, format } => {
+        MigrateCommand::Up {
+            dry_run,
+            format,
+            deferral,
+        } => {
             if dry_run {
                 run_dry_run_command(migrator, pool, format).await?;
             } else {
-                run_up_command(migrator, pool, verbosity).await?;
+                run_up_command(migrator, pool, verbosity, deferral.policy().as_ref()).await?;
             }
         }
         MigrateCommand::Status {
@@ -85,12 +89,7 @@ pub(crate) async fn run_db_command(
                     print_status_overview(&report);
                     print_status_table(&report);
                 }
-                StatusFormat::Json => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|err| {
-                        SchemalaneError::Internal(format!("failed to encode JSON: {err}"))
-                    })?
-                ),
+                StatusFormat::Json => print_json(serde_json::to_string_pretty(&report))?,
             }
             if fail_on_pending {
                 should_fail_on_pending(&report)?;
@@ -116,11 +115,77 @@ pub(crate) async fn run_db_command(
                 return Err(error);
             }
         },
-        MigrateCommand::Fresh { confirm } => {
-            run_fresh_command(migrator, pool, confirm.as_deref(), verbosity).await?;
+        MigrateCommand::Fresh { confirm, deferral } => {
+            run_fresh_command(
+                migrator,
+                pool,
+                confirm.as_deref(),
+                verbosity,
+                deferral.policy().as_ref(),
+            )
+            .await?;
+        }
+        MigrateCommand::ApplyDeferred(args) => {
+            let format = args.format;
+            let report = migrator.apply_deferred(pool, &args.options()).await?;
+            match format {
+                StatusFormat::Table => {
+                    println!(
+                        "Applied: {} (already applied: {})",
+                        report.applied.len(),
+                        report.already_applied
+                    );
+                    print_deferred_table(report.applied.iter().map(deferred_state));
+                }
+                StatusFormat::Json => print_json(serde_json::to_string_pretty(&report))?,
+            }
+        }
+        MigrateCommand::DeferredStatus { format } => {
+            let report = migrator.deferred_status(pool).await?;
+            match format {
+                StatusFormat::Table => {
+                    println!(
+                        "Deferred set for {}.{} (pending: {}, applied: {})",
+                        sanitize_terminal(&report.schema),
+                        sanitize_terminal(&report.table),
+                        report.pending,
+                        report.applied
+                    );
+                    print_deferred_table(report.entries.iter().map(deferred_state));
+                }
+                StatusFormat::Json => print_json(serde_json::to_string_pretty(&report))?,
+            }
+        }
+        MigrateCommand::VerifyDeferred { format } => {
+            let report = migrator.verify_deferred(pool).await?;
+            match format {
+                StatusFormat::Table => {
+                    println!(
+                        "Deferred verification: {}",
+                        if report.ok { "passed" } else { "failed" }
+                    );
+                    print_deferred_table(report.entries.iter().map(verified_deferred_state));
+                }
+                StatusFormat::Json => print_json(serde_json::to_string_pretty(&report))?,
+            }
+            if !report.ok {
+                return Err(SchemalaneError::Validation(
+                    "deferred statements have not all been applied and verified".to_owned(),
+                ));
+            }
         }
     }
 
+    Ok(())
+}
+
+fn print_json(encoded: serde_json::Result<String>) -> Result<(), SchemalaneError> {
+    println!(
+        "{}",
+        encoded.map_err(|error| {
+            SchemalaneError::Internal(format!("failed to encode JSON: {error}"))
+        })?
+    );
     Ok(())
 }
 
@@ -131,12 +196,7 @@ async fn run_dry_run_command(
 ) -> Result<(), SchemalaneError> {
     let plan = migrator.plan_up(pool).await?;
     match format {
-        StatusFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(&plan).map_err(|error| {
-                SchemalaneError::Internal(format!("failed to encode JSON: {error}"))
-            })?
-        ),
+        StatusFormat::Json => print_json(serde_json::to_string_pretty(&plan))?,
         StatusFormat::Table => {
             for migration in &plan.migrations {
                 let mode = match migration.transaction_mode {
@@ -177,16 +237,12 @@ fn render_validation(
             print_status_overview(report);
             print_status_table(report);
         }
-        StatusFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+        StatusFormat::Json => {
+            print_json(serde_json::to_string_pretty(&serde_json::json!({
                 "report": report,
                 "validation": { "valid": valid }
-            }))
-            .map_err(|error| {
-                SchemalaneError::Internal(format!("failed to encode JSON: {error}"))
-            })?
-        ),
+            })))?;
+        }
     }
     Ok(())
 }
@@ -195,21 +251,27 @@ async fn run_up_command(
     migrator: &SchemalaneMigrator,
     pool: &Pool,
     verbosity: Verbosity,
+    policy: Option<&DeferPolicy>,
 ) -> Result<(), SchemalaneError> {
     let observer = CliProgressObserver::new(verbosity);
-    let report = match migrator.up_with_observer(pool, &observer).await {
-        Ok(report) => report,
-        Err(err) => {
-            report_execution_error(&observer, &err);
-            return Err(err);
+    let result = match policy {
+        Some(policy) => {
+            migrator
+                .up_deferred_with_observer(pool, policy, &observer)
+                .await
         }
+        None => migrator.up_with_observer(pool, &observer).await,
     };
-
-    let _ = report;
-    Ok(())
+    report_execution_result(&observer, result)
 }
 
-fn report_execution_error(observer: &CliProgressObserver, err: &SchemalaneError) {
+fn report_execution_result(
+    observer: &CliProgressObserver,
+    result: Result<schemalane_core::RunReport, SchemalaneError>,
+) -> Result<(), SchemalaneError> {
+    let Err(err) = result else {
+        return Ok(());
+    };
     eprintln!();
     eprintln!(
         "{}",
@@ -229,8 +291,9 @@ fn report_execution_error(observer: &CliProgressObserver, err: &SchemalaneError)
         );
     }
     if let Some(report) = observer.planned_report() {
-        print_error_diagnostics(&report, err);
+        print_error_diagnostics(&report, &err);
     }
+    Err(err)
 }
 
 async fn run_fresh_command(
@@ -238,6 +301,7 @@ async fn run_fresh_command(
     pool: &Pool,
     confirm: Option<&str>,
     verbosity: Verbosity,
+    policy: Option<&DeferPolicy>,
 ) -> Result<(), SchemalaneError> {
     // Show DANGEROUS warning
     eprintln!(
@@ -297,16 +361,15 @@ async fn run_fresh_command(
     }
 
     let observer = CliProgressObserver::new(verbosity);
-    let report = match migrator.fresh_with_observer(pool, true, &observer).await {
-        Ok(report) => report,
-        Err(err) => {
-            report_execution_error(&observer, &err);
-            return Err(err);
+    let result = match policy {
+        Some(policy) => {
+            migrator
+                .fresh_deferred_with_observer(pool, true, policy, &observer)
+                .await
         }
+        None => migrator.fresh_with_observer(pool, true, &observer).await,
     };
-
-    let _ = report;
-    Ok(())
+    report_execution_result(&observer, result)
 }
 
 // ── Display helpers ─────────────────────────────────────────────────────────

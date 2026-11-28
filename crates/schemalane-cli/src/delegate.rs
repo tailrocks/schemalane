@@ -2,10 +2,11 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
+use clap::ValueEnum;
 use schemalane_core::SchemalaneError;
 
 use crate::Verbosity;
-use crate::args::{MigrateCommand, StatusFormat};
+use crate::args::{DeferArgs, MigrateCommand, StatusFormat};
 
 pub(crate) struct DelegationOptions<'a> {
     pub(crate) database_url: Option<&'a str>,
@@ -95,31 +96,24 @@ pub(crate) fn delegation_command_parts(
     ]);
 
     match options.command {
-        MigrateCommand::Up { dry_run, format } => {
+        MigrateCommand::Up {
+            dry_run,
+            format,
+            deferral,
+        } => {
             args.push(OsString::from("up"));
             if *dry_run {
                 args.push(OsString::from("--dry-run"));
-                args.extend([
-                    OsString::from("--format"),
-                    OsString::from(match format {
-                        StatusFormat::Table => "table",
-                        StatusFormat::Json => "json",
-                    }),
-                ]);
+                push_format(&mut args, *format);
             }
+            push_deferral(&mut args, deferral);
         }
         MigrateCommand::Status {
             format,
             fail_on_pending,
         } => {
-            args.extend([
-                OsString::from("status"),
-                OsString::from("--format"),
-                OsString::from(match format {
-                    StatusFormat::Table => "table",
-                    StatusFormat::Json => "json",
-                }),
-            ]);
+            args.push(OsString::from("status"));
+            push_format(&mut args, *format);
             if *fail_on_pending {
                 args.push(OsString::from("--fail-on-pending"));
             }
@@ -128,26 +122,64 @@ pub(crate) fn delegation_command_parts(
             format,
             fail_on_pending,
         } => {
-            args.extend([
-                OsString::from("validate"),
-                OsString::from("--format"),
-                OsString::from(match format {
-                    StatusFormat::Table => "table",
-                    StatusFormat::Json => "json",
-                }),
-            ]);
+            args.push(OsString::from("validate"));
+            push_format(&mut args, *format);
             if *fail_on_pending {
                 args.push(OsString::from("--fail-on-pending"));
             }
         }
-        MigrateCommand::Fresh { confirm } => {
+        MigrateCommand::Fresh { confirm, deferral } => {
             args.push(OsString::from("fresh"));
             if let Some(value) = confirm {
                 args.extend([OsString::from("--confirm"), OsString::from(value)]);
             }
+            push_deferral(&mut args, deferral);
+        }
+        MigrateCommand::ApplyDeferred(options) => {
+            args.push(OsString::from("apply-deferred"));
+            if options.concurrently {
+                args.push(OsString::from("--concurrently"));
+            }
+            args.extend([
+                OsString::from("--parallelism"),
+                OsString::from(options.parallelism.to_string()),
+            ]);
+            if let Some(mode) = options.fk_mode.to_possible_value() {
+                args.extend([OsString::from("--fk-mode"), OsString::from(mode.get_name())]);
+            }
+            for (name, value) in &options.session_settings {
+                args.extend([
+                    OsString::from("--set"),
+                    OsString::from(format!("{name}={value}")),
+                ]);
+            }
+            push_format(&mut args, options.format);
+        }
+        MigrateCommand::DeferredStatus { format } => {
+            args.push(OsString::from("deferred-status"));
+            push_format(&mut args, *format);
+        }
+        MigrateCommand::VerifyDeferred { format } => {
+            args.push(OsString::from("verify-deferred"));
+            push_format(&mut args, *format);
         }
     }
     (args, envs)
 }
 
-// ── Database connection ─────────────────────────────────────────────────────
+fn push_deferral(args: &mut Vec<OsString>, deferral: &DeferArgs) {
+    if deferral.defer {
+        args.push(OsString::from("--defer"));
+    }
+    if deferral.defer_unique_indexes {
+        args.push(OsString::from("--defer-unique-indexes"));
+    }
+}
+
+fn push_format(args: &mut Vec<OsString>, format: StatusFormat) {
+    let format = match format {
+        StatusFormat::Table => "table",
+        StatusFormat::Json => "json",
+    };
+    args.extend([OsString::from("--format"), OsString::from(format)]);
+}

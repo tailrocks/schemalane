@@ -51,7 +51,7 @@ run = "cargo nextest run --workspace --all-targets --profile ci --no-tests=fail 
 
 [tasks.test-integration]
 description = "Run the PostgreSQL integration tests (needs a Docker daemon; testcontainers starts a disposable Postgres per test)"
-run = "cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only"
+run = "mise install rust@1.100.0 aqua:nextest-rs/nextest/cargo-nextest@0.9.149 protoc@36.2 mr-boxington@1.30.0 && mise exec rust@1.100.0 aqua:nextest-rs/nextest/cargo-nextest@0.9.149 protoc@36.2 mr-boxington@1.30.0 -- cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only"
 
 [tasks.lint]
 description = "Lint the Rust workspace"

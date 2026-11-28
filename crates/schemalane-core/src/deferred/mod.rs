@@ -186,6 +186,20 @@ pub struct DeferredEntry {
     /// Every identifier the statement mentions (tables, columns, index and constraint
     /// names); used to decide whether a later statement touches the object.
     pub idents: Vec<String>,
+    #[serde(skip)]
+    pub(crate) staged_oid: Option<u32>,
+    #[serde(skip)]
+    pub(crate) created_oid: Option<u32>,
+    #[serde(skip)]
+    pub(crate) migration_checksum: Option<i32>,
+    #[serde(skip)]
+    pub(crate) index_started: bool,
+    #[serde(skip)]
+    pub(crate) index_oid: Option<u32>,
+    #[serde(skip)]
+    pub(crate) search_path: String,
+    #[serde(skip)]
+    pub(crate) target_schema: String,
 }
 
 impl DeferredEntry {
@@ -215,7 +229,7 @@ pub enum FkMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ApplyDeferredOptions {
-    /// Build indexes with `CREATE INDEX CONCURRENTLY`. Slower, but does not block writes.
+    /// Build indexes concurrently, using two connections and PostgreSQL 12 or newer.
     pub concurrently: bool,
     /// Number of indexes built at the same time (foreign keys always run one by one).
     /// Capped at the pool's maximum size.
@@ -315,6 +329,8 @@ pub struct VerifiedEntry {
     /// The object is usable: `indisvalid` and `indisready` for an index, `convalidated`
     /// for a foreign key.
     pub valid: bool,
+    /// Whether the migration expects a usable index or validated foreign key.
+    pub expected_validation: bool,
 }
 
 /// Result of checking the deferred set against the catalogs.
@@ -323,6 +339,7 @@ pub struct VerifiedEntry {
 pub struct DeferredVerification {
     /// Every entry with its catalog state.
     pub entries: Vec<VerifiedEntry>,
-    /// Every entry is applied, exists and is valid.
+    /// Every entry is applied and matches its expected catalog state, except entries a
+    /// later migration already forced into place and may have removed or changed.
     pub ok: bool,
 }

@@ -49,6 +49,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
     let command = command.unwrap_or(MigrateCommand::Up {
         dry_run: false,
         format: crate::args::StatusFormat::Table,
+        deferral: crate::args::DeferArgs::default(),
     });
     let verbosity = verbosity.unwrap_or_default();
 

@@ -9,6 +9,36 @@ use crate::discovery::{DiscoveredMigration, MigrationSource};
 
 const ADVISORY_LOCK_NAMESPACE: i64 = 7_333_654_209_921_337;
 
+/// Holds the pool permit while ensuring a stateful connection is closed on drop.
+pub(crate) struct OwnedSession(Option<deadpool_postgres::Object>);
+
+impl OwnedSession {
+    pub(crate) fn new(object: deadpool_postgres::Object) -> Self {
+        Self(Some(object))
+    }
+}
+
+impl std::ops::Deref for OwnedSession {
+    type Target = Client;
+    fn deref(&self) -> &Client {
+        self.0.as_ref().expect("session is present")
+    }
+}
+
+impl std::ops::DerefMut for OwnedSession {
+    fn deref_mut(&mut self) -> &mut Client {
+        self.0.as_mut().expect("session is present")
+    }
+}
+
+impl Drop for OwnedSession {
+    fn drop(&mut self) {
+        if let Some(object) = self.0.take() {
+            drop(deadpool_postgres::Object::take(object));
+        }
+    }
+}
+
 /// Derives the stable, database-local advisory lock key for a migration target.
 pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
     let mut hasher = Hasher::new();
@@ -19,7 +49,7 @@ pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
     (ADVISORY_LOCK_NAMESPACE & !0xFFFF_FFFFi64) | low
 }
 
-use crate::deferred::{DeferPolicy, Deferral, DeferredStatus};
+use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
 use crate::execute::{Applied, execute_rust_migration, execute_sql_migration, millis_i32};
 use crate::history::latest_history_by_script;
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
@@ -133,23 +163,38 @@ impl SchemalaneMigrator {
             Self::ensure_no_blocking_history(&migrations, &history)?;
             let mut deferral = if let Some(policy) = defer {
                 deferred_repository.ensure_table(client).await?;
-                let pending = deferred_repository
-                    .load(client)
-                    .await?
+                let entries = deferred_repository.load(client).await?;
+                let latest = latest_history_by_script(&history);
+                if entries.iter().any(|entry| entry.status == DeferredStatus::Applied && entry.flushed && !latest.contains_key(entry.script.as_str())) {
+                    return Err(SchemalaneError::Validation("cannot safely replay an interrupted migration after it flushed deferred work; inspect and repair its database state".to_owned()));
+                }
+                let mut pending: Vec<_> = entries
                     .into_iter()
                     .filter(|entry| entry.status == DeferredStatus::Pending)
                     .collect();
+                Self::ensure_pending_origins(&pending, &migrations, &history, true)?;
+                let held_scripts: HashSet<String> = pending
+                    .iter()
+                    .filter(|entry| !latest.contains_key(entry.script.as_str()))
+                    .map(|entry| entry.script.clone())
+                    .collect();
+                let held_entries: Vec<_> = pending
+                    .iter()
+                    .filter(|entry| held_scripts.contains(&entry.script))
+                    .cloned()
+                    .collect();
+                pending.retain(|entry| !held_scripts.contains(&entry.script));
                 Some(Deferral {
                     policy: *policy,
                     repository: &deferred_repository,
                     installed_by: &installed_by,
                     pending,
+                    checksum: None,
+                    held_scripts,
+                    held_entries,
                 })
             } else {
-                let pending = deferred_repository.count_pending(client).await?;
-                if pending > 0 {
-                    return Err(SchemalaneError::DeferredPending(pending));
-                }
+                self.ensure_no_pending_deferred(client).await?;
                 None
             };
             observer.on_run_planned(&build_status_report(
@@ -233,7 +278,7 @@ impl SchemalaneMigrator {
     /// Builds a read-only ordered plan for pending migrations.
     ///
     /// The method performs the same discovery, executor-registration, history,
-    /// drift, failed-history, SQL parsing, and transaction-mode gates as `up`.
+    /// drift, failed-history, deferred-object, SQL parsing, and transaction-mode gates as `up`.
     /// It does not acquire the advisory lock and can become stale if another
     /// process migrates concurrently.
     pub async fn plan_up(&self, pool: &Pool) -> Result<UpPlan, SchemalaneError> {
@@ -247,6 +292,7 @@ impl SchemalaneMigrator {
             Vec::new()
         };
         Self::ensure_no_blocking_history(&migrations, &history)?;
+        self.ensure_no_pending_deferred(&client).await?;
         let latest = latest_history_by_script(&history);
         let mut planned = Vec::new();
         for migration in migrations {
@@ -357,6 +403,9 @@ impl SchemalaneMigrator {
                     repository: &deferred_repository,
                     installed_by: &installed_by,
                     pending: Vec::new(),
+                    checksum: None,
+                    held_scripts: HashSet::new(),
+                    held_entries: Vec::new(),
                 })
             } else {
                 None
@@ -410,6 +459,14 @@ impl SchemalaneMigrator {
                 continue;
             }
 
+            if let Some(deferral) = deferral.as_deref_mut() {
+                deferral
+                    .repository
+                    .check_migration(client, &migration.script, migration.checksum)
+                    .await?;
+                deferral.checksum = migration.checksum;
+            }
+
             applied_index += 1;
             let migration_info = migration.info();
             observer.on_migration_start(&MigrationStarted {
@@ -438,6 +495,9 @@ impl SchemalaneMigrator {
                         history_repository
                             .insert_client(client, &history_write, execution_time_ms, true)
                             .await?;
+                    }
+                    if let Some(deferral) = deferral.as_deref_mut() {
+                        deferral.release_script(client, &migration.script).await?;
                     }
                     *next_rank += 1;
                     report.applied.push(AppliedMigration {
@@ -494,18 +554,22 @@ impl SchemalaneMigrator {
     pub(crate) async fn acquire_locked_session(
         &self,
         pool: &Pool,
-    ) -> Result<(deadpool_postgres::ClientWrapper, i64), SchemalaneError> {
-        let pooled = pool.get().await?;
-        // Never return this stateful session to the caller's pool. Dropping the detached socket
-        // releases its advisory lock and search_path on errors, panics, and cancellation too.
-        let session = deadpool_postgres::Object::take(pooled);
+    ) -> Result<(OwnedSession, i64), SchemalaneError> {
         let lock_id = self.config.advisory_lock_id.unwrap_or_else(|| {
             derive_advisory_lock_id(&self.config.schema, &self.config.history_table)
         });
-        session
-            .execute("SELECT pg_advisory_lock($1)", &[&lock_id])
-            .await?;
-        Ok((session, lock_id))
+        loop {
+            let session = OwnedSession::new(pool.get().await?);
+            let acquired: bool = session
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&lock_id])
+                .await?
+                .get(0);
+            if acquired {
+                return Ok((session, lock_id));
+            }
+            drop(session);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     pub(crate) async fn finish_locked_session<T>(
@@ -519,7 +583,36 @@ impl SchemalaneMigrator {
         result
     }
 
-    fn ensure_no_blocking_history(
+    pub(crate) fn ensure_pending_origins(
+        entries: &[DeferredEntry],
+        migrations: &[DiscoveredMigration],
+        history: &[HistoryRow],
+        allow_unrecorded: bool,
+    ) -> Result<(), SchemalaneError> {
+        let latest = latest_history_by_script(history);
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.status == DeferredStatus::Pending)
+        {
+            let migration = migrations
+                .iter()
+                .find(|migration| migration.script == entry.script);
+            let recorded = latest.get(entry.script.as_str());
+            if migration.is_none_or(|migration| migration.checksum != entry.migration_checksum)
+                || !(recorded
+                    .is_some_and(|row| row.success && row.checksum == entry.migration_checksum)
+                    || (allow_unrecorded && recorded.is_none()))
+            {
+                return Err(SchemalaneError::Validation(format!(
+                    "deferred entry {} has no matching successful history or its migration changed after it was recorded",
+                    entry.seq
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_no_blocking_history(
         migrations: &[DiscoveredMigration],
         history: &[HistoryRow],
     ) -> Result<(), SchemalaneError> {
@@ -611,9 +704,7 @@ impl SchemalaneMigrator {
                             path.display()
                         ))
                     })?;
-                execute_rust_migration(client, executor)
-                    .await
-                    .map_err(SchemalaneError::Db)?;
+                execute_rust_migration(client, executor, deferral).await?;
                 Ok(Applied::NeedsHistoryRow)
             }
         }
@@ -637,8 +728,15 @@ impl SchemalaneMigrator {
         }
     }
 
-    fn history_repository(&self) -> HistoryRepository {
+    pub(crate) fn history_repository(&self) -> HistoryRepository {
         HistoryRepository::new(&self.config.schema, &self.config.history_table)
+    }
+
+    async fn ensure_no_pending_deferred(&self, client: &Client) -> Result<(), SchemalaneError> {
+        match self.deferred_repository().count_pending(client).await? {
+            0 => Ok(()),
+            pending => Err(SchemalaneError::DeferredPending(pending)),
+        }
     }
 
     /// Create the configured schema if it does not already exist. Mirrors

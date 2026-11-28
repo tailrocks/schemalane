@@ -2,13 +2,17 @@
 
 use deadpool_postgres::Pool;
 use futures_util::StreamExt;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
-use tokio_postgres::{Client, GenericClient};
+use tokio_postgres::Client;
 
-use super::run::{EntryRun, execute_entry};
+use super::run::{
+    create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
+    index_catalog, index_sql, use_entry_search_path, validate_foreign_key,
+};
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
-    DeferredRepository, DeferredStatus, DeferredVerification, VerifiedEntry,
+    DeferredRepository, DeferredStatus, DeferredVerification, FkMode, VerifiedEntry,
 };
 use crate::execute::millis_i32;
 use crate::{
@@ -87,7 +91,7 @@ impl SchemalaneMigrator {
             .count();
         Ok(DeferredReport {
             schema: self.config.schema.clone(),
-            table: format!("{}_deferred", self.config.history_table),
+            table: self.deferred_repository().table_name().to_owned(),
             pending,
             applied: entries.len() - pending,
             entries,
@@ -98,19 +102,48 @@ impl SchemalaneMigrator {
     ///
     /// Holds the migration advisory lock. Each entry is marked applied as soon as it
     /// succeeds, so a failed call can be repeated and resumes with the remaining entries.
-    /// Indexes are built `options.parallelism` at a time; foreign keys run one by one.
+    /// Up to `options.parallelism` tables have indexes built at the same time. Foreign keys
+    /// run one by one. Concurrent builds require PostgreSQL 12 and a pool of at least
+    /// two connections; their object identity is captured before the build completes.
     pub async fn apply_deferred(
         &self,
         pool: &Pool,
         options: &ApplyDeferredOptions,
     ) -> Result<ApplyDeferredReport, SchemalaneError> {
+        let migrator = Self::new(self.config.clone());
+        let pool = pool.clone();
+        let options = options.clone();
+        // The task owns its coordinator session until every worker has completed, even
+        // when the caller drops its future with writes still in flight.
+        tokio::spawn(async move { migrator.apply_deferred_locked(&pool, &options).await })
+            .await
+            .map_err(|error| SchemalaneError::Internal(format!("deferred apply task: {error}")))?
+    }
+
+    async fn apply_deferred_locked(
+        &self,
+        pool: &Pool,
+        options: &ApplyDeferredOptions,
+    ) -> Result<ApplyDeferredReport, SchemalaneError> {
         let repository = self.deferred_repository();
-        let (session, lock_id) = self.acquire_locked_session(pool).await?;
+        let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
         let result = async {
-            let client: &Client = &session;
+            let client: &mut Client = &mut session;
             self.set_search_path(client).await?;
+            let history = self.history_repository();
+            if history.exists(client).await? {
+                let migrations = self.discover_migrations()?;
+                Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
+            }
             apply_session_settings(client, &options.session_settings).await?;
             let entries = repository.load(client).await?;
+            let migrations = self.discover_migrations()?;
+            let history_rows = if history.exists(client).await? {
+                history.load(client).await?
+            } else {
+                Vec::new()
+            };
+            Self::ensure_pending_origins(&entries, &migrations, &history_rows, false)?;
             let already_applied = entries
                 .iter()
                 .filter(|entry| entry.status == DeferredStatus::Applied)
@@ -119,15 +152,12 @@ impl SchemalaneMigrator {
                 .into_iter()
                 .filter(|entry| entry.status == DeferredStatus::Pending)
                 .partition(|entry| entry.kind.is_index());
-            let run = EntryRun {
-                concurrently: options.concurrently,
-                fk_mode: options.fk_mode,
-            };
             let mut applied = self
-                .apply_indexes(pool, client, &repository, indexes, options, run)
+                .apply_indexes(pool, client, &repository, indexes, options)
                 .await?;
             for entry in foreign_keys {
-                applied.push(apply_entry(client, &repository, entry, run).await?);
+                let result = apply_foreign_key(client, &repository, &entry, options.fk_mode).await;
+                applied.push(result.map_err(|error| entry_error(error, &entry))?);
             }
             Ok(ApplyDeferredReport {
                 applied,
@@ -141,38 +171,69 @@ impl SchemalaneMigrator {
     async fn apply_indexes(
         &self,
         pool: &Pool,
-        session: &Client,
+        session: &mut Client,
         repository: &DeferredRepository,
         indexes: Vec<DeferredEntry>,
         options: &ApplyDeferredOptions,
-        run: EntryRun,
     ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
-        let workers = options.parallelism.min(pool.status().max_size).max(1);
-        if workers == 1 || indexes.len() < 2 {
+        if options.concurrently {
+            if indexes.iter().any(|entry| !entry.index_started) && pool.status().max_size < 2 {
+                return Err(SchemalaneError::Validation(
+                    "concurrent deferred index builds need a pool of at least two connections"
+                        .to_owned(),
+                ));
+            }
             let mut applied = Vec::with_capacity(indexes.len());
             for entry in indexes {
-                applied.push(apply_entry(session, repository, entry, run).await?);
+                let result =
+                    apply_concurrent_index(pool, session, repository, &entry, options).await;
+                applied.push(result.map_err(|error| entry_error(error, &entry))?);
             }
             return Ok(applied);
         }
-        let results: Vec<Result<DeferredEntry, SchemalaneError>> =
-            futures_util::stream::iter(indexes)
-                .map(|entry| async move {
+        let workers = options
+            .parallelism
+            .min(pool.status().max_size.saturating_sub(1))
+            .max(1);
+        if workers == 1 || indexes.len() < 2 {
+            return apply_index_group(session, repository, indexes, options.concurrently).await;
+        }
+        // Named indexes on different tables can build in parallel. PostgreSQL chooses
+        // unnamed indexes' names from the entire schema's namespace, so any schema
+        // with unnamed indexes must preserve origin order across its tables.
+        let ordered_schemas = indexes
+            .iter()
+            .filter(|entry| entry.object_name.is_none())
+            .map(|entry| entry.target_schema.clone())
+            .collect::<BTreeSet<_>>();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for entry in indexes {
+            let relation = (!ordered_schemas.contains(&entry.target_schema))
+                .then(|| entry.relation_name.clone());
+            groups
+                .entry((entry.target_schema.clone(), relation))
+                .or_default()
+                .push(entry);
+        }
+        let results: Vec<Result<Vec<DeferredEntry>, SchemalaneError>> =
+            futures_util::stream::iter(groups.into_values())
+                .map(|entries| async move {
                     // The connection is detached: it carries session settings and must not
                     // return to the caller's pool.
-                    let connection = deadpool_postgres::Object::take(pool.get().await?);
+                    let mut connection = crate::migrator::OwnedSession::new(pool.get().await?);
                     self.set_search_path(&connection).await?;
                     apply_session_settings(&connection, &options.session_settings).await?;
-                    apply_entry(&connection, repository, entry, run).await
+                    apply_index_group(&mut connection, repository, entries, options.concurrently)
+                        .await
                 })
                 .buffer_unordered(workers)
                 .collect()
                 .await;
-        let mut applied = Vec::with_capacity(results.len());
+        let mut applied = Vec::new();
         let mut first_error = None;
         for result in results {
             match result {
-                Ok(entry) => applied.push(entry),
+                Ok(entries) => applied.extend(entries),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -185,8 +246,9 @@ impl SchemalaneMigrator {
         Ok(applied)
     }
 
-    /// Checks the deferred set against the catalogs: every applied entry must exist and be
-    /// valid (`indisvalid`/`indisready` for indexes, `convalidated` for foreign keys).
+    /// Checks the deferred set against the catalogs. An applied index must exist and be
+    /// ready and valid. A foreign key must exist and be validated unless it was written
+    /// as `NOT VALID`.
     /// Pending entries make the result not `ok`. Entries a later migration forced into
     /// place, which that migration may have dropped again, are reported but not required.
     pub async fn verify_deferred(
@@ -199,17 +261,19 @@ impl SchemalaneMigrator {
         let mut ok = true;
         for entry in entries {
             let (exists, valid) = if entry.status == DeferredStatus::Applied {
-                self.check_catalog(&**client, &entry).await?
+                Self::check_catalog(&client, &entry).await?
             } else {
                 (false, false)
             };
-            if !(entry.flushed || exists && valid) {
+            let expected_validation = entry.kind.is_index() || !fk_not_valid_sql(&entry.sql)?.1;
+            if !entry.flushed && !(exists && (valid || !expected_validation)) {
                 ok = false;
             }
             verified.push(VerifiedEntry {
                 entry,
                 exists,
                 valid,
+                expected_validation,
             });
         }
         Ok(DeferredVerification {
@@ -219,36 +283,40 @@ impl SchemalaneMigrator {
     }
 
     async fn check_catalog(
-        &self,
-        client: &impl GenericClient,
+        client: &Client,
         entry: &DeferredEntry,
     ) -> Result<(bool, bool), SchemalaneError> {
         let Some(name) = entry.created_name() else {
             return Ok((false, false));
         };
-        let schema = entry
-            .relation_schema
-            .as_deref()
-            .unwrap_or(&self.config.schema);
+        let schema = &entry.target_schema;
         let row = if entry.kind.is_index() {
             client
                 .query_opt(
                     "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_index i \
                      JOIN pg_class c ON c.oid = i.indexrelid \
-                     JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE n.nspname = $1 AND c.relname = $2",
-                    &[&schema, &name],
+                     JOIN pg_class r ON r.oid = i.indrelid \
+                     JOIN pg_namespace n ON n.oid = r.relnamespace \
+                     WHERE n.nspname = $1 AND r.relname = $2 AND c.relname = $3 AND c.oid = $4",
+                    &[&schema, &entry.relation_name, &name, &entry.created_oid],
                 )
                 .await?
         } else {
+            let referenced = foreign_key_reference(&entry.sql)?;
             client
                 .query_opt(
                     "SELECT k.convalidated AS valid FROM pg_constraint k \
                      JOIN pg_class r ON r.oid = k.conrelid \
                      JOIN pg_namespace n ON n.oid = r.relnamespace \
                      WHERE n.nspname = $1 AND r.relname = $2 AND k.conname = $3 \
-                     AND k.contype = 'f'",
-                    &[&schema, &entry.relation_name, &name],
+                     AND k.contype = 'f' AND k.confrelid = to_regclass($4) AND k.oid = $5",
+                    &[
+                        &schema,
+                        &entry.relation_name,
+                        &name,
+                        &referenced,
+                        &entry.created_oid,
+                    ],
                 )
                 .await?
         };
@@ -256,30 +324,284 @@ impl SchemalaneMigrator {
     }
 }
 
-async fn apply_entry(
-    client: &Client,
+async fn apply_index_group(
+    client: &mut Client,
     repository: &DeferredRepository,
-    mut entry: DeferredEntry,
-    run: EntryRun,
+    indexes: Vec<DeferredEntry>,
+    concurrently: bool,
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let mut applied = Vec::with_capacity(indexes.len());
+    for mut entry in indexes {
+        let result = apply_index(client, repository, &mut entry, concurrently).await;
+        applied.push(result.map_err(|error| entry_error(error, &entry))?);
+    }
+    Ok(applied)
+}
+
+async fn apply_index(
+    client: &mut Client,
+    repository: &DeferredRepository,
+    entry: &mut DeferredEntry,
+    concurrently: bool,
 ) -> Result<DeferredEntry, SchemalaneError> {
     let started = Instant::now();
-    let resolved = execute_entry(client, &entry, run)
-        .await
-        .map_err(|error| match error {
-            SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
-                script: format!("{} (deferred statement {})", entry.script, entry.seq),
-                source,
-            },
-            other => other,
-        })?;
-    let elapsed = millis_i32(started.elapsed().as_millis());
-    repository
-        .mark_applied(client, entry.seq, resolved.as_deref(), elapsed, false)
+    use_entry_search_path(client, &entry.search_path).await?;
+    if entry.index_started {
+        return finish_concurrent_index(client, repository, entry, started).await;
+    }
+    debug_assert!(!concurrently);
+    let transaction = client.transaction().await?;
+    let name = create_index(&transaction, entry, false).await?;
+    let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+    transaction.commit().await?;
+    Ok(applied)
+}
+
+async fn apply_concurrent_index(
+    pool: &Pool,
+    client: &mut Client,
+    repository: &DeferredRepository,
+    entry: &DeferredEntry,
+    options: &ApplyDeferredOptions,
+) -> Result<DeferredEntry, SchemalaneError> {
+    let started = Instant::now();
+    use_entry_search_path(client, &entry.search_path).await?;
+    if entry.index_started {
+        return finish_concurrent_index(client, repository, entry, started).await;
+    }
+    let version: String = client
+        .query_one("SHOW server_version_num", &[])
+        .await?
+        .get(0);
+    if version.parse::<u32>().unwrap_or(0) < 120_000 {
+        return Err(SchemalaneError::Validation(
+            "concurrent deferred index builds require PostgreSQL 12 or newer".to_owned(),
+        ));
+    }
+    let worker = crate::migrator::OwnedSession::new(pool.get().await?);
+    apply_session_settings(&worker, &options.session_settings).await?;
+    use_entry_search_path(&*worker, &entry.search_path).await?;
+    let backend = worker.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_stat_activity WHERE pid = pg_backend_pid()", &[]).await?;
+    let pid: i32 = backend.get(0);
+    let backend_start: f64 = backend.get(1);
+    let sql = index_sql(&entry.sql, true)?;
+    let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
+    let blocker = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
         .await?;
-    entry.status = DeferredStatus::Applied;
-    entry.resolved_name = resolved;
-    entry.execution_time_ms = Some(elapsed);
-    Ok(entry)
+    blocker
+        .batch_execute(&format!("LOCK TABLE {relation} IN ROW EXCLUSIVE MODE"))
+        .await?;
+    let baseline: Vec<u32> = index_catalog(&blocker, entry)
+        .await?
+        .into_iter()
+        .map(|index| index.oid)
+        .collect();
+    // Prime the statistics snapshot before the worker starts; every later poll must refresh it.
+    blocker
+        .query_one(
+            "SELECT count(*) FROM pg_stat_progress_create_index WHERE pid = $1",
+            &[&pid],
+        )
+        .await?;
+    blocker.batch_execute("SAVEPOINT progress_poll").await?;
+    repository.record_index_start(&*worker, entry.seq).await?;
+    let builder = tokio::spawn(async move { worker.batch_execute(&sql).await });
+    let observation: Result<Option<u32>, SchemalaneError> = async {
+        for _ in 0..600 {
+            if builder.is_finished() { break; }
+            blocker.batch_execute("SELECT pg_stat_clear_snapshot()").await?;
+            if let Some(row) = blocker.query_opt(
+                "SELECT p.index_relid FROM pg_stat_progress_create_index p JOIN pg_stat_activity a ON a.pid = p.pid WHERE p.pid = $1 AND p.relid = to_regclass($2) AND p.phase = 'waiting for writers before build' AND p.index_relid <> 0 AND extract(epoch FROM a.backend_start)::float8 = $3",
+                &[&pid, &relation, &backend_start],
+            ).await? {
+                let oid: u32 = row.get(0);
+                repository.record_index_oid(&blocker, entry.seq, oid).await?;
+                return Ok(Some(oid));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(None)
+    }.await;
+    let (result, release) = if matches!(&observation, Ok(Some(_))) {
+        let release = blocker.commit().await;
+        (builder.await, release)
+    } else {
+        let recovered = blocker
+            .batch_execute("ROLLBACK TO SAVEPOINT progress_poll")
+            .await
+            .is_ok();
+        if !builder.is_finished() {
+            let cancelled = if recovered {
+                blocker
+                    .query_opt("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start])
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.get::<_, bool>(0))
+            } else {
+                false
+            };
+            if !cancelled {
+                let terminated = if recovered {
+                    blocker.query_opt("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start]).await.ok().flatten().is_some_and(|row| row.get::<_, bool>(0))
+                } else {
+                    false
+                };
+                if !terminated {
+                    builder.abort();
+                }
+            }
+        }
+        // Do not release the writer lock until the build future has stopped.
+        let result = builder.await;
+        let release = blocker.rollback().await;
+        (result, release)
+    };
+    let result = result
+        .map_err(|error| SchemalaneError::Internal(format!("concurrent index task: {error}")))?;
+    release?;
+    if let Err(error) = result {
+        if !matches!(&observation, Ok(Some(_))) {
+            let cleanup = async {
+                // The builder has stopped, so a catalog snapshot can establish
+                // whether it left an index without waiting on another DDL lock.
+                let after = index_catalog(client, entry).await?;
+                if after.iter().all(|index| baseline.contains(&index.oid)) {
+                    repository.reset_unstarted_index(client, entry.seq).await?;
+                }
+                Ok::<(), SchemalaneError>(())
+            }
+            .await;
+            let _ = cleanup;
+        }
+        return Err(error.into());
+    }
+    let oid = observation?.ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
+    let mut staged = entry.clone();
+    staged.index_oid = Some(oid);
+    finish_concurrent_index(client, repository, &staged, started).await
+}
+
+async fn finish_concurrent_index(
+    client: &mut Client,
+    repository: &DeferredRepository,
+    entry: &DeferredEntry,
+    started: Instant,
+) -> Result<DeferredEntry, SchemalaneError> {
+    let oid = entry.index_oid.ok_or_else(|| SchemalaneError::Validation(format!("concurrent index ownership for deferred entry {} was not captured; inspect the database before retrying", entry.seq)))?;
+    let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
+    let transaction = client.transaction().await?;
+    transaction
+        .batch_execute(&format!(
+            "LOCK TABLE {relation} IN SHARE UPDATE EXCLUSIVE MODE"
+        ))
+        .await?;
+    let row = transaction.query_opt(
+        "SELECT c.relname::text, (i.indisvalid AND i.indisready) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = $1 AND i.indrelid = to_regclass($2)",
+        &[&oid, &relation],
+    ).await?;
+    let Some(row) = row else {
+        return Err(SchemalaneError::Validation(format!(
+            "concurrent index for deferred entry {} is missing or was replaced",
+            entry.seq
+        )));
+    };
+    let name: String = row.get(0);
+    let valid: bool = row.get(1);
+    if !valid {
+        return Err(SchemalaneError::Validation(format!(
+            "concurrent index {name} for deferred entry {} is invalid; inspect it before retrying",
+            entry.seq
+        )));
+    }
+    let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+    transaction.commit().await?;
+    Ok(applied)
+}
+
+async fn apply_foreign_key(
+    client: &mut Client,
+    repository: &DeferredRepository,
+    entry: &DeferredEntry,
+    mode: FkMode,
+) -> Result<DeferredEntry, SchemalaneError> {
+    let started = Instant::now();
+    use_entry_search_path(client, &entry.search_path).await?;
+    let (not_valid_sql, was_not_valid) = fk_not_valid_sql(&entry.sql)?;
+    let mut staged = entry.clone();
+    let name = if let Some(name) = &entry.resolved_name {
+        name.clone()
+    } else {
+        let transaction = client.transaction().await?;
+        let split = mode == FkMode::NotValidThenValidate
+            && !was_not_valid
+            && !is_partitioned(&transaction, entry).await?;
+        let sql = if split { &not_valid_sql } else { &entry.sql };
+        let name = create_foreign_key(&transaction, entry, sql).await?;
+        if !split {
+            let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+            transaction.commit().await?;
+            return Ok(applied);
+        }
+        let oid = foreign_key_oid(&transaction, entry, &name).await?;
+        repository
+            .record_staged_foreign_key(&transaction, entry.seq, &name, oid)
+            .await?;
+        transaction.commit().await?;
+        staged.staged_oid = Some(oid);
+        name
+    };
+    let transaction = client.transaction().await?;
+    validate_foreign_key(&transaction, &staged, &name).await?;
+    let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+    transaction.commit().await?;
+    Ok(applied)
+}
+
+async fn is_partitioned(
+    client: &impl tokio_postgres::GenericClient,
+    entry: &DeferredEntry,
+) -> Result<bool, SchemalaneError> {
+    let row = client
+        .query_opt(
+            "SELECT c.relkind = 'p' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2",
+            &[&entry.target_schema, &entry.relation_name],
+        )
+        .await?;
+    Ok(row.is_some_and(|row| row.get(0)))
+}
+
+async fn record_applied(
+    client: &impl tokio_postgres::GenericClient,
+    repository: &DeferredRepository,
+    entry: &DeferredEntry,
+    name: &str,
+    started: Instant,
+) -> Result<DeferredEntry, SchemalaneError> {
+    repository
+        .mark_applied(
+            client,
+            entry.seq,
+            Some(name),
+            millis_i32(started.elapsed().as_millis()),
+            false,
+            entry.index_oid,
+        )
+        .await
+}
+
+fn entry_error(error: SchemalaneError, entry: &DeferredEntry) -> SchemalaneError {
+    match error {
+        SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
+            script: format!("{} (deferred statement {})", entry.script, entry.seq),
+            source,
+        },
+        other => other,
+    }
 }
 
 async fn apply_session_settings(

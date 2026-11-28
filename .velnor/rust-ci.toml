@@ -25,3 +25,11 @@ inputs = ["mise.toml", "rust-toolchain.toml", "scripts/check-rust-toolchain-mirr
 
 [[lint]]
 kind = "generated-check"
+
+[[lint]]
+kind = "mise-task"
+id = "postgres-integration"
+name = "PostgreSQL integration"
+task = "test-integration"
+timeout_minutes = 30
+inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]

@@ -1,30 +1,16 @@
 //! Execution of deferred statements and the per-migration deferral state.
 
 use pg_query::NodeEnum;
+use std::collections::HashSet;
 use tokio_postgres::GenericClient;
 
-use super::classify::classify;
+use super::classify::{classify, defers_index};
 use super::store::{DeferredRepository, Origin};
-use super::{DeferPolicy, DeferredEntry, DeferredKind, DeferredStatus, FkMode, entries_to_flush};
+use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
 use crate::ident::quote_ident;
 use crate::observer::MigrationInfo;
 use crate::sql_analysis::ParsedSqlStatement;
-
-/// How one entry is executed.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct EntryRun {
-    pub(crate) concurrently: bool,
-    pub(crate) fk_mode: FkMode,
-}
-
-impl EntryRun {
-    /// Inside a migration: one statement, no extra lock choreography.
-    pub(crate) const IN_PLACE: Self = Self {
-        concurrently: false,
-        fk_mode: FkMode::Direct,
-    };
-}
 
 /// What to do with one statement of a migration.
 pub(crate) enum Prepared {
@@ -40,9 +26,153 @@ pub(crate) struct Deferral<'a> {
     pub(crate) repository: &'a DeferredRepository,
     pub(crate) installed_by: &'a str,
     pub(crate) pending: Vec<DeferredEntry>,
+    pub(crate) checksum: Option<i32>,
+    pub(crate) held_scripts: HashSet<String>,
+    pub(crate) held_entries: Vec<DeferredEntry>,
 }
 
 impl Deferral<'_> {
+    pub(crate) async fn release_script(
+        &mut self,
+        client: &impl GenericClient,
+        script: &str,
+    ) -> Result<(), SchemalaneError> {
+        if self.held_scripts.remove(script) {
+            self.held_entries.retain(|entry| entry.script != script);
+            self.pending = self
+                .repository
+                .load(client)
+                .await?
+                .into_iter()
+                .filter(|entry| {
+                    entry.status == DeferredStatus::Pending
+                        && !self.held_scripts.contains(&entry.script)
+                })
+                .collect();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_for(
+        &mut self,
+        client: &impl GenericClient,
+        node: Option<&NodeEnum>,
+    ) -> Result<(), SchemalaneError> {
+        let mut due: Vec<DeferredEntry> = node
+            .map_or_else(
+                || self.pending.iter().collect(),
+                |node| entries_to_flush(node, &self.pending),
+            )
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Some(NodeEnum::IndexStmt(index)) = node
+            && !defers_index(index, self.policy)
+        {
+            due.extend(
+                self.pending
+                    .iter()
+                    .filter(|entry| entry.kind.is_index())
+                    .cloned(),
+            );
+            due.sort_unstable_by_key(|entry| entry.seq);
+            due.dedup_by_key(|entry| entry.seq);
+        }
+        if let Some(NodeEnum::IndexStmt(index)) = node
+            && defers_index(index, self.policy)
+            && let Some(relation) = &index.relation
+        {
+            let name = if relation.schemaname.is_empty() {
+                quote_ident(&relation.relname)
+            } else {
+                crate::ident::qualified_table(&relation.schemaname, &relation.relname)
+            };
+            let is_materialized: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' FROM pg_class WHERE oid = to_regclass($1)), FALSE)", &[&name]).await?.get(0);
+            if is_materialized {
+                due.extend(
+                    self.pending
+                        .iter()
+                        .filter(|entry| entry.kind.is_index())
+                        .cloned(),
+                );
+                due.sort_unstable_by_key(|entry| entry.seq);
+                due.dedup_by_key(|entry| entry.seq);
+            }
+        }
+        let cascading_write = matches!(
+            node,
+            Some(NodeEnum::DeleteStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::MergeStmt(_))
+        ) || matches!(node, Some(NodeEnum::InsertStmt(insert)) if insert.on_conflict_clause.is_some());
+        let writes_rows = matches!(node, Some(NodeEnum::InsertStmt(_) | NodeEnum::CopyStmt(_)));
+        if writes_rows {
+            due.extend(
+                self.pending
+                    .iter()
+                    .filter(|entry| {
+                        entry.kind == super::DeferredKind::ForeignKey
+                            || entry.kind == super::DeferredKind::UniqueIndex
+                    })
+                    .cloned(),
+            );
+        }
+        if cascading_write
+            || matches!(
+                node,
+                Some(
+                    NodeEnum::CreateStmt(_)
+                        | NodeEnum::AlterTableStmt(_)
+                        | NodeEnum::RenameStmt(_)
+                        | NodeEnum::AlterObjectSchemaStmt(_)
+                )
+            )
+            || due.iter().any(|entry| entry.kind.is_index())
+        {
+            due.extend(
+                self.pending
+                    .iter()
+                    .filter(|entry| entry.kind.is_index())
+                    .cloned(),
+            );
+            due.sort_unstable_by_key(|entry| entry.seq);
+            due.dedup_by_key(|entry| entry.seq);
+        } else if writes_rows {
+            due.sort_unstable_by_key(|entry| entry.seq);
+            due.dedup_by_key(|entry| entry.seq);
+        }
+        if due.is_empty() {
+            return Ok(());
+        }
+        let original_path: String = client
+            .query_one("SELECT current_setting('search_path')", &[])
+            .await?
+            .get(0);
+        for entry in &due {
+            use_entry_search_path(client, &entry.search_path).await?;
+            let started = std::time::Instant::now();
+            let resolved = if entry.kind.is_index() {
+                if entry.index_started {
+                    return Err(SchemalaneError::Validation(format!(
+                        "deferred index {} has an unfinished concurrent build; resume apply-deferred before continuing migrations",
+                        entry.seq
+                    )));
+                }
+                create_index(client, entry, false).await?
+            } else if let Some(name) = &entry.resolved_name {
+                validate_foreign_key(client, entry, name).await?;
+                name.clone()
+            } else {
+                create_foreign_key(client, entry, &entry.sql).await?
+            };
+            let elapsed = crate::execute::millis_i32(started.elapsed().as_millis());
+            self.repository
+                .mark_applied(client, entry.seq, Some(&resolved), elapsed, true, None)
+                .await?;
+            self.pending.retain(|pending| pending.seq != entry.seq);
+        }
+        use_entry_search_path(client, &original_path).await?;
+        Ok(())
+    }
+
     pub(crate) async fn prepare(
         &mut self,
         client: &impl GenericClient,
@@ -50,26 +180,72 @@ impl Deferral<'_> {
         statement_index: usize,
         statement: &ParsedSqlStatement,
     ) -> Result<Prepared, SchemalaneError> {
-        if let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref()) {
-            let due: Vec<DeferredEntry> = entries_to_flush(node, &self.pending)
-                .into_iter()
-                .cloned()
-                .collect();
-            for entry in &due {
-                let started = std::time::Instant::now();
-                let resolved = execute_entry(client, entry, EntryRun::IN_PLACE).await?;
-                let elapsed = crate::execute::millis_i32(started.elapsed().as_millis());
-                self.repository
-                    .mark_applied(client, entry.seq, resolved.as_deref(), elapsed, true)
-                    .await?;
-                self.pending.retain(|pending| pending.seq != entry.seq);
-            }
-        }
-        let classified = classify(statement, self.policy)?;
+        let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
+        let mut classified = classify(statement, self.policy)?;
+        let statement_ordinal = i32::try_from(statement_index + 1).unwrap_or(i32::MAX);
+        let held_here = self.held_entries.iter().any(|entry| {
+            entry.script == migration.script && entry.statement_ordinal == statement_ordinal
+        });
         if classified.deferred.is_empty() {
+            if held_here {
+                return Err(SchemalaneError::Validation(format!(
+                    "deferral policy changed for interrupted migration {}",
+                    migration.script
+                )));
+            }
             return Ok(Prepared::Run(statement.sql.clone()));
         }
-        let statement_ordinal = i32::try_from(statement_index + 1).unwrap_or(i32::MAX);
+        let is_create_table = matches!(node, Some(NodeEnum::CreateStmt(_)));
+        let first = &classified.deferred[0];
+        let relation = first.relation_schema.as_ref().map_or_else(
+            || quote_ident(&first.relation_name),
+            |schema| crate::ident::qualified_table(schema, &first.relation_name),
+        );
+        let context = client
+            .query_one(
+                "SELECT CASE WHEN $3 THEN COALESCE($2, current_schema()::text) ELSE \
+                 (SELECT n.nspname::text FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.oid = to_regclass($1)) END, \
+                 array_to_string(ARRAY(SELECT quote_ident(visible_schema) \
+                 FROM unnest(current_schemas(false)) AS visible_schema), ', '), \
+                 (SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass($1))",
+                &[&relation, &first.relation_schema, &is_create_table],
+            )
+            .await?;
+        let target_schema: Option<String> = context.get(0);
+        let relation_kind: Option<String> = context.get(2);
+        if first.kind.is_index() && relation_kind.as_deref() == Some("m") {
+            if held_here {
+                return Err(SchemalaneError::Validation(format!(
+                    "interrupted deferred index target changed for {}",
+                    migration.script
+                )));
+            }
+            return Ok(Prepared::Run(statement.sql.clone()));
+        }
+        let Some(target_schema) = target_schema.filter(|schema| !schema.starts_with("pg_temp_"))
+        else {
+            if held_here {
+                return Err(SchemalaneError::Validation(format!(
+                    "interrupted deferred target changed for {}",
+                    migration.script
+                )));
+            }
+            return Ok(Prepared::Run(statement.sql.clone()));
+        };
+        let search_path: String = context.get(1);
+        for entry in &mut classified.deferred {
+            if !bind_entry_relations(client, entry, &target_schema, is_create_table).await? {
+                if held_here {
+                    return Err(SchemalaneError::Validation(format!(
+                        "interrupted deferred reference changed for {}",
+                        migration.script
+                    )));
+                }
+                return Ok(Prepared::Run(statement.sql.clone()));
+            }
+        }
         for (item, entry) in classified.deferred.iter().enumerate() {
             let origin = Origin {
                 version: &migration.version,
@@ -77,6 +253,9 @@ impl Deferral<'_> {
                 statement_ordinal,
                 item_ordinal: i32::try_from(item).unwrap_or(i32::MAX),
                 installed_by: self.installed_by,
+                search_path: &search_path,
+                target_schema: &target_schema,
+                checksum: self.checksum,
             };
             self.repository.insert(client, &origin, entry).await?;
         }
@@ -85,23 +264,111 @@ impl Deferral<'_> {
             .load(client)
             .await?
             .into_iter()
-            .filter(|entry| entry.status == DeferredStatus::Pending)
+            .filter(|entry| {
+                entry.status == DeferredStatus::Pending
+                    && (!self.held_scripts.contains(&entry.script)
+                        || (entry.script == migration.script
+                            && entry.statement_ordinal <= statement_ordinal))
+            })
             .collect();
         Ok(classified.run.map_or(Prepared::Deferred, Prepared::Run))
     }
 }
 
+// Bind relation names while the migration's original search path still describes
+// the same namespace. A later schema creation must not redirect deferred DDL.
+async fn bind_entry_relations(
+    client: &impl GenericClient,
+    entry: &mut super::classify::NewEntry,
+    target_schema: &str,
+    creating_table: bool,
+) -> Result<bool, SchemalaneError> {
+    let mut node = parse_statement(&entry.sql)?;
+    match &mut node {
+        NodeEnum::IndexStmt(index) => {
+            if let Some(relation) = index.relation.as_mut() {
+                target_schema.clone_into(&mut relation.schemaname);
+            }
+        }
+        NodeEnum::AlterTableStmt(alter) => {
+            if let Some(relation) = alter.relation.as_mut() {
+                target_schema.clone_into(&mut relation.schemaname);
+            }
+            for cmd in &mut alter.cmds {
+                let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node.as_mut() else {
+                    continue;
+                };
+                let Some(NodeEnum::Constraint(constraint)) =
+                    cmd.def.as_mut().and_then(|node| node.node.as_mut())
+                else {
+                    continue;
+                };
+                let Some(reference) = constraint.pktable.as_mut() else {
+                    continue;
+                };
+                let relation = if reference.schemaname.is_empty() {
+                    quote_ident(&reference.relname)
+                } else {
+                    crate::ident::qualified_table(&reference.schemaname, &reference.relname)
+                };
+                let self_reference = creating_table
+                    && reference.relname == entry.relation_name
+                    && (reference.schemaname.is_empty() || reference.schemaname == target_schema);
+                let row = client.query_opt(
+                    "SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass($1)",
+                    &[&relation],
+                ).await?;
+                let resolved = row.map(|row| row.get::<_, String>(0));
+                let schema = if self_reference && !reference.schemaname.is_empty() {
+                    target_schema.to_owned()
+                } else if self_reference {
+                    let path: Vec<String> = client
+                        .query_one("SELECT current_schemas(true)::text[]", &[])
+                        .await?
+                        .get(0);
+                    let target_pos = path.iter().position(|schema| schema == target_schema);
+                    let resolved_pos = resolved
+                        .as_ref()
+                        .and_then(|schema| path.iter().position(|candidate| candidate == schema));
+                    if target_pos
+                        .is_some_and(|target| resolved_pos.is_none_or(|existing| target < existing))
+                    {
+                        target_schema.to_owned()
+                    } else if let Some(schema) = resolved {
+                        schema
+                    } else {
+                        return Ok(false);
+                    }
+                } else if let Some(schema) = resolved {
+                    schema
+                } else {
+                    return Ok(false);
+                };
+                reference.schemaname = schema;
+            }
+        }
+        _ => {
+            return Err(SchemalaneError::Internal(
+                "unexpected deferred statement".to_owned(),
+            ));
+        }
+    }
+    entry.sql = deparse(&node)?;
+    Ok(true)
+}
+
 fn relation_expression(entry: &DeferredEntry) -> String {
-    entry.relation_schema.as_ref().map_or_else(
-        || quote_ident(&entry.relation_name),
-        |schema| {
-            format!(
-                "{}.{}",
-                quote_ident(schema),
-                quote_ident(&entry.relation_name)
-            )
-        },
-    )
+    crate::ident::qualified_table(&entry.target_schema, &entry.relation_name)
+}
+
+pub(crate) async fn use_entry_search_path(
+    client: &impl GenericClient,
+    path: &str,
+) -> Result<(), SchemalaneError> {
+    client
+        .execute("SELECT set_config('search_path', $1, false)", &[&path])
+        .await?;
+    Ok(())
 }
 
 fn parse_statement(sql: &str) -> Result<NodeEnum, SchemalaneError> {
@@ -123,6 +390,29 @@ fn deparse(node: &NodeEnum) -> Result<String, SchemalaneError> {
         .map_err(|error| {
             SchemalaneError::Internal(format!("failed to deparse a deferred statement: {error}"))
         })
+}
+
+pub(crate) fn foreign_key_reference(sql: &str) -> Result<String, SchemalaneError> {
+    let NodeEnum::AlterTableStmt(alter) = parse_statement(sql)? else {
+        return Err(SchemalaneError::Internal(
+            "deferred foreign-key entry is not ALTER TABLE".to_owned(),
+        ));
+    };
+    for cmd in alter.cmds {
+        if let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node
+            && let Some(NodeEnum::Constraint(constraint)) = cmd.def.and_then(|node| node.node)
+            && let Some(reference) = constraint.pktable
+            && !reference.schemaname.is_empty()
+        {
+            return Ok(crate::ident::qualified_table(
+                &reference.schemaname,
+                &reference.relname,
+            ));
+        }
+    }
+    Err(SchemalaneError::Internal(
+        "deferred foreign key has no bound referenced relation".to_owned(),
+    ))
 }
 
 /// Returns `sql` with `CONCURRENTLY` set as requested; the original text when it already is.
@@ -162,77 +452,187 @@ pub(crate) fn fk_not_valid_sql(sql: &str) -> Result<(String, bool), SchemalaneEr
     Ok((deparse(&NodeEnum::AlterTableStmt(alter))?, was_not_valid))
 }
 
-async fn newest_index_name(
-    client: &impl GenericClient,
-    relation: &str,
-) -> Result<Option<String>, SchemalaneError> {
-    let row = client
-        .query_opt(
-            "SELECT c.relname AS name FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
-             WHERE i.indrelid = $1::text::regclass ORDER BY i.indexrelid DESC LIMIT 1",
-            &[&relation],
-        )
-        .await?;
-    Ok(row.map(|row| row.get("name")))
+pub(crate) struct IndexState {
+    pub(crate) oid: u32,
+    pub(crate) name: String,
+    pub(crate) valid: bool,
 }
 
-async fn newest_foreign_key_name(
-    client: &impl GenericClient,
-    relation: &str,
-) -> Result<Option<String>, SchemalaneError> {
-    let row = client
-        .query_opt(
-            "SELECT conname::text AS name FROM pg_constraint \
-             WHERE conrelid = $1::text::regclass AND contype = 'f' ORDER BY oid DESC LIMIT 1",
-            &[&relation],
-        )
-        .await?;
-    Ok(row.map(|row| row.get("name")))
-}
-
-/// Executes one entry and returns the name of the object it created.
-pub(crate) async fn execute_entry(
+pub(crate) async fn index_catalog(
     client: &impl GenericClient,
     entry: &DeferredEntry,
-    run: EntryRun,
-) -> Result<Option<String>, SchemalaneError> {
+) -> Result<Vec<IndexState>, SchemalaneError> {
+    let rows = client
+        .query(
+            "SELECT c.oid, c.relname::text AS name, \
+             (i.indisvalid AND i.indisready) AS valid \
+             FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+             WHERE i.indrelid = to_regclass($1)",
+            &[&relation_expression(entry)],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| IndexState {
+            oid: row.get("oid"),
+            name: row.get("name"),
+            valid: row.get("valid"),
+        })
+        .collect())
+}
+
+fn find_created_index<'a>(
+    entry: &DeferredEntry,
+    indexes: &'a [IndexState],
+    baseline: &[u32],
+) -> Result<Option<&'a IndexState>, SchemalaneError> {
+    let mut candidates = indexes.iter().filter(|index| {
+        !baseline.contains(&index.oid)
+            && entry
+                .object_name
+                .as_ref()
+                .is_none_or(|name| *name == index.name)
+    });
+    let found = candidates.next();
+    if candidates.next().is_some() {
+        return Err(SchemalaneError::Validation(format!(
+            "multiple new indexes on {} since deferred entry {} started",
+            relation_expression(entry),
+            entry.seq,
+        )));
+    }
+    Ok(found)
+}
+
+pub(crate) async fn create_index(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+    concurrently: bool,
+) -> Result<String, SchemalaneError> {
+    if concurrently {
+        return Err(SchemalaneError::Validation(
+            "concurrent deferred index builds cannot establish object ownership safely".to_owned(),
+        ));
+    }
+    if entry.object_name.is_none() {
+        lock_relation(client, entry).await?;
+    }
+    let indexes = index_catalog(client, entry).await?;
+    let baseline = indexes.iter().map(|index| index.oid).collect::<Vec<_>>();
+    client
+        .batch_execute(&index_sql(&entry.sql, concurrently)?)
+        .await?;
+    let indexes = index_catalog(client, entry).await?;
+    let created = if let Some(name) = &entry.object_name {
+        indexes.iter().find(|index| index.name == *name)
+    } else {
+        find_created_index(entry, &indexes, &baseline)?
+    };
+    created
+        .filter(|index| index.valid)
+        .map(|index| index.name.clone())
+        .ok_or_else(|| {
+            SchemalaneError::Validation(format!(
+                "deferred entry {} did not create a valid index on {}",
+                entry.seq,
+                relation_expression(entry),
+            ))
+        })
+}
+
+async fn foreign_key_catalog(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+) -> Result<Vec<(u32, String)>, SchemalaneError> {
+    let rows = client
+        .query(
+            "SELECT oid, conname::text AS name FROM pg_constraint \
+             WHERE conrelid = to_regclass($1) AND contype = 'f'",
+            &[&relation_expression(entry)],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get("oid"), row.get("name")))
+        .collect())
+}
+
+pub(crate) async fn create_foreign_key(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+    sql: &str,
+) -> Result<String, SchemalaneError> {
+    if let Some(name) = &entry.object_name {
+        client.batch_execute(sql).await?;
+        return Ok(name.clone());
+    }
+    lock_relation(client, entry).await?;
+    let before = foreign_key_catalog(client, entry).await?;
+    client.batch_execute(sql).await?;
+    let after = foreign_key_catalog(client, entry).await?;
+    let mut created = after
+        .into_iter()
+        .filter(|(oid, _)| !before.iter().any(|(previous, _)| previous == oid));
+    if let (Some((_, name)), None) = (created.next(), created.next()) {
+        Ok(name)
+    } else {
+        Err(SchemalaneError::Validation(format!(
+            "deferred entry {} did not create exactly one foreign key on {}",
+            entry.seq,
+            relation_expression(entry),
+        )))
+    }
+}
+
+async fn lock_relation(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+) -> Result<(), SchemalaneError> {
     let relation = relation_expression(entry);
-    if entry.kind.is_index() {
-        client
-            .batch_execute(&index_sql(&entry.sql, run.concurrently)?)
-            .await?;
-        return match &entry.object_name {
-            Some(name) => Ok(Some(name.clone())),
-            None => newest_index_name(client, &relation).await,
-        };
+    client
+        .batch_execute(&format!(
+            "LOCK TABLE {relation} IN SHARE ROW EXCLUSIVE MODE"
+        ))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn validate_foreign_key(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+    name: &str,
+) -> Result<(), SchemalaneError> {
+    client
+        .batch_execute(&format!(
+            "LOCK TABLE {} IN SHARE UPDATE EXCLUSIVE MODE",
+            relation_expression(entry)
+        ))
+        .await?;
+    let oid = foreign_key_oid(client, entry, name).await?;
+    if Some(oid) != entry.staged_oid {
+        return Err(SchemalaneError::Validation(format!(
+            "staged foreign key {name} for deferred entry {} was replaced",
+            entry.seq
+        )));
     }
-    debug_assert_eq!(entry.kind, DeferredKind::ForeignKey);
-    match run.fk_mode {
-        FkMode::Direct => {
-            client.batch_execute(&entry.sql).await?;
-            match &entry.object_name {
-                Some(name) => Ok(Some(name.clone())),
-                None => newest_foreign_key_name(client, &relation).await,
-            }
-        }
-        FkMode::NotValidThenValidate => {
-            let (sql, was_not_valid) = fk_not_valid_sql(&entry.sql)?;
-            client.batch_execute(&sql).await?;
-            let name = match &entry.object_name {
-                Some(name) => Some(name.clone()),
-                None => newest_foreign_key_name(client, &relation).await?,
-            };
-            if !was_not_valid && let Some(name) = &name {
-                client
-                    .batch_execute(&format!(
-                        "ALTER TABLE {relation} VALIDATE CONSTRAINT {}",
-                        quote_ident(name)
-                    ))
-                    .await?;
-            }
-            Ok(name)
-        }
-    }
+    let relation = relation_expression(entry);
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {relation} VALIDATE CONSTRAINT {}",
+            quote_ident(name)
+        ))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn foreign_key_oid(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+    name: &str,
+) -> Result<u32, SchemalaneError> {
+    let row = client.query_opt("SELECT oid FROM pg_constraint WHERE conrelid = to_regclass($1) AND conname = $2 AND contype = 'f'", &[&relation_expression(entry), &name]).await?;
+    row.map(|row| row.get(0))
+        .ok_or_else(|| SchemalaneError::Validation(format!("staged foreign key {name} is missing")))
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 [package]
 edition.workspace = true
 name = "schemalane-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Core migration engine for Schemalane PostgreSQL-first, forward-only migrations"
 license.workspace = true
 repository.workspace = true
@@ -27,6 +27,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 pg_query = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
 tokio-postgres = { workspace = true }
 
 [dev-dependencies]
