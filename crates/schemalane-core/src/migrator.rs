@@ -289,6 +289,7 @@ impl SchemalaneMigrator {
         let migrations = self.discover_migrations()?;
         self.ensure_rust_executors_registered(&migrations)?;
         let client = pool.get().await?;
+        crate::sql_analysis::ensure_lexical_settings(&**client).await?;
         let repository = self.history_repository();
         let history = if repository.exists(&client).await? {
             repository.load(&client).await?

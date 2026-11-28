@@ -571,6 +571,7 @@ fn flush_for_alter_table<'a>(
         };
         if cmd.subtype == AlterTableType::AtAddColumn as i32
             || cmd.subtype == AlterTableType::AtAlterColumnType as i32
+            || cmd.subtype == AlterTableType::AtValidateConstraint as i32
             || matches!(cmd.def.as_ref().and_then(|def| def.node.as_ref()),
                 Some(NodeEnum::Constraint(constraint)) if constraint.contype == ConstrType::ConstrCheck as i32)
         {

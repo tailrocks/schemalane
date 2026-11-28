@@ -128,8 +128,9 @@ Deferred commands require a schema owned by the migration role, with no `CREATE`
 grant to other roles. The PostgreSQL `pg_database_owner` schema owner is accepted
 when the migration role owns the database. History and sidecar tables must be
 ordinary tables owned by the migration role, without grants to other roles, row
-security, user triggers, or rewrite rules. Roles that can assume the migration
-role and database superusers remain trusted. Pending entries must match their
+security, user triggers, rewrite rules, or inherited children. Roles that can assume the migration
+role, database superusers, and roles with `pg_write_all_data` remain trusted;
+`pg_write_all_data` bypasses table ACLs. Pending entries must match their
 migration statement and contain exactly one SQL statement.
 Migration files and schemas used by their search paths must also be trusted.
 Checksums detect migration drift; they are not cryptographic authentication.
@@ -138,8 +139,16 @@ Schemalane records the search path and the values of `DateStyle`, `IntervalStyle
 `default_text_search_config`, and `xmloption` with each deferred statement.
 It restores those values when executing the statement. Other session settings and
 session-dependent functions are not captured and must be stable across sessions.
+Migration parsing and splitting currently use libpg_query default lexical settings
+(`standard_conforming_strings = on` and `backslash_quote = safe_encoding`),
+and Schemalane rejects other session values and changes to those values between
+statements. Deferred entries recorded with other values are rejected. Dry-run
+checks the current session but cannot predict settings changed during execution.
 Sidecars created by earlier builds lack these settings and cannot be replayed by
-this version. Apply them with the build that created them before upgrading.
+this version. Apply them with the build that created them before upgrading. Then retire the old
+sidecar table before running this version: applying leaves the old table in place,
+and this version cannot read its old layout. Retiring it removes the deferred
+status and verification record; preserve any needed audit record first.
 
 After loading data, `apply-deferred` builds pending indexes before foreign keys.
 Its default foreign-key mode adds constraints without validating existing rows,

@@ -148,7 +148,9 @@ impl Deferral<'_> {
             .get(0);
         let original_settings = semantic_settings(client).await?;
         for entry in &due {
-            use_entry_context(client, entry).await?;
+            validate_lexical_settings(&entry.semantic_settings)?;
+            set_semantic_settings(client, &entry.semantic_settings, true).await?;
+            set_search_path(client, &entry.search_path, true).await?;
             let started = std::time::Instant::now();
             let resolved = if entry.kind.is_index() {
                 if entry.index_started {
@@ -164,14 +166,15 @@ impl Deferral<'_> {
             } else {
                 create_foreign_key(client, entry, &entry.sql).await?
             };
+            crate::sql_analysis::ensure_lexical_settings(client).await?;
             let elapsed = crate::execute::millis_i32(started.elapsed().as_millis());
             self.repository
                 .mark_applied(client, entry.seq, Some(&resolved), elapsed, true, None)
                 .await?;
             self.pending.retain(|pending| pending.seq != entry.seq);
         }
-        set_semantic_settings(client, &original_settings).await?;
-        use_entry_search_path(client, &original_path).await?;
+        set_semantic_settings(client, &original_settings, true).await?;
+        set_search_path(client, &original_path, true).await?;
         Ok(())
     }
 
@@ -381,6 +384,18 @@ const SEMANTIC_SETTINGS: &[&str] = &[
     "xmloption",
 ];
 
+fn validate_lexical_settings(settings: &[String]) -> Result<(), SchemalaneError> {
+    if settings.len() != SEMANTIC_SETTINGS.len()
+        || settings[3] != "on"
+        || settings[4] != "safe_encoding"
+    {
+        return Err(SchemalaneError::Validation(
+            "unsupported deferred SQL lexical settings".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn semantic_settings(client: &impl GenericClient) -> Result<Vec<String>, SchemalaneError> {
     let mut settings = Vec::with_capacity(SEMANTIC_SETTINGS.len());
     for name in SEMANTIC_SETTINGS {
@@ -397,6 +412,7 @@ async fn semantic_settings(client: &impl GenericClient) -> Result<Vec<String>, S
 async fn set_semantic_settings(
     client: &impl GenericClient,
     settings: &[String],
+    local: bool,
 ) -> Result<(), SchemalaneError> {
     if settings.len() != SEMANTIC_SETTINGS.len() {
         return Err(SchemalaneError::Validation(
@@ -406,8 +422,8 @@ async fn set_semantic_settings(
     for (name, value) in SEMANTIC_SETTINGS.iter().zip(settings) {
         client
             .execute(
-                "SELECT pg_catalog.set_config($1, $2, false)",
-                &[name, value],
+                "SELECT pg_catalog.set_config($1, $2, $3)",
+                &[name, value, &local],
             )
             .await?;
     }
@@ -418,18 +434,20 @@ pub(crate) async fn use_entry_context(
     client: &impl GenericClient,
     entry: &DeferredEntry,
 ) -> Result<(), SchemalaneError> {
-    set_semantic_settings(client, &entry.semantic_settings).await?;
-    use_entry_search_path(client, &entry.search_path).await
+    validate_lexical_settings(&entry.semantic_settings)?;
+    set_semantic_settings(client, &entry.semantic_settings, false).await?;
+    set_search_path(client, &entry.search_path, false).await
 }
 
-pub(crate) async fn use_entry_search_path(
+async fn set_search_path(
     client: &impl GenericClient,
     path: &str,
+    local: bool,
 ) -> Result<(), SchemalaneError> {
     client
         .execute(
-            "SELECT pg_catalog.set_config('search_path', $1, false)",
-            &[&path],
+            "SELECT pg_catalog.set_config('search_path', $1, $2)",
+            &[&path, &local],
         )
         .await?;
     Ok(())
@@ -467,6 +485,7 @@ pub(crate) fn matches_origin(
     entry: &DeferredEntry,
     migration: &crate::discovery::DiscoveredMigration,
 ) -> Result<bool, SchemalaneError> {
+    validate_lexical_settings(&entry.semantic_settings)?;
     let crate::discovery::MigrationSource::SqlFile { content, .. } = &migration.source else {
         return Ok(false);
     };

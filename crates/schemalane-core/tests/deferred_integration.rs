@@ -1915,3 +1915,118 @@ fn concurrent_index_build_and_fresh_deferred() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn quoted_role_and_inherited_metadata() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__safe.sql",
+        "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 1)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE ROLE \"Mixed Role\"; GRANT CREATE ON DATABASE postgres TO \"Mixed Role\"; CREATE SCHEMA quoted AUTHORIZATION \"Mixed Role\"; SET ROLE \"Mixed Role\"").await?;
+        drop(client);
+        migrator(&dir, "quoted").up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("RESET ROLE; CREATE SCHEMA inherited_history; CREATE TABLE inherited_history.flyway_schema_history (id int); CREATE TABLE inherited_history.child () INHERITS (inherited_history.flyway_schema_history); CREATE SCHEMA inherited_sidecar; CREATE TABLE inherited_sidecar.flyway_schema_history_deferred (id int); COMMENT ON TABLE inherited_sidecar.flyway_schema_history_deferred IS 'schemalane deferred sidecar v1'; CREATE TABLE inherited_sidecar.child () INHERITS (inherited_sidecar.flyway_schema_history_deferred)").await?;
+        drop(client);
+        assert!(matches!(migrator(&dir, "inherited_history").up_deferred(&pool, &DeferPolicy::default()).await, Err(SchemalaneError::Validation(_))));
+        assert!(matches!(migrator(&dir, "inherited_sidecar").deferred_status(&pool).await, Err(SchemalaneError::Validation(_))));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn flush_preserves_local_settings_after_commit() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__local.sql",
+            "CREATE TABLE t(d date); CREATE INDEX idx ON t(d); SET LOCAL DateStyle TO 'ISO, DMY'; ALTER TABLE t ADD COLUMN extra int;",
+        ),
+        (
+            "V2__date.sql",
+            "CREATE TABLE result(d date); INSERT INTO result VALUES ('02/03/2020');",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 1)?;
+        migrator(&dir, "plain").up(&pool).await?;
+        migrator(&dir, "bulk")
+            .up_deferred(&pool, &DeferPolicy::default())
+            .await?;
+        let client = pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT (SELECT d::text FROM plain.result), (SELECT d::text FROM bulk.result)",
+                &[],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), row.get::<_, String>(1));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn validate_check_flushes_unrelated_foreign_keys() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__check.sql",
+        "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(p int); CREATE TABLE target(id int); INSERT INTO target VALUES (1); CREATE FUNCTION check_count(int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO c VALUES (99); RETURN true; END $$; ALTER TABLE target ADD CONSTRAINT ck CHECK (check_count(id)) NOT VALID; ALTER TABLE c ADD FOREIGN KEY(p) REFERENCES p(id); ALTER TABLE target VALIDATE CONSTRAINT ck;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        for error in [migrator(&dir, "plain").up(&pool).await.expect_err("plain rejects orphan"), migrator(&dir, "bulk").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("deferred rejects orphan")] {
+            assert!(matches!(error, SchemalaneError::MigrationExecution { source, .. } if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unsupported_lexical_settings_are_rejected() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        for (index, setting) in ["SET standard_conforming_strings = off", "SET LOCAL standard_conforming_strings = off", "SET backslash_quote = off", "SET backslash_quote = on", "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false)", "DO $$ BEGIN PERFORM pg_catalog.set_config('backslash_quote', 'off', false); END $$"].iter().enumerate() {
+            let (_temp, dir) = migrations(&[("V1__lexical.sql", &format!("CREATE TABLE marker(id int); {setting}; INSERT INTO marker VALUES (1);"))])?;
+            let pool = create_pool(&db_url, 2)?;
+            let error = migrator(&dir, &format!("lexical_{index}")).up_deferred(&pool, &DeferPolicy::default()).await.expect_err("changed lexical settings must be rejected");
+            assert!(matches!(error, SchemalaneError::Validation(message) if message.contains("unsupported SQL lexical settings")));
+            let client = pool.get().await?;
+            assert!(client.query_one("SELECT pg_catalog.to_regclass($1) IS NULL", &[&format!("lexical_{index}.marker")]).await?.get::<_, bool>(0));
+        }
+        for (index, setting) in ["SET standard_conforming_strings = off", "SET backslash_quote = off"].iter().enumerate() {
+            let (_temp, dir) = migrations(&[("V1__safe.sql", "CREATE TABLE marker(id int);")])?;
+            let pool = create_pool(&db_url, 1)?;
+            let client = pool.get().await?;
+            client.batch_execute(setting).await?;
+            drop(client);
+            let error = migrator(&dir, &format!("session_{index}")).up(&pool).await.expect_err("unsupported session settings must be rejected");
+            assert!(matches!(error, SchemalaneError::Validation(message) if message.contains("unsupported SQL lexical settings")));
+            let client = pool.get().await?;
+            assert!(client.query_one("SELECT pg_catalog.to_regclass($1) IS NULL", &[&format!("session_{index}.marker")]).await?.get::<_, bool>(0));
+        }
+        let (_temp, dir) = migrations(&[("V1__deferred.sql", "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);")])?;
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "old_lexical");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("UPDATE old_lexical.flyway_schema_history_deferred SET semantic_settings[4] = 'off'").await?;
+        drop(client);
+        let error = runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.expect_err("unsupported recorded settings must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(message) if message.contains("unsupported deferred SQL lexical settings")));
+        let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regclass('old_lexical.idx') IS NULL", &[]).await?.get::<_, bool>(0));
+        Ok(())
+    })
+}

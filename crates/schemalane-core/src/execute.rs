@@ -6,7 +6,8 @@ use crate::deferred::{Deferral, Prepared};
 
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
-    ParsedSqlStatement, SqlTransactionMode, parse_sql_migration, resolve_sql_transaction_mode,
+    ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
+    resolve_sql_transaction_mode,
 };
 use crate::{
     MigrationInfo, MigrationObserver, RustMigrationExecutor, RustTransactionMode, SchemalaneError,
@@ -31,12 +32,14 @@ where
     O: MigrationObserver + ?Sized,
 {
     let started = Instant::now();
+    ensure_lexical_settings(client).await?;
     let statements = parse_sql_migration(sql)?;
     let total_statements = statements.len();
     match resolve_sql_transaction_mode(&statements, &migration.script)? {
         SqlTransactionMode::Transactional => {
             let transaction = client.transaction().await?;
             for (index, statement) in statements.iter().enumerate() {
+                ensure_lexical_settings(&transaction).await?;
                 if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                     && let Err(error) = deferral.flush_for(&transaction, Some(node)).await
@@ -44,6 +47,7 @@ where
                     let _ = transaction.rollback().await;
                     return Err(error);
                 }
+                ensure_lexical_settings(&transaction).await?;
                 if let Err(error) = run_statement(
                     &transaction,
                     statement,
@@ -58,6 +62,7 @@ where
                     let _ = transaction.rollback().await;
                     return Err(error);
                 }
+                ensure_lexical_settings(&transaction).await?;
             }
             history_write
                 .repository
@@ -72,11 +77,13 @@ where
         }
         SqlTransactionMode::NonTransactional => {
             for (index, statement) in statements.iter().enumerate() {
+                ensure_lexical_settings(&*client).await?;
                 if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                 {
                     flush_pending_in_transaction(client, deferral, Some(node)).await?;
                 }
+                ensure_lexical_settings(&*client).await?;
                 run_statement(
                     &*client,
                     statement,
@@ -87,6 +94,7 @@ where
                     deferral.as_deref_mut(),
                 )
                 .await?;
+                ensure_lexical_settings(&*client).await?;
             }
             Ok(Applied::NeedsHistoryRow)
         }
