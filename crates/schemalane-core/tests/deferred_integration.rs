@@ -2322,3 +2322,34 @@ fn inherited_schema_create_privilege_is_rejected() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn inherited_schema_grant_option_is_rejected() -> TestResult {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[(
+            "V1__index.sql",
+            "CREATE TABLE grant_target.t(a int); SET search_path TO grant_path, grant_target; CREATE INDEX idx ON grant_target.t(a);",
+        )])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 1)?;
+            let client = pool.get().await?;
+            client.batch_execute("CREATE ROLE grant_owner NOLOGIN; CREATE ROLE grant_member NOLOGIN; GRANT CREATE ON DATABASE postgres TO grant_owner; CREATE SCHEMA grant_path; GRANT USAGE, CREATE ON SCHEMA grant_path TO grant_owner WITH GRANT OPTION; CREATE SCHEMA grant_target AUTHORIZATION grant_owner").await?;
+            let membership = if version == "18" {
+                "GRANT grant_owner TO grant_member WITH INHERIT TRUE, SET FALSE"
+            } else {
+                "GRANT grant_owner TO grant_member"
+            };
+            client.batch_execute(membership).await?;
+            assert!(client.query_one("SELECT pg_catalog.has_schema_privilege('grant_member', 'grant_path', 'CREATE WITH GRANT OPTION')", &[]).await?.get::<_, bool>(0));
+            client.batch_execute("SET ROLE grant_owner").await?;
+            drop(client);
+            let error = migrator(&dir, "grant_target").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("inherited grant option must be rejected");
+            assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("schema grant_path is not trusted for deferred search path")), "{error}");
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}

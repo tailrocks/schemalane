@@ -152,7 +152,7 @@ impl Deferral<'_> {
             validate_lexical_settings(&entry.semantic_settings)?;
             set_semantic_settings(client, &entry.semantic_settings, true).await?;
             set_search_path(client, &entry.search_path, true).await?;
-            validate_search_path(client, &entry.search_path).await?;
+            validate_search_path(client, Some(&entry.search_path), true).await?;
             let started = std::time::Instant::now();
             let resolved = if entry.kind.is_index() {
                 if entry.index_started {
@@ -186,6 +186,7 @@ impl Deferral<'_> {
         migration: &MigrationInfo,
         statement_index: usize,
         statement: &ParsedSqlStatement,
+        local: bool,
     ) -> Result<Prepared, SchemalaneError> {
         let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
         let mut classified = classify(statement, self.policy)?;
@@ -208,6 +209,7 @@ impl Deferral<'_> {
             || quote_ident(&first.relation_name),
             |schema| crate::ident::qualified_table(schema, &first.relation_name),
         );
+        validate_search_path(client, None, local).await?;
         let context = client
             .query_one(
                 "SELECT CASE WHEN $3 THEN COALESCE($2, pg_catalog.current_schema()::text) ELSE \
@@ -248,7 +250,7 @@ impl Deferral<'_> {
             return Ok(Prepared::Run(statement.sql.clone()));
         };
         let search_path: String = context.get(1);
-        validate_search_path(client, &search_path).await?;
+        validate_search_path(client, Some(&search_path), local).await?;
         let settings = semantic_settings(client).await?;
         for entry in &mut classified.deferred {
             if !bind_entry_relations(client, entry, &target_schema, is_create_table).await? {
@@ -441,16 +443,28 @@ pub(crate) async fn use_entry_context(
     validate_lexical_settings(&entry.semantic_settings)?;
     set_semantic_settings(client, &entry.semantic_settings, false).await?;
     set_search_path(client, &entry.search_path, false).await?;
-    validate_search_path(client, &entry.search_path).await
+    validate_search_path(client, Some(&entry.search_path), false).await
 }
 
 async fn validate_search_path(
     client: &impl GenericClient,
-    expected: &str,
+    expected: Option<&str>,
+    local: bool,
 ) -> Result<(), SchemalaneError> {
-    let row = client.query_one(
-        "SELECT pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(s) FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) s), ', '), \
-         (SELECT n.nspname::text FROM pg_catalog.unnest(pg_catalog.current_schemas(true)) p(name) \
+    // These calls contain no candidate-resolved operators or types. Capture both
+    // visibility lists before switching paths; recomputing them afterwards would
+    // validate the catalog path instead of the candidate.
+    let context = client.query_one(
+        "SELECT pg_catalog.current_setting('search_path'), pg_catalog.current_schemas(false)::pg_catalog.text[], pg_catalog.current_schemas(true)::pg_catalog.text[]",
+        &[],
+    ).await?;
+    let path: String = context.get(0);
+    let explicit: Vec<String> = context.get(1);
+    let visible: Vec<String> = context.get(2);
+    set_search_path(client, "pg_catalog, pg_temp", local).await?;
+    let result = client.query_one(
+        "SELECT pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(s) FROM pg_catalog.unnest($1::pg_catalog.text[]) s), ', '), \
+         (SELECT n.nspname::text FROM pg_catalog.unnest($2::pg_catalog.text[]) p(name) \
           JOIN pg_catalog.pg_namespace n ON n.nspname = p.name \
           JOIN pg_catalog.pg_roles owner_role ON owner_role.oid = n.nspowner \
           WHERE n.oid <> pg_catalog.pg_my_temp_schema() AND ( \
@@ -461,11 +475,14 @@ async fn validate_search_path(
               AND a.grantee <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
               AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles grantee WHERE grantee.oid = a.grantee AND grantee.rolsuper)) \
             OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper AND r.oid <> n.nspowner \
-              AND r.rolname <> current_user AND pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE'))) LIMIT 1)",
-        &[],
-    ).await?;
+              AND r.rolname <> current_user AND (pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') \
+                OR pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE WITH GRANT OPTION')))) LIMIT 1)",
+        &[&explicit, &visible],
+    ).await;
+    set_search_path(client, &path, local).await?;
+    let row = result?;
     let actual: String = row.get(0);
-    if expected != actual {
+    if expected.is_some_and(|expected| expected != actual) {
         return Err(SchemalaneError::Validation(
             "deferred search path no longer resolves to the recorded schemas".to_owned(),
         ));

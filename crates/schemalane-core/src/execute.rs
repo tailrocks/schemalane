@@ -51,11 +51,11 @@ where
                 if let Err(error) = run_statement(
                     &transaction,
                     statement,
-                    index,
-                    total_statements,
+                    (index, total_statements),
                     migration,
                     observer,
                     deferral.as_deref_mut(),
+                    true,
                 )
                 .await
                 {
@@ -87,11 +87,11 @@ where
                 run_statement(
                     &*client,
                     statement,
-                    index,
-                    total_statements,
+                    (index, total_statements),
                     migration,
                     observer,
                     deferral.as_deref_mut(),
+                    false,
                 )
                 .await?;
                 ensure_lexical_settings(&*client).await?;
@@ -105,19 +105,20 @@ where
 async fn run_statement<E, O>(
     executor: &E,
     statement: &ParsedSqlStatement,
-    index: usize,
-    total_statements: usize,
+    position: (usize, usize),
     migration: &MigrationInfo,
     observer: &O,
     deferral: Option<&mut Deferral<'_>>,
+    local: bool,
 ) -> Result<(), SchemalaneError>
 where
     E: BatchExec + GenericClient,
     O: MigrationObserver + ?Sized,
 {
+    let (index, total_statements) = position;
     let sql = match deferral {
         Some(deferral) => match deferral
-            .prepare(executor, migration, index, statement)
+            .prepare(executor, migration, index, statement, local)
             .await?
         {
             Prepared::Run(sql) => sql,
