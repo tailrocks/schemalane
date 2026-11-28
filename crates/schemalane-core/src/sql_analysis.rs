@@ -5,12 +5,13 @@ use crate::SchemalaneError;
 pub(crate) async fn ensure_lexical_settings(
     client: &impl tokio_postgres::GenericClient,
 ) -> Result<(), SchemalaneError> {
-    let row = client.query_one("SELECT pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('backslash_quote')", &[]).await?;
+    let row = client.query_one("SELECT pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('backslash_quote'), pg_catalog.current_setting('client_encoding')", &[]).await?;
     let strings: String = row.get(0);
     let quote: String = row.get(1);
-    if strings != "on" || quote != "safe_encoding" {
+    let encoding: String = row.get(2);
+    if strings != "on" || quote != "safe_encoding" || encoding != "UTF8" {
         return Err(SchemalaneError::Validation(format!(
-            "unsupported SQL lexical settings: standard_conforming_strings={strings}, backslash_quote={quote}; expected on and safe_encoding"
+            "unsupported SQL lexical settings: standard_conforming_strings={strings}, backslash_quote={quote}, client_encoding={encoding}; expected on, safe_encoding, and UTF8"
         )));
     }
     Ok(())

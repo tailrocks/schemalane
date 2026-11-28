@@ -153,6 +153,7 @@ impl SchemalaneMigrator {
         let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
         let result = async {
             let client: &mut Client = &mut session;
+            crate::sql_analysis::ensure_lexical_settings(client).await?;
             let history_repository = self.history_repository();
             let deferred_repository = self.deferred_repository();
             self.ensure_target_schema(client).await?;
@@ -388,6 +389,7 @@ impl SchemalaneMigrator {
         let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
         let result = async {
             let client: &mut Client = &mut session;
+            crate::sql_analysis::ensure_lexical_settings(client).await?;
             let history_repository = self.history_repository();
             let deferred_repository = self.deferred_repository();
             self.reset_target_schema(client).await?;

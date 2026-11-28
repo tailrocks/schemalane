@@ -2030,3 +2030,77 @@ fn unsupported_lexical_settings_are_rejected() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn initial_lexical_rejection_preserves_schema_and_history() -> TestResult {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+        for (i, mode) in ["fresh", "fresh_deferred", "up", "up_deferred"].iter().enumerate() {
+            let (_temp, dir) = migrations(&[("V1__marker.sql", "CREATE TABLE marker(id int); INSERT INTO marker VALUES (7);")])?;
+            let pool = create_pool(&db_url, 1)?;
+            let runner = migrator(&dir, &format!("guard_{i}"));
+            runner.up(&pool).await?;
+            fs::write(dir.join("V2__next.sql"), "CREATE TABLE next_item(id int);")?;
+            let client = pool.get().await?;
+            client.batch_execute("SET standard_conforming_strings = off").await?;
+            drop(client);
+            let result = match *mode {
+                "up" => runner.up(&pool).await,
+                "up_deferred" => runner.up_deferred(&pool, &DeferPolicy::default()).await,
+                "fresh" => runner.fresh(&pool, true).await,
+                _ => runner.fresh_deferred(&pool, true, &DeferPolicy::default()).await,
+            };
+            assert!(matches!(result, Err(SchemalaneError::Validation(_))), "{mode}: {result:?}");
+            let client = pool.get().await?;
+            let row = client.query_one(&format!("SELECT (SELECT count(*) FROM guard_{i}.marker), (SELECT count(*) FROM guard_{i}.flyway_schema_history), (SELECT count(*) FROM guard_{i}.flyway_schema_history WHERE NOT success)"), &[]).await?;
+            assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1), row.get::<_, i64>(2)), (1, 1, 0), "{mode}");
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn non_utf8_encoding_is_rejected_at_migration_and_replay() -> TestResult {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+        let (_temp, dir) = migrations(&[("V1__index.sql", "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);")])?;
+        let pool = create_pool(&db_url, 1)?;
+        let client = pool.get().await?;
+        client.batch_execute("SET client_encoding TO 'LATIN1'").await?;
+        drop(client);
+        let error = migrator(&dir, "encoding").up(&pool).await.expect_err("non-UTF8 session must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref message) if message.contains("client_encoding")), "{error:?}");
+        let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regnamespace('encoding') IS NULL", &[]).await?.get::<_, bool>(0));
+        drop(client);
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "replay_encoding");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let options = ApplyDeferredOptions::new().with_session_setting("client_encoding", "LATIN1");
+        let error = runner.apply_deferred(&pool, &options).await.expect_err("non-UTF8 replay must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref message) if message.contains("client_encoding")), "{error:?}");
+        let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regclass('replay_encoding.idx') IS NULL", &[]).await?.get::<_, bool>(0));
+        drop(client);
+        let options = ApplyDeferredOptions::new().with_concurrently(true).with_session_setting("client_encoding", "LATIN1");
+        let error = runner.apply_deferred(&pool, &options).await.expect_err("non-UTF8 concurrent replay must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref message) if message.contains("client_encoding")), "{error:?}");
+        let (_temp, changed_dir) = migrations(&[("V1__change.sql", "CREATE TABLE marker(id int); SET client_encoding TO 'LATIN1'; INSERT INTO marker VALUES (1);")])?;
+        let changed = migrator(&changed_dir, "changed_encoding");
+        let error = changed.up(&pool).await.expect_err("migration encoding change must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref message) if message.contains("client_encoding")), "{error:?}");
+        let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regclass('changed_encoding.marker') IS NULL", &[]).await?.get::<_, bool>(0));
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    }
+    Ok(())
+}

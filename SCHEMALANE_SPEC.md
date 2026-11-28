@@ -141,9 +141,11 @@ It restores those values when executing the statement. Other session settings an
 session-dependent functions are not captured and must be stable across sessions.
 Migration parsing and splitting currently use libpg_query default lexical settings
 (`standard_conforming_strings = on` and `backslash_quote = safe_encoding`),
-and Schemalane rejects other session values and changes to those values between
-statements. Deferred entries recorded with other values are rejected. Dry-run
-checks the current session but cannot predict settings changed during execution.
+and require `client_encoding = UTF8`. Schemalane rejects other session values
+before schema or history changes and detects changes between statements.
+Deferred entries recorded with other lexical values and replay sessions with a
+non-UTF8 client encoding are rejected. Dry-run checks the current session but
+cannot predict settings changed during execution.
 Sidecars created by earlier builds lack these settings and cannot be replayed by
 this version. Apply them with the build that created them before upgrading. Then retire the old
 sidecar table before running this version: applying leaves the old table in place,

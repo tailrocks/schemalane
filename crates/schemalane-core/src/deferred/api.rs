@@ -152,6 +152,7 @@ impl SchemalaneMigrator {
         let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
         let result = async {
             let client: &mut Client = &mut session;
+            crate::sql_analysis::ensure_lexical_settings(client).await?;
             self.set_search_path(client).await?;
             repository.validate_namespace(client).await?;
             repository
@@ -163,6 +164,7 @@ impl SchemalaneMigrator {
                 Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
             }
             apply_session_settings(client, &options.session_settings).await?;
+            crate::sql_analysis::ensure_lexical_settings(client).await?;
             let entries = repository.load(client).await?;
             let migrations = self.discover_migrations()?;
             let history_rows = if history.exists(client).await? {

@@ -142,6 +142,7 @@ impl Deferral<'_> {
         if due.is_empty() {
             return Ok(());
         }
+        crate::sql_analysis::ensure_lexical_settings(client).await?;
         let original_path: String = client
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
@@ -434,6 +435,7 @@ pub(crate) async fn use_entry_context(
     client: &impl GenericClient,
     entry: &DeferredEntry,
 ) -> Result<(), SchemalaneError> {
+    crate::sql_analysis::ensure_lexical_settings(client).await?;
     validate_lexical_settings(&entry.semantic_settings)?;
     set_semantic_settings(client, &entry.semantic_settings, false).await?;
     set_search_path(client, &entry.search_path, false).await
