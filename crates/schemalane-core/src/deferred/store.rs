@@ -125,6 +125,13 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) \
                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a WHERE a.grantee <> n.nspowner AND a.privilege_type = 'CREATE') \
                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a WHERE a.grantee <> c.relowner) \
+                 AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+                   JOIN pg_catalog.pg_depend d ON d.refobjid = a.attrelid AND d.refobjsubid = a.attnum AND d.deptype = 'i' \
+                     AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid = 0 \
+                   JOIN pg_catalog.pg_class s ON s.oid = d.objid \
+                   WHERE a.attrelid = c.oid AND a.attname = 'seq' AND NOT a.attisdropped AND a.attidentity IN ('a', 'd') \
+                   AND s.relkind = 'S' AND s.relowner = c.relowner \
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(s.relacl, pg_catalog.acldefault('S', s.relowner))) x WHERE x.grantee <> s.relowner)) \
                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE a.attrelid = c.oid AND x.grantee <> c.relowner), FALSE) AS trusted \
                  FROM (SELECT pg_catalog.to_regclass($1::text) AS oid) target \
                  LEFT JOIN pg_catalog.pg_class c ON c.oid = target.oid \
@@ -142,7 +149,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         }
         if exists && !row.get::<_, bool>("trusted") {
             return Err(SchemalaneError::Validation(format!(
-                "{} is not a trusted deferred sidecar (check owner, schema, privileges, rules, and triggers)",
+                "{} is not a trusted deferred sidecar (check owner, schema, sequence, privileges, rules, and triggers)",
                 self.qualified
             )));
         }

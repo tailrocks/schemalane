@@ -2104,3 +2104,46 @@ fn non_utf8_encoding_is_rejected_at_migration_and_replay() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn descendant_foreign_keys_follow_parent_cascade() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        for (i, action) in ["DROP TABLE p CASCADE", "ALTER TABLE p DROP COLUMN x CASCADE"].iter().enumerate() {
+            let sql = format!("CREATE TABLE r(id int PRIMARY KEY); CREATE TABLE p(k int, x int) PARTITION BY RANGE(k); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10); ALTER TABLE c ADD CONSTRAINT c_fk FOREIGN KEY(x) REFERENCES r(id); {action};");
+            let (_temp, dir) = migrations(&[("V1__cascade.sql", &sql)])?;
+            let pool = create_pool(&db_url, 2)?;
+            let plain = format!("cascade_plain_{i}");
+            let bulk = format!("cascade_bulk_{i}");
+            migrator(&dir, &plain).up(&pool).await?;
+            let runner = migrator(&dir, &bulk);
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+            assert_eq!(constraint_definitions(&pool, &bulk).await?, constraint_definitions(&pool, &plain).await?, "{action}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn sidecar_sequence_grants_are_rejected() -> TestResult {
+    let node = Postgres::default().with_tag("11").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "seq_acl");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE ROLE seq_acl_fixture NOLOGIN; GRANT USAGE ON SEQUENCE seq_acl.flyway_schema_history_deferred_seq_seq TO seq_acl_fixture").await?;
+        drop(client);
+        assert!(matches!(runner.deferred_status(&pool).await, Err(SchemalaneError::Validation(_))));
+        Ok(())
+    })
+}

@@ -456,7 +456,8 @@ pub(crate) fn entries_to_flush<'a>(
         | NodeEnum::RenameStmt(_)
         | NodeEnum::AlterObjectSchemaStmt(_) => flush_for_named_objects(node, pending),
         NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectTable as i32 => {
-            flush_for_named_objects(node, pending)
+            // Dropping a parent can affect descendants absent from the parsed names.
+            pending.iter().collect()
         }
         NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectIndex as i32 => {
             let mut due = flush_for_named_objects(node, pending);
@@ -550,9 +551,8 @@ fn uses_implicit_referenced_columns(sql: &str) -> bool {
         })
 }
 
-/// `ALTER TABLE` commands are matched one by one: dropping or retyping a column only affects
-/// the entries that mention it, dropping a constraint only the entry of that name, and any
-/// other non-additive command conservatively every entry of the table.
+/// `ALTER TABLE` commands are matched one by one. Dropping a column can affect
+/// descendants, so it flushes all entries; other commands use their known targets.
 fn flush_for_alter_table<'a>(
     alter: &AlterTableStmt,
     pending: &'a [DeferredEntry],
@@ -592,8 +592,10 @@ fn flush_for_alter_table<'a>(
             continue;
         }
         let is = |kind: AlterTableType| kind as i32 == cmd.subtype;
-        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtDropColumn)
-            || is(AlterTableType::AtAlterColumnType)
+        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtDropColumn) {
+            // Parent column drops propagate to descendants and their dependencies.
+            pending.iter().collect()
+        } else if is(AlterTableType::AtAlterColumnType)
             || is(AlterTableType::AtSetExpression)
             || is(AlterTableType::AtDropExpression)
         {
@@ -887,15 +889,15 @@ mod tests {
         assert_eq!(flush("COMMENT ON INDEX idx_t_a IS 'x'"), ["t"]);
         assert_eq!(flush("CREATE INDEX idx_t_a ON other (a)"), ["t"]);
         assert_eq!(flush("ALTER INDEX idx_other RENAME TO idx_o2"), ["other"]);
-        assert_eq!(flush("ALTER TABLE t DROP COLUMN a"), ["t"]);
-        assert_eq!(flush("ALTER TABLE t DROP COLUMN unrelated").len(), 0);
+        assert_eq!(flush("ALTER TABLE t DROP COLUMN a"), ["t", "other"]);
+        assert_eq!(flush("ALTER TABLE t DROP COLUMN unrelated").len(), 2);
         assert_eq!(flush("ALTER TABLE t RENAME COLUMN a TO b"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t RENAME COLUMN z TO y"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t OWNER TO someone"), ["t"]);
         assert_eq!(flush("ALTER TABLE t ALTER COLUMN a TYPE bigint"), ["t"]);
-        assert_eq!(flush("DROP TABLE t"), ["t"]);
+        assert_eq!(flush("DROP TABLE t"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t RENAME TO t2"), ["t"]);
-        assert_eq!(flush("DROP TABLE unrelated").len(), 0);
+        assert_eq!(flush("DROP TABLE unrelated").len(), 2);
         assert_eq!(flush("DO $$ BEGIN PERFORM 1; END $$").len(), 2);
     }
 
@@ -981,7 +983,10 @@ mod tests {
         let node = node_of("ALTER TABLE parent DROP COLUMN id");
 
         foreign_key.sql = "ALTER TABLE child ADD FOREIGN KEY (p) REFERENCES parent (other)".into();
-        assert!(entries_to_flush(&node, std::slice::from_ref(&foreign_key)).is_empty());
+        assert_eq!(
+            entries_to_flush(&node, std::slice::from_ref(&foreign_key)).len(),
+            1
+        );
         foreign_key.sql = "ALTER TABLE child ADD FOREIGN KEY (p) REFERENCES parent".into();
         assert_eq!(entries_to_flush(&node, &[foreign_key]).len(), 1);
     }

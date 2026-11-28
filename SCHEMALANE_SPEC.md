@@ -132,6 +132,8 @@ security, user triggers, rewrite rules, or inherited children. Roles that can as
 role, database superusers, and roles with `pg_write_all_data` remain trusted;
 `pg_write_all_data` bypasses table ACLs. Pending entries must match their
 migration statement and contain exactly one SQL statement.
+The sidecar's `seq` identity sequence must be owned by the table owner and have
+no privileges granted to other roles.
 Migration files and schemas used by their search paths must also be trusted.
 Checksums detect migration drift; they are not cryptographic authentication.
 Schemalane records the search path and the values of `DateStyle`, `IntervalStyle`,
