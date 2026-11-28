@@ -119,6 +119,8 @@ history rows retain their normal meaning. Primary keys and constraints other tha
 foreign keys are not deferred. Unique indexes are opt-in because deferring them
 postpones uniqueness enforcement. Later migrations may force an object to be
 created before the deferred set is applied when their statements depend on it.
+An index created with `ONLY` on a partitioned table runs in migration order,
+because it can remain invalid until its child indexes are attached.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.
@@ -135,6 +137,9 @@ apply it first or continue with `up --defer`.
 Concurrent deferred builds require PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index OID while the build is
 in progress, then checks that identity under a table lock before marking it applied.
+Before starting any concurrent builds, Schemalane rejects missing targets and
+partitioned parents; PostgreSQL cannot build an index concurrently on a partitioned
+parent. Other execution failures can still leave earlier entries applied.
 Concurrent indexes are built one at a time. A retry can resume a captured, valid
 index. If a build fails before its identity is captured, or leaves an invalid or
 missing index, it stops for manual inspection; it does not adopt or drop an object

@@ -177,6 +177,7 @@ impl SchemalaneMigrator {
         options: &ApplyDeferredOptions,
     ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
         if options.concurrently {
+            preflight_concurrent_index_targets(session, &indexes).await?;
             if indexes.iter().any(|entry| !entry.index_started) && pool.status().max_size < 2 {
                 return Err(SchemalaneError::Validation(
                     "concurrent deferred index builds need a pool of at least two connections"
@@ -322,6 +323,33 @@ impl SchemalaneMigrator {
         };
         Ok(row.map_or((false, false), |row| (true, row.get("valid"))))
     }
+}
+
+async fn preflight_concurrent_index_targets(
+    client: &impl tokio_postgres::GenericClient,
+    indexes: &[DeferredEntry],
+) -> Result<(), SchemalaneError> {
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<String> = indexes
+        .iter()
+        .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
+        .collect();
+    let rows = client.query(
+        "SELECT target.name, c.relkind::text FROM unnest($1::text[]) WITH ORDINALITY AS target(name, ordinal) LEFT JOIN pg_class c ON c.oid = to_regclass(target.name) ORDER BY target.ordinal",
+        &[&targets],
+    ).await?;
+    for row in rows {
+        let target: String = row.get(0);
+        let kind: Option<String> = row.get(1);
+        if kind.as_deref() != Some("r") {
+            return Err(SchemalaneError::Validation(format!(
+                "cannot build a deferred index concurrently on {target}: target is missing or is not an ordinary table"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn apply_index_group(

@@ -87,8 +87,8 @@ impl Deferral<'_> {
             } else {
                 crate::ident::qualified_table(&relation.schemaname, &relation.relname)
             };
-            let is_materialized: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' FROM pg_class WHERE oid = to_regclass($1)), FALSE)", &[&name]).await?.get(0);
-            if is_materialized {
+            let immediate: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' OR (relkind = 'p' AND $2) FROM pg_class WHERE oid = to_regclass($1)), FALSE)", &[&name, &(!relation.inh)]).await?.get(0);
+            if immediate {
                 due.extend(
                     self.pending
                         .iter()
@@ -215,7 +215,13 @@ impl Deferral<'_> {
             .await?;
         let target_schema: Option<String> = context.get(0);
         let relation_kind: Option<String> = context.get(2);
-        if first.kind.is_index() && relation_kind.as_deref() == Some("m") {
+        let partitioned_only_index = matches!(node, Some(NodeEnum::IndexStmt(index)) if index.relation.as_ref().is_some_and(|relation| !relation.inh))
+            && relation_kind.as_deref() == Some("p");
+        // An ONLY index on a partitioned parent can remain invalid until child
+        // indexes are attached, so it must execute in migration order.
+        if first.kind.is_index()
+            && (relation_kind.as_deref() == Some("m") || partitioned_only_index)
+        {
             if held_here {
                 return Err(SchemalaneError::Validation(format!(
                     "interrupted deferred index target changed for {}",

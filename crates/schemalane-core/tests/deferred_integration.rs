@@ -24,6 +24,86 @@ type TestResult = Result<(), Box<dyn Error + 'static>>;
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn partitioned_only_index_is_available_for_child_attachment() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__partitioned_index.sql",
+        "CREATE TABLE t(a int); CREATE TABLE p(a int) PARTITION BY RANGE(a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE INDEX p_idx ON ONLY p(a); CREATE INDEX p1_idx ON p1(a); ALTER INDEX p_idx ATTACH PARTITION p1_idx; CREATE INDEX t_idx ON ONLY t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "plain").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(deferred.deferred_status(&pool).await?.pending, 1);
+        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        let client = pool.get().await?;
+        let attached: bool = client.query_one("SELECT i.indisvalid AND EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent = 'bulk.p_idx'::regclass AND inhrelid = 'bulk.p1_idx'::regclass) FROM pg_index i WHERE i.indexrelid = 'bulk.p_idx'::regclass", &[]).await?.get(0);
+        assert!(attached);
+        drop(client);
+        assert_eq!(index_definitions(&pool, "bulk").await?, index_definitions(&pool, "plain").await?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_partitioned_target_is_rejected_before_any_build() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__indexes.sql",
+        "CREATE TABLE t(a int); CREATE TABLE p(a int) PARTITION BY RANGE(a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE INDEX t_idx ON t(a); CREATE INDEX p_idx ON p(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let before = deferred.deferred_status(&pool).await?;
+        assert_eq!(before.pending, 2);
+        let error = deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))
+            .await
+            .expect_err("partitioned parent must be rejected before applying indexes");
+        assert!(
+            error.to_string().contains("not an ordinary table"),
+            "{error}"
+        );
+        let after = deferred.deferred_status(&pool).await?;
+        assert_eq!(after.pending, 2);
+        assert_eq!(after.applied, 0);
+        let client = pool.get().await?;
+        assert!(
+            client
+                .query_one("SELECT to_regclass('bulk.t_idx') IS NULL", &[])
+                .await?
+                .get::<_, bool>(0)
+        );
+        client.batch_execute("DROP TABLE bulk.p CASCADE").await?;
+        drop(client);
+        assert!(
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))
+                .await
+                .is_err()
+        );
+        let after_missing = deferred.deferred_status(&pool).await?;
+        assert_eq!(after_missing.pending, 2);
+        assert_eq!(after_missing.applied, 0);
+        let client = pool.get().await?;
+        assert!(
+            client
+                .query_one("SELECT to_regclass('bulk.t_idx') IS NULL", &[])
+                .await?
+                .get::<_, bool>(0)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn competing_appliers_do_not_exhaust_two_connection_pool() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;

@@ -48,6 +48,8 @@ Concurrent application requires PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index identity before the
 build finishes and checks it before marking the entry applied. An interrupted build
 whose identity could not be captured requires manual inspection before retrying.
+Concurrent application checks every pending target first and rejects partitioned
+parents or missing tables before starting any index build.
 Applying deferred work also checks migration history for failures and drift before
 executing the deferred set. Schemalane detects sidecar name collisions and rejects
 changed deferred statements or replaced staged foreign keys on retry.

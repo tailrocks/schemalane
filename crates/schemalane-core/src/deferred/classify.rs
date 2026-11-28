@@ -739,6 +739,14 @@ mod tests {
     }
 
     #[test]
+    fn only_index_is_classified_before_target_is_known() {
+        let sql = "CREATE INDEX p_idx ON ONLY p (a)";
+        let classified = classify_sql(sql, default_policy());
+        assert_eq!(classified.run, None);
+        assert_eq!(classified.deferred.len(), 1);
+    }
+
+    #[test]
     fn unique_index_is_kept_unless_policy_asks() {
         let sql = "CREATE UNIQUE INDEX u ON t (a)";
         let kept = classify_sql(sql, default_policy());
