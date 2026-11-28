@@ -135,7 +135,18 @@ migration statement and contain exactly one SQL statement.
 The sidecar's `seq` identity sequence must be owned by the table owner and have
 no privileges granted to other roles. Sidecar creation and validation run in a
 single transaction, so incompatible default privileges cause creation to roll back.
-Migration files and schemas used by their search paths must also be trusted.
+Migration files and objects in their search paths must also be trusted and stable.
+At recording and replay, each search-path schema must be owned by the migration
+role or a superuser, or by `pg_database_owner` when the database owner is the
+migration role or a superuser. CREATE grants are allowed only to the schema owner,
+the migration role, and superusers; other non-superuser roles must not have
+effective CREATE privilege, including through membership. Role membership
+administrators remain trusted. Existing objects in those schemas and their
+owners must also remain trusted; the ACL check does not pin object definitions.
+The role's own temporary schema is accepted. Recorded schemas must remain
+visible at replay.
+On installations where `public` grants CREATE to PUBLIC, revoke that grant or
+remove `public` from the migration search path before deferring statements.
 Checksums detect migration drift; they are not cryptographic authentication.
 Schemalane records the search path and the values of `DateStyle`, `IntervalStyle`,
 `TimeZone`, `standard_conforming_strings`, `backslash_quote`,

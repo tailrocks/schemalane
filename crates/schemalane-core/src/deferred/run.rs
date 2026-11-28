@@ -152,6 +152,7 @@ impl Deferral<'_> {
             validate_lexical_settings(&entry.semantic_settings)?;
             set_semantic_settings(client, &entry.semantic_settings, true).await?;
             set_search_path(client, &entry.search_path, true).await?;
+            validate_search_path(client, &entry.search_path).await?;
             let started = std::time::Instant::now();
             let resolved = if entry.kind.is_index() {
                 if entry.index_started {
@@ -247,6 +248,7 @@ impl Deferral<'_> {
             return Ok(Prepared::Run(statement.sql.clone()));
         };
         let search_path: String = context.get(1);
+        validate_search_path(client, &search_path).await?;
         let settings = semantic_settings(client).await?;
         for entry in &mut classified.deferred {
             if !bind_entry_relations(client, entry, &target_schema, is_create_table).await? {
@@ -438,7 +440,42 @@ pub(crate) async fn use_entry_context(
     crate::sql_analysis::ensure_lexical_settings(client).await?;
     validate_lexical_settings(&entry.semantic_settings)?;
     set_semantic_settings(client, &entry.semantic_settings, false).await?;
-    set_search_path(client, &entry.search_path, false).await
+    set_search_path(client, &entry.search_path, false).await?;
+    validate_search_path(client, &entry.search_path).await
+}
+
+async fn validate_search_path(
+    client: &impl GenericClient,
+    expected: &str,
+) -> Result<(), SchemalaneError> {
+    let row = client.query_one(
+        "SELECT pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(s) FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) s), ', '), \
+         (SELECT n.nspname::text FROM pg_catalog.unnest(pg_catalog.current_schemas(true)) p(name) \
+          JOIN pg_catalog.pg_namespace n ON n.nspname = p.name \
+          JOIN pg_catalog.pg_roles owner_role ON owner_role.oid = n.nspowner \
+          WHERE n.oid <> pg_catalog.pg_my_temp_schema() AND ( \
+            NOT (owner_role.rolsuper OR n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
+              OR (owner_role.rolname = 'pg_database_owner' AND EXISTS (SELECT 1 FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles db_owner ON db_owner.oid = d.datdba WHERE d.datname = pg_catalog.current_database() AND (db_owner.rolname = current_user OR db_owner.rolsuper)))) \
+            OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a \
+              WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
+              AND a.grantee <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles grantee WHERE grantee.oid = a.grantee AND grantee.rolsuper)) \
+            OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper AND r.oid <> n.nspowner \
+              AND r.rolname <> current_user AND pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE'))) LIMIT 1)",
+        &[],
+    ).await?;
+    let actual: String = row.get(0);
+    if expected != actual {
+        return Err(SchemalaneError::Validation(
+            "deferred search path no longer resolves to the recorded schemas".to_owned(),
+        ));
+    }
+    if let Some(schema) = row.get::<_, Option<String>>(1) {
+        return Err(SchemalaneError::Validation(format!(
+            "schema {schema} is not trusted for deferred search path (check owner and CREATE privileges)"
+        )));
+    }
+    Ok(())
 }
 
 async fn set_search_path(

@@ -1281,7 +1281,17 @@ fn connection_string(
 }
 
 fn create_pool(db_url: &str, max_size: usize) -> Result<Pool, Box<dyn Error + 'static>> {
-    let pg_config: tokio_postgres::Config = db_url.parse()?;
+    let mut pg_config: tokio_postgres::Config = db_url.parse()?;
+    // PostgreSQL 11 grants CREATE on public to PUBLIC by default. Most tests
+    // need a trusted path; the default-path behavior is covered separately.
+    pg_config.options("-c search_path=pg_catalog");
+    pool_from_config(pg_config, max_size)
+}
+
+fn pool_from_config(
+    pg_config: tokio_postgres::Config,
+    max_size: usize,
+) -> Result<Pool, Box<dyn Error + 'static>> {
     let manager = deadpool_postgres::Manager::from_config(
         pg_config,
         NoTls,
@@ -2217,4 +2227,98 @@ fn unnamed_foreign_key_referencing_partitioned_table() -> TestResult {
     })?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_search_path_rejects_untrusted_schema() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE ROLE path_fixture NOLOGIN; CREATE SCHEMA writable_path; GRANT CREATE ON SCHEMA writable_path TO path_fixture; CREATE SCHEMA foreign_path AUTHORIZATION path_fixture; CREATE SCHEMA safe_path; CREATE SCHEMA flush_safe").await?;
+        drop(client);
+        for (schema, path) in [("reject_grant", "writable_path"), ("reject_owner", "foreign_path")] {
+            let sql = format!("CREATE TABLE {schema}.t(a int); SET search_path TO {path}, {schema}; CREATE INDEX idx ON {schema}.t(a);");
+            let (_temp, dir) = migrations(&[("V1__index.sql", &sql)])?;
+            let error = migrator(&dir, schema).up_deferred(&pool, &DeferPolicy::default()).await.expect_err("untrusted path must be rejected");
+            assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("not trusted for deferred search path")), "{error}");
+        }
+        let (_temp, dir) = migrations(&[("V1__index.sql", "CREATE TABLE replay_path.t(a int); SET search_path TO safe_path, replay_path; CREATE INDEX idx ON replay_path.t(a);")])?;
+        let runner = migrator(&dir, "replay_path");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("GRANT CREATE ON SCHEMA safe_path TO path_fixture").await?;
+        drop(client);
+        let error = runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.expect_err("newly writable path must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("not trusted for deferred search path")), "{error}");
+        let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regclass('replay_path.idx') IS NULL", &[]).await?.get::<_, bool>(0));
+        client.batch_execute("REVOKE CREATE ON SCHEMA safe_path FROM path_fixture; DROP SCHEMA safe_path").await?;
+        drop(client);
+        let error = runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.expect_err("missing recorded schema must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("no longer resolves")), "{error}");
+        let client = pool.get().await?;
+        client.batch_execute("CREATE SCHEMA safe_path").await?;
+        drop(client);
+        runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert!(runner.verify_deferred(&pool).await?.ok);
+        let (_temp, flush_dir) = migrations(&[("V1__index.sql", "CREATE TABLE flush_path.t(a int, spare int); SET search_path TO flush_safe, flush_path; CREATE INDEX idx ON flush_path.t(a);")])?;
+        let flush_runner = migrator(&flush_dir, "flush_path");
+        flush_runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("GRANT CREATE ON SCHEMA flush_safe TO path_fixture").await?;
+        drop(client);
+        fs::write(flush_dir.join("V2__flush.sql"), "ALTER TABLE flush_path.t DROP COLUMN spare;")?;
+        let error = flush_runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("flush must reject a newly writable path");
+        assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("not trusted for deferred search path")), "{error}");
+        let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regclass('flush_path.idx') IS NULL", &[]).await?.get::<_, bool>(0));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn postgres_11_writable_default_path_is_rejected() -> TestResult {
+    let node = Postgres::default().with_tag("11").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = pool_from_config(db_url.parse()?, 2)?;
+        let error = migrator(&dir, "untrusted_default").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("writable public path must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("public") && msg.contains("not trusted for deferred search path")), "{error}");
+        let client = pool.get().await?;
+        client.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC").await?;
+        drop(client);
+        let runner = migrator(&dir, "trusted_default");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert!(runner.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn inherited_schema_create_privilege_is_rejected() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE inherited_target.t(a int); SET search_path TO inherited_path, inherited_target; CREATE INDEX idx ON inherited_target.t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 1)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE ROLE path_owner NOLOGIN; CREATE ROLE path_member NOLOGIN; GRANT path_owner TO path_member; GRANT CREATE ON DATABASE postgres TO path_owner; CREATE SCHEMA inherited_path AUTHORIZATION path_owner; CREATE SCHEMA inherited_target AUTHORIZATION path_owner; SET ROLE path_owner").await?;
+        drop(client);
+        let error = migrator(&dir, "inherited_target").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("inherited CREATE must be rejected");
+        assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("not trusted for deferred search path")), "{error}");
+        Ok(())
+    })
 }
