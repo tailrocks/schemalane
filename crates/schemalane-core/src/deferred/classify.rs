@@ -452,6 +452,7 @@ pub(crate) fn entries_to_flush<'a>(
             })
             .collect(),
         NodeEnum::IndexStmt(_) => Vec::new(),
+        NodeEnum::VariableSetStmt(_) => Vec::new(),
         NodeEnum::CommentStmt(comment)
             if comment.objtype != ObjectType::ObjectIndex as i32
                 && comment.objtype != ObjectType::ObjectTabconstraint as i32 =>
@@ -607,9 +608,12 @@ fn flush_for_alter_table<'a>(
             continue;
         }
         let is = |kind: AlterTableType| kind as i32 == cmd.subtype;
-        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtAttachPartition) {
-            // Attachment can reuse constraints and indexes on either side, including
-            // descendants whose names are not present in this statement.
+        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtAttachPartition)
+            || is(AlterTableType::AtDetachPartition)
+            || is(AlterTableType::AtDetachPartitionFinalize)
+        {
+            // Partition changes can affect constraints and indexes on either side,
+            // including descendants whose names are not present in this statement.
             pending.iter().collect()
         } else if is(AlterTableType::AtDropColumn) {
             // Parent column drops propagate to descendants and their dependencies.
@@ -619,14 +623,13 @@ fn flush_for_alter_table<'a>(
             || is(AlterTableType::AtDropExpression)
         {
             entries_using_column(pending, relation, &cmd.name)
-        } else if is(AlterTableType::AtDropConstraint) {
+        } else if is(AlterTableType::AtDropConstraint) || is(AlterTableType::AtAlterConstraint) {
             // A parent constraint can own indexes on descendants referenced by FKs.
             pending
                 .iter()
                 .filter(|entry| entry.kind == DeferredKind::ForeignKey)
                 .collect()
-        } else if is(AlterTableType::AtAlterConstraint) || is(AlterTableType::AtValidateConstraint)
-        {
+        } else if is(AlterTableType::AtValidateConstraint) {
             pending
                 .iter()
                 .filter(|entry| {
@@ -753,7 +756,10 @@ mod tests {
         let foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("fk"));
         for sql in [
             "ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE parent DETACH PARTITION child",
+            "ALTER TABLE parent DETACH PARTITION child FINALIZE",
             "ALTER TABLE parent DROP CONSTRAINT parent_pkey CASCADE",
+            "ALTER TABLE parent ALTER CONSTRAINT fk DEFERRABLE",
         ] {
             assert_eq!(
                 entries_to_flush(&node_of(sql), std::slice::from_ref(&foreign_key)).len(),

@@ -84,9 +84,12 @@ fn deferred_partition_and_generated_names_match_plain_execution() -> TestResult 
     tokio::runtime::Runtime::new()?.block_on(async move {
         let cases = [
             "CREATE TABLE r(id int PRIMARY KEY); CREATE TABLE p(k int, x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES r) PARTITION BY RANGE(k); CREATE TABLE c(k int, x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES r); ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10);",
+            "CREATE TABLE r(id int PRIMARY KEY); CREATE TABLE p(k int, x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES r) PARTITION BY RANGE(k); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10) PARTITION BY RANGE(k); CREATE TABLE leaf PARTITION OF c FOR VALUES FROM (0) TO (10); ALTER TABLE p DETACH PARTITION c;",
             "CREATE TABLE p(id int PRIMARY KEY) PARTITION BY RANGE(id); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE r(pid int REFERENCES c(id)); ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE;",
             "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE q(id int PRIMARY KEY); CREATE TABLE c (FOREIGN KEY(id) REFERENCES p, id int REFERENCES q DEFERRABLE); ALTER TABLE c DROP CONSTRAINT c_id_fkey;",
             "CREATE TABLE z(x int); CREATE TABLE p(x int) PARTITION BY RANGE(x); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE INDEX c_x_idx ON z(x); CREATE INDEX parentidx ON p(x);",
+            "CREATE TABLE p(x int) PARTITION BY RANGE(x); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE INDEX parentidx ON p(x); COMMENT ON INDEX c_x_idx IS 'child'; ALTER INDEX c_x_idx RENAME TO child_renamed;",
+            "CREATE TABLE r(id int PRIMARY KEY); CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES r); ALTER TABLE c ALTER CONSTRAINT fk DEFERRABLE INITIALLY DEFERRED;",
         ];
         let pool = create_pool(&db_url, 4)?;
         for (i, sql) in cases.iter().enumerate() {
@@ -100,6 +103,38 @@ fn deferred_partition_and_generated_names_match_plain_execution() -> TestResult 
             assert_eq!(constraint_definitions(&pool, &bulk).await?, constraint_definitions(&pool, &plain).await?, "case {i}");
             assert_eq!(index_definitions(&pool, &bulk).await?, index_definitions(&pool, &plain).await?, "case {i}");
         }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn transaction_settings_precede_internal_queries() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__pending.sql",
+            "CREATE TABLE t(x int); CREATE INDEX t_x_idx ON t(x);",
+        ),
+        (
+            "V2__transaction.sql",
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only = off; CREATE TABLE marker(x int);",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "txn_up").up(&pool).await?;
+        migrator(&dir, "txn_fresh").fresh(&pool, true).await?;
+        let runner = migrator(&dir, "txn_deferred");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        assert_eq!(
+            index_definitions(&pool, "txn_deferred").await?,
+            index_definitions(&pool, "txn_up").await?
+        );
         Ok(())
     })
 }

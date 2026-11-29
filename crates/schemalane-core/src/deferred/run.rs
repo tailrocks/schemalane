@@ -66,6 +66,39 @@ impl Deferral<'_> {
             .into_iter()
             .cloned()
             .collect();
+        // Partitioned indexes allocate child names that are absent from their SQL.
+        // An index-targeting statement may refer to one of those names.
+        if matches!(
+            node,
+            Some(
+                NodeEnum::IndexStmt(_)
+                    | NodeEnum::CommentStmt(_)
+                    | NodeEnum::RenameStmt(_)
+                    | NodeEnum::AlterTableStmt(_)
+                    | NodeEnum::AlterObjectSchemaStmt(_)
+                    | NodeEnum::DropStmt(_)
+            )
+        ) {
+            let indexes: Vec<_> = self
+                .pending
+                .iter()
+                .filter(|entry| entry.kind.is_index())
+                .collect();
+            if !indexes.is_empty() {
+                let targets: Vec<_> = indexes
+                    .iter()
+                    .map(|entry| {
+                        crate::ident::qualified_table(&entry.target_schema, &entry.relation_name)
+                    })
+                    .collect();
+                let partitioned: bool = client.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')", &[&targets]).await?.get(0);
+                if partitioned {
+                    due.extend(indexes.into_iter().cloned());
+                    due.sort_unstable_by_key(|entry| entry.seq);
+                    due.dedup_by_key(|entry| entry.seq);
+                }
+            }
+        }
         if let Some(NodeEnum::IndexStmt(index)) = node
             && !defers_index(index, self.policy)
         {

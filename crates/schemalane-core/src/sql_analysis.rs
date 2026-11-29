@@ -5,11 +5,24 @@ use crate::SchemalaneError;
 pub(crate) async fn ensure_lexical_settings(
     client: &impl tokio_postgres::GenericClient,
 ) -> Result<(), SchemalaneError> {
-    let row = client.query_one("SELECT pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('backslash_quote'), pg_catalog.current_setting('client_encoding')", &[]).await?;
-    let strings: String = row.get(0);
-    let quote: String = row.get(1);
-    let encoding: String = row.get(2);
-    if strings != "on" || quote != "safe_encoding" || encoding != "UTF8" {
+    let messages = client
+        .simple_query(
+            "SHOW standard_conforming_strings; SHOW backslash_quote; SHOW client_encoding",
+        )
+        .await?;
+    let values: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        })
+        .collect();
+    let [strings, quote, encoding] = values.as_slice() else {
+        return Err(SchemalaneError::Internal(
+            "could not read SQL lexical settings".to_owned(),
+        ));
+    };
+    if *strings != "on" || *quote != "safe_encoding" || *encoding != "UTF8" {
         return Err(SchemalaneError::Validation(format!(
             "unsupported SQL lexical settings: standard_conforming_strings={strings}, backslash_quote={quote}, client_encoding={encoding}; expected on, safe_encoding, and UTF8"
         )));
