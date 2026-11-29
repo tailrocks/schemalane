@@ -7,7 +7,10 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::SyncRunner};
+use testcontainers_modules::{
+    postgres::Postgres,
+    testcontainers::{ImageExt, runners::SyncRunner},
+};
 use tokio_postgres::NoTls;
 
 #[test]
@@ -69,7 +72,7 @@ fn transactional_rust_migration_can_set_isolation_after_deferred_flush()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;
     let dir = TempDir::new()?;
     write_migration(

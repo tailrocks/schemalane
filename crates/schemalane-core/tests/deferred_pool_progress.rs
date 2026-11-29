@@ -48,8 +48,10 @@ fn unrelated_target_progresses_while_another_waits_for_a_table_lock() -> Result<
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok::<(), tokio_postgres::Error>(())
-        }).await??;
-        tokio::time::timeout(Duration::from_secs(15), make_migrator("b").apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))).await??;
+        }).await.expect("target A must wait for its history table")?;
+        // A concurrent build can wait for old snapshots from unrelated sessions;
+        // a regular build isolates whether A's wait monopolizes the shared pool.
+        tokio::time::timeout(Duration::from_secs(15), make_migrator("b").apply_deferred(&pool, &ApplyDeferredOptions::new())).await.expect("target B must progress while A waits")?;
         assert!(!task.is_finished());
         blocker.commit().await?;
         tokio::time::timeout(Duration::from_secs(30), task).await???;
