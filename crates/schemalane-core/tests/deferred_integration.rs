@@ -2688,17 +2688,21 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
 fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;
-    let (_temp, dir) = migrations(&[(
-        "V1__comments.sql",
-        r"CREATE TABLE parent(id int PRIMARY KEY);
-          CREATE TABLE child(parent_id int);
-          ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent(id int PRIMARY KEY); CREATE TABLE child(parent_id int);",
+        ),
+        (
+            "V2__comments.sql",
+            r"ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);
           COMMENT ON CONSTRAINT child_parent_fk ON child IS 'earlier';
           COMMENT ON CONSTRAINT child_parent_fk ON child IS NULL;
           CREATE INDEX child_parent_idx ON child(parent_id);
           COMMENT ON INDEX child_parent_idx IS 'earlier';
           COMMENT ON INDEX child_parent_idx IS E'parent''s path \\ lookup';",
-    )])?;
+        ),
+    ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 3)?;
         migrator(&dir, "comment_plain").up(&pool).await?;
@@ -2749,13 +2753,18 @@ fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> Test
 fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
-    let (_temp, dir) = migrations(&[(
-        "V1__comments.sql",
-        "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int); \
-         ALTER TABLE child ADD CONSTRAINT child_fk FOREIGN KEY (parent_id) REFERENCES parent(id); \
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int);",
+        ),
+        (
+            "V2__comments.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_fk FOREIGN KEY (parent_id) REFERENCES parent(id); \
          COMMENT ON CONSTRAINT child_fk ON child IS 'first'; \
          CREATE INDEX child_idx ON child (parent_id); COMMENT ON INDEX child_idx IS 'first';",
-    )])?;
+        ),
+    ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
         let policy = DeferPolicy::default();
@@ -2763,7 +2772,7 @@ fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestRes
         let rollback = migrator(&dir, "comment_rollback");
         rollback.up_deferred(&pool, &policy).await?;
         rollback.apply_deferred(&pool, &options).await?;
-        let later = dir.join("V2__replace_comment.sql");
+        let later = dir.join("V3__replace_comment.sql");
         fs::write(&later, "COMMENT ON INDEX child_idx IS 'rolled back'; SELECT 1 / 0;")?;
         assert!(matches!(rollback.up(&pool).await, Err(SchemalaneError::MigrationExecution { source, .. }) if source.code() == Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)));
         assert!(rollback.verify_deferred(&pool).await?.ok);
@@ -2893,6 +2902,28 @@ fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult
         runner.up_deferred(&pool, &policy).await?;
         let status = runner.deferred_status(&pool).await?;
         assert_eq!((status.pending, status.applied), (2, 0));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE records (id int PRIMARY KEY); CREATE INDEX records_idx ON records (id); \
+         COMMENT ON INDEX records_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "bulk_primary_key_barrier");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        assert!(runner.verify_deferred(&pool).await?.ok);
         Ok(())
     })
 }

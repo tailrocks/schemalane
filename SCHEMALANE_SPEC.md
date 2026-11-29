@@ -144,7 +144,10 @@ transition relations, or constraint attributes. Other trigger forms flush pendin
 work. Unrelated utility statements can still run without a flush.
 When a transactional migration executes SQL that may queue deferred triggers,
 pending comments and their objects are flushed before commit, even if no trigger
-was queued. This preserves what a trigger can observe at commit.
+was queued. This preserves what a trigger can observe at commit. For example, a
+table with a primary key and a deferred commented index in the same migration
+causes that index and its comment to be applied before commit; placing the table
+creation in an earlier migration allows the index and comment to remain pending.
 Schemalane can defer a comment on a named index or foreign key when it can
 identify the pending object in the same migration. A comment on an object from
 an earlier migration or on an ambiguous target runs in migration order.
