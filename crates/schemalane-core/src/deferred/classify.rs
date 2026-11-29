@@ -452,7 +452,11 @@ pub(crate) fn entries_to_flush<'a>(
             })
             .collect(),
         NodeEnum::IndexStmt(_) => Vec::new(),
-        NodeEnum::VariableSetStmt(_) => Vec::new(),
+        // These utility statements do not depend on deferred indexes or foreign keys.
+        // In particular, locking a table does not require its indexes or constraints.
+        NodeEnum::VariableSetStmt(_) | NodeEnum::VariableShowStmt(_) | NodeEnum::LockStmt(_) => {
+            Vec::new()
+        }
         NodeEnum::CommentStmt(comment)
             if comment.objtype != ObjectType::ObjectIndex as i32
                 && comment.objtype != ObjectType::ObjectTabconstraint as i32 =>
