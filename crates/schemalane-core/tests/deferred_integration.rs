@@ -1774,6 +1774,47 @@ fn ordinary_trigger_preserves_or_flushes_pending_work() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn enum_creation_keeps_prior_deferred_work_pending() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__base.sql",
+            "CREATE TABLE parent(id integer PRIMARY KEY); CREATE TABLE child(id integer PRIMARY KEY, parent_id integer); CREATE INDEX child_parent_idx ON child(parent_id); ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); CREATE TYPE first_mood AS ENUM ('calm', 'busy');",
+        ),
+        (
+            "V2__enum.sql",
+            "CREATE TYPE second_mood AS ENUM ('new', 'done');",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "enum_plain").up(&pool).await?;
+        let deferred = migrator(&dir, "enum_bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(&pool).await?;
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::Index && entry.status == DeferredStatus::Pending));
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::ForeignKey && entry.status == DeferredStatus::Pending));
+        assert_eq!(history_rows(&pool, "enum_bulk").await?, history_rows(&pool, "enum_plain").await?);
+        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert!(deferred.verify_deferred(&pool).await?.ok);
+        assert_eq!(index_definitions(&pool, "enum_bulk").await?, index_definitions(&pool, "enum_plain").await?);
+        assert_eq!(constraint_definitions(&pool, "enum_bulk").await?, constraint_definitions(&pool, "enum_plain").await?);
+        let query = "SELECT t.typname || ':' || e.enumlabel FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid WHERE n.nspname = $1 ORDER BY t.typname, e.enumsortorder";
+        assert_eq!(strings(&pool, query, &[&"enum_bulk"]).await?, strings(&pool, query, &[&"enum_plain"]).await?);
+        drop(deferred);
+        drop(pool);
+        let pool = create_pool(&db_url, 3)?;
+        let resumed = migrator(&dir, "enum_bulk");
+        assert!(resumed.up(&pool).await?.applied.is_empty());
+        assert!(resumed.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?.applied.is_empty());
+        assert_eq!(history_rows(&pool, "enum_bulk").await?, history_rows(&pool, "enum_plain").await?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
