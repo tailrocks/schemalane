@@ -771,7 +771,7 @@ mod tests {
         ] {
             let classified = classify_sql(sql, default_policy());
             assert_eq!(classified.run.as_deref(), Some(sql));
-            assert!(classified.deferred.is_empty());
+            assert_eq!(classified.deferred, []);
         }
     }
 
