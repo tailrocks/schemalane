@@ -45,7 +45,7 @@ fn unique_index_deferral_respects_server_version() -> Result<(), Box<dyn Error>>
                 .await?;
             assert_eq!(
                 migrator.deferred_status(&pool).await?.pending,
-                if version == "11" { 0 } else { 1 }
+                usize::from(version != "11")
             );
             let client = pool.get().await?;
             assert_eq!(
