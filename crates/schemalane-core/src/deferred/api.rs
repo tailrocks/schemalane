@@ -10,8 +10,8 @@ use tokio_postgres::{Client, Transaction};
 use super::comments::{Work, finish_work, verify_comment};
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
-    validate_foreign_key, validate_index_replay,
+    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, index_target_names,
+    use_entry_context, validate_foreign_key, validate_index_replay,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -206,7 +206,7 @@ impl SchemalaneMigrator {
             }
             let already_applied = entries
                 .iter()
-                .filter(|entry| entry.status == DeferredStatus::Applied)
+                .filter(|entry| entry.status != DeferredStatus::Pending)
                 .count();
             let (indexes, foreign_keys): (Vec<_>, Vec<_>) =
                 Work::pending(&entries).partition(|work| work.entry.kind.is_index());
@@ -276,7 +276,8 @@ impl SchemalaneMigrator {
         }
         // A partitioned build creates child indexes with generated names, potentially
         // in other schemas. Preserve origin order against every other index build.
-        if has_partitioned_index_target(session, indexes.iter().map(|work| work.entry)).await? {
+        let targets = index_target_names(indexes.iter().map(|work| work.entry));
+        if has_partitioned_index_target(session, &targets).await? {
             return apply_index_group(session, repository, indexes, options.concurrently).await;
         }
         // Named indexes on different tables can build in parallel. PostgreSQL chooses
@@ -338,7 +339,8 @@ impl SchemalaneMigrator {
 
     /// Checks the deferred set against the catalogs. An applied index must exist and be
     /// ready and valid. A foreign key must exist and be validated unless it was written
-    /// as `NOT VALID`. The last deferred comment on each object must match.
+    /// as `NOT VALID`. The last deferred comment on each object must match until a
+    /// later SQL migration supersedes it.
     /// Pending entries make the result not `ok`. Entries a later migration forced into
     /// place, which that migration may have dropped again, are reported but not required.
     pub async fn verify_deferred(
@@ -364,7 +366,10 @@ impl SchemalaneMigrator {
                     entry.kind.is_index() || !fk_not_valid_sql(&entry.sql)?.1,
                 )
             };
-            if !entry.flushed && !(exists && (valid || !expected_validation)) {
+            if entry.status != DeferredStatus::Superseded
+                && !entry.flushed
+                && !(exists && (valid || !expected_validation))
+            {
                 ok = false;
             }
             verified.push(VerifiedEntry {

@@ -188,8 +188,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         &self,
         client: &impl GenericClient,
     ) -> Result<usize, SchemalaneError> {
-        let row = client.query_one("SELECT pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
-        if row.get::<_, Option<bool>>(0) != Some(true) {
+        if !self.has_marker(client).await? {
             return Ok(0);
         }
         self.exists(client).await?;
@@ -199,6 +198,14 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         );
         let count: i64 = client.query_one(&query, &[]).await?.get("pending");
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    pub(super) async fn has_marker(
+        &self,
+        client: &impl GenericClient,
+    ) -> Result<bool, SchemalaneError> {
+        let row = client.query_one("SELECT pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
+        Ok(row.get::<_, Option<bool>>(0) == Some(true))
     }
 
     /// Records an entry once per origin; a retried migration does not duplicate it.
@@ -386,6 +393,26 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             .await?;
         entry_from_row(&row)
     }
+
+    pub(super) async fn mark_comment_superseded(
+        &self,
+        client: &impl GenericClient,
+        kind: DeferredKind,
+        oid: u32,
+    ) -> Result<(), SchemalaneError> {
+        let clauses = "WHERE \"status\" = 'applied' AND \"kind\" = $1 AND \"created_oid\" = $2";
+        let lookup = format!("SELECT EXISTS (SELECT 1 FROM {} {clauses})", self.qualified);
+        let kind = kind.as_str();
+        let found: bool = client.query_one(&lookup, &[&kind, &oid]).await?.get(0);
+        if found {
+            let sql = format!(
+                "UPDATE {} SET \"status\" = 'superseded' {clauses}",
+                self.qualified
+            );
+            client.execute(&sql, &[&kind, &oid]).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Where a deferred statement came from.
@@ -404,20 +431,27 @@ pub(crate) struct Origin<'a> {
 fn entry_from_row(row: &Row) -> Result<DeferredEntry, SchemalaneError> {
     let kind: String = row.get("kind");
     let status: String = row.get("status");
+    let kind = DeferredKind::parse(&kind)?;
+    let status = DeferredStatus::parse(&status)?;
+    if status == DeferredStatus::Superseded && !kind.is_comment() {
+        return Err(SchemalaneError::Validation(
+            "only deferred comments may be superseded".into(),
+        ));
+    }
     Ok(DeferredEntry {
         seq: row.get("seq"),
         version: row.get("version"),
         script: row.get("script"),
         statement_ordinal: row.get("statement_ordinal"),
         item_ordinal: row.get("item_ordinal"),
-        kind: DeferredKind::parse(&kind)?,
+        kind,
         relation_schema: row.get("relation_schema"),
         relation_name: row.get("relation_name"),
         referenced_relation: row.get("referenced_relation"),
         object_name: row.get("object_name"),
         resolved_name: row.get("resolved_name"),
         sql: row.get("sql"),
-        status: DeferredStatus::parse(&status)?,
+        status,
         applied_on: row.get("applied_on"),
         execution_time_ms: row.get("execution_time"),
         flushed: row.get("flushed"),

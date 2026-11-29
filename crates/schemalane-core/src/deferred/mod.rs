@@ -16,6 +16,7 @@ mod store;
 use serde::Serialize;
 
 pub(crate) use classify::entries_to_flush;
+pub(crate) use comments::supersede_comment;
 pub(crate) use run::{Deferral, Prepared, matches_origin};
 pub(crate) use store::DeferredRepository;
 
@@ -146,6 +147,8 @@ pub enum DeferredStatus {
     Pending,
     /// Executed.
     Applied,
+    /// Executed, then replaced by a comment in a later SQL statement.
+    Superseded,
 }
 
 impl DeferredStatus {
@@ -153,6 +156,7 @@ impl DeferredStatus {
         match value {
             "pending" => Ok(Self::Pending),
             "applied" => Ok(Self::Applied),
+            "superseded" => Ok(Self::Superseded),
             other => Err(SchemalaneError::Internal(format!(
                 "unknown deferred status '{other}'"
             ))),
@@ -318,7 +322,7 @@ pub struct DeferredReport {
     pub table: String,
     /// Number of entries not executed yet.
     pub pending: usize,
-    /// Number of entries already executed.
+    /// Number of entries already executed, including superseded comments.
     pub applied: usize,
     /// Every entry in execution order.
     pub entries: Vec<DeferredEntry>,
@@ -330,7 +334,7 @@ pub struct DeferredReport {
 pub struct ApplyDeferredReport {
     /// Entries executed by this call, in execution order.
     pub applied: Vec<DeferredEntry>,
-    /// Entries that were already applied.
+    /// Entries that were already applied, including superseded comments.
     pub already_applied: usize,
 }
 
@@ -343,9 +347,9 @@ pub struct VerifiedEntry {
     /// The object exists in the catalog.
     pub exists: bool,
     /// The object is usable: `indisvalid` and `indisready` for an index, `convalidated`
-    /// for a foreign key.
+    /// for a foreign key. For a comment, the catalog text matches the recorded text.
     pub valid: bool,
-    /// Whether the migration expects a usable index or validated foreign key.
+    /// Whether verification requires a usable index, validated foreign key, or matching comment.
     pub expected_validation: bool,
 }
 
@@ -356,6 +360,7 @@ pub struct DeferredVerification {
     /// Every entry with its catalog state.
     pub entries: Vec<VerifiedEntry>,
     /// Every entry is applied and matches its expected catalog state, except entries a
-    /// later migration already forced into place and may have removed or changed.
+    /// later migration already forced into place and may have removed or changed,
+    /// and comments superseded by a later SQL statement.
     pub ok: bool,
 }

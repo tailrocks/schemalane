@@ -2746,34 +2746,53 @@ fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> Test
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn later_index_comment_flushes_parent_and_earlier_same_migration_comment() -> TestResult {
+fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
-    let (_temp, dir) = migrations(&[
-        (
-            "V1__index.sql",
-            "CREATE TABLE t (a int); CREATE INDEX idx ON t (a); COMMENT ON INDEX idx IS 'first';",
-        ),
-        ("V2__later_comment.sql", "COMMENT ON INDEX idx IS 'second';"),
-    ])?;
+    let (_temp, dir) = migrations(&[(
+        "V1__comments.sql",
+        "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int); \
+         ALTER TABLE child ADD CONSTRAINT child_fk FOREIGN KEY (parent_id) REFERENCES parent(id); \
+         COMMENT ON CONSTRAINT child_fk ON child IS 'first'; \
+         CREATE INDEX child_idx ON child (parent_id); COMMENT ON INDEX child_idx IS 'first';",
+    )])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
-        let runner = migrator(&dir, "later_comments");
-        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
-        let status = runner.deferred_status(&pool).await?;
-        assert_eq!((status.pending, status.applied), (0, 2));
-        assert!(status.entries.iter().all(|entry| entry.flushed));
-        assert_eq!(status.entries[1].kind, DeferredKind::IndexComment);
-        let client = pool.get().await?;
-        let value: String = client
-            .query_one(
-                "SELECT obj_description('later_comments.idx'::regclass, 'pg_class')",
-                &[],
-            )
-            .await?
-            .get(0);
-        assert_eq!(value, "second");
-        assert!(runner.verify_deferred(&pool).await?.ok);
+        let policy = DeferPolicy::default();
+        let options = ApplyDeferredOptions::new();
+        let rollback = migrator(&dir, "comment_rollback");
+        rollback.up_deferred(&pool, &policy).await?;
+        rollback.apply_deferred(&pool, &options).await?;
+        let later = dir.join("V2__replace_comment.sql");
+        fs::write(&later, "COMMENT ON INDEX child_idx IS 'rolled back'; SELECT 1 / 0;")?;
+        assert!(matches!(rollback.up(&pool).await, Err(SchemalaneError::MigrationExecution { source, .. }) if source.code() == Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)));
+        assert!(rollback.verify_deferred(&pool).await?.ok);
+        assert!(rollback.deferred_status(&pool).await?.entries.iter().all(|entry| entry.status == DeferredStatus::Applied));
+        fs::remove_file(&later)?;
+
+        let pending = migrator(&dir, "comment_pending");
+        let plain = migrator(&dir, "comment_plain_up");
+        let deferred = migrator(&dir, "comment_deferred_up");
+        for runner in [&pending, &plain, &deferred] {
+            runner.up_deferred(&pool, &policy).await?;
+        }
+        plain.apply_deferred(&pool, &options).await?;
+        deferred.apply_deferred(&pool, &options).await?;
+        fs::write(&later, "COMMENT ON INDEX child_idx IS 'second'; COMMENT ON CONSTRAINT child_fk ON child IS 'second';")?;
+        pending.up_deferred(&pool, &policy).await?;
+        plain.up(&pool).await?;
+        deferred.up_deferred(&pool, &policy).await?;
+
+        for (schema, runner) in [("comment_pending", &pending), ("comment_plain_up", &plain), ("comment_deferred_up", &deferred)] {
+            let report = runner.deferred_status(&pool).await?;
+            assert_eq!((report.pending, report.applied), (0, 4));
+            assert_eq!(report.entries.iter().filter(|entry| entry.status == DeferredStatus::Superseded).count(), 2);
+            assert!(report.entries.iter().all(|entry| entry.flushed == (schema == "comment_pending")));
+            assert_eq!(runner.apply_deferred(&pool, &options).await?.already_applied, 4);
+            assert!(runner.verify_deferred(&pool).await?.ok);
+            let values = strings(&pool, "SELECT 'index:' || obj_description(to_regclass(format('%I.child_idx', $1::text)), 'pg_class') UNION ALL SELECT 'constraint:' || obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conrelid = to_regclass(format('%I.child', $1::text)) AND conname = 'child_fk'", &[&schema]).await?;
+            assert_eq!(values, BTreeSet::from(["constraint:second".to_owned(), "index:second".to_owned()]));
+        }
         Ok(())
     })
 }

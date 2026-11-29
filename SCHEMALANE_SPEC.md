@@ -142,6 +142,11 @@ continuing. A regular BEFORE UPDATE trigger on an ordinary non-inherited table c
 be created without flushing pending work when it has no column list, WHEN clause,
 transition relations, or constraint attributes. Other trigger forms flush pending
 work. Unrelated utility statements can still run without a flush.
+Schemalane can defer a comment on a named index or foreign key when it can
+identify the pending object in the same migration. A comment on an object from
+an earlier migration or on an ambiguous target runs in migration order.
+Schemalane applies attached comments in statement order in the transaction that
+finalizes the object.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.
@@ -196,6 +201,10 @@ be retried. Applying deferred work also checks migration history for failed or
 drifted migrations before executing anything. `deferred-status` reports pending and applied entries, and
 `verify-deferred` checks the deferred set against PostgreSQL catalogs and exits
 with code 2 when verification fails. `--dry-run` and `--defer` cannot be combined.
+Verification checks the last attached comment. A later SQL migration can replace
+the comment on the same object through `up` or `up --defer`. Schemalane reports the
+original comment as superseded and continues to verify the object. Changes made
+outside those SQL migrations still fail verification for an active deferred comment.
 Plain `up` and `up --dry-run` reject a pending deferred set with exit code 8;
 apply it first or continue with `up --defer`.
 Concurrent deferred builds require PostgreSQL 12 or newer and at least two pool

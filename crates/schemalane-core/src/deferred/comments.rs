@@ -188,7 +188,11 @@ pub(super) async fn classify_comment<'a>(
                 entry.kind.is_index()
                     && entry.object_name.is_none()
                     && schemas.contains(&entry.target_schema)
-            }) || super::run::has_partitioned_index_target(client, pending).await?))
+            }) || super::run::has_partitioned_index_target(
+                client,
+                &super::run::index_target_names(pending),
+            )
+            .await?))
     {
         return Ok(None);
     }
@@ -214,6 +218,49 @@ pub(super) fn matches_source(entry: &DeferredEntry, statement: &ParsedSqlStateme
     Target::parse(node).is_some_and(|target| {
         target.kind == entry.kind && target.matches(entry) && entry.idents == idents_in(node)
     }) && entry.sql == statement.sql
+}
+
+/// Record replacement by a SQL COMMENT that already ran in this transaction.
+pub(crate) async fn supersede_comment(
+    transaction: &Transaction<'_>,
+    repository: &DeferredRepository,
+    statement: &ParsedSqlStatement,
+) -> Result<(), SchemalaneError> {
+    let Some(target) = statement
+        .node
+        .as_ref()
+        .and_then(|node| node.node.as_ref())
+        .and_then(Target::parse)
+    else {
+        return Ok(());
+    };
+    if !repository.has_marker(transaction).await? {
+        return Ok(());
+    }
+    repository.exists(transaction).await?;
+    let relation = target.table.unwrap_or(target.name);
+    let qualified = target.schema.map_or_else(
+        || quote_ident(relation),
+        |schema| qualified_table(schema, relation),
+    );
+    let row = if target.kind == DeferredKind::IndexComment {
+        transaction.query_opt(
+            "SELECT indexrelid FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass($1)",
+            &[&qualified],
+        ).await?
+    } else {
+        transaction.query_opt(
+            "SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) \
+             AND conname = $2 AND contype = 'f' AND conparentid = 0",
+            &[&qualified, &target.name],
+        ).await?
+    };
+    if let Some(row) = row {
+        repository
+            .mark_comment_superseded(transaction, target.kind, row.get(0))
+            .await?;
+    }
+    Ok(())
 }
 
 fn is_child(parent: &DeferredEntry, comment: &DeferredEntry) -> bool {
@@ -248,7 +295,9 @@ pub(super) fn validate_links(entries: &[DeferredEntry]) -> Result<(), Schemalane
             parent.version != comment.version
                 || parent.migration_checksum != comment.migration_checksum
                 || parent.relation_schema != comment.relation_schema
-                || parent.status != comment.status
+                || !(parent.status == comment.status
+                    || (parent.status == DeferredStatus::Applied
+                        && comment.status == DeferredStatus::Superseded))
                 || parent.flushed != comment.flushed
                 || parent.created_oid != comment.created_oid
                 || (parent.status == DeferredStatus::Applied
@@ -367,9 +416,10 @@ pub(super) async fn verify_comment(
         .iter()
         .find(|parent| is_child(parent, entry))
         .expect("validated by sidecar loader");
-    let latest = attached_comments(parent, entries)
-        .all(|other| other.statement_ordinal <= entry.statement_ordinal);
-    if entry.status != DeferredStatus::Applied {
+    let latest = entry.status != DeferredStatus::Superseded
+        && attached_comments(parent, entries)
+            .all(|other| other.statement_ordinal <= entry.statement_ordinal);
+    if entry.status == DeferredStatus::Pending {
         return Ok((false, false, latest));
     }
     let (exists, matches) = check_catalog(client, parent, &value(entry)?).await?;

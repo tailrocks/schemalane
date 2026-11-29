@@ -21,15 +21,20 @@ pub(crate) enum Prepared {
     Deferred,
 }
 
-pub(crate) async fn has_partitioned_index_target<'a>(
-    client: &impl GenericClient,
+pub(super) fn index_target_names<'a>(
     entries: impl IntoIterator<Item = &'a DeferredEntry>,
-) -> Result<bool, SchemalaneError> {
-    let targets: Vec<_> = entries
+) -> Vec<String> {
+    entries
         .into_iter()
         .filter(|entry| entry.kind.is_index())
         .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
-        .collect();
+        .collect()
+}
+
+pub(super) async fn has_partitioned_index_target(
+    client: &impl GenericClient,
+    targets: &[String],
+) -> Result<bool, SchemalaneError> {
     if targets.is_empty() {
         return Ok(false);
     }
@@ -238,7 +243,7 @@ impl Deferral<'_> {
                     | NodeEnum::AlterObjectSchemaStmt(_)
                     | NodeEnum::DropStmt(_)
             )
-        ) && has_partitioned_index_target(client, &self.pending).await?
+        ) && has_partitioned_index_target(client, &index_target_names(&self.pending)).await?
         {
             due.extend(
                 self.pending

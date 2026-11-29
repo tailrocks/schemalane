@@ -222,6 +222,7 @@ pub(crate) fn deferred_state(entry: &DeferredEntry) -> (&DeferredEntry, &'static
         DeferredStatus::Pending => "pending",
         DeferredStatus::Applied if entry.flushed => "flushed",
         DeferredStatus::Applied => "applied",
+        DeferredStatus::Superseded => "superseded",
         _ => "unknown",
     };
     (entry, state)
@@ -232,6 +233,13 @@ pub(crate) fn verified_deferred_state(verified: &VerifiedEntry) -> (&DeferredEnt
     if entry.status != DeferredStatus::Applied || entry.flushed {
         return deferred_state(entry);
     }
+    let is_comment = matches!(
+        entry.kind,
+        DeferredKind::IndexComment | DeferredKind::ForeignKeyComment
+    );
+    if is_comment && !verified.expected_validation {
+        return (entry, "superseded");
+    }
     let state = match (
         verified.exists,
         verified.valid,
@@ -240,6 +248,7 @@ pub(crate) fn verified_deferred_state(verified: &VerifiedEntry) -> (&DeferredEnt
         (false, _, _) => "missing",
         (true, true, _) => "verified",
         (true, false, false) => "not valid (expected)",
+        (true, false, true) if is_comment => "comment differs",
         (true, false, true) => "invalid",
     };
     (entry, state)

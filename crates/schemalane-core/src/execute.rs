@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use tokio_postgres::{Client, GenericClient, Transaction};
 
-use crate::deferred::{Deferral, Prepared};
+use crate::deferred::{Deferral, DeferredRepository, Prepared, supersede_comment};
 
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
@@ -26,6 +26,7 @@ pub(crate) async fn execute_sql_migration<O>(
     migration: &MigrationInfo,
     observer: &O,
     history_write: &HistoryWrite<'_>,
+    deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, SchemalaneError>
 where
@@ -95,6 +96,7 @@ where
                     let _ = transaction.rollback().await;
                     return Err(error);
                 }
+                supersede_comment(&transaction, deferred_repository, statement).await?;
                 ensure_lexical_settings(&transaction).await?;
             }
             history_write
