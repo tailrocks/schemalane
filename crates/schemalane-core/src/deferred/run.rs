@@ -89,6 +89,35 @@ async fn eligible_index(
     ).await?.get(0))
 }
 
+pub(crate) async fn validate_index_replay(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+) -> Result<(), SchemalaneError> {
+    let NodeEnum::IndexStmt(index) = parse_statement(&entry.sql)? else {
+        return Err(SchemalaneError::Validation(format!(
+            "deferred entry {} is not an index statement",
+            entry.seq
+        )));
+    };
+    let matches_target = index.relation.as_ref().is_some_and(|relation| {
+        relation.schemaname == entry.target_schema && relation.relname == entry.relation_name
+    });
+    if !matches_target
+        || !eligible_index(
+            client,
+            &index,
+            DeferPolicy::default().with_unique_indexes(true),
+        )
+        .await?
+    {
+        return Err(SchemalaneError::Validation(format!(
+            "deferred index {} is no longer eligible for deferred execution",
+            entry.seq
+        )));
+    }
+    Ok(())
+}
+
 /// Deferral state of one `up_deferred` run.
 pub(crate) struct Deferral<'a> {
     pub(crate) policy: DeferPolicy,
@@ -836,6 +865,7 @@ pub(crate) async fn create_index(
             "concurrent deferred index builds cannot establish object ownership safely".to_owned(),
         ));
     }
+    validate_index_replay(client, entry).await?;
     if entry.object_name.is_none() {
         lock_relation(client, entry).await?;
     }

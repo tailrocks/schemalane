@@ -9,7 +9,7 @@ use tokio_postgres::Client;
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
     has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
-    validate_foreign_key,
+    validate_foreign_key, validate_index_replay,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -468,6 +468,7 @@ async fn apply_concurrent_index(
     if entry.index_started {
         return finish_concurrent_index(client, repository, entry, started).await;
     }
+    validate_index_replay(client, entry).await?;
     let version: String = client
         .query_one("SHOW server_version_num", &[])
         .await?
