@@ -89,7 +89,7 @@ where
                 let event_trigger_may_run = if harmless_ddl && deferral.is_some() {
                     has_event_triggers(&transaction).await?
                         || (matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()), Some(pg_query::NodeEnum::CreateStmt(_)))
-                            && !transaction.query_one("SELECT pg_catalog.current_setting('default_table_access_method') = 'heap'", &[]).await?.get::<_, bool>(0))
+                            && !transaction.query_one("SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') = 'heap'", &[]).await?.get::<_, bool>(0))
                 } else {
                     false
                 };
