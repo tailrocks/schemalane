@@ -402,7 +402,7 @@ pub(super) async fn finish_work(
             )
         };
         client.batch_execute(&sql).await?;
-        let (exists, matches) = check_catalog(client, &applied, &expected).await?;
+        let (exists, matches) = check_catalog(client, &applied, expected.as_deref()).await?;
         if !exists || !matches {
             return Err(SchemalaneError::Validation(format!(
                 "deferred comment {} did not attach to its recorded object",
@@ -439,14 +439,14 @@ pub(super) async fn verify_comment(
     if entry.status == DeferredStatus::Pending {
         return Ok((false, false, latest));
     }
-    let (exists, matches) = check_catalog(client, parent, &value(entry)?).await?;
+    let (exists, matches) = check_catalog(client, parent, value(entry)?.as_deref()).await?;
     Ok((exists, matches, latest))
 }
 
 async fn check_catalog(
     client: &impl GenericClient,
     parent: &DeferredEntry,
-    expected: &Option<String>,
+    expected: Option<&str>,
 ) -> Result<(bool, bool), SchemalaneError> {
     let table = qualified_table(&parent.target_schema, &parent.relation_name);
     let name = parent.created_name();
@@ -456,14 +456,14 @@ async fn check_catalog(
             "SELECT pg_catalog.obj_description(i.indexrelid, 'pg_class') IS NOT DISTINCT FROM $4::text \
              FROM pg_catalog.pg_index i WHERE i.indrelid = pg_catalog.to_regclass($1) \
              AND i.indexrelid = pg_catalog.to_regclass($2) AND i.indexrelid = $3",
-            &[&table, &index, &parent.created_oid, expected],
+            &[&table, &index, &parent.created_oid, &expected],
         ).await?
     } else {
         client.query_opt(
             "SELECT pg_catalog.obj_description(k.oid, 'pg_constraint') IS NOT DISTINCT FROM $4::text \
              FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass($1) \
              AND k.conname = $2 AND k.oid = $3 AND k.contype = 'f' AND k.conparentid = 0",
-            &[&table, &name, &parent.created_oid, expected],
+            &[&table, &name, &parent.created_oid, &expected],
         ).await?
     };
     Ok(row.map_or((false, false), |row| (true, row.get(0))))

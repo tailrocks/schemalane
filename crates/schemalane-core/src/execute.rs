@@ -64,6 +64,7 @@ where
                 }
             }
             let transaction = client.transaction().await?;
+            let mut may_have_queued_triggers = false;
             for (index, statement) in statements.iter().enumerate() {
                 ensure_lexical_settings(&transaction).await?;
                 if let Some(deferral) = deferral.as_deref_mut()
@@ -82,7 +83,7 @@ where
                     return Err(error);
                 }
                 ensure_lexical_settings(&transaction).await?;
-                if let Err(error) = run_statement(
+                let ran = match run_statement(
                     &transaction,
                     statement,
                     (index, total_statements),
@@ -93,13 +94,17 @@ where
                 )
                 .await
                 {
-                    let _ = transaction.rollback().await;
-                    return Err(error);
-                }
+                    Ok(ran) => ran,
+                    Err(error) => {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                };
+                may_have_queued_triggers |= ran && may_execute_sql(statement);
                 supersede_comment(&transaction, deferred_repository, statement).await?;
                 ensure_lexical_settings(&transaction).await?;
             }
-            if let Some(deferral) = deferral {
+            if may_have_queued_triggers && let Some(deferral) = deferral {
                 deferral.flush_before_commit(&transaction).await?;
             }
             history_write
@@ -156,7 +161,7 @@ async fn run_statement<E, O>(
     observer: &O,
     deferral: Option<&mut Deferral<'_>>,
     local: bool,
-) -> Result<(), SchemalaneError>
+) -> Result<bool, SchemalaneError>
 where
     E: BatchExec + GenericClient,
     O: MigrationObserver + ?Sized,
@@ -170,7 +175,7 @@ where
             Prepared::Run(sql) => sql,
             Prepared::Deferred => {
                 observe_deferred(observer, migration, statement, index, total_statements);
-                return Ok(());
+                return Ok(false);
             }
         },
         None => statement.sql.clone(),
@@ -185,7 +190,23 @@ where
         observer,
     )
     .await
+    .map(|()| true)
     .map_err(SchemalaneError::Db)
+}
+
+// Only statements that cannot invoke user SQL or queue triggers are exempt.
+// Unknown and expression-bearing statements must remain conservative.
+fn may_execute_sql(statement: &ParsedSqlStatement) -> bool {
+    !matches!(
+        statement.node.as_ref().and_then(|node| node.node.as_ref()),
+        Some(
+            pg_query::NodeEnum::VariableShowStmt(_)
+                | pg_query::NodeEnum::LockStmt(_)
+                | pg_query::NodeEnum::ListenStmt(_)
+                | pg_query::NodeEnum::NotifyStmt(_)
+                | pg_query::NodeEnum::UnlistenStmt(_)
+        )
+    )
 }
 
 fn observe_deferred(

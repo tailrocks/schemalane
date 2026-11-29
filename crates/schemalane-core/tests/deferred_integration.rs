@@ -2867,3 +2867,32 @@ fn deferred_constraint_trigger_observes_comment_at_migration_commit() -> TestRes
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE records (id int); CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "bulk_no_write");
+        let policy = DeferPolicy::default();
+        runner.up_deferred(&pool, &policy).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 2);
+        let client = pool.get().await?;
+        client.batch_execute("CREATE TABLE public.unrelated_queue (id int); \
+            CREATE FUNCTION public.unrelated_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+            CREATE CONSTRAINT TRIGGER unrelated AFTER INSERT ON public.unrelated_queue DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();").await?;
+        drop(client);
+        fs::write(dir.join("V2__show.sql"), "SHOW search_path;")?;
+        runner.up_deferred(&pool, &policy).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (2, 0));
+        Ok(())
+    })
+}
