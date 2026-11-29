@@ -128,6 +128,9 @@ impl SchemalaneMigrator {
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + APPLY_ACQUIRE_TIMEOUT;
             loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(apply_acquire_timeout());
+                }
                 let (session, lock_id) =
                     tokio::time::timeout_at(deadline, migrator.acquire_locked_session(&pool))
                         .await
@@ -203,9 +206,6 @@ impl SchemalaneMigrator {
                         (tokio::time::Instant::now() + WORKER_ACQUIRE_TIMEOUT).min(deadline);
                     match tokio::time::timeout_at(worker_deadline, pool.get()).await {
                         Ok(result) => Some(crate::migrator::OwnedSession::new(result?)),
-                        Err(_) if tokio::time::Instant::now() >= deadline => {
-                            return Err(apply_acquire_timeout());
-                        }
                         Err(_) => return Ok(None),
                     }
                 } else {

@@ -265,3 +265,80 @@ fn index_worker_is_released_before_waiting_on_foreign_key() -> Result<(), Box<dy
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn worker_deadline_closes_coordinator_and_releases_target_lock() -> Result<(), Box<dyn Error>> {
+    let node = Postgres::default().with_tag("18").start()?;
+    let url = format!(
+        "postgres://postgres:postgres@{}:{}/postgres",
+        node.get_host()?,
+        node.get_host_port_ipv4(5432)?
+    );
+    let temp = tempfile::TempDir::new()?;
+    fs::write(
+        temp.path().join("V1__index.sql"),
+        "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let mut config: tokio_postgres::Config = url.parse()?;
+        config.options("-c search_path=pg_catalog");
+        let make_pool = |size| -> Result<Pool, Box<dyn Error>> {
+            let manager = deadpool_postgres::Manager::from_config(
+                config.clone(),
+                NoTls,
+                ManagerConfig {
+                    recycling_method: RecyclingMethod::Fast,
+                },
+            );
+            Ok(Pool::builder(manager).max_size(size).build()?)
+        };
+        let pool = make_pool(2)?;
+        let external = make_pool(1)?;
+        let migrator = SchemalaneMigrator::new(
+            SchemalaneConfig::new()
+                .with_schema("a")
+                .with_migrations_dir(temp.path()),
+        );
+        migrator.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let held = pool.get().await?;
+        let options = ApplyDeferredOptions::new().with_concurrently(true);
+        let error = tokio::time::timeout(
+            Duration::from_secs(40),
+            migrator.apply_deferred(&pool, &options),
+        )
+        .await?
+        .expect_err("saturated pool must reach the acquisition deadline");
+        assert!(
+            error
+                .to_string()
+                .contains("timed out acquiring the deferred apply")
+        );
+        let observer = external.get().await?;
+        let lock_id = schemalane_core::derive_advisory_lock_id("a", "flyway_schema_history");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if observer
+                    .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&lock_id])
+                    .await?
+                    .get::<_, bool>(0)
+                {
+                    observer
+                        .execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&lock_id])
+                        .await?;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), tokio_postgres::Error>(())
+        })
+        .await??;
+        drop(held);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            migrator.apply_deferred(&pool, &options),
+        )
+        .await??;
+        Ok(())
+    })
+}
