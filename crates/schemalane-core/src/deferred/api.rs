@@ -136,8 +136,17 @@ impl SchemalaneMigrator {
         // when the caller drops its future with writes still in flight.
         tokio::spawn(async move {
             let lock = apply_pool_lock(&pool);
-            let _guard = lock.lock().await;
-            migrator.apply_deferred_locked(&pool, &options).await
+            loop {
+                let guard = lock.lock().await;
+                if let Some((session, lock_id)) = migrator.try_acquire_locked_session(&pool).await?
+                {
+                    return migrator
+                        .apply_deferred_locked(&pool, &options, session, lock_id)
+                        .await;
+                }
+                drop(guard);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
         })
         .await
         .map_err(|error| SchemalaneError::Internal(format!("deferred apply task: {error}")))?
@@ -147,9 +156,10 @@ impl SchemalaneMigrator {
         &self,
         pool: &Pool,
         options: &ApplyDeferredOptions,
+        mut session: crate::migrator::OwnedSession,
+        lock_id: i64,
     ) -> Result<ApplyDeferredReport, SchemalaneError> {
         let repository = self.deferred_repository();
-        let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;

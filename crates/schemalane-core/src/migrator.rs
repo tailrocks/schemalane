@@ -568,25 +568,31 @@ impl SchemalaneMigrator {
         &self,
         pool: &Pool,
     ) -> Result<(OwnedSession, i64), SchemalaneError> {
-        let lock_id = self.config.advisory_lock_id.unwrap_or_else(|| {
-            derive_advisory_lock_id(&self.config.schema, &self.config.history_table)
-        });
         loop {
-            let session = OwnedSession::new(pool.get().await?);
-            let acquired: bool = session
-                .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&lock_id])
-                .await?
-                .get(0);
-            if acquired {
-                return Ok((session, lock_id));
+            if let Some(locked) = self.try_acquire_locked_session(pool).await? {
+                return Ok(locked);
             }
-            drop(session);
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
     pub(crate) async fn finish_locked_session<T>(
         session: &Client,
+    pub(crate) async fn try_acquire_locked_session(
+        &self,
+        pool: &Pool,
+    ) -> Result<Option<(OwnedSession, i64)>, SchemalaneError> {
+        let lock_id = self.config.advisory_lock_id.unwrap_or_else(|| {
+            derive_advisory_lock_id(&self.config.schema, &self.config.history_table)
+        });
+        let session = OwnedSession::new(pool.get().await?);
+        let acquired: bool = session
+            .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&lock_id])
+            .await?
+            .get(0);
+        Ok(acquired.then_some((session, lock_id)))
+    }
+
         lock_id: i64,
         result: Result<T, SchemalaneError>,
     ) -> Result<T, SchemalaneError> {
