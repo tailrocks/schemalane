@@ -138,7 +138,10 @@ Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
 When any event trigger exists, Schemalane runs new statements in migration order
 instead of deferring them. If an event trigger appears while deferred work is
 pending, Schemalane refuses to flush or apply that work. Remove the trigger before
-continuing. Unrelated utility statements can still run without a flush.
+continuing. A regular BEFORE UPDATE trigger on an ordinary non-inherited table can
+be created without flushing pending work when it has no column list, WHEN clause,
+transition relations, or constraint attributes. Other trigger forms flush pending
+work. Unrelated utility statements can still run without a flush.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.

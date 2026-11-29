@@ -131,6 +131,40 @@ pub(crate) async fn validate_index_replay(
     Ok(())
 }
 
+// A regular BEFORE UPDATE trigger cannot observe an INSERT or constraint installation.
+// Keep every other trigger form on the conservative flush path.
+async fn harmless_update_trigger(
+    client: &impl GenericClient,
+    trigger: &pg_query::protobuf::CreateTrigStmt,
+) -> Result<bool, SchemalaneError> {
+    if trigger.replace
+        || trigger.isconstraint
+        || trigger.deferrable
+        || trigger.initdeferred
+        || trigger.timing != 2
+        || trigger.events != 16
+        || !trigger.columns.is_empty()
+        || trigger.when_clause.is_some()
+        || !trigger.transition_rels.is_empty()
+        || trigger.constrrel.is_some()
+        || trigger.trigname.starts_with("RI_ConstraintTrigger_")
+    {
+        return Ok(false);
+    }
+    let Some(relation) = &trigger.relation else {
+        return Ok(false);
+    };
+    let name = if relation.schemaname.is_empty() {
+        quote_ident(&relation.relname)
+    } else {
+        crate::ident::qualified_table(&relation.schemaname, &relation.relname)
+    };
+    Ok(client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' AND NOT c.relispartition AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid OR i.inhrelid = c.oid))",
+        &[&name],
+    ).await?.get(0))
+}
+
 /// Deferral state of one `up_deferred` run.
 pub(crate) struct Deferral<'a> {
     pub(crate) policy: DeferPolicy,
@@ -164,15 +198,27 @@ impl Deferral<'_> {
         Ok(())
     }
 
-    pub(crate) async fn flush_for(
-        &mut self,
+    async fn entries_due(
+        &self,
         client: &impl GenericClient,
         node: Option<&NodeEnum>,
-    ) -> Result<(), SchemalaneError> {
+    ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+        let harmless_trigger = match node {
+            Some(NodeEnum::CreateTrigStmt(trigger)) => {
+                harmless_update_trigger(client, trigger).await?
+            }
+            _ => false,
+        };
         let mut due: Vec<DeferredEntry> = node
             .map_or_else(
                 || self.pending.iter().collect(),
-                |node| entries_to_flush(node, &self.pending),
+                |node| {
+                    if harmless_trigger {
+                        Vec::new()
+                    } else {
+                        entries_to_flush(node, &self.pending)
+                    }
+                },
             )
             .into_iter()
             .cloned()
@@ -184,6 +230,7 @@ impl Deferral<'_> {
             Some(
                 NodeEnum::IndexStmt(_)
                     | NodeEnum::CommentStmt(_)
+                    | NodeEnum::CreateTrigStmt(_)
                     | NodeEnum::RenameStmt(_)
                     | NodeEnum::AlterTableStmt(_)
                     | NodeEnum::AlterObjectSchemaStmt(_)
@@ -252,6 +299,15 @@ impl Deferral<'_> {
             due.sort_unstable_by_key(|entry| entry.seq);
             due.dedup_by_key(|entry| entry.seq);
         }
+        Ok(due)
+    }
+
+    pub(crate) async fn flush_for(
+        &mut self,
+        client: &impl GenericClient,
+        node: Option<&NodeEnum>,
+    ) -> Result<(), SchemalaneError> {
+        let due = self.entries_due(client, node).await?;
         // Event triggers can run SQL during migration DDL even if that DDL does
         // not otherwise require a flush, and during the DDL used to flush work.
         // Skip the catalog query for unrelated utility statements so SET TRANSACTION
@@ -263,6 +319,7 @@ impl Deferral<'_> {
                     | NodeEnum::IndexStmt(_)
                     | NodeEnum::AlterTableStmt(_)
                     | NodeEnum::CommentStmt(_)
+                    | NodeEnum::CreateTrigStmt(_)
                     | NodeEnum::RenameStmt(_)
                     | NodeEnum::AlterObjectSchemaStmt(_)
                     | NodeEnum::DropStmt(_)
