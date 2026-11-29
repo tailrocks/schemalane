@@ -8,7 +8,7 @@ use tokio_postgres::Client;
 
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
+    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
     validate_foreign_key, validate_index_replay,
 };
 use super::{
@@ -186,6 +186,15 @@ impl SchemalaneMigrator {
                 Vec::new()
             };
             Self::ensure_pending_origins(&entries, &migrations, &history_rows, false)?;
+            if entries
+                .iter()
+                .any(|entry| entry.status == DeferredStatus::Pending)
+                && has_event_triggers(client).await?
+            {
+                return Err(SchemalaneError::Validation(
+                    "cannot apply deferred statements while event triggers exist".to_owned(),
+                ));
+            }
             let already_applied = entries
                 .iter()
                 .filter(|entry| entry.status == DeferredStatus::Applied)
