@@ -116,6 +116,16 @@
               "requires_features": false
             },
             {
+              "name": "deferred_index_order",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/deferred_index_order.rs",
+              "requires_features": false
+            },
+            {
               "name": "deferred_integration",
               "kinds": [
                 "test"
@@ -123,6 +133,16 @@
               "tests": true,
               "doctest": false,
               "source": "crates/schemalane-core/tests/deferred_integration.rs",
+              "requires_features": false
+            },
+            {
+              "name": "deferred_pool_progress",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/deferred_pool_progress.rs",
               "requires_features": false
             },
             {
@@ -412,5 +432,5 @@
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "f59dd0ca342e7b80390147ee19865fd8fe40b32b3f9f6a4150c499649f802f61"
+  "layout": "8341b89273dd287eb9038126f38d25b0e9db553f7d83e33b6cb29d544317b4f4"
 }
