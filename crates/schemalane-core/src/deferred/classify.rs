@@ -431,19 +431,11 @@ pub(crate) fn entries_to_flush<'a>(
         NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
             flush_for_alter_table(alter, pending)
         }
-        NodeEnum::ConstraintsSetStmt(stmt) => {
-            let names = idents_in(node);
-            pending
-                .iter()
-                .filter(|entry| {
-                    entry.kind == DeferredKind::ForeignKey
-                        && (stmt.constraints.is_empty()
-                            || entry
-                                .created_name()
-                                .is_none_or(|name| names.iter().any(|candidate| candidate == name)))
-                })
-                .collect()
-        }
+        // Inherited constraints can have names absent from the parent FK's SQL.
+        NodeEnum::ConstraintsSetStmt(_) => pending
+            .iter()
+            .filter(|entry| entry.kind == DeferredKind::ForeignKey)
+            .collect(),
         NodeEnum::CreateStmt(create)
             if create.inh_relations.is_empty()
                 && !create
@@ -797,21 +789,26 @@ mod tests {
     }
 
     #[test]
-    fn constraint_mode_flushes_matching_foreign_keys_without_unrelated_indexes() {
+    fn constraint_mode_flushes_foreign_keys_and_support_without_unrelated_indexes() {
         let mut foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("fk"));
-        foreign_key.seq = 2;
+        foreign_key.seq = 3;
+        foreign_key.referenced_relation = Some("parent".into());
+        let mut unique = pending_entry(DeferredKind::UniqueIndex, "parent", Some("parent_u"));
+        unique.seq = 2;
         let pending = [
             pending_entry(DeferredKind::Index, "other", Some("idx")),
+            unique,
             foreign_key,
         ];
-        assert!(entries_to_flush(&node_of("SET CONSTRAINTS other DEFERRED"), &pending).is_empty());
         for sql in [
+            "SET CONSTRAINTS child_generated_fk DEFERRED",
             "SET CONSTRAINTS fk DEFERRED",
             "SET CONSTRAINTS ALL IMMEDIATE",
         ] {
             let due = entries_to_flush(&node_of(sql), &pending);
-            assert_eq!(due.len(), 1, "{sql}");
-            assert_eq!(due[0].kind, DeferredKind::ForeignKey);
+            assert_eq!(due.len(), 2, "{sql}");
+            assert_eq!(due[0].kind, DeferredKind::UniqueIndex);
+            assert_eq!(due[1].kind, DeferredKind::ForeignKey);
         }
     }
 

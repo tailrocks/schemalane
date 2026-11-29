@@ -115,11 +115,11 @@ fn transaction_settings_precede_internal_queries() -> TestResult {
     let (_temp, dir) = migrations(&[
         (
             "V1__pending.sql",
-            "CREATE TABLE t(x int); CREATE INDEX t_x_idx ON t(x); CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p(id) DEFERRABLE);",
+            "CREATE TABLE t(x int); CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p(id) DEFERRABLE); CREATE INDEX t_x_idx ON t(x);",
         ),
         (
             "V2__transaction.sql",
-            "SHOW transaction_isolation; LOCK TABLE t IN ACCESS SHARE MODE; NOTIFY migration_events; SET CONSTRAINTS fk DEFERRED; SET CONSTRAINTS ALL DEFERRED; SET CONSTRAINTS ALL IMMEDIATE; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only = off; CREATE TABLE marker(x int);",
+            "SHOW transaction_isolation; LOCK TABLE t IN ACCESS SHARE MODE; NOTIFY migration_events; SET CONSTRAINTS fk DEFERRED; SET CONSTRAINTS ALL DEFERRED; SET CONSTRAINTS ALL IMMEDIATE; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; CREATE TABLE marker(x int);",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -134,6 +134,34 @@ fn transaction_settings_precede_internal_queries() -> TestResult {
         assert_eq!(
             index_definitions(&pool, "txn_deferred").await?,
             index_definitions(&pool, "txn_up").await?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn prior_foreign_key_flush_works_with_read_only_default() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__foreign_key.sql",
+            "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p(id) DEFERRABLE); SET default_transaction_read_only = on;",
+        ),
+        (
+            "V2__transaction.sql",
+            "SET CONSTRAINTS fk DEFERRED; SET TRANSACTION READ WRITE; CREATE TABLE marker(x int);",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "read_only_plain").up(&pool).await?;
+        let runner = migrator(&dir, "read_only_deferred");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(
+            constraint_definitions(&pool, "read_only_deferred").await?,
+            constraint_definitions(&pool, "read_only_plain").await?
         );
         Ok(())
     })

@@ -119,6 +119,11 @@ history rows retain their normal meaning. Primary keys and constraints other tha
 foreign keys are not deferred. Unique indexes are opt-in because deferring them
 postpones uniqueness enforcement. Later migrations may force an object to be
 created before the deferred set is applied when their statements depend on it.
+When a transactional migration starts with utility statements that set constraint
+mode, pending foreign keys from earlier completed migrations may be installed in a
+separate transaction before the migration starts. That installation remains
+committed if the later migration fails. Entries from incomplete migrations are not
+installed by this preflight.
 An index created with `ONLY` on a partitioned table runs in migration order,
 because it can remain invalid until its child indexes are attached.
 The sidecar carries an ownership marker; deferred commands report an unrelated

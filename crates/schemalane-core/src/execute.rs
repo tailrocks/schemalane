@@ -48,7 +48,8 @@ where
                     };
                     match node {
                         pg_query::NodeEnum::ConstraintsSetStmt(_) => {
-                            flush_pending_in_transaction(client, deferral, Some(node)).await?;
+                            flush_pending_in_transaction(client, deferral, Some(node), true)
+                                .await?;
                         }
                         pg_query::NodeEnum::VariableSetStmt(_)
                         | pg_query::NodeEnum::VariableShowStmt(_)
@@ -105,7 +106,7 @@ where
                 if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                 {
-                    flush_pending_in_transaction(client, deferral, Some(node)).await?;
+                    flush_pending_in_transaction(client, deferral, Some(node), false).await?;
                 }
                 ensure_lexical_settings(&*client).await?;
                 run_statement(
@@ -247,7 +248,7 @@ pub(crate) async fn execute_rust_migration(
 ) -> Result<(), SchemalaneError> {
     if migration.transaction_mode() == RustTransactionMode::NoTransaction {
         if let Some(deferral) = deferral {
-            flush_pending_in_transaction(client, deferral, None).await?;
+            flush_pending_in_transaction(client, deferral, None, false).await?;
         }
         return Ok(migration.up(client).await?);
     }
@@ -272,11 +273,16 @@ async fn flush_pending_in_transaction(
     client: &mut Client,
     deferral: &mut Deferral<'_>,
     node: Option<&pg_query::NodeEnum>,
+    read_write: bool,
 ) -> Result<(), SchemalaneError> {
     if deferral.pending.is_empty() {
         return Ok(());
     }
-    let transaction = client.transaction().await?;
+    let transaction = if read_write {
+        client.build_transaction().read_only(false).start().await?
+    } else {
+        client.transaction().await?
+    };
     if let Err(error) = deferral.flush_for(&transaction, node).await {
         let _ = transaction.rollback().await;
         return Err(error);
