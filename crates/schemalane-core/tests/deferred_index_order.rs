@@ -26,11 +26,9 @@ fn expression_and_partial_indexes_run_in_order_while_plain_index_is_deferred()
         "CREATE TABLE t(a text, n int, s smallint, l bigint, b boolean, u uuid, v bytea, g int GENERATED ALWAYS AS (n + 1) STORED); \
          CREATE INDEX expression_idx ON t (lower(a)); \
          CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL; \
-         DO $$ BEGIN IF to_regclass('expression_idx') IS NULL OR to_regclass('partial_idx') IS NULL THEN RAISE EXCEPTION 'indexes missing'; END IF; END $$; \
          CREATE INDEX first_idx ON t (n); \
          CREATE INDEX text_idx ON t (a); \
          CREATE INDEX generated_idx ON t (g); \
-         DO $$ BEGIN IF to_regclass('first_idx') IS NULL OR to_regclass('text_idx') IS NULL OR to_regclass('generated_idx') IS NULL THEN RAISE EXCEPTION 'indexes missing'; END IF; END $$; \
          CREATE INDEX plain_idx ON t (n, s, l, b, u, v);",
     )?;
     tokio::runtime::Runtime::new()?.block_on(async {
@@ -49,7 +47,11 @@ fn expression_and_partial_indexes_run_in_order_while_plain_index_is_deferred()
                 .with_migrations_dir(temp.path()),
         );
         migrator.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = migrator.deferred_status(&pool).await?;
+        assert_eq!(status.pending, 1);
+        assert_eq!(status.applied, 1);
         let client = pool.get().await?;
+        assert!(client.query_one("SELECT pg_catalog.to_regclass('index_order.expression_idx') IS NOT NULL AND pg_catalog.to_regclass('index_order.partial_idx') IS NOT NULL AND pg_catalog.to_regclass('index_order.first_idx') IS NOT NULL AND pg_catalog.to_regclass('index_order.text_idx') IS NOT NULL AND pg_catalog.to_regclass('index_order.generated_idx') IS NOT NULL", &[]).await?.get::<_, bool>(0));
         assert!(
             client
                 .query_one(

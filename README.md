@@ -38,23 +38,27 @@ Schemalane CLI supports:
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
 
-For bulk loads, `schemalane migrate up --defer` postpones secondary indexes and
+For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and
 foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,
 then `schemalane migrate verify-deferred` to check the resulting objects. Use
 `deferred-status` to inspect progress. `fresh --defer` offers the same workflow
 when recreating a schema. Unique indexes are deferred only with
 `--defer-unique-indexes`; doing so postpones uniqueness enforcement during the load.
+Eligible indexes use plain columns on ordinary tables with default btree operator
+classes. All key and included columns must be non-generated `smallint`, `integer`,
+`bigint`, `boolean`, `uuid`, or `bytea`. Indexes outside these rules run in migration
+order. See [deferred objects](SCHEMALANE_SPEC.md#24-deferred-objects) for details.
 Concurrent application requires PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index identity before the
 build finishes and checks it before marking the entry applied. An interrupted build
 whose identity could not be captured requires manual inspection before retrying.
-Deferred applications using the same connection pool are serialized. To bound
+To bound
 PostgreSQL lock waits while building objects, set an appropriate timeout for your
 workload, for example `schemalane migrate apply-deferred --set lock_timeout=5s`.
 The library equivalent is `ApplyDeferredOptions::new().with_session_setting("lock_timeout", "5s")`.
 Choose a timeout that allows for expected database activity and retry if it expires.
-This setting does not bound the wait for the shared-pool guard or checks performed
-before the setting is applied.
+This setting does not bound connection acquisition or checks performed before the
+setting is applied.
 Concurrent application checks every pending target first and rejects partitioned
 parents or missing tables before starting any index build.
 Applying deferred work also checks migration history for failures and drift before

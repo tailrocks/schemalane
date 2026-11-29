@@ -124,8 +124,16 @@ mode, pending foreign keys from earlier completed migrations may be installed in
 separate transaction before the migration starts. That installation remains
 committed if the later migration fails. Entries from incomplete migrations are not
 installed by this preflight.
-An index created with `ONLY` on a partitioned table runs in migration order,
-because it can remain invalid until its child indexes are attached.
+An index is eligible for deferral only on an ordinary table, with plain column keys
+and the default btree access method and operator classes. Every key and included
+column must be non-generated, non-collatable, and have the built-in `smallint`,
+`integer`, `bigint`, `boolean`, `uuid`, or `bytea` type. Schemalane checks for the
+expected default operator class in `pg_catalog`. Expressions, predicates, explicit
+collations or operator classes, storage options, tablespaces, and other access
+methods run in migration order. Indexes on partitioned tables, materialized views,
+or unsupported column types also run in migration order. `IF NOT EXISTS` and
+constraint-backed indexes are not deferred. Schemalane may apply earlier pending
+indexes before an index that runs in migration order.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.
@@ -185,8 +193,6 @@ apply it first or continue with `up --defer`.
 Concurrent deferred builds require PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index OID while the build is
 in progress, then checks that identity under a table lock before marking it applied.
-Calls to `apply_deferred` that share a connection pool run one at a time, even when
-they target different schemas. This leaves a connection available for the worker.
 Before starting any concurrent builds, Schemalane rejects missing targets and
 partitioned parents; PostgreSQL cannot build an index concurrently on a partitioned
 parent. Other execution failures can still leave earlier entries applied.

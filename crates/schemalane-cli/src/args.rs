@@ -119,10 +119,10 @@ pub(crate) enum MigrateCommand {
 
 #[derive(Debug, Default, Args)]
 pub(crate) struct DeferArgs {
-    /// Defer non-unique indexes and foreign keys for a bulk load.
+    /// Defer eligible non-unique indexes and foreign keys for a bulk load.
     #[arg(long)]
     pub(crate) defer: bool,
-    /// Also defer standalone unique indexes.
+    /// Also defer eligible standalone unique indexes.
     #[arg(long, requires = "defer")]
     pub(crate) defer_unique_indexes: bool,
 }

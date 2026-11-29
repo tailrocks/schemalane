@@ -424,7 +424,7 @@ fn partitioned_only_index_is_available_for_child_attachment() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn concurrent_partitioned_target_is_rejected_before_any_build() -> TestResult {
+fn partitioned_index_flushes_prior_index_in_migration_order() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
@@ -435,27 +435,35 @@ fn concurrent_partitioned_target_is_rejected_before_any_build() -> TestResult {
         let pool = create_pool(&db_url, 2)?;
         let deferred = migrator(&dir, "bulk");
         deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
-        let before = deferred.deferred_status(&pool).await?;
-        assert_eq!(before.pending, 2);
-        let error = deferred
-            .apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))
-            .await
-            .expect_err("partitioned parent must be rejected before applying indexes");
-        assert!(
-            error.to_string().contains("not an ordinary table"),
-            "{error}"
-        );
-        let after = deferred.deferred_status(&pool).await?;
-        assert_eq!(after.pending, 2);
-        assert_eq!(after.applied, 0);
+        let status = deferred.deferred_status(&pool).await?;
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.applied, 1);
         let client = pool.get().await?;
         assert!(
             client
-                .query_one("SELECT to_regclass('bulk.t_idx') IS NULL", &[])
+                .query_one("SELECT to_regclass('bulk.t_idx') IS NOT NULL AND to_regclass('bulk.p_idx') IS NOT NULL", &[])
                 .await?
                 .get::<_, bool>(0)
         );
-        client.batch_execute("DROP TABLE bulk.p CASCADE").await?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_missing_target_is_rejected_before_any_build() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__indexes.sql",
+        "CREATE TABLE t(a int); CREATE TABLE missing(a int); CREATE INDEX t_idx ON t(a); CREATE INDEX missing_idx ON missing(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("DROP TABLE bulk.missing").await?;
         drop(client);
         assert!(
             deferred
@@ -1657,7 +1665,7 @@ fn later_migrations_see_the_same_schema_as_a_plain_run() -> TestResult {
         ),
         (
             "V5__rename.sql",
-            "CREATE INDEX child_note_idx ON child (note); \
+            "CREATE INDEX child_note_idx ON child (id); \
              ALTER INDEX child_note_idx RENAME TO child_note_renamed;",
         ),
     ])?;
@@ -2020,7 +2028,7 @@ fn concurrent_index_build_and_fresh_deferred() -> TestResult {
     let named_v2 = V2.replace(
         "CREATE INDEX ON grandchild",
         "CREATE INDEX grandchild_child_idx ON grandchild",
-    );
+    ) + "\nCREATE UNIQUE INDEX grandchild_unique_id ON grandchild (id);";
     let (_temp, dir) = migrations(&[("V1__base.sql", V1), ("V2__more.sql", &named_v2)])?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
@@ -2085,7 +2093,7 @@ fn flush_preserves_local_settings_after_commit() -> TestResult {
     let (_temp, dir) = migrations(&[
         (
             "V1__local.sql",
-            "CREATE TABLE t(d date); CREATE INDEX idx ON t(d); SET LOCAL DateStyle TO 'ISO, DMY'; ALTER TABLE t ADD COLUMN extra int;",
+            "CREATE TABLE t(d int); CREATE INDEX idx ON t(d); SET LOCAL DateStyle TO 'ISO, DMY'; ALTER TABLE t ADD COLUMN extra int;",
         ),
         (
             "V2__date.sql",
