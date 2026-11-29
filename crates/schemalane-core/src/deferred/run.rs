@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{classify, defers_index};
-use super::comments::{Work, attached_comments, classify_comment, finish_work};
+use super::comments::{Work, attached_comments, classify_comment, commented_parents, finish_work};
 use super::store::{DeferredRepository, Origin};
 use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
@@ -251,8 +251,6 @@ impl Deferral<'_> {
                     .filter(|entry| entry.kind.is_index())
                     .cloned(),
             );
-            due.sort_unstable_by_key(|entry| entry.seq);
-            due.dedup_by_key(|entry| entry.seq);
         }
         if let Some(NodeEnum::IndexStmt(index)) = node
             && !eligible_index(client, index, self.policy).await?
@@ -263,8 +261,6 @@ impl Deferral<'_> {
                     .filter(|entry| entry.kind.is_index())
                     .cloned(),
             );
-            due.sort_unstable_by_key(|entry| entry.seq);
-            due.dedup_by_key(|entry| entry.seq);
         }
         let cascading_write = matches!(
             node,
@@ -281,6 +277,12 @@ impl Deferral<'_> {
                     })
                     .cloned(),
             );
+        }
+        // Defaults and triggers can read comments anywhere in the catalog.
+        let runs_queued_triggers =
+            matches!(node, Some(NodeEnum::ConstraintsSetStmt(stmt)) if !stmt.deferred);
+        if writes_rows || runs_queued_triggers {
+            due.extend(commented_parents(&self.pending).cloned());
         }
         if cascading_write
             || matches!(
@@ -300,12 +302,9 @@ impl Deferral<'_> {
                     .filter(|entry| entry.kind.is_index())
                     .cloned(),
             );
-            due.sort_unstable_by_key(|entry| entry.seq);
-            due.dedup_by_key(|entry| entry.seq);
-        } else if writes_rows {
-            due.sort_unstable_by_key(|entry| entry.seq);
-            due.dedup_by_key(|entry| entry.seq);
         }
+        due.sort_unstable_by_key(|entry| entry.seq);
+        due.dedup_by_key(|entry| entry.seq);
         Ok(due)
     }
 
@@ -349,8 +348,8 @@ impl Deferral<'_> {
             .await?
             .get(0);
         let original_settings = semantic_settings(client).await?;
-        for entry in &due {
-            if attached_comments(entry, &self.held_entries).any(|comment| {
+        for entry in due {
+            if attached_comments(&entry, &self.held_entries).any(|comment| {
                 !self
                     .pending
                     .iter()
@@ -373,15 +372,16 @@ impl Deferral<'_> {
                         entry.seq
                     )));
                 }
-                create_index(client, entry, false).await?
+                create_index(client, &entry, false).await?
             } else if let Some(name) = &entry.resolved_name {
-                validate_foreign_key(client, entry, name).await?;
+                validate_foreign_key(client, &entry, name).await?;
                 name.clone()
             } else {
-                create_foreign_key(client, entry, &entry.sql).await?
+                create_foreign_key(client, &entry, &entry.sql).await?
             };
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let elapsed = crate::execute::millis_i32(started.elapsed().as_millis());
+            let staged_oid = entry.staged_oid;
             let applied = finish_work(
                 client,
                 self.repository,
@@ -389,7 +389,7 @@ impl Deferral<'_> {
                 &resolved,
                 elapsed,
                 true,
-                entry.staged_oid,
+                staged_oid,
             )
             .await?;
             self.pending
@@ -397,6 +397,25 @@ impl Deferral<'_> {
         }
         set_semantic_settings(client, &original_settings, true).await?;
         set_search_path(client, &original_path, true).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn flush_before_commit(
+        &mut self,
+        client: &Transaction<'_>,
+    ) -> Result<(), SchemalaneError> {
+        if self.pending.iter().any(|entry| entry.kind.is_comment()) {
+            let row = client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgdeferrable)",
+                    &[],
+                )
+                .await?;
+            // A previous write may have queued a trigger that runs at commit.
+            if row.get(0) {
+                self.flush_for(client, None).await?;
+            }
+        }
         Ok(())
     }
 

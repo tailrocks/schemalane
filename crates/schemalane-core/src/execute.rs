@@ -99,6 +99,9 @@ where
                 supersede_comment(&transaction, deferred_repository, statement).await?;
                 ensure_lexical_settings(&transaction).await?;
             }
+            if let Some(deferral) = deferral {
+                deferral.flush_before_commit(&transaction).await?;
+            }
             history_write
                 .repository
                 .insert_transaction(

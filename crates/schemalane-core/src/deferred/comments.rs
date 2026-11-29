@@ -13,35 +13,45 @@ use crate::execute::millis_i32;
 use crate::ident::{qualified_table, quote_ident};
 use crate::sql_analysis::{ParsedSqlStatement, parse_sql_migration};
 
-pub(super) struct Work<'a> {
-    pub(super) entry: &'a DeferredEntry,
-    pub(super) comments: Vec<&'a DeferredEntry>,
+pub(super) struct Work {
+    pub(super) entry: DeferredEntry,
+    comments: Vec<DeferredEntry>,
 }
 
-impl<'a> Work<'a> {
-    pub(super) fn new(entry: &'a DeferredEntry, entries: &'a [DeferredEntry]) -> Self {
-        let mut comments: Vec<_> = attached_comments(entry, entries).collect();
+impl Work {
+    pub(super) fn new(entry: DeferredEntry, entries: &[DeferredEntry]) -> Self {
+        let mut comments: Vec<_> = attached_comments(&entry, entries).cloned().collect();
         comments.sort_unstable_by_key(|comment| comment.statement_ordinal);
         Self { entry, comments }
     }
 
-    pub(super) fn pending(entries: &'a [DeferredEntry]) -> impl Iterator<Item = Self> {
-        let comments: Vec<_> = entries
-            .iter()
-            .filter(|entry| entry.kind.is_comment())
-            .collect();
-        entries
-            .iter()
-            .filter(|entry| entry.status == DeferredStatus::Pending && !entry.kind.is_comment())
-            .map(move |entry| {
-                let mut comments: Vec<_> = comments
-                    .iter()
-                    .copied()
-                    .filter(|comment| is_child(entry, comment))
-                    .collect();
-                comments.sort_unstable_by_key(|comment| comment.statement_ordinal);
-                Self { entry, comments }
-            })
+    pub(super) fn pending(entries: Vec<DeferredEntry>) -> Vec<Self> {
+        let mut work: Vec<Self> = Vec::new();
+        for entry in entries
+            .into_iter()
+            .filter(|entry| entry.status == DeferredStatus::Pending)
+        {
+            if entry.kind.is_comment() {
+                let parent = work
+                    .iter_mut()
+                    .find(|parent| is_child(&parent.entry, &entry))
+                    .expect(
+                        "the sidecar loader verifies each comment has an earlier pending parent",
+                    );
+                parent.comments.push(entry);
+            } else {
+                work.push(Self {
+                    entry,
+                    comments: Vec::new(),
+                });
+            }
+        }
+        for parent in &mut work {
+            parent
+                .comments
+                .sort_unstable_by_key(|comment| comment.statement_ordinal);
+        }
+        work
     }
 }
 
@@ -287,6 +297,13 @@ pub(super) fn attached_comments<'a>(
     entries.iter().filter(|comment| is_child(parent, comment))
 }
 
+pub(super) fn commented_parents(entries: &[DeferredEntry]) -> impl Iterator<Item = &DeferredEntry> {
+    entries
+        .iter()
+        .filter(|entry| entry.kind.is_comment())
+        .filter_map(|comment| entries.iter().find(|parent| is_child(parent, comment)))
+}
+
 pub(super) fn validate_links(entries: &[DeferredEntry]) -> Result<(), SchemalaneError> {
     let mut origins = HashSet::new();
     for comment in entries.iter().filter(|entry| entry.kind.is_comment()) {
@@ -341,13 +358,13 @@ fn value(entry: &DeferredEntry) -> Result<Option<String>, SchemalaneError> {
 pub(super) async fn finish_work(
     client: &Transaction<'_>,
     repository: &DeferredRepository,
-    work: &Work<'_>,
+    work: &Work,
     name: &str,
     elapsed: i32,
     flushed: bool,
     expected_oid: Option<u32>,
 ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
-    let parent = work.entry;
+    let parent = &work.entry;
     let applied = repository
         .mark_applied(
             client,

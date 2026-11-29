@@ -24,8 +24,9 @@ use crate::SchemalaneError;
 
 /// Which statements of a migration are deferred.
 ///
-/// Primary keys, `UNIQUE` and `CHECK` constraints, exclusion constraints and everything
-/// else always run in place.
+/// A comment on a named deferred index or foreign key can also be deferred when
+/// both statements appear in the same migration. Primary keys, `UNIQUE`, `CHECK`,
+/// and exclusion constraints run in migration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeferPolicy {

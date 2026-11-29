@@ -2796,3 +2796,74 @@ fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestRes
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn migration_insert_defaults_observe_deferred_index_comments() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__observed_comment.sql",
+        "CREATE TABLE records (id int); \
+         CREATE TABLE observations (description text DEFAULT COALESCE(\
+             pg_catalog.obj_description(pg_catalog.to_regclass('described_idx'), 'pg_class'), 'missing')); \
+         CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup'; \
+         INSERT INTO observations DEFAULT VALUES;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "plain_observations").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk_observations");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        let plain = strings(
+            &pool,
+            "SELECT description FROM plain_observations.observations",
+            &[],
+        )
+        .await?;
+        let bulk = strings(
+            &pool,
+            "SELECT description FROM bulk_observations.observations",
+            &[],
+        )
+        .await?;
+        assert_eq!(plain, BTreeSet::from(["record lookup".to_owned()]));
+        assert_eq!(bulk, plain);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_constraint_trigger_observes_comment_at_migration_commit() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__queued_trigger.sql",
+        "CREATE TABLE records (id int); CREATE TABLE observed (description text); CREATE TABLE queue (id int); \
+         CREATE FUNCTION record_observation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           INSERT INTO observed VALUES (COALESCE(pg_catalog.obj_description(pg_catalog.to_regclass('described_idx'), 'pg_class'), 'missing')); \
+           RETURN NEW; END $$; \
+         CREATE CONSTRAINT TRIGGER observe_queue AFTER INSERT ON queue DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION record_observation(); \
+         INSERT INTO queue VALUES (1); CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "plain_queue").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk_queue");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let plain = strings(&pool, "SELECT description FROM plain_queue.observed", &[]).await?;
+        let bulk = strings(&pool, "SELECT description FROM bulk_queue.observed", &[]).await?;
+        assert_eq!(plain, BTreeSet::from(["record lookup".to_owned()]));
+        assert_eq!(bulk, plain);
+        let status = deferred.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        Ok(())
+    })
+}
