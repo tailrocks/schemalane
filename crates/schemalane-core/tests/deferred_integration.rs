@@ -78,6 +78,39 @@ type TestResult = Result<(), Box<dyn Error + 'static>>;
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn descendant_foreign_key_checks_generated_expression_rewrite() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__child.sql",
+            "CREATE TABLE r(id int PRIMARY KEY); INSERT INTO r VALUES (1); CREATE TABLE p(a int, g int GENERATED ALWAYS AS (a) STORED); CREATE TABLE c() INHERITS (p); INSERT INTO c(a) VALUES (1); ALTER TABLE c ADD CONSTRAINT child_fk FOREIGN KEY(g) REFERENCES r(id);",
+        ),
+        (
+            "V2__expression.sql",
+            "ALTER TABLE p ALTER COLUMN g SET EXPRESSION AS (a + 1);",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        for (schema, deferred) in [("expression_plain", false), ("expression_deferred", true)] {
+            let runner = migrator(&dir, schema);
+            let error = if deferred {
+                runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("rewrite must reject the descendant FK violation")
+            } else {
+                runner.up(&pool).await.expect_err("rewrite must reject the descendant FK violation")
+            };
+            assert!(matches!(error, SchemalaneError::MigrationExecution { source, .. } if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)), "{schema}");
+            let client = pool.get().await?;
+            let value: i32 = client.query_one(&format!("SELECT g FROM {schema}.c"), &[]).await?.get(0);
+            assert_eq!(value, 1, "{schema}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn deferred_partition_and_generated_names_match_plain_execution() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;

@@ -552,42 +552,7 @@ fn references_unique_index(node: &Node, entry: &DeferredEntry) -> bool {
         .is_some_and(|relation| relation.relname == entry.relation_name)
 }
 
-/// Entries on or referencing `relation` that mention `column`.
-fn entries_using_column<'a>(
-    pending: &'a [DeferredEntry],
-    relation: &str,
-    column: &str,
-) -> Vec<&'a DeferredEntry> {
-    pending
-        .iter()
-        .filter(|entry| {
-            let on_referenced_table = entry.referenced_relation.as_deref() == Some(relation);
-            ((entry.relation_name == relation || on_referenced_table)
-                && entry.idents.iter().any(|ident| ident == column))
-                || (on_referenced_table && uses_implicit_referenced_columns(&entry.sql))
-        })
-        .collect()
-}
-
-fn uses_implicit_referenced_columns(sql: &str) -> bool {
-    // `REFERENCES parent` binds to the primary key even though its columns never occur
-    // in the raw statement's identifier list.
-    pg_query::parse(sql, 0)
-        .ok()
-        .and_then(|parsed| parsed.protobuf.stmts.into_iter().next()?.stmt?.node)
-        .is_none_or(|node| {
-            let NodeEnum::AlterTableStmt(alter) = node else {
-                return true;
-            };
-            alter.cmds.iter().any(|cmd| {
-                matches!(cmd.node.as_ref(), Some(NodeEnum::AlterTableCmd(cmd)) if cmd
-                    .def.as_deref().and_then(foreign_key).is_some_and(|fk| fk.pk_attrs.is_empty()))
-            })
-        })
-}
-
-/// `ALTER TABLE` commands are matched one by one. Dropping a column can affect
-/// descendants, so it flushes all entries; other commands use their known targets.
+/// `ALTER TABLE` commands that propagate to descendants flush all entries.
 fn flush_for_alter_table<'a>(
     alter: &AlterTableStmt,
     pending: &'a [DeferredEntry],
@@ -634,14 +599,13 @@ fn flush_for_alter_table<'a>(
             // Partition changes can affect constraints and indexes on either side,
             // including descendants whose names are not present in this statement.
             pending.iter().collect()
-        } else if is(AlterTableType::AtDropColumn) {
-            // Parent column drops propagate to descendants and their dependencies.
-            pending.iter().collect()
-        } else if is(AlterTableType::AtAlterColumnType)
+        } else if is(AlterTableType::AtDropColumn)
+            || is(AlterTableType::AtAlterColumnType)
             || is(AlterTableType::AtSetExpression)
             || is(AlterTableType::AtDropExpression)
         {
-            entries_using_column(pending, relation, &cmd.name)
+            // These changes can propagate to descendants and their dependencies.
+            pending.iter().collect()
         } else if is(AlterTableType::AtDropConstraint) || is(AlterTableType::AtAlterConstraint) {
             // A parent constraint can own indexes on descendants referenced by FKs.
             pending
@@ -991,7 +955,10 @@ mod tests {
         assert_eq!(flush("ALTER TABLE t RENAME COLUMN a TO b"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t RENAME COLUMN z TO y"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t OWNER TO someone"), ["t"]);
-        assert_eq!(flush("ALTER TABLE t ALTER COLUMN a TYPE bigint"), ["t"]);
+        assert_eq!(
+            flush("ALTER TABLE t ALTER COLUMN a TYPE bigint"),
+            ["t", "other"]
+        );
         assert_eq!(flush("DROP TABLE t"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t RENAME TO t2"), ["t"]);
         assert_eq!(flush("DROP TABLE unrelated").len(), 2);
