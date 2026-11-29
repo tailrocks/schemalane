@@ -78,6 +78,60 @@ type TestResult = Result<(), Box<dyn Error + 'static>>;
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn event_trigger_writes_observe_foreign_keys_in_migration_order() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__tables.sql",
+        "CREATE TABLE parent(id int PRIMARY KEY); CREATE TABLE child(pid int REFERENCES parent(id));",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE FUNCTION public.insert_child_on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_TAG = 'CREATE TABLE' AND pg_catalog.to_regclass('child') IS NOT NULL THEN INSERT INTO child(pid) VALUES (7); END IF; END $$; CREATE EVENT TRIGGER insert_child_on_ddl ON ddl_command_end EXECUTE FUNCTION public.insert_child_on_ddl();").await?;
+        drop(client);
+        for (schema, defer) in [("plain_event", false), ("deferred_event", true)] {
+            let runner = migrator(&dir, schema);
+            let error = if defer {
+                runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("foreign key must reject the trigger's insert")
+            } else {
+                runner.up(&pool).await.expect_err("foreign key must reject the trigger's insert")
+            };
+            assert!(matches!(error, SchemalaneError::MigrationExecution { source, .. } if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)), "{schema}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn event_trigger_added_after_deferral_blocks_pending_ddl() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "event_pending");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE FUNCTION public.event_noop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$; CREATE EVENT TRIGGER event_noop ON ddl_command_end EXECUTE FUNCTION public.event_noop();").await?;
+        drop(client);
+        let error = runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.expect_err("pending work must not run with an event trigger");
+        assert!(error.to_string().contains("event trigger"), "{error}");
+        fs::write(dir.join("V2__alter.sql"), "ALTER TABLE t ALTER COLUMN a TYPE bigint;")?;
+        let error = runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("migration flush must not run with an event trigger");
+        assert!(error.to_string().contains("event trigger"), "{error}");
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+        drop(temp);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn descendant_foreign_key_checks_generated_expression_rewrite() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;
@@ -705,7 +759,7 @@ fn repaired_unchanged_nontransactional_migration_resumes() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t(a int);"),
         (
             "V2__retry.sql",
-            "CREATE INDEX CONCURRENTLY good_idx ON t(a); CREATE INDEX CONCURRENTLY bad_idx ON missing(a);",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -713,7 +767,7 @@ fn repaired_unchanged_nontransactional_migration_resumes() -> TestResult {
         let deferred = migrator(&dir, "bulk");
         assert!(deferred.up_deferred(&pool, &DeferPolicy::default()).await.is_err());
         let client = pool.get().await?;
-        client.batch_execute("DELETE FROM bulk.flyway_schema_history WHERE NOT success; CREATE TABLE bulk.missing(a int)").await?;
+        client.batch_execute("DELETE FROM bulk.flyway_schema_history WHERE NOT success; CREATE ROLE retry_fixture").await?;
         drop(client);
         deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
         deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
@@ -921,7 +975,7 @@ fn orphan_pending_entry_cannot_flush_during_later_migration() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t(a int);"),
         (
             "V2__failed.sql",
-            "CREATE INDEX CONCURRENTLY stale_idx ON t(a); CREATE INDEX CONCURRENTLY bad_idx ON missing(a);",
+            "CREATE INDEX CONCURRENTLY stale_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -1242,24 +1296,56 @@ fn repaired_history_rejects_changed_deferred_statement() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t(a int,b int);"),
         (
             "V2__indexes.sql",
-            "CREATE INDEX CONCURRENTLY good_idx ON t(a); CREATE INDEX CONCURRENTLY bad_idx ON missing(a);",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
         let deferred = migrator(&dir, "bulk");
-        assert!(deferred.up_deferred(&pool, &DeferPolicy::default()).await.is_err());
+        assert!(
+            deferred
+                .up_deferred(&pool, &DeferPolicy::default())
+                .await
+                .is_err()
+        );
         let client = pool.get().await?;
-        client.batch_execute("DELETE FROM bulk.flyway_schema_history WHERE NOT success").await?;
+        client
+            .batch_execute("DELETE FROM bulk.flyway_schema_history WHERE NOT success")
+            .await?;
         drop(client);
-        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::Validation(_))));
-        fs::write(dir.join("V2__indexes.sql"), "CREATE INDEX CONCURRENTLY good_idx ON t(b); CREATE INDEX CONCURRENTLY bad_idx ON missing(a);")?;
-        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::Validation(_))));
-        let error = deferred.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("changed statement must be rejected");
-        assert!(error.to_string().contains("changed after it was recorded"), "{error}");
+        assert!(matches!(
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await,
+            Err(SchemalaneError::Validation(_))
+        ));
+        fs::write(
+            dir.join("V2__indexes.sql"),
+            "CREATE INDEX CONCURRENTLY good_idx ON t(b); SET ROLE retry_fixture; RESET ROLE;",
+        )?;
+        assert!(matches!(
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await,
+            Err(SchemalaneError::Validation(_))
+        ));
+        let error = deferred
+            .up_deferred(&pool, &DeferPolicy::default())
+            .await
+            .expect_err("changed statement must be rejected");
+        assert!(
+            error.to_string().contains("changed after it was recorded"),
+            "{error}"
+        );
         fs::write(dir.join("V2__indexes.sql"), "SELECT 1;")?;
-        let error = deferred.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("removed deferred statement must be rejected");
-        assert!(error.to_string().contains("changed after it was recorded"), "{error}");
+        let error = deferred
+            .up_deferred(&pool, &DeferPolicy::default())
+            .await
+            .expect_err("removed deferred statement must be rejected");
+        assert!(
+            error.to_string().contains("changed after it was recorded"),
+            "{error}"
+        );
         Ok(())
     })
 }
@@ -1320,7 +1406,7 @@ fn failed_nontransactional_migration_blocks_deferred_apply() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t (a int);"),
         (
             "V2__indexes.sql",
-            "CREATE INDEX CONCURRENTLY good_idx ON t(a); CREATE INDEX CONCURRENTLY bad_idx ON missing(a);",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {

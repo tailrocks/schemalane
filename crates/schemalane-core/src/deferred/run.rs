@@ -35,6 +35,18 @@ pub(crate) async fn has_partitioned_index_target(
     Ok(client.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')", &[&targets]).await?.get(0))
 }
 
+pub(crate) async fn has_event_triggers(
+    client: &impl GenericClient,
+) -> Result<bool, SchemalaneError> {
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger)",
+            &[],
+        )
+        .await?
+        .get(0))
+}
+
 async fn eligible_index(
     client: &impl GenericClient,
     index: &pg_query::protobuf::IndexStmt,
@@ -157,6 +169,13 @@ impl Deferral<'_> {
         client: &impl GenericClient,
         node: Option<&NodeEnum>,
     ) -> Result<(), SchemalaneError> {
+        // Event triggers can run SQL during the DDL used to flush pending work. If one
+        // appeared after recording, we cannot safely establish the original ordering.
+        if !self.pending.is_empty() && has_event_triggers(client).await? {
+            return Err(SchemalaneError::Validation(
+                "cannot continue deferred migrations while event triggers exist and deferred work is pending".to_owned(),
+            ));
+        }
         let mut due: Vec<DeferredEntry> = node
             .map_or_else(
                 || self.pending.iter().collect(),
@@ -310,6 +329,15 @@ impl Deferral<'_> {
             if held_here {
                 return Err(SchemalaneError::Validation(format!(
                     "deferral policy changed for interrupted migration {}",
+                    migration.script
+                )));
+            }
+            return Ok(Prepared::Run(statement.sql.clone()));
+        }
+        if has_event_triggers(client).await? {
+            if held_here {
+                return Err(SchemalaneError::Validation(format!(
+                    "event triggers prevent resuming deferred migration {}",
                     migration.script
                 )));
             }
