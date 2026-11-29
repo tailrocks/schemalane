@@ -246,17 +246,14 @@ pub(crate) async fn execute_rust_migration(
     migration: &RustMigrationExecutor,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<(), SchemalaneError> {
+    if let Some(deferral) = deferral {
+        flush_pending_in_transaction(client, deferral, None, true).await?;
+    }
     if migration.transaction_mode() == RustTransactionMode::NoTransaction {
-        if let Some(deferral) = deferral {
-            flush_pending_in_transaction(client, deferral, None, false).await?;
-        }
         return Ok(migration.up(client).await?);
     }
     client.batch_execute("BEGIN").await?;
     let result = async {
-        if let Some(deferral) = deferral {
-            deferral.flush_for(client, None).await?;
-        }
         migration.up(client).await?;
         Ok(())
     }
