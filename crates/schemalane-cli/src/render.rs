@@ -270,6 +270,8 @@ pub(crate) fn print_deferred_table<'a>(
             DeferredKind::Index => "Index",
             DeferredKind::UniqueIndex => "Unique index",
             DeferredKind::ForeignKey => "Foreign key",
+            DeferredKind::IndexComment => "Index comment",
+            DeferredKind::ForeignKeyComment => "Foreign key comment",
             _ => "Unknown",
         };
         let relation = entry.relation_schema.as_ref().map_or_else(

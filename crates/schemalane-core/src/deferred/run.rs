@@ -2,9 +2,10 @@
 
 use pg_query::NodeEnum;
 use std::collections::HashSet;
-use tokio_postgres::GenericClient;
+use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{classify, defers_index};
+use super::comments::{Work, attached_comments, classify_comment, finish_work};
 use super::store::{DeferredRepository, Origin};
 use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
@@ -20,12 +21,12 @@ pub(crate) enum Prepared {
     Deferred,
 }
 
-pub(crate) async fn has_partitioned_index_target(
+pub(crate) async fn has_partitioned_index_target<'a>(
     client: &impl GenericClient,
-    entries: &[DeferredEntry],
+    entries: impl IntoIterator<Item = &'a DeferredEntry>,
 ) -> Result<bool, SchemalaneError> {
     let targets: Vec<_> = entries
-        .iter()
+        .into_iter()
         .filter(|entry| entry.kind.is_index())
         .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
         .collect();
@@ -221,6 +222,7 @@ impl Deferral<'_> {
                 },
             )
             .into_iter()
+            .filter(|entry| !entry.kind.is_comment())
             .cloned()
             .collect();
         // Partitioned indexes allocate child names that are absent from their SQL.
@@ -304,7 +306,7 @@ impl Deferral<'_> {
 
     pub(crate) async fn flush_for(
         &mut self,
-        client: &impl GenericClient,
+        client: &Transaction<'_>,
         node: Option<&NodeEnum>,
     ) -> Result<(), SchemalaneError> {
         let due = self.entries_due(client, node).await?;
@@ -343,6 +345,17 @@ impl Deferral<'_> {
             .get(0);
         let original_settings = semantic_settings(client).await?;
         for entry in &due {
+            if attached_comments(entry, &self.held_entries).any(|comment| {
+                !self
+                    .pending
+                    .iter()
+                    .any(|pending| pending.seq == comment.seq)
+            }) {
+                return Err(SchemalaneError::Validation(format!(
+                    "cannot flush deferred entry {} before replaying its recorded comments",
+                    entry.seq
+                )));
+            }
             validate_lexical_settings(&entry.semantic_settings)?;
             set_semantic_settings(client, &entry.semantic_settings, true).await?;
             set_search_path(client, &entry.search_path, true).await?;
@@ -364,13 +377,98 @@ impl Deferral<'_> {
             };
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let elapsed = crate::execute::millis_i32(started.elapsed().as_millis());
-            self.repository
-                .mark_applied(client, entry.seq, Some(&resolved), elapsed, true, None)
-                .await?;
-            self.pending.retain(|pending| pending.seq != entry.seq);
+            let applied = finish_work(
+                client,
+                self.repository,
+                &Work::new(entry, &self.pending),
+                &resolved,
+                elapsed,
+                true,
+                entry.staged_oid,
+            )
+            .await?;
+            self.pending
+                .retain(|pending| !applied.iter().any(|entry| entry.seq == pending.seq));
         }
         set_semantic_settings(client, &original_settings, true).await?;
         set_search_path(client, &original_path, true).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_comment(
+        &mut self,
+        client: &impl GenericClient,
+        migration: &MigrationInfo,
+        statement_index: usize,
+        statement: &ParsedSqlStatement,
+    ) -> Result<bool, SchemalaneError> {
+        if !matches!(
+            statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(NodeEnum::CommentStmt(_))
+        ) {
+            return Ok(false);
+        }
+        let ordinal = i32::try_from(statement_index + 1).unwrap_or(i32::MAX);
+        let held: Vec<_> = self
+            .held_entries
+            .iter()
+            .filter(|entry| entry.script == migration.script && entry.statement_ordinal == ordinal)
+            .collect();
+        let attached =
+            classify_comment(client, statement, &migration.script, ordinal, &self.pending).await?;
+        if !held.is_empty()
+            && (held.len() != 1
+                || attached
+                    .as_ref()
+                    .is_none_or(|(parent, _)| parent.statement_ordinal != held[0].item_ordinal))
+        {
+            return Err(SchemalaneError::Validation(format!(
+                "interrupted deferred comment target changed for {}",
+                migration.script
+            )));
+        }
+        let Some((parent, entry)) = attached else {
+            return Ok(false);
+        };
+        if has_event_triggers(client).await? {
+            return Err(SchemalaneError::Validation(
+                "cannot continue deferred migrations while event triggers exist and deferred work is pending".to_owned(),
+            ));
+        }
+        let origin = Origin {
+            version: &migration.version,
+            script: &migration.script,
+            statement_ordinal: ordinal,
+            item_ordinal: parent.statement_ordinal,
+            installed_by: self.installed_by,
+            search_path: &parent.search_path,
+            semantic_settings: &parent.semantic_settings,
+            target_schema: &parent.target_schema,
+            checksum: self.checksum,
+        };
+        self.repository.insert(client, &origin, &entry).await?;
+        self.refresh_pending(client, &migration.script, ordinal)
+            .await?;
+        Ok(true)
+    }
+
+    async fn refresh_pending(
+        &mut self,
+        client: &impl GenericClient,
+        script: &str,
+        statement_ordinal: i32,
+    ) -> Result<(), SchemalaneError> {
+        self.pending = self
+            .repository
+            .load(client)
+            .await?
+            .into_iter()
+            .filter(|entry| {
+                entry.status == DeferredStatus::Pending
+                    && (!self.held_scripts.contains(&entry.script)
+                        || (entry.script == script && entry.statement_ordinal <= statement_ordinal))
+            })
+            .collect();
         Ok(())
     }
 
@@ -491,18 +589,8 @@ impl Deferral<'_> {
             };
             self.repository.insert(client, &origin, entry).await?;
         }
-        self.pending = self
-            .repository
-            .load(client)
-            .await?
-            .into_iter()
-            .filter(|entry| {
-                entry.status == DeferredStatus::Pending
-                    && (!self.held_scripts.contains(&entry.script)
-                        || (entry.script == migration.script
-                            && entry.statement_ordinal <= statement_ordinal))
-            })
-            .collect();
+        self.refresh_pending(client, &migration.script, statement_ordinal)
+            .await?;
         Ok(classified.run.map_or(Prepared::Deferred, Prepared::Run))
     }
 }
@@ -773,6 +861,10 @@ pub(crate) fn matches_origin(
     let Some(statement) = statements.get(statement_index) else {
         return Ok(false);
     };
+    if entry.kind.is_comment() {
+        return Ok(entry.version == migration.version_text
+            && super::comments::matches_source(entry, statement));
+    }
     let classified = classify(statement, DeferPolicy::default().with_unique_indexes(true))?;
     let Some(expected) = classified.deferred.get(item_index) else {
         return Ok(false);

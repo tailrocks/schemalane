@@ -66,6 +66,14 @@ where
             for (index, statement) in statements.iter().enumerate() {
                 ensure_lexical_settings(&transaction).await?;
                 if let Some(deferral) = deferral.as_deref_mut()
+                    && deferral
+                        .prepare_comment(&transaction, migration, index, statement)
+                        .await?
+                {
+                    observe_deferred(observer, migration, statement, index, total_statements);
+                    continue;
+                }
+                if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                     && let Err(error) = deferral.flush_for(&transaction, Some(node)).await
                 {
@@ -103,6 +111,14 @@ where
         SqlTransactionMode::NonTransactional => {
             for (index, statement) in statements.iter().enumerate() {
                 ensure_lexical_settings(&*client).await?;
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && deferral
+                        .prepare_comment(&*client, migration, index, statement)
+                        .await?
+                {
+                    observe_deferred(observer, migration, statement, index, total_statements);
+                    continue;
+                }
                 if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                 {
@@ -148,13 +164,7 @@ where
         {
             Prepared::Run(sql) => sql,
             Prepared::Deferred => {
-                observer.on_sql_statement_deferred(&SqlStatementDeferred {
-                    migration: migration.clone(),
-                    statement_index: index + 1,
-                    total_statements,
-                    statement: statement.sql.clone(),
-                    source_line: Some(statement.source_line),
-                });
+                observe_deferred(observer, migration, statement, index, total_statements);
                 return Ok(());
             }
         },
@@ -171,6 +181,22 @@ where
     )
     .await
     .map_err(SchemalaneError::Db)
+}
+
+fn observe_deferred(
+    observer: &(impl MigrationObserver + ?Sized),
+    migration: &MigrationInfo,
+    statement: &ParsedSqlStatement,
+    index: usize,
+    total_statements: usize,
+) {
+    observer.on_sql_statement_deferred(&SqlStatementDeferred {
+        migration: migration.clone(),
+        statement_index: index + 1,
+        total_statements,
+        statement: statement.sql.clone(),
+        source_line: Some(statement.source_line),
+    });
 }
 
 trait BatchExec {

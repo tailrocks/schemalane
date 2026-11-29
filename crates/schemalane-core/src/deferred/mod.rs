@@ -9,6 +9,7 @@
 
 mod api;
 mod classify;
+mod comments;
 mod run;
 mod store;
 
@@ -97,6 +98,10 @@ pub enum DeferredKind {
     UniqueIndex,
     /// A foreign-key constraint.
     ForeignKey,
+    /// A comment on a deferred index.
+    IndexComment,
+    /// A comment on a deferred foreign key.
+    ForeignKeyComment,
 }
 
 impl DeferredKind {
@@ -105,6 +110,8 @@ impl DeferredKind {
             Self::Index => "INDEX",
             Self::UniqueIndex => "UNIQUE_INDEX",
             Self::ForeignKey => "FOREIGN_KEY",
+            Self::IndexComment => "INDEX_COMMENT",
+            Self::ForeignKeyComment => "FK_COMMENT",
         }
     }
 
@@ -113,6 +120,8 @@ impl DeferredKind {
             "INDEX" => Ok(Self::Index),
             "UNIQUE_INDEX" => Ok(Self::UniqueIndex),
             "FOREIGN_KEY" => Ok(Self::ForeignKey),
+            "INDEX_COMMENT" => Ok(Self::IndexComment),
+            "FK_COMMENT" => Ok(Self::ForeignKeyComment),
             other => Err(SchemalaneError::Internal(format!(
                 "unknown deferred kind '{other}'"
             ))),
@@ -121,6 +130,10 @@ impl DeferredKind {
 
     pub(crate) const fn is_index(self) -> bool {
         matches!(self, Self::Index | Self::UniqueIndex)
+    }
+
+    pub(crate) const fn is_comment(self) -> bool {
+        matches!(self, Self::IndexComment | Self::ForeignKeyComment)
     }
 }
 
@@ -159,9 +172,10 @@ pub struct DeferredEntry {
     pub script: String,
     /// One-based position of the statement within the migration file.
     pub statement_ordinal: i32,
-    /// Position among the entries produced by that statement.
+    /// Position among entries produced by that statement. For a comment, this is
+    /// the one-based position of the statement that creates the commented object.
     pub item_ordinal: i32,
-    /// What the statement creates.
+    /// What the statement creates or comments on.
     pub kind: DeferredKind,
     /// Schema written on the table in the migration, if any.
     pub relation_schema: Option<String>,
@@ -173,7 +187,7 @@ pub struct DeferredEntry {
     pub object_name: Option<String>,
     /// Name of the created object, recorded when the entry is applied.
     pub resolved_name: Option<String>,
-    /// SQL that creates the object.
+    /// SQL that creates or comments on the object.
     pub sql: String,
     /// Whether the statement has been executed.
     pub status: DeferredStatus,

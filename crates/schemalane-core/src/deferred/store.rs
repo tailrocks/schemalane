@@ -176,7 +176,12 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             self.qualified
         );
         let rows = client.query(&query, &[]).await?;
-        rows.iter().map(entry_from_row).collect()
+        let entries = rows
+            .iter()
+            .map(entry_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        super::comments::validate_links(&entries)?;
+        Ok(entries)
     }
 
     pub(crate) async fn count_pending(
@@ -338,7 +343,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         })?;
         if expected_oid.is_some_and(|expected| oid != expected) {
             return Err(SchemalaneError::Validation(format!(
-                "created index for deferred entry {seq} was replaced"
+                "created object for deferred entry {seq} was replaced"
             )));
         }
         let sql = format!(
@@ -350,6 +355,33 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             .query_one(
                 &sql,
                 &[&seq, &resolved_name, &execution_time_ms, &flushed, &oid],
+            )
+            .await?;
+        entry_from_row(&row)
+    }
+
+    pub(super) async fn mark_comment_applied(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        parent: &DeferredEntry,
+        elapsed: i32,
+    ) -> Result<DeferredEntry, SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = now(), \"resolved_name\" = $2, \"execution_time\" = $3, \"flushed\" = $4, \"created_oid\" = $5 WHERE \"seq\" = $1 AND \"status\" = 'pending' RETURNING {}",
+            self.qualified,
+            Self::COLUMNS,
+        );
+        let row = client
+            .query_one(
+                &sql,
+                &[
+                    &seq,
+                    &parent.resolved_name,
+                    &elapsed,
+                    &parent.flushed,
+                    &parent.created_oid,
+                ],
             )
             .await?;
         entry_from_row(&row)
