@@ -145,7 +145,7 @@ impl SchemalaneMigrator {
                             (tokio::time::Instant::now() + std::time::Duration::from_millis(50))
                                 .min(deadline),
                         )
-                        .await
+                        .await;
                     }
                 }
             }
