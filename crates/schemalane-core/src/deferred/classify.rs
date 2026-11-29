@@ -404,7 +404,7 @@ fn is_additive_alter_cmd(subtype: i32) -> bool {
 /// Collects every identifier mentioned anywhere in a statement: relation, column, index and
 /// constraint names (`DROP`, `ALTER ... RENAME`, `COMMENT ON`, column lists, ...). The result
 /// is a superset; it is only used to decide whether two statements may interact.
-fn idents_in(node: &NodeEnum) -> Vec<String> {
+pub(crate) fn idents_in(node: &NodeEnum) -> Vec<String> {
     const KEYS: [&str; 8] = [
         "sval",
         "relname",
@@ -717,7 +717,9 @@ fn flush_for_dml<'a>(
                         && entry.referenced_relation.as_deref() == Some(target)
             }
             DeferredKind::UniqueIndex => writes_values && entry.relation_name == target,
-            DeferredKind::Index => false,
+            DeferredKind::Index | DeferredKind::IndexComment | DeferredKind::ForeignKeyComment => {
+                false
+            }
         })
         .collect()
 }

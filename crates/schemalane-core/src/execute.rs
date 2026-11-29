@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use tokio_postgres::{Client, GenericClient, Transaction};
 
-use crate::deferred::{Deferral, Prepared};
+use crate::deferred::{
+    Deferral, DeferredRepository, Prepared, has_event_triggers, supersede_comment,
+};
 
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
@@ -26,6 +28,7 @@ pub(crate) async fn execute_sql_migration<O>(
     migration: &MigrationInfo,
     observer: &O,
     history_write: &HistoryWrite<'_>,
+    deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, SchemalaneError>
 where
@@ -63,8 +66,17 @@ where
                 }
             }
             let transaction = client.transaction().await?;
+            let mut may_have_queued_triggers = false;
             for (index, statement) in statements.iter().enumerate() {
                 ensure_lexical_settings(&transaction).await?;
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && deferral
+                        .prepare_comment(&transaction, migration, index, statement)
+                        .await?
+                {
+                    observe_deferred(observer, migration, statement, index, total_statements);
+                    continue;
+                }
                 if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                     && let Err(error) = deferral.flush_for(&transaction, Some(node)).await
@@ -73,7 +85,15 @@ where
                     return Err(error);
                 }
                 ensure_lexical_settings(&transaction).await?;
-                if let Err(error) = run_statement(
+                let harmless_ddl = harmless_ddl(statement);
+                let event_trigger_may_run = if harmless_ddl && deferral.is_some() {
+                    has_event_triggers(&transaction).await?
+                        || (matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()), Some(pg_query::NodeEnum::CreateStmt(_)))
+                            && !transaction.query_one("SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') = 'heap'", &[]).await?.get::<_, bool>(0))
+                } else {
+                    false
+                };
+                let ran = match run_statement(
                     &transaction,
                     statement,
                     (index, total_statements),
@@ -84,10 +104,24 @@ where
                 )
                 .await
                 {
-                    let _ = transaction.rollback().await;
-                    return Err(error);
-                }
+                    Ok(ran) => ran,
+                    Err(error) => {
+                        let _ = transaction.rollback().await;
+                        return Err(error);
+                    }
+                };
+                may_have_queued_triggers |=
+                    ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
+                supersede_comment(&transaction, deferred_repository, statement).await?;
                 ensure_lexical_settings(&transaction).await?;
+            }
+            if let Some(deferral) = deferral {
+                deferred_repository
+                    .validate_history(&transaction, history_write.repository.table_name())
+                    .await?;
+                if may_have_queued_triggers {
+                    deferral.flush_before_commit(&transaction).await?;
+                }
             }
             history_write
                 .repository
@@ -103,6 +137,14 @@ where
         SqlTransactionMode::NonTransactional => {
             for (index, statement) in statements.iter().enumerate() {
                 ensure_lexical_settings(&*client).await?;
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && deferral
+                        .prepare_comment(&*client, migration, index, statement)
+                        .await?
+                {
+                    observe_deferred(observer, migration, statement, index, total_statements);
+                    continue;
+                }
                 if let Some(deferral) = deferral.as_deref_mut()
                     && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
                 {
@@ -126,6 +168,71 @@ where
     }
 }
 
+// These forms have no expressions or extension hooks that execute user SQL.
+// Event triggers are checked separately before execution.
+fn harmless_ddl(statement: &ParsedSqlStatement) -> bool {
+    use pg_query::NodeEnum;
+    match statement.node.as_ref().and_then(|node| node.node.as_ref()) {
+        Some(NodeEnum::CreateStmt(table)) => {
+            table.inh_relations.is_empty()
+                && table.partbound.is_none()
+                && table.partspec.is_none()
+                && table.of_typename.is_none()
+                && table.constraints.is_empty()
+                && table.nnconstraints.is_empty()
+                && table.options.is_empty()
+                && table.access_method.is_empty()
+                && table.table_elts.iter().all(|element| {
+                    let Some(NodeEnum::ColumnDef(column)) = element.node.as_ref() else {
+                        return false;
+                    };
+                    let Some(ty) = &column.type_name else {
+                        return false;
+                    };
+                    let names: Vec<&str> = ty
+                        .names
+                        .iter()
+                        .filter_map(|name| match name.node.as_ref() {
+                            Some(NodeEnum::String(name)) => Some(name.sval.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    names.len() == ty.names.len()
+                        && matches!(
+                            names.as_slice(),
+                            [
+                                "pg_catalog",
+                                "int2" | "int4" | "int8" | "bool" | "uuid" | "bytea"
+                            ]
+                        )
+                        && ty.typmods.is_empty()
+                        && ty.array_bounds.is_empty()
+                        && column.raw_default.is_none()
+                        && column.cooked_default.is_none()
+                        && column.identity.is_empty()
+                        && column.generated.is_empty()
+                        && column.constraints.is_empty()
+                        && column.coll_clause.is_none()
+                        && column.fdwoptions.is_empty()
+                        && column.compression.is_empty()
+                })
+        }
+        Some(NodeEnum::CreateTrigStmt(trigger)) => {
+            !trigger.replace
+                && !trigger.isconstraint
+                && !trigger.deferrable
+                && !trigger.initdeferred
+                && trigger.timing == 2
+                && trigger.events == 16
+                && trigger.columns.is_empty()
+                && trigger.when_clause.is_none()
+                && trigger.transition_rels.is_empty()
+                && trigger.constrrel.is_none()
+        }
+        _ => false,
+    }
+}
+
 /// Executes one statement, or records it in the deferred set when a deferral is active.
 async fn run_statement<E, O>(
     executor: &E,
@@ -135,7 +242,7 @@ async fn run_statement<E, O>(
     observer: &O,
     deferral: Option<&mut Deferral<'_>>,
     local: bool,
-) -> Result<(), SchemalaneError>
+) -> Result<bool, SchemalaneError>
 where
     E: BatchExec + GenericClient,
     O: MigrationObserver + ?Sized,
@@ -148,14 +255,8 @@ where
         {
             Prepared::Run(sql) => sql,
             Prepared::Deferred => {
-                observer.on_sql_statement_deferred(&SqlStatementDeferred {
-                    migration: migration.clone(),
-                    statement_index: index + 1,
-                    total_statements,
-                    statement: statement.sql.clone(),
-                    source_line: Some(statement.source_line),
-                });
-                return Ok(());
+                observe_deferred(observer, migration, statement, index, total_statements);
+                return Ok(false);
             }
         },
         None => statement.sql.clone(),
@@ -170,7 +271,39 @@ where
         observer,
     )
     .await
+    .map(|()| true)
     .map_err(SchemalaneError::Db)
+}
+
+// Only statements that cannot invoke user SQL or queue triggers are exempt.
+// Unknown and expression-bearing statements must remain conservative.
+fn may_execute_sql(statement: &ParsedSqlStatement) -> bool {
+    !matches!(
+        statement.node.as_ref().and_then(|node| node.node.as_ref()),
+        Some(
+            pg_query::NodeEnum::VariableShowStmt(_)
+                | pg_query::NodeEnum::LockStmt(_)
+                | pg_query::NodeEnum::ListenStmt(_)
+                | pg_query::NodeEnum::NotifyStmt(_)
+                | pg_query::NodeEnum::UnlistenStmt(_)
+        )
+    )
+}
+
+fn observe_deferred(
+    observer: &(impl MigrationObserver + ?Sized),
+    migration: &MigrationInfo,
+    statement: &ParsedSqlStatement,
+    index: usize,
+    total_statements: usize,
+) {
+    observer.on_sql_statement_deferred(&SqlStatementDeferred {
+        migration: migration.clone(),
+        statement_index: index + 1,
+        total_statements,
+        statement: statement.sql.clone(),
+        source_line: Some(statement.source_line),
+    });
 }
 
 trait BatchExec {

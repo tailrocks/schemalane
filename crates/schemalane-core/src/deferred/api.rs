@@ -5,12 +5,13 @@ use futures_util::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Transaction};
 
+use super::comments::{Work, finish_work, verify_comment};
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
-    validate_foreign_key, validate_index_replay,
+    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, index_target_names,
+    use_entry_context, validate_foreign_key, validate_index_replay,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -205,14 +206,13 @@ impl SchemalaneMigrator {
             }
             let already_applied = entries
                 .iter()
-                .filter(|entry| entry.status == DeferredStatus::Applied)
+                .filter(|entry| entry.status != DeferredStatus::Pending)
                 .count();
-            let (indexes, foreign_keys): (Vec<_>, Vec<_>) = entries
+            let (indexes, foreign_keys): (Vec<_>, Vec<_>) = Work::pending(entries)
                 .into_iter()
-                .filter(|entry| entry.status == DeferredStatus::Pending)
-                .partition(|entry| entry.kind.is_index());
+                .partition(|work| work.entry.kind.is_index());
             let mut worker =
-                if options.concurrently && indexes.iter().any(|entry| !entry.index_started) {
+                if options.concurrently && indexes.iter().any(|work| !work.entry.index_started) {
                     if pool.status().max_size < 2 {
                         return Err(SchemalaneError::Validation(
                         "concurrent deferred index builds need a pool of at least two connections"
@@ -232,9 +232,9 @@ impl SchemalaneMigrator {
                 .apply_indexes(pool, client, &repository, indexes, options, &mut worker)
                 .await?;
             drop(worker);
-            for entry in foreign_keys {
-                let result = apply_foreign_key(client, &repository, &entry, options.fk_mode).await;
-                applied.push(result.map_err(|error| entry_error(error, &entry))?);
+            for work in foreign_keys {
+                let result = apply_foreign_key(client, &repository, &work, options.fk_mode).await;
+                applied.extend(result.map_err(|error| entry_error(error, &work.entry))?);
             }
             Ok(Some(ApplyDeferredReport {
                 applied,
@@ -254,17 +254,17 @@ impl SchemalaneMigrator {
         pool: &Pool,
         session: &mut Client,
         repository: &DeferredRepository,
-        indexes: Vec<DeferredEntry>,
+        indexes: Vec<Work>,
         options: &ApplyDeferredOptions,
         worker: &mut Option<crate::migrator::OwnedSession>,
     ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
         if options.concurrently {
             preflight_concurrent_index_targets(session, &indexes).await?;
             let mut applied = Vec::with_capacity(indexes.len());
-            for entry in indexes {
+            for work in indexes {
                 let result =
-                    apply_concurrent_index(worker, session, repository, &entry, options).await;
-                applied.push(result.map_err(|error| entry_error(error, &entry))?);
+                    apply_concurrent_index(worker, session, repository, &work, options).await;
+                applied.extend(result.map_err(|error| entry_error(error, &work.entry))?);
             }
             return Ok(applied);
         }
@@ -277,7 +277,8 @@ impl SchemalaneMigrator {
         }
         // A partitioned build creates child indexes with generated names, potentially
         // in other schemas. Preserve origin order against every other index build.
-        if has_partitioned_index_target(session, &indexes).await? {
+        let targets = index_target_names(indexes.iter().map(|work| &work.entry));
+        if has_partitioned_index_target(session, &targets).await? {
             return apply_index_group(session, repository, indexes, options.concurrently).await;
         }
         // Named indexes on different tables can build in parallel. PostgreSQL chooses
@@ -285,17 +286,19 @@ impl SchemalaneMigrator {
         // with unnamed indexes must preserve origin order across its tables.
         let ordered_schemas = indexes
             .iter()
+            .map(|work| &work.entry)
             .filter(|entry| entry.object_name.is_none())
             .map(|entry| entry.target_schema.clone())
             .collect::<BTreeSet<_>>();
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for entry in indexes {
+        for work in indexes {
+            let entry = &work.entry;
             let relation = (!ordered_schemas.contains(&entry.target_schema))
                 .then(|| entry.relation_name.clone());
             groups
                 .entry((entry.target_schema.clone(), relation))
                 .or_default()
-                .push(entry);
+                .push(work);
         }
         let results: Vec<Result<Vec<DeferredEntry>, SchemalaneError>> =
             futures_util::stream::iter(groups.into_values())
@@ -337,7 +340,8 @@ impl SchemalaneMigrator {
 
     /// Checks the deferred set against the catalogs. An applied index must exist and be
     /// ready and valid. A foreign key must exist and be validated unless it was written
-    /// as `NOT VALID`.
+    /// as `NOT VALID`. The last deferred comment on each object must match until a
+    /// later SQL migration supersedes it.
     /// Pending entries make the result not `ok`. Entries a later migration forced into
     /// place, which that migration may have dropped again, are reported but not required.
     pub async fn verify_deferred(
@@ -348,18 +352,29 @@ impl SchemalaneMigrator {
         let entries = self.deferred_repository().load(&**client).await?;
         let mut verified = Vec::with_capacity(entries.len());
         let mut ok = true;
-        for entry in entries {
-            let (exists, valid) = if entry.status == DeferredStatus::Applied {
-                Self::check_catalog(&client, &entry).await?
+        for entry in &entries {
+            let (exists, valid, expected_validation) = if entry.kind.is_comment() {
+                verify_comment(&**client, entry, &entries).await?
             } else {
-                (false, false)
+                let (exists, valid) = if entry.status == DeferredStatus::Applied {
+                    Self::check_catalog(&client, entry).await?
+                } else {
+                    (false, false)
+                };
+                (
+                    exists,
+                    valid,
+                    entry.kind.is_index() || !fk_not_valid_sql(&entry.sql)?.1,
+                )
             };
-            let expected_validation = entry.kind.is_index() || !fk_not_valid_sql(&entry.sql)?.1;
-            if !entry.flushed && !(exists && (valid || !expected_validation)) {
+            if entry.status != DeferredStatus::Superseded
+                && !entry.flushed
+                && !(exists && (valid || !expected_validation))
+            {
                 ok = false;
             }
             verified.push(VerifiedEntry {
-                entry,
+                entry: entry.clone(),
                 exists,
                 valid,
                 expected_validation,
@@ -415,13 +430,14 @@ impl SchemalaneMigrator {
 
 async fn preflight_concurrent_index_targets(
     client: &impl tokio_postgres::GenericClient,
-    indexes: &[DeferredEntry],
+    indexes: &[Work],
 ) -> Result<(), SchemalaneError> {
     if indexes.is_empty() {
         return Ok(());
     }
     let targets: Vec<String> = indexes
         .iter()
+        .map(|work| &work.entry)
         .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
         .collect();
     let rows = client.query(
@@ -443,13 +459,13 @@ async fn preflight_concurrent_index_targets(
 async fn apply_index_group(
     client: &mut Client,
     repository: &DeferredRepository,
-    indexes: Vec<DeferredEntry>,
+    indexes: Vec<Work>,
     concurrently: bool,
 ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
     let mut applied = Vec::with_capacity(indexes.len());
-    for mut entry in indexes {
-        let result = apply_index(client, repository, &mut entry, concurrently).await;
-        applied.push(result.map_err(|error| entry_error(error, &entry))?);
+    for work in indexes {
+        let result = apply_index(client, repository, &work, concurrently).await;
+        applied.extend(result.map_err(|error| entry_error(error, &work.entry))?);
     }
     Ok(applied)
 }
@@ -457,18 +473,19 @@ async fn apply_index_group(
 async fn apply_index(
     client: &mut Client,
     repository: &DeferredRepository,
-    entry: &mut DeferredEntry,
+    work: &Work,
     concurrently: bool,
-) -> Result<DeferredEntry, SchemalaneError> {
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let entry = &work.entry;
     let started = Instant::now();
     use_entry_context(client, entry).await?;
     if entry.index_started {
-        return finish_concurrent_index(client, repository, entry, started).await;
+        return finish_concurrent_index(client, repository, work, entry.index_oid, started).await;
     }
     debug_assert!(!concurrently);
     let transaction = client.transaction().await?;
     let name = create_index(&transaction, entry, false).await?;
-    let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+    let applied = record_applied(&transaction, repository, work, &name, started, None).await?;
     transaction.commit().await?;
     Ok(applied)
 }
@@ -477,13 +494,14 @@ async fn apply_concurrent_index(
     worker: &mut Option<crate::migrator::OwnedSession>,
     client: &mut Client,
     repository: &DeferredRepository,
-    entry: &DeferredEntry,
+    work: &Work,
     options: &ApplyDeferredOptions,
-) -> Result<DeferredEntry, SchemalaneError> {
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let entry = &work.entry;
     let started = Instant::now();
     use_entry_context(client, entry).await?;
     if entry.index_started {
-        return finish_concurrent_index(client, repository, entry, started).await;
+        return finish_concurrent_index(client, repository, work, entry.index_oid, started).await;
     }
     validate_index_replay(client, entry).await?;
     let version: String = client
@@ -605,18 +623,18 @@ async fn apply_concurrent_index(
         return Err(error.into());
     }
     let oid = observation?.ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
-    let mut staged = entry.clone();
-    staged.index_oid = Some(oid);
-    finish_concurrent_index(client, repository, &staged, started).await
+    finish_concurrent_index(client, repository, work, Some(oid), started).await
 }
 
 async fn finish_concurrent_index(
     client: &mut Client,
     repository: &DeferredRepository,
-    entry: &DeferredEntry,
+    work: &Work,
+    index_oid: Option<u32>,
     started: Instant,
-) -> Result<DeferredEntry, SchemalaneError> {
-    let oid = entry.index_oid.ok_or_else(|| SchemalaneError::Validation(format!("concurrent index ownership for deferred entry {} was not captured; inspect the database before retrying", entry.seq)))?;
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let entry = &work.entry;
+    let oid = index_oid.ok_or_else(|| SchemalaneError::Validation(format!("concurrent index ownership for deferred entry {} was not captured; inspect the database before retrying", entry.seq)))?;
     let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
     let transaction = client.transaction().await?;
     transaction
@@ -642,7 +660,7 @@ async fn finish_concurrent_index(
             entry.seq
         )));
     }
-    let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+    let applied = record_applied(&transaction, repository, work, &name, started, index_oid).await?;
     transaction.commit().await?;
     Ok(applied)
 }
@@ -650,9 +668,10 @@ async fn finish_concurrent_index(
 async fn apply_foreign_key(
     client: &mut Client,
     repository: &DeferredRepository,
-    entry: &DeferredEntry,
+    work: &Work,
     mode: FkMode,
-) -> Result<DeferredEntry, SchemalaneError> {
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let entry = &work.entry;
     let started = Instant::now();
     use_entry_context(client, entry).await?;
     let (not_valid_sql, was_not_valid) = fk_not_valid_sql(&entry.sql)?;
@@ -667,7 +686,8 @@ async fn apply_foreign_key(
         let sql = if split { &not_valid_sql } else { &entry.sql };
         let name = create_foreign_key(&transaction, entry, sql).await?;
         if !split {
-            let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+            let applied =
+                record_applied(&transaction, repository, work, &name, started, None).await?;
             transaction.commit().await?;
             return Ok(applied);
         }
@@ -681,7 +701,15 @@ async fn apply_foreign_key(
     };
     let transaction = client.transaction().await?;
     validate_foreign_key(&transaction, &staged, &name).await?;
-    let applied = record_applied(&transaction, repository, entry, &name, started).await?;
+    let applied = record_applied(
+        &transaction,
+        repository,
+        work,
+        &name,
+        started,
+        staged.staged_oid,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(applied)
 }
@@ -700,22 +728,23 @@ async fn involves_partitioned_table(
 }
 
 async fn record_applied(
-    client: &impl tokio_postgres::GenericClient,
+    client: &Transaction<'_>,
     repository: &DeferredRepository,
-    entry: &DeferredEntry,
+    work: &Work,
     name: &str,
     started: Instant,
-) -> Result<DeferredEntry, SchemalaneError> {
-    repository
-        .mark_applied(
-            client,
-            entry.seq,
-            Some(name),
-            millis_i32(started.elapsed().as_millis()),
-            false,
-            entry.index_oid,
-        )
-        .await
+    expected_oid: Option<u32>,
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    finish_work(
+        client,
+        repository,
+        work,
+        name,
+        millis_i32(started.elapsed().as_millis()),
+        false,
+        expected_oid,
+    )
+    .await
 }
 
 fn entry_error(error: SchemalaneError, entry: &DeferredEntry) -> SchemalaneError {

@@ -9,21 +9,24 @@
 
 mod api;
 mod classify;
+mod comments;
 mod run;
 mod store;
 
 use serde::Serialize;
 
 pub(crate) use classify::entries_to_flush;
-pub(crate) use run::{Deferral, Prepared, matches_origin};
+pub(crate) use comments::supersede_comment;
+pub(crate) use run::{Deferral, Prepared, has_event_triggers, matches_origin};
 pub(crate) use store::DeferredRepository;
 
 use crate::SchemalaneError;
 
 /// Which statements of a migration are deferred.
 ///
-/// Primary keys, `UNIQUE` and `CHECK` constraints, exclusion constraints and everything
-/// else always run in place.
+/// A comment on a named deferred index or foreign key can also be deferred when
+/// both statements appear in the same migration. Primary keys, `UNIQUE`, `CHECK`,
+/// and exclusion constraints run in migration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeferPolicy {
@@ -97,6 +100,10 @@ pub enum DeferredKind {
     UniqueIndex,
     /// A foreign-key constraint.
     ForeignKey,
+    /// A comment on a deferred index.
+    IndexComment,
+    /// A comment on a deferred foreign key.
+    ForeignKeyComment,
 }
 
 impl DeferredKind {
@@ -105,6 +112,8 @@ impl DeferredKind {
             Self::Index => "INDEX",
             Self::UniqueIndex => "UNIQUE_INDEX",
             Self::ForeignKey => "FOREIGN_KEY",
+            Self::IndexComment => "INDEX_COMMENT",
+            Self::ForeignKeyComment => "FK_COMMENT",
         }
     }
 
@@ -113,6 +122,8 @@ impl DeferredKind {
             "INDEX" => Ok(Self::Index),
             "UNIQUE_INDEX" => Ok(Self::UniqueIndex),
             "FOREIGN_KEY" => Ok(Self::ForeignKey),
+            "INDEX_COMMENT" => Ok(Self::IndexComment),
+            "FK_COMMENT" => Ok(Self::ForeignKeyComment),
             other => Err(SchemalaneError::Internal(format!(
                 "unknown deferred kind '{other}'"
             ))),
@@ -121,6 +132,10 @@ impl DeferredKind {
 
     pub(crate) const fn is_index(self) -> bool {
         matches!(self, Self::Index | Self::UniqueIndex)
+    }
+
+    pub(crate) const fn is_comment(self) -> bool {
+        matches!(self, Self::IndexComment | Self::ForeignKeyComment)
     }
 }
 
@@ -133,6 +148,8 @@ pub enum DeferredStatus {
     Pending,
     /// Executed.
     Applied,
+    /// Executed, then replaced by a comment in a later SQL statement.
+    Superseded,
 }
 
 impl DeferredStatus {
@@ -140,6 +157,7 @@ impl DeferredStatus {
         match value {
             "pending" => Ok(Self::Pending),
             "applied" => Ok(Self::Applied),
+            "superseded" => Ok(Self::Superseded),
             other => Err(SchemalaneError::Internal(format!(
                 "unknown deferred status '{other}'"
             ))),
@@ -159,9 +177,10 @@ pub struct DeferredEntry {
     pub script: String,
     /// One-based position of the statement within the migration file.
     pub statement_ordinal: i32,
-    /// Position among the entries produced by that statement.
+    /// Position among entries produced by that statement. For a comment, this is
+    /// the one-based position of the statement that creates the commented object.
     pub item_ordinal: i32,
-    /// What the statement creates.
+    /// What the statement creates or comments on.
     pub kind: DeferredKind,
     /// Schema written on the table in the migration, if any.
     pub relation_schema: Option<String>,
@@ -173,7 +192,7 @@ pub struct DeferredEntry {
     pub object_name: Option<String>,
     /// Name of the created object, recorded when the entry is applied.
     pub resolved_name: Option<String>,
-    /// SQL that creates the object.
+    /// SQL that creates or comments on the object.
     pub sql: String,
     /// Whether the statement has been executed.
     pub status: DeferredStatus,
@@ -304,7 +323,7 @@ pub struct DeferredReport {
     pub table: String,
     /// Number of entries not executed yet.
     pub pending: usize,
-    /// Number of entries already executed.
+    /// Number of entries already executed, including superseded comments.
     pub applied: usize,
     /// Every entry in execution order.
     pub entries: Vec<DeferredEntry>,
@@ -316,7 +335,7 @@ pub struct DeferredReport {
 pub struct ApplyDeferredReport {
     /// Entries executed by this call, in execution order.
     pub applied: Vec<DeferredEntry>,
-    /// Entries that were already applied.
+    /// Entries that were already applied, including superseded comments.
     pub already_applied: usize,
 }
 
@@ -329,9 +348,9 @@ pub struct VerifiedEntry {
     /// The object exists in the catalog.
     pub exists: bool,
     /// The object is usable: `indisvalid` and `indisready` for an index, `convalidated`
-    /// for a foreign key.
+    /// for a foreign key. For a comment, the catalog text matches the recorded text.
     pub valid: bool,
-    /// Whether the migration expects a usable index or validated foreign key.
+    /// Whether verification requires a usable index, validated foreign key, or matching comment.
     pub expected_validation: bool,
 }
 
@@ -342,6 +361,7 @@ pub struct DeferredVerification {
     /// Every entry with its catalog state.
     pub entries: Vec<VerifiedEntry>,
     /// Every entry is applied and matches its expected catalog state, except entries a
-    /// later migration already forced into place and may have removed or changed.
+    /// later migration already forced into place and may have removed or changed,
+    /// and comments superseded by a later SQL statement.
     pub ok: bool,
 }

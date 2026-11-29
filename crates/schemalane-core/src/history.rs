@@ -29,6 +29,10 @@ pub(crate) struct HistoryRepository {
 }
 
 impl HistoryRepository {
+    pub(crate) fn table_name(&self) -> &str {
+        &self.history_table
+    }
+
     const SELECT_COLUMNS: &'static str = "\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"installed_on\"::text AS \"installed_on\", \"execution_time\", \"success\"";
     // installed_on is intentionally omitted: PostgreSQL supplies its now() default.
     const INSERT_COLUMNS: &'static str = "\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"execution_time\", \"success\"";

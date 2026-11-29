@@ -714,6 +714,7 @@ impl SchemalaneMigrator {
                     &migration_info,
                     observer,
                     history_write,
+                    &self.deferred_repository(),
                     deferral,
                 )
                 .await

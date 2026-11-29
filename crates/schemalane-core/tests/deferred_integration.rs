@@ -1737,6 +1737,111 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn ordinary_trigger_preserves_or_flushes_pending_work() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        for (event, suffix, should_remain_pending) in [("UPDATE", "update", true), ("INSERT", "insert", false)] {
+            let sql = format!("CREATE TABLE parent(id integer PRIMARY KEY); CREATE TABLE child(id integer PRIMARY KEY, parent_id integer); CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); CREATE INDEX child_parent_idx ON child(parent_id); CREATE TRIGGER child_trigger BEFORE {event} ON child FOR EACH ROW EXECUTE FUNCTION child_noop();");
+            let (_temp, dir) = migrations(&[("V1__trigger.sql", &sql)])?;
+            let plain = format!("trigger_plain_{suffix}");
+            let bulk = format!("trigger_bulk_{suffix}");
+            migrator(&dir, &plain).up(&pool).await?;
+            let deferred = migrator(&dir, &bulk);
+            deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+            let status = deferred.deferred_status(&pool).await?;
+            for kind in [DeferredKind::Index, DeferredKind::ForeignKey] {
+                let entry = status.entries.iter().find(|entry| entry.kind == kind).ok_or("missing deferred entry")?;
+                assert_eq!(entry.status == DeferredStatus::Pending, should_remain_pending, "{event}: {kind:?}");
+                if !should_remain_pending {
+                    assert!(entry.flushed, "{event}: {kind:?} should be flushed");
+                }
+            }
+            deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+            assert!(deferred.verify_deferred(&pool).await?.ok);
+            assert_eq!(index_definitions(&pool, &bulk).await?, index_definitions(&pool, &plain).await?);
+            assert_eq!(constraint_definitions(&pool, &bulk).await?, constraint_definitions(&pool, &plain).await?);
+            assert_eq!(history_rows(&pool, &bulk).await?, history_rows(&pool, &plain).await?);
+            let trigger_sql = "SELECT replace(pg_get_triggerdef(t.oid), $1 || '.', '') FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT t.tgisinternal";
+            let bulk_triggers = strings(&pool, trigger_sql, &[&bulk]).await?;
+            assert_eq!(bulk_triggers.len(), 1);
+            assert_eq!(bulk_triggers, strings(&pool, trigger_sql, &[&plain]).await?);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent(id integer PRIMARY KEY); CREATE TABLE child(id integer PRIMARY KEY, parent_id integer); COMMENT ON TABLE child IS 'child records'; COMMENT ON COLUMN child.parent_id IS 'parent reference';",
+        ),
+        (
+            "V2__function.sql",
+            "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
+        ),
+        (
+            "V3__indexes_and_fk.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); CREATE INDEX child_parent_idx ON child(parent_id); CREATE TRIGGER child_before_update BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION child_noop(); COMMENT ON INDEX child_parent_idx IS 'parent lookup'; COMMENT ON CONSTRAINT child_parent_fk ON child IS 'parent integrity';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "ordinary_plain").up(&pool).await?;
+        let deferred = migrator(&dir, "ordinary_bulk");
+        assert_eq!(deferred.up_deferred(&pool, &DeferPolicy::default()).await?.applied.len(), 3);
+        let status = deferred.deferred_status(&pool).await?;
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::Index && entry.status == DeferredStatus::Pending));
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::ForeignKey && entry.status == DeferredStatus::Pending));
+        assert!(matches!(deferred.up(&pool).await, Err(SchemalaneError::DeferredPending(_))));
+        assert_eq!(history_rows(&pool, "ordinary_bulk").await?, history_rows(&pool, "ordinary_plain").await?);
+
+        let client = pool.get().await?;
+        client.batch_execute("INSERT INTO ordinary_bulk.child VALUES (1, 999)").await?;
+        drop(client);
+        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::MigrationExecution { source, .. }) if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
+        assert!(matches!(deferred.up(&pool).await, Err(SchemalaneError::DeferredPending(_))));
+        let client = pool.get().await?;
+        client.batch_execute("DELETE FROM ordinary_bulk.child WHERE id = 1").await?;
+        drop(client);
+        drop(deferred);
+        drop(pool);
+        let pool = create_pool(&db_url, 3)?;
+        let deferred = migrator(&dir, "ordinary_bulk");
+        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        let client = pool.get().await?;
+        let error = client.batch_execute("INSERT INTO ordinary_bulk.child VALUES (2, 999)").await.expect_err("finalized foreign key must reject an orphan");
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION));
+        drop(client);
+        let finalized = deferred.deferred_status(&pool).await?;
+        assert_eq!(finalized.pending, 0);
+        assert_eq!(finalized.applied, status.pending + status.applied);
+        assert!(deferred.verify_deferred(&pool).await?.ok);
+        assert!(deferred.up(&pool).await?.applied.is_empty());
+        assert!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?.applied.is_empty());
+        assert_eq!(history_rows(&pool, "ordinary_bulk").await?, history_rows(&pool, "ordinary_plain").await?);
+        assert_eq!(index_definitions(&pool, "ordinary_bulk").await?, index_definitions(&pool, "ordinary_plain").await?);
+        assert_eq!(constraint_definitions(&pool, "ordinary_bulk").await?, constraint_definitions(&pool, "ordinary_plain").await?);
+        let pool_ref = &pool;
+        let object_details = |schema: &'static str| async move {
+            strings(pool_ref, "SELECT 'table:' || c.relname || ':' || coalesce(obj_description(c.oid, 'pg_class'), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child' UNION ALL SELECT 'column:' || a.attname || ':' || coalesce(col_description(c.oid, a.attnum), '') FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child' AND a.attname = 'parent_id' UNION ALL SELECT 'index:' || c.relname || ':' || coalesce(obj_description(c.oid, 'pg_class'), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child_parent_idx' UNION ALL SELECT 'constraint:' || k.conname || ':' || coalesce(obj_description(k.oid, 'pg_constraint'), '') FROM pg_constraint k JOIN pg_namespace n ON n.oid = k.connamespace WHERE n.nspname = $1 AND k.conname = 'child_parent_fk' UNION ALL SELECT 'trigger:' || t.tgname || ':' || replace(pg_get_triggerdef(t.oid), $1 || '.', '') FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT t.tgisinternal", &[&schema]).await
+        };
+        let details = object_details("ordinary_bulk").await?;
+        assert_eq!(details, object_details("ordinary_plain").await?);
+        assert!(details.contains("index:child_parent_idx:parent lookup"));
+        assert!(details.contains("constraint:child_parent_fk:parent integrity"));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn later_migrations_see_the_same_schema_as_a_plain_run() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
@@ -2576,4 +2681,308 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
         })?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent(id int PRIMARY KEY); CREATE TABLE child(parent_id int);",
+        ),
+        (
+            "V2__comments.sql",
+            r"ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);
+          COMMENT ON CONSTRAINT child_parent_fk ON child IS 'earlier';
+          COMMENT ON CONSTRAINT child_parent_fk ON child IS NULL;
+          CREATE INDEX child_parent_idx ON child(parent_id);
+          COMMENT ON INDEX child_parent_idx IS 'earlier';
+          COMMENT ON INDEX child_parent_idx IS E'parent''s path \\ lookup';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "comment_plain").up(&pool).await?;
+        for (schema, options) in [
+            ("comment_staged", ApplyDeferredOptions::new()),
+            ("comment_concurrent", ApplyDeferredOptions::new().with_concurrently(true).with_fk_mode(FkMode::Direct)),
+        ] {
+            let runner = migrator(&dir, schema);
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            let pending = runner.deferred_status(&pool).await?;
+            assert_eq!(pending.pending, 6, "{pending:#?}");
+            assert_eq!(pending.entries.iter().filter(|row| row.kind == DeferredKind::IndexComment).count(), 2);
+            assert_eq!(pending.entries.iter().filter(|row| row.kind == DeferredKind::ForeignKeyComment).count(), 2);
+
+            if schema == "comment_staged" {
+                let client = pool.get().await?;
+                client.batch_execute("INSERT INTO comment_staged.child VALUES (999)").await?;
+                let error = runner.apply_deferred(&pool, &options).await.expect_err("orphan must fail validation");
+                assert!(matches!(error, SchemalaneError::MigrationExecution { source, .. } if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
+                let staged = runner.deferred_status(&pool).await?;
+                assert_eq!((staged.pending, staged.applied), (3, 3));
+                assert!(staged.entries.iter().filter(|row| row.kind == DeferredKind::ForeignKeyComment).all(|row| row.status == DeferredStatus::Pending));
+                let described: bool = client.query_one("SELECT obj_description(oid, 'pg_constraint') IS NOT NULL FROM pg_constraint WHERE conrelid = 'comment_staged.child'::regclass AND conname = 'child_parent_fk' AND NOT convalidated", &[]).await?.get(0);
+                assert!(!described);
+                client.batch_execute("DELETE FROM comment_staged.child").await?;
+            }
+
+            runner.apply_deferred(&pool, &options).await?;
+            let verified = runner.verify_deferred(&pool).await?;
+            assert!(verified.ok, "{verified:#?}");
+            assert_eq!(verified.entries.iter().filter(|row| matches!(row.entry.kind, DeferredKind::IndexComment | DeferredKind::ForeignKeyComment) && row.expected_validation && row.valid).count(), 2);
+            assert!(runner.apply_deferred(&pool, &options).await?.applied.is_empty());
+
+            let query = "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child_parent_idx'";
+            let client = pool.get().await?;
+            let actual: String = client.query_one(query, &[&schema]).await?.get(0);
+            let plain: String = client.query_one(query, &[&"comment_plain"]).await?.get(0);
+            assert_eq!(actual, plain);
+            client.batch_execute(&format!("COMMENT ON INDEX {schema}.child_parent_idx IS 'changed'")).await?;
+            assert!(!runner.verify_deferred(&pool).await?.ok);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int);",
+        ),
+        (
+            "V2__comments.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_fk FOREIGN KEY (parent_id) REFERENCES parent(id); \
+         COMMENT ON CONSTRAINT child_fk ON child IS 'first'; \
+         CREATE INDEX child_idx ON child (parent_id); COMMENT ON INDEX child_idx IS 'first';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let policy = DeferPolicy::default();
+        let options = ApplyDeferredOptions::new();
+        let rollback = migrator(&dir, "comment_rollback");
+        rollback.up_deferred(&pool, &policy).await?;
+        rollback.apply_deferred(&pool, &options).await?;
+        let later = dir.join("V3__replace_comment.sql");
+        fs::write(&later, "COMMENT ON INDEX child_idx IS 'rolled back'; SELECT 1 / 0;")?;
+        assert!(matches!(rollback.up(&pool).await, Err(SchemalaneError::MigrationExecution { source, .. }) if source.code() == Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)));
+        assert!(rollback.verify_deferred(&pool).await?.ok);
+        assert!(rollback.deferred_status(&pool).await?.entries.iter().all(|entry| entry.status == DeferredStatus::Applied));
+        fs::remove_file(&later)?;
+
+        let pending = migrator(&dir, "comment_pending");
+        let plain = migrator(&dir, "comment_plain_up");
+        let deferred = migrator(&dir, "comment_deferred_up");
+        for runner in [&pending, &plain, &deferred] {
+            runner.up_deferred(&pool, &policy).await?;
+        }
+        plain.apply_deferred(&pool, &options).await?;
+        deferred.apply_deferred(&pool, &options).await?;
+        fs::write(&later, "COMMENT ON INDEX child_idx IS 'second'; COMMENT ON CONSTRAINT child_fk ON child IS 'second';")?;
+        pending.up_deferred(&pool, &policy).await?;
+        plain.up(&pool).await?;
+        deferred.up_deferred(&pool, &policy).await?;
+
+        for (schema, runner) in [("comment_pending", &pending), ("comment_plain_up", &plain), ("comment_deferred_up", &deferred)] {
+            let report = runner.deferred_status(&pool).await?;
+            assert_eq!((report.pending, report.applied), (0, 4));
+            assert_eq!(report.entries.iter().filter(|entry| entry.status == DeferredStatus::Superseded).count(), 2);
+            assert!(report.entries.iter().all(|entry| entry.flushed == (schema == "comment_pending")));
+            assert_eq!(runner.apply_deferred(&pool, &options).await?.already_applied, 4);
+            assert!(runner.verify_deferred(&pool).await?.ok);
+            let values = strings(&pool, "SELECT 'index:' || obj_description(to_regclass(format('%I.child_idx', $1::text)), 'pg_class') UNION ALL SELECT 'constraint:' || obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conrelid = to_regclass(format('%I.child', $1::text)) AND conname = 'child_fk'", &[&schema]).await?;
+            assert_eq!(values, BTreeSet::from(["constraint:second".to_owned(), "index:second".to_owned()]));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn migration_insert_defaults_observe_deferred_index_comments() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__observed_comment.sql",
+        "CREATE TABLE records (id int); \
+         CREATE TABLE observations (description text DEFAULT COALESCE(\
+             pg_catalog.obj_description(pg_catalog.to_regclass('described_idx'), 'pg_class'), 'missing')); \
+         CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup'; \
+         INSERT INTO observations DEFAULT VALUES;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "plain_observations").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk_observations");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        let plain = strings(
+            &pool,
+            "SELECT description FROM plain_observations.observations",
+            &[],
+        )
+        .await?;
+        let bulk = strings(
+            &pool,
+            "SELECT description FROM bulk_observations.observations",
+            &[],
+        )
+        .await?;
+        assert_eq!(plain, BTreeSet::from(["record lookup".to_owned()]));
+        assert_eq!(bulk, plain);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_constraint_trigger_observes_comment_at_migration_commit() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__queued_trigger.sql",
+        "CREATE TABLE records (id int); CREATE TABLE observed (description text); CREATE TABLE queue (id int); \
+         CREATE FUNCTION record_observation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           INSERT INTO observed VALUES (COALESCE(pg_catalog.obj_description(pg_catalog.to_regclass('described_idx'), 'pg_class'), 'missing')); \
+           RETURN NEW; END $$; \
+         CREATE CONSTRAINT TRIGGER observe_queue AFTER INSERT ON queue DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION record_observation(); \
+         INSERT INTO queue VALUES (1); CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "plain_queue").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk_queue");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let plain = strings(&pool, "SELECT description FROM plain_queue.observed", &[]).await?;
+        let bulk = strings(&pool, "SELECT description FROM bulk_queue.observed", &[]).await?;
+        assert_eq!(plain, BTreeSet::from(["record lookup".to_owned()]));
+        assert_eq!(bulk, plain);
+        let status = deferred.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE records (id int); CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "bulk_no_write");
+        let policy = DeferPolicy::default();
+        runner.up_deferred(&pool, &policy).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 2);
+        let client = pool.get().await?;
+        client.batch_execute("CREATE TABLE public.unrelated_queue (id int); \
+            CREATE FUNCTION public.unrelated_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+            CREATE CONSTRAINT TRIGGER unrelated AFTER INSERT ON public.unrelated_queue DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();").await?;
+        drop(client);
+        fs::write(dir.join("V2__show.sql"), "SHOW search_path;")?;
+        runner.up_deferred(&pool, &policy).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (2, 0));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE records (id int PRIMARY KEY); CREATE INDEX records_idx ON records (id); \
+         COMMENT ON INDEX records_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "bulk_primary_key_barrier");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        assert!(runner.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn potentially_executable_sql_flushes_pending_comments_before_commit() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE records (id int); CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "bulk_commit_barrier");
+        let policy = DeferPolicy::default();
+        runner.up_deferred(&pool, &policy).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 2);
+        fs::write(
+            dir.join("V2__set.sql"),
+            "SET application_name = 'migration';",
+        )?;
+        runner.up_deferred(&pool, &policy).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unrelated_deferred_trigger_does_not_flush_new_declarative_ddl() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__declarative.sql",
+        "CREATE TABLE records (id int, parent_id int); \
+         CREATE TRIGGER records_update BEFORE UPDATE ON records FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger(); \
+         ALTER TABLE records ADD CONSTRAINT records_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id); \
+         COMMENT ON CONSTRAINT records_fk ON records IS 'parent reference'; \
+         CREATE INDEX described_idx ON records (id); COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE TABLE public.parent (id int PRIMARY KEY); CREATE TABLE public.unrelated_queue (id int); \
+            CREATE FUNCTION public.unrelated_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+            CREATE CONSTRAINT TRIGGER unrelated AFTER INSERT ON public.unrelated_queue DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();").await?;
+        drop(client);
+        let runner = migrator(&dir, "bulk_declarative");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (4, 0));
+        fs::write(dir.join("V2__history_trigger.sql"), "CREATE CONSTRAINT TRIGGER history_observer AFTER INSERT ON flyway_schema_history DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();")?;
+        let error = runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("history triggers must fail validation before the history insert");
+        assert!(error.to_string().contains("trusted migration history"), "{error}");
+        Ok(())
+    })
 }
