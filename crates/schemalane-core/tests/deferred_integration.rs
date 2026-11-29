@@ -1737,6 +1737,43 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn ordinary_trigger_preserves_or_flushes_pending_work() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        for (event, suffix, should_remain_pending) in [("UPDATE", "update", true), ("INSERT", "insert", false)] {
+            let sql = format!("CREATE TABLE parent(id integer PRIMARY KEY); CREATE TABLE child(id integer PRIMARY KEY, parent_id integer); CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); CREATE INDEX child_parent_idx ON child(parent_id); CREATE TRIGGER child_trigger BEFORE {event} ON child FOR EACH ROW EXECUTE FUNCTION child_noop();");
+            let (_temp, dir) = migrations(&[("V1__trigger.sql", &sql)])?;
+            let plain = format!("trigger_plain_{suffix}");
+            let bulk = format!("trigger_bulk_{suffix}");
+            migrator(&dir, &plain).up(&pool).await?;
+            let deferred = migrator(&dir, &bulk);
+            deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+            let status = deferred.deferred_status(&pool).await?;
+            for kind in [DeferredKind::Index, DeferredKind::ForeignKey] {
+                let entry = status.entries.iter().find(|entry| entry.kind == kind).ok_or("missing deferred entry")?;
+                assert_eq!(entry.status == DeferredStatus::Pending, should_remain_pending, "{event}: {kind:?}");
+                if !should_remain_pending {
+                    assert!(entry.flushed, "{event}: {kind:?} should be flushed");
+                }
+            }
+            deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+            assert!(deferred.verify_deferred(&pool).await?.ok);
+            assert_eq!(index_definitions(&pool, &bulk).await?, index_definitions(&pool, &plain).await?);
+            assert_eq!(constraint_definitions(&pool, &bulk).await?, constraint_definitions(&pool, &plain).await?);
+            assert_eq!(history_rows(&pool, &bulk).await?, history_rows(&pool, &plain).await?);
+            let trigger_sql = "SELECT replace(pg_get_triggerdef(t.oid), $1 || '.', '') FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT t.tgisinternal";
+            let bulk_triggers = strings(&pool, trigger_sql, &[&bulk]).await?;
+            assert_eq!(bulk_triggers.len(), 1);
+            assert_eq!(bulk_triggers, strings(&pool, trigger_sql, &[&plain]).await?);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
