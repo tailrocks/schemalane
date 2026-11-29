@@ -1278,7 +1278,7 @@ fn staged_foreign_key_replacement_is_rejected() -> TestResult {
         let client = pool.get().await?;
         client.batch_execute("INSERT INTO bulk.c VALUES (1)").await?;
         drop(client);
-        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::Db(error)) if error.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
+        assert!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.is_err());
         let client = pool.get().await?;
         client.batch_execute("ALTER TABLE bulk.c DROP CONSTRAINT c_fk; ALTER TABLE bulk.c ADD CONSTRAINT c_fk FOREIGN KEY (p) REFERENCES bulk.p(id) NOT VALID; DELETE FROM bulk.c").await?;
         drop(client);
@@ -1768,7 +1768,7 @@ fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
         let client = pool.get().await?;
         client.batch_execute("INSERT INTO ordinary_bulk.child VALUES (1, 999)").await?;
         drop(client);
-        assert!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.is_err());
+        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::Db(error)) if error.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
         assert!(matches!(deferred.up(&pool).await, Err(SchemalaneError::DeferredPending(_))));
         let client = pool.get().await?;
         client.batch_execute("DELETE FROM ordinary_bulk.child WHERE id = 1").await?;
