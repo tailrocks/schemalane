@@ -420,6 +420,12 @@ pub(crate) fn entries_to_flush<'a>(
     if pending.is_empty() {
         return Vec::new();
     }
+    // ALL DEFERRED sets transaction-wide trigger state, including for constraints
+    // installed later. IMMEDIATE and named constraints must see installed FKs.
+    if matches!(node, NodeEnum::ConstraintsSetStmt(stmt) if stmt.constraints.is_empty() && stmt.deferred)
+    {
+        return Vec::new();
+    }
     let mut due = match node {
         _ if let Some(target) = dml_target(node) => flush_for_dml(node, target, pending),
         NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
@@ -451,12 +457,16 @@ pub(crate) fn entries_to_flush<'a>(
                 entry.kind.is_index() && entry.created_name() == Some(index.idxname.as_str())
             })
             .collect(),
-        NodeEnum::IndexStmt(_) => Vec::new(),
         // These utility statements do not depend on deferred indexes or foreign keys.
         // In particular, locking a table does not require its indexes or constraints.
-        NodeEnum::VariableSetStmt(_) | NodeEnum::VariableShowStmt(_) | NodeEnum::LockStmt(_) => {
-            Vec::new()
-        }
+        NodeEnum::IndexStmt(_)
+        | NodeEnum::VariableSetStmt(_)
+        | NodeEnum::VariableShowStmt(_)
+        | NodeEnum::LockStmt(_)
+        | NodeEnum::ListenStmt(_)
+        | NodeEnum::NotifyStmt(_)
+        | NodeEnum::UnlistenStmt(_)
+        | NodeEnum::CheckPointStmt(_) => Vec::new(),
         NodeEnum::CommentStmt(comment)
             if comment.objtype != ObjectType::ObjectIndex as i32
                 && comment.objtype != ObjectType::ObjectTabconstraint as i32 =>
@@ -966,6 +976,11 @@ mod tests {
             "ALTER TABLE t ADD COLUMN b int",
             "CREATE INDEX idx_b ON t (b)",
             "COMMENT ON TABLE t IS 'x'",
+            "LISTEN migration_events",
+            "NOTIFY migration_events",
+            "UNLISTEN migration_events",
+            "CHECKPOINT",
+            "SET CONSTRAINTS ALL DEFERRED",
             "INSERT INTO t VALUES (1)",
             "UPDATE t SET a = 1",
             "DELETE FROM t",

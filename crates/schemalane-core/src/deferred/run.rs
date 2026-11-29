@@ -20,6 +20,21 @@ pub(crate) enum Prepared {
     Deferred,
 }
 
+pub(crate) async fn has_partitioned_index_target(
+    client: &impl GenericClient,
+    entries: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let targets: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.kind.is_index())
+        .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
+        .collect();
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    Ok(client.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')", &[&targets]).await?.get(0))
+}
+
 /// Deferral state of one `up_deferred` run.
 pub(crate) struct Deferral<'a> {
     pub(crate) policy: DeferPolicy,
@@ -78,26 +93,16 @@ impl Deferral<'_> {
                     | NodeEnum::AlterObjectSchemaStmt(_)
                     | NodeEnum::DropStmt(_)
             )
-        ) {
-            let indexes: Vec<_> = self
-                .pending
-                .iter()
-                .filter(|entry| entry.kind.is_index())
-                .collect();
-            if !indexes.is_empty() {
-                let targets: Vec<_> = indexes
+        ) && has_partitioned_index_target(client, &self.pending).await?
+        {
+            due.extend(
+                self.pending
                     .iter()
-                    .map(|entry| {
-                        crate::ident::qualified_table(&entry.target_schema, &entry.relation_name)
-                    })
-                    .collect();
-                let partitioned: bool = client.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')", &[&targets]).await?.get(0);
-                if partitioned {
-                    due.extend(indexes.into_iter().cloned());
-                    due.sort_unstable_by_key(|entry| entry.seq);
-                    due.dedup_by_key(|entry| entry.seq);
-                }
-            }
+                    .filter(|entry| entry.kind.is_index())
+                    .cloned(),
+            );
+            due.sort_unstable_by_key(|entry| entry.seq);
+            due.dedup_by_key(|entry| entry.seq);
         }
         if let Some(NodeEnum::IndexStmt(index)) = node
             && !defers_index(index, self.policy)

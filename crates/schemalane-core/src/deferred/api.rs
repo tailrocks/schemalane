@@ -9,7 +9,8 @@ use tokio_postgres::Client;
 
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    index_catalog, index_sql, use_entry_context, validate_foreign_key,
+    has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
+    validate_foreign_key,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -240,15 +241,7 @@ impl SchemalaneMigrator {
         }
         // A partitioned build creates child indexes with generated names, potentially
         // in other schemas. Preserve origin order against every other index build.
-        let targets: Vec<String> = indexes
-            .iter()
-            .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
-            .collect();
-        let has_partitioned_target: bool = session.query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')",
-            &[&targets],
-        ).await?.get(0);
-        if has_partitioned_target {
+        if has_partitioned_index_target(session, &indexes).await? {
             return apply_index_group(session, repository, indexes, options.concurrently).await;
         }
         // Named indexes on different tables can build in parallel. PostgreSQL chooses

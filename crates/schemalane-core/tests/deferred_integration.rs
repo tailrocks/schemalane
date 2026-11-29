@@ -119,7 +119,7 @@ fn transaction_settings_precede_internal_queries() -> TestResult {
         ),
         (
             "V2__transaction.sql",
-            "SHOW transaction_isolation; LOCK TABLE t IN ACCESS SHARE MODE; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only = off; CREATE TABLE marker(x int);",
+            "SHOW transaction_isolation; LOCK TABLE t IN ACCESS SHARE MODE; NOTIFY migration_events; SET CONSTRAINTS ALL DEFERRED; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only = off; CREATE TABLE marker(x int);",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
