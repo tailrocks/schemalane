@@ -37,6 +37,30 @@ where
     let total_statements = statements.len();
     match resolve_sql_transaction_mode(&statements, &migration.script)? {
         SqlTransactionMode::Transactional => {
+            // Entries here belong to earlier migrations. Materialize constraints needed
+            // by leading utility statements before opening this migration's transaction,
+            // so their catalog work cannot take its first snapshot.
+            if let Some(deferral) = deferral.as_deref_mut() {
+                for statement in &statements {
+                    let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+                    else {
+                        break;
+                    };
+                    match node {
+                        pg_query::NodeEnum::ConstraintsSetStmt(_) => {
+                            flush_pending_in_transaction(client, deferral, Some(node)).await?;
+                        }
+                        pg_query::NodeEnum::VariableSetStmt(_)
+                        | pg_query::NodeEnum::VariableShowStmt(_)
+                        | pg_query::NodeEnum::LockStmt(_)
+                        | pg_query::NodeEnum::ListenStmt(_)
+                        | pg_query::NodeEnum::NotifyStmt(_)
+                        | pg_query::NodeEnum::UnlistenStmt(_)
+                        | pg_query::NodeEnum::CheckPointStmt(_) => {}
+                        _ => break,
+                    }
+                }
+            }
             let transaction = client.transaction().await?;
             for (index, statement) in statements.iter().enumerate() {
                 ensure_lexical_settings(&transaction).await?;

@@ -115,11 +115,11 @@ fn transaction_settings_precede_internal_queries() -> TestResult {
     let (_temp, dir) = migrations(&[
         (
             "V1__pending.sql",
-            "CREATE TABLE t(x int); CREATE INDEX t_x_idx ON t(x);",
+            "CREATE TABLE t(x int); CREATE INDEX t_x_idx ON t(x); CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p(id) DEFERRABLE);",
         ),
         (
             "V2__transaction.sql",
-            "SHOW transaction_isolation; LOCK TABLE t IN ACCESS SHARE MODE; NOTIFY migration_events; SET CONSTRAINTS ALL DEFERRED; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only = off; CREATE TABLE marker(x int);",
+            "SHOW transaction_isolation; LOCK TABLE t IN ACCESS SHARE MODE; NOTIFY migration_events; SET CONSTRAINTS fk DEFERRED; SET CONSTRAINTS ALL DEFERRED; SET CONSTRAINTS ALL IMMEDIATE; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only = off; CREATE TABLE marker(x int);",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {

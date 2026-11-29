@@ -431,6 +431,19 @@ pub(crate) fn entries_to_flush<'a>(
         NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
             flush_for_alter_table(alter, pending)
         }
+        NodeEnum::ConstraintsSetStmt(stmt) => {
+            let names = idents_in(node);
+            pending
+                .iter()
+                .filter(|entry| {
+                    entry.kind == DeferredKind::ForeignKey
+                        && (stmt.constraints.is_empty()
+                            || entry
+                                .created_name()
+                                .is_none_or(|name| names.iter().any(|candidate| candidate == name)))
+                })
+                .collect()
+        }
         NodeEnum::CreateStmt(create)
             if create.inh_relations.is_empty()
                 && !create
@@ -784,6 +797,25 @@ mod tests {
     }
 
     #[test]
+    fn constraint_mode_flushes_matching_foreign_keys_without_unrelated_indexes() {
+        let mut foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("fk"));
+        foreign_key.seq = 2;
+        let pending = [
+            pending_entry(DeferredKind::Index, "other", Some("idx")),
+            foreign_key,
+        ];
+        assert!(entries_to_flush(&node_of("SET CONSTRAINTS other DEFERRED"), &pending).is_empty());
+        for sql in [
+            "SET CONSTRAINTS fk DEFERRED",
+            "SET CONSTRAINTS ALL IMMEDIATE",
+        ] {
+            let due = entries_to_flush(&node_of(sql), &pending);
+            assert_eq!(due.len(), 1, "{sql}");
+            assert_eq!(due[0].kind, DeferredKind::ForeignKey);
+        }
+    }
+
+    #[test]
     fn retained_inline_foreign_key_preserves_generated_name_order() {
         for sql in [
             "CREATE TABLE c (FOREIGN KEY(id) REFERENCES p, id int REFERENCES q DEFERRABLE)",
@@ -981,6 +1013,7 @@ mod tests {
             "UNLISTEN migration_events",
             "CHECKPOINT",
             "SET CONSTRAINTS ALL DEFERRED",
+            "SET CONSTRAINTS ALL IMMEDIATE",
             "INSERT INTO t VALUES (1)",
             "UPDATE t SET a = 1",
             "DELETE FROM t",
