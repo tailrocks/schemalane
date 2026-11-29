@@ -78,3 +78,74 @@ fn expression_and_partial_indexes_run_in_order_while_plain_index_is_deferred()
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn changed_column_type_blocks_deferred_apply_and_migration_flush() -> Result<(), Box<dyn Error>> {
+    let node = Postgres::default().with_tag("18").start()?;
+    let url = format!(
+        "postgres://postgres:postgres@{}:{}/postgres",
+        node.get_host()?,
+        node.get_host_port_ipv4(5432)?
+    );
+    let temp = tempfile::TempDir::new()?;
+    fs::write(
+        temp.path().join("V1__index.sql"),
+        "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let config: tokio_postgres::Config = url.parse()?;
+        let manager = deadpool_postgres::Manager::from_config(
+            config,
+            NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager).max_size(3).build()?;
+        let migrator = SchemalaneMigrator::new(
+            SchemalaneConfig::new()
+                .with_schema("changed_type")
+                .with_migrations_dir(temp.path()),
+        );
+        migrator.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute("ALTER TABLE changed_type.t ALTER COLUMN a TYPE text USING a::text")
+            .await?;
+        drop(client);
+        for concurrent in [false, true] {
+            assert!(
+                migrator
+                    .apply_deferred(
+                        &pool,
+                        &ApplyDeferredOptions::new().with_concurrently(concurrent)
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        fs::write(
+            temp.path().join("V2__alter.sql"),
+            "ALTER TABLE t ADD COLUMN b int;",
+        )?;
+        assert!(
+            migrator
+                .up_deferred(&pool, &DeferPolicy::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(migrator.deferred_status(&pool).await?.pending, 1);
+        let client = pool.get().await?;
+        assert!(
+            client
+                .query_one(
+                    "SELECT pg_catalog.to_regclass('changed_type.t_idx') IS NULL",
+                    &[]
+                )
+                .await?
+                .get::<_, bool>(0)
+        );
+        Ok(())
+    })
+}
