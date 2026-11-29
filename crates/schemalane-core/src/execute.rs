@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use tokio_postgres::{Client, GenericClient, Transaction};
 
-use crate::deferred::{Deferral, DeferredRepository, Prepared, supersede_comment};
+use crate::deferred::{
+    Deferral, DeferredRepository, Prepared, has_event_triggers, supersede_comment,
+};
 
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
@@ -83,6 +85,14 @@ where
                     return Err(error);
                 }
                 ensure_lexical_settings(&transaction).await?;
+                let harmless_ddl = harmless_ddl(statement);
+                let event_trigger_may_run = if harmless_ddl && deferral.is_some() {
+                    has_event_triggers(&transaction).await?
+                        || (matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()), Some(pg_query::NodeEnum::CreateStmt(_)))
+                            && !transaction.query_one("SELECT pg_catalog.current_setting('default_table_access_method') = 'heap'", &[]).await?.get::<_, bool>(0))
+                } else {
+                    false
+                };
                 let ran = match run_statement(
                     &transaction,
                     statement,
@@ -100,12 +110,18 @@ where
                         return Err(error);
                     }
                 };
-                may_have_queued_triggers |= ran && may_execute_sql(statement);
+                may_have_queued_triggers |=
+                    ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
                 supersede_comment(&transaction, deferred_repository, statement).await?;
                 ensure_lexical_settings(&transaction).await?;
             }
-            if may_have_queued_triggers && let Some(deferral) = deferral {
-                deferral.flush_before_commit(&transaction).await?;
+            if let Some(deferral) = deferral {
+                deferred_repository
+                    .validate_history(&transaction, history_write.repository.table_name())
+                    .await?;
+                if may_have_queued_triggers {
+                    deferral.flush_before_commit(&transaction).await?;
+                }
             }
             history_write
                 .repository
@@ -149,6 +165,71 @@ where
             }
             Ok(Applied::NeedsHistoryRow)
         }
+    }
+}
+
+// These forms have no expressions or extension hooks that execute user SQL.
+// Event triggers are checked separately before execution.
+fn harmless_ddl(statement: &ParsedSqlStatement) -> bool {
+    use pg_query::NodeEnum;
+    match statement.node.as_ref().and_then(|node| node.node.as_ref()) {
+        Some(NodeEnum::CreateStmt(table)) => {
+            table.inh_relations.is_empty()
+                && table.partbound.is_none()
+                && table.partspec.is_none()
+                && table.of_typename.is_none()
+                && table.constraints.is_empty()
+                && table.nnconstraints.is_empty()
+                && table.options.is_empty()
+                && table.access_method.is_empty()
+                && table.table_elts.iter().all(|element| {
+                    let Some(NodeEnum::ColumnDef(column)) = element.node.as_ref() else {
+                        return false;
+                    };
+                    let Some(ty) = &column.type_name else {
+                        return false;
+                    };
+                    let names: Vec<&str> = ty
+                        .names
+                        .iter()
+                        .filter_map(|name| match name.node.as_ref() {
+                            Some(NodeEnum::String(name)) => Some(name.sval.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    names.len() == ty.names.len()
+                        && matches!(
+                            names.as_slice(),
+                            [
+                                "pg_catalog",
+                                "int2" | "int4" | "int8" | "bool" | "uuid" | "bytea"
+                            ]
+                        )
+                        && ty.typmods.is_empty()
+                        && ty.array_bounds.is_empty()
+                        && column.raw_default.is_none()
+                        && column.cooked_default.is_none()
+                        && column.identity.is_empty()
+                        && column.generated.is_empty()
+                        && column.constraints.is_empty()
+                        && column.coll_clause.is_none()
+                        && column.fdwoptions.is_empty()
+                        && column.compression.is_empty()
+                })
+        }
+        Some(NodeEnum::CreateTrigStmt(trigger)) => {
+            !trigger.replace
+                && !trigger.isconstraint
+                && !trigger.deferrable
+                && !trigger.initdeferred
+                && trigger.timing == 2
+                && trigger.events == 16
+                && trigger.columns.is_empty()
+                && trigger.when_clause.is_none()
+                && trigger.transition_rels.is_empty()
+                && trigger.constrrel.is_none()
+        }
+        _ => false,
     }
 }
 

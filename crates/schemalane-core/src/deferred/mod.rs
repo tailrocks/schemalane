@@ -17,7 +17,7 @@ use serde::Serialize;
 
 pub(crate) use classify::entries_to_flush;
 pub(crate) use comments::supersede_comment;
-pub(crate) use run::{Deferral, Prepared, matches_origin};
+pub(crate) use run::{Deferral, Prepared, has_event_triggers, matches_origin};
 pub(crate) use store::DeferredRepository;
 
 use crate::SchemalaneError;

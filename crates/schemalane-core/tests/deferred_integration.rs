@@ -2896,3 +2896,34 @@ fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unrelated_deferred_trigger_does_not_flush_new_declarative_ddl() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__declarative.sql",
+        "CREATE TABLE records (id int, parent_id int); \
+         CREATE TRIGGER records_update BEFORE UPDATE ON records FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger(); \
+         ALTER TABLE records ADD CONSTRAINT records_fk FOREIGN KEY (parent_id) REFERENCES public.parent(id); \
+         COMMENT ON CONSTRAINT records_fk ON records IS 'parent reference'; \
+         CREATE INDEX described_idx ON records (id); COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client.batch_execute("CREATE TABLE public.parent (id int PRIMARY KEY); CREATE TABLE public.unrelated_queue (id int); \
+            CREATE FUNCTION public.unrelated_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+            CREATE CONSTRAINT TRIGGER unrelated AFTER INSERT ON public.unrelated_queue DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();").await?;
+        drop(client);
+        let runner = migrator(&dir, "bulk_declarative");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (4, 0));
+        fs::write(dir.join("V2__history_trigger.sql"), "CREATE CONSTRAINT TRIGGER history_observer AFTER INSERT ON flyway_schema_history DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();")?;
+        let error = runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("history triggers must fail validation before the history insert");
+        assert!(error.to_string().contains("trusted migration history"), "{error}");
+        Ok(())
+    })
+}
