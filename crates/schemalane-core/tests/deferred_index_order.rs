@@ -12,6 +12,74 @@ use tokio_postgres::NoTls;
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn unique_index_deferral_respects_server_version() -> Result<(), Box<dyn Error>> {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let url = format!(
+            "postgres://postgres:postgres@{}:{}/postgres",
+            node.get_host()?,
+            node.get_host_port_ipv4(5432)?
+        );
+        let temp = tempfile::TempDir::new()?;
+        fs::write(
+            temp.path().join("V1__unique.sql"),
+            "CREATE TABLE t(a int); CREATE UNIQUE INDEX idx ON t(a);",
+        )?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let config: tokio_postgres::Config = url.parse()?;
+            let manager = deadpool_postgres::Manager::from_config(
+                config,
+                NoTls,
+                ManagerConfig {
+                    recycling_method: RecyclingMethod::Fast,
+                },
+            );
+            let pool = Pool::builder(manager).max_size(3).build()?;
+            let migrator = SchemalaneMigrator::new(
+                SchemalaneConfig::new()
+                    .with_schema("versioned")
+                    .with_migrations_dir(temp.path()),
+            );
+            migrator
+                .up_deferred(&pool, &DeferPolicy::default().with_unique_indexes(true))
+                .await?;
+            assert_eq!(
+                migrator.deferred_status(&pool).await?.pending,
+                if version == "11" { 0 } else { 1 }
+            );
+            let client = pool.get().await?;
+            assert_eq!(
+                client
+                    .query_one(
+                        "SELECT pg_catalog.to_regclass('versioned.idx') IS NOT NULL",
+                        &[]
+                    )
+                    .await?
+                    .get::<_, bool>(0),
+                version == "11"
+            );
+            drop(client);
+            fs::write(
+                temp.path().join("V2__nulls.sql"),
+                "CREATE UNIQUE INDEX explicit_idx ON t(a) NULLS DISTINCT;",
+            )?;
+            let result = migrator
+                .up_deferred(&pool, &DeferPolicy::default().with_unique_indexes(true))
+                .await;
+            if version == "11" {
+                assert!(result.is_err());
+            } else {
+                result?;
+                assert_eq!(migrator.deferred_status(&pool).await?.pending, 2);
+            }
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn expression_and_partial_indexes_run_in_order_while_plain_index_is_deferred()
 -> Result<(), Box<dyn Error>> {
     let node = Postgres::default().with_tag("18").start()?;

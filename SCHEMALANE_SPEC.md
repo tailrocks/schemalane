@@ -134,6 +134,7 @@ methods run in migration order. Indexes on partitioned tables, materialized view
 or unsupported column types also run in migration order. `IF NOT EXISTS`,
 `NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. Schemalane may apply earlier pending
 indexes before an index that runs in migration order.
+Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.

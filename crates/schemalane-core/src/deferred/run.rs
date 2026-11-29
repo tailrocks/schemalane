@@ -64,7 +64,8 @@ async fn eligible_index(
         return Ok(false);
     }
     Ok(client.query_one(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+        "SELECT (NOT $3 OR pg_catalog.current_setting('server_version_num')::integer >= 150000) \
+         AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
          WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' \
          AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::text[]) AS k(name) \
          WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
@@ -85,7 +86,7 @@ async fn eligible_index(
          WHEN 'pg_catalog.bool'::pg_catalog.regtype THEN 'bool_ops' \
          WHEN 'pg_catalog.uuid'::pg_catalog.regtype THEN 'uuid_ops' \
          WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END))))",
-        &[&name, &columns],
+        &[&name, &columns, &index.unique],
     ).await?.get(0))
 }
 
