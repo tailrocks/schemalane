@@ -35,6 +35,60 @@ pub(crate) async fn has_partitioned_index_target(
     Ok(client.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')", &[&targets]).await?.get(0))
 }
 
+async fn eligible_index(
+    client: &impl GenericClient,
+    index: &pg_query::protobuf::IndexStmt,
+    policy: DeferPolicy,
+) -> Result<bool, SchemalaneError> {
+    if !defers_index(index, policy) {
+        return Ok(false);
+    }
+    let Some(relation) = &index.relation else {
+        return Ok(false);
+    };
+    let name = if relation.schemaname.is_empty() {
+        quote_ident(&relation.relname)
+    } else {
+        crate::ident::qualified_table(&relation.schemaname, &relation.relname)
+    };
+    let columns: Vec<&str> = index
+        .index_params
+        .iter()
+        .chain(&index.index_including_params)
+        .filter_map(|node| match node.node.as_ref() {
+            Some(NodeEnum::IndexElem(column)) => Some(column.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if columns.len() != index.index_params.len() + index.index_including_params.len() {
+        return Ok(false);
+    }
+    Ok(client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+         WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' \
+         AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::text[]) AS k(name) \
+         WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+         WHERE a.attrelid = c.oid AND a.attname = k.name AND a.attnum > 0 \
+         AND NOT a.attisdropped AND a.attcollation = 0 \
+         AND COALESCE(pg_catalog.to_jsonb(a)->>'attgenerated', '') = '' \
+         AND a.atttypid IN ('pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, \
+         'pg_catalog.int8'::pg_catalog.regtype, 'pg_catalog.bool'::pg_catalog.regtype, \
+         'pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype) \
+         AND EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc \
+         JOIN pg_catalog.pg_namespace ns ON ns.oid = oc.opcnamespace \
+         JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod \
+         WHERE ns.nspname = 'pg_catalog' AND am.amname = 'btree' AND oc.opcdefault \
+         AND oc.opcintype = a.atttypid AND oc.opcname = CASE a.atttypid \
+         WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_ops' \
+         WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_ops' \
+         WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_ops' \
+         WHEN 'pg_catalog.bool'::pg_catalog.regtype THEN 'bool_ops' \
+         WHEN 'pg_catalog.uuid'::pg_catalog.regtype THEN 'uuid_ops' \
+         WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END))))",
+        &[&name, &columns],
+    ).await?.get(0))
+}
+
 /// Deferral state of one `up_deferred` run.
 pub(crate) struct Deferral<'a> {
     pub(crate) policy: DeferPolicy,
@@ -105,7 +159,7 @@ impl Deferral<'_> {
             due.dedup_by_key(|entry| entry.seq);
         }
         if let Some(NodeEnum::IndexStmt(index)) = node
-            && !defers_index(index, self.policy)
+            && !eligible_index(client, index, self.policy).await?
         {
             due.extend(
                 self.pending
@@ -115,27 +169,6 @@ impl Deferral<'_> {
             );
             due.sort_unstable_by_key(|entry| entry.seq);
             due.dedup_by_key(|entry| entry.seq);
-        }
-        if let Some(NodeEnum::IndexStmt(index)) = node
-            && defers_index(index, self.policy)
-            && let Some(relation) = &index.relation
-        {
-            let name = if relation.schemaname.is_empty() {
-                quote_ident(&relation.relname)
-            } else {
-                crate::ident::qualified_table(&relation.schemaname, &relation.relname)
-            };
-            let immediate: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' OR (relkind = 'p' AND $2) FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)), FALSE)", &[&name, &(!relation.inh)]).await?.get(0);
-            if immediate {
-                due.extend(
-                    self.pending
-                        .iter()
-                        .filter(|entry| entry.kind.is_index())
-                        .cloned(),
-                );
-                due.sort_unstable_by_key(|entry| entry.seq);
-                due.dedup_by_key(|entry| entry.seq);
-            }
         }
         let cascading_write = matches!(
             node,
@@ -232,6 +265,17 @@ impl Deferral<'_> {
         let held_here = self.held_entries.iter().any(|entry| {
             entry.script == migration.script && entry.statement_ordinal == statement_ordinal
         });
+        if let Some(NodeEnum::IndexStmt(index)) = node
+            && !eligible_index(client, index, self.policy).await?
+        {
+            if held_here {
+                return Err(SchemalaneError::Validation(format!(
+                    "interrupted deferred index target changed for {}",
+                    migration.script
+                )));
+            }
+            return Ok(Prepared::Run(statement.sql.clone()));
+        }
         if classified.deferred.is_empty() {
             if held_here {
                 return Err(SchemalaneError::Validation(format!(
