@@ -759,7 +759,7 @@ fn repaired_unchanged_nontransactional_migration_resumes() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t(a int);"),
         (
             "V2__retry.sql",
-            "CREATE INDEX CONCURRENTLY good_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(a); DROP INDEX CONCURRENTLY missing_idx;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -767,7 +767,7 @@ fn repaired_unchanged_nontransactional_migration_resumes() -> TestResult {
         let deferred = migrator(&dir, "bulk");
         assert!(deferred.up_deferred(&pool, &DeferPolicy::default()).await.is_err());
         let client = pool.get().await?;
-        client.batch_execute("DELETE FROM bulk.flyway_schema_history WHERE NOT success; CREATE ROLE retry_fixture").await?;
+        client.batch_execute("DELETE FROM bulk.flyway_schema_history WHERE NOT success; CREATE INDEX missing_idx ON bulk.t(a)").await?;
         drop(client);
         deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
         deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
@@ -975,7 +975,7 @@ fn orphan_pending_entry_cannot_flush_during_later_migration() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t(a int);"),
         (
             "V2__failed.sql",
-            "CREATE INDEX CONCURRENTLY stale_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
+            "CREATE INDEX CONCURRENTLY stale_idx ON t(a); DROP INDEX CONCURRENTLY missing_idx;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -1296,7 +1296,7 @@ fn repaired_history_rejects_changed_deferred_statement() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t(a int,b int);"),
         (
             "V2__indexes.sql",
-            "CREATE INDEX CONCURRENTLY good_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(a); DROP INDEX CONCURRENTLY missing_idx;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -1321,7 +1321,7 @@ fn repaired_history_rejects_changed_deferred_statement() -> TestResult {
         ));
         fs::write(
             dir.join("V2__indexes.sql"),
-            "CREATE INDEX CONCURRENTLY good_idx ON t(b); SET ROLE retry_fixture; RESET ROLE;",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(b); DROP INDEX CONCURRENTLY missing_idx;",
         )?;
         assert!(matches!(
             deferred
@@ -1406,7 +1406,7 @@ fn failed_nontransactional_migration_blocks_deferred_apply() -> TestResult {
         ("V1__table.sql", "CREATE TABLE t (a int);"),
         (
             "V2__indexes.sql",
-            "CREATE INDEX CONCURRENTLY good_idx ON t(a); SET ROLE retry_fixture; RESET ROLE;",
+            "CREATE INDEX CONCURRENTLY good_idx ON t(a); DROP INDEX CONCURRENTLY missing_idx;",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {

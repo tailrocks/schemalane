@@ -778,6 +778,13 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_unrelated_index_does_not_flush_a_named_index() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("good_idx"))];
+        let due = entries_to_flush(&node_of("DROP INDEX CONCURRENTLY missing_idx"), &pending);
+        assert_eq!(due.len(), 0);
+    }
+
+    #[test]
     fn partition_attachment_and_parent_constraint_drop_flush_foreign_keys() {
         let foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("fk"));
         for sql in [
