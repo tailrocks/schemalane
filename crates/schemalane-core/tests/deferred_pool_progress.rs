@@ -170,3 +170,98 @@ fn apply_acquisition_times_out_and_releases_its_sessions() -> Result<(), Box<dyn
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn no_new_index_needs_no_worker_slot() -> Result<(), Box<dyn Error>> {
+    let node = Postgres::default().with_tag("18").start()?;
+    let url = format!(
+        "postgres://postgres:postgres@{}:{}/postgres",
+        node.get_host()?,
+        node.get_host_port_ipv4(5432)?
+    );
+    let temp = tempfile::TempDir::new()?;
+    fs::write(
+        temp.path().join("V1__fk.sql"),
+        "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(id int); ALTER TABLE c ADD FOREIGN KEY(id) REFERENCES p(id);",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let mut config: tokio_postgres::Config = url.parse()?;
+        config.options("-c search_path=pg_catalog");
+        let manager = deadpool_postgres::Manager::from_config(
+            config,
+            NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager).max_size(2).build()?;
+        let migrator = SchemalaneMigrator::new(
+            SchemalaneConfig::new()
+                .with_schema("a")
+                .with_migrations_dir(temp.path()),
+        );
+        migrator.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let held = pool.get().await?;
+        let options = ApplyDeferredOptions::new().with_concurrently(true);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            migrator.apply_deferred(&pool, &options),
+        )
+        .await??;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            migrator.apply_deferred(&pool, &options),
+        )
+        .await??;
+        drop(held);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn index_worker_is_released_before_waiting_on_foreign_key() -> Result<(), Box<dyn Error>> {
+    let node = Postgres::default().with_tag("18").start()?;
+    let url = format!(
+        "postgres://postgres:postgres@{}:{}/postgres",
+        node.get_host()?,
+        node.get_host_port_ipv4(5432)?
+    );
+    let temp = tempfile::TempDir::new()?;
+    fs::write(
+        temp.path().join("V1__index_fk.sql"),
+        "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(id int); CREATE INDEX c_idx ON c(id); ALTER TABLE c ADD FOREIGN KEY(id) REFERENCES p(id);",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let mut config: tokio_postgres::Config = url.parse()?;
+        config.options("-c search_path=pg_catalog");
+        let make_pool = |size| -> Result<Pool, Box<dyn Error>> {
+            let manager = deadpool_postgres::Manager::from_config(config.clone(), NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
+            Ok(Pool::builder(manager).max_size(size).build()?)
+        };
+        let pool = make_pool(3)?;
+        let external = make_pool(1)?;
+        let make_migrator = |schema: &str| SchemalaneMigrator::new(SchemalaneConfig::new().with_schema(schema).with_migrations_dir(temp.path()));
+        make_migrator("a").up_deferred(&pool, &DeferPolicy::default()).await?;
+        make_migrator("b").up_deferred(&pool, &DeferPolicy::default()).await?;
+        let mut observer = external.get().await?;
+        let blocker = observer.transaction().await?;
+        blocker.batch_execute("LOCK TABLE a.p IN ACCESS EXCLUSIVE MODE").await?;
+        let a = make_migrator("a");
+        let shared = pool.clone();
+        let task = tokio::spawn(async move { a.apply_deferred(&shared, &ApplyDeferredOptions::new().with_concurrently(true)).await });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if blocker.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE relation = 'a.p'::regclass AND NOT granted)", &[]).await?.get::<_, bool>(0) { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<(), tokio_postgres::Error>(())
+        }).await??;
+        tokio::time::timeout(Duration::from_secs(20), make_migrator("b").apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))).await??;
+        assert!(!task.is_finished());
+        blocker.commit().await?;
+        tokio::time::timeout(Duration::from_secs(30), task).await???;
+        Ok(())
+    })
+}
