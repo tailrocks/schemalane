@@ -169,13 +169,6 @@ impl Deferral<'_> {
         client: &impl GenericClient,
         node: Option<&NodeEnum>,
     ) -> Result<(), SchemalaneError> {
-        // Event triggers can run SQL during the DDL used to flush pending work. If one
-        // appeared after recording, we cannot safely establish the original ordering.
-        if !self.pending.is_empty() && has_event_triggers(client).await? {
-            return Err(SchemalaneError::Validation(
-                "cannot continue deferred migrations while event triggers exist and deferred work is pending".to_owned(),
-            ));
-        }
         let mut due: Vec<DeferredEntry> = node
             .map_or_else(
                 || self.pending.iter().collect(),
@@ -258,6 +251,30 @@ impl Deferral<'_> {
         } else if writes_rows {
             due.sort_unstable_by_key(|entry| entry.seq);
             due.dedup_by_key(|entry| entry.seq);
+        }
+        // Event triggers can run SQL during migration DDL even if that DDL does
+        // not otherwise require a flush, and during the DDL used to flush work.
+        // Skip the catalog query for unrelated utility statements so SET TRANSACTION
+        // can still run before the transaction acquires a snapshot.
+        let migration_ddl = matches!(
+            node,
+            Some(
+                NodeEnum::CreateStmt(_)
+                    | NodeEnum::IndexStmt(_)
+                    | NodeEnum::AlterTableStmt(_)
+                    | NodeEnum::CommentStmt(_)
+                    | NodeEnum::RenameStmt(_)
+                    | NodeEnum::AlterObjectSchemaStmt(_)
+                    | NodeEnum::DropStmt(_)
+            )
+        );
+        if !self.pending.is_empty()
+            && (!due.is_empty() || migration_ddl)
+            && has_event_triggers(client).await?
+        {
+            return Err(SchemalaneError::Validation(
+                "cannot continue deferred migrations while event triggers exist and deferred work is pending".to_owned(),
+            ));
         }
         if due.is_empty() {
             return Ok(());

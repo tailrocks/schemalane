@@ -135,6 +135,10 @@ or unsupported column types also run in migration order. `IF NOT EXISTS`,
 `NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. Schemalane may apply earlier pending
 indexes before an index that runs in migration order.
 Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
+When any event trigger exists, Schemalane runs new statements in migration order
+instead of deferring them. If an event trigger appears while deferred work is
+pending, Schemalane refuses to flush or apply that work. Remove the trigger before
+continuing. Unrelated utility statements can still run without a flush.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.
