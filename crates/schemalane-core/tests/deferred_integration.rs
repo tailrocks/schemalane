@@ -1805,7 +1805,7 @@ fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
         let client = pool.get().await?;
         client.batch_execute("INSERT INTO ordinary_bulk.child VALUES (1, 999)").await?;
         drop(client);
-        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::Db(error)) if error.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
+        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::MigrationExecution { source, .. }) if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
         assert!(matches!(deferred.up(&pool).await, Err(SchemalaneError::DeferredPending(_))));
         let client = pool.get().await?;
         client.batch_execute("DELETE FROM ordinary_bulk.child WHERE id = 1").await?;
