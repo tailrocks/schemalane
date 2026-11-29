@@ -910,10 +910,7 @@ mod tests {
         let lines: Vec<&str> = formatted.lines().collect();
 
         assert_eq!(lines.len(), 18);
-        assert_eq!(
-            lines[0],
-            "CREATE TABLE reporting.wide_example_table ("
-        );
+        assert_eq!(lines[0], "CREATE TABLE reporting.wide_example_table (");
         assert_eq!(lines[1], "    txn_type                varchar(256),");
         assert_eq!(lines[2], "    transaction_id          varchar(256),");
         assert_eq!(lines[3], "    method_id               varchar(256),");
