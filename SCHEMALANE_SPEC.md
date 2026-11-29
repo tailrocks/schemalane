@@ -131,8 +131,8 @@ column must be non-generated, non-collatable, and have the built-in `smallint`,
 expected default operator class in `pg_catalog`. Expressions, predicates, explicit
 collations or operator classes, storage options, tablespaces, and other access
 methods run in migration order. Indexes on partitioned tables, materialized views,
-or unsupported column types also run in migration order. `IF NOT EXISTS` and
-constraint-backed indexes are not deferred. Schemalane may apply earlier pending
+or unsupported column types also run in migration order. `IF NOT EXISTS`,
+`NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. Schemalane may apply earlier pending
 indexes before an index that runs in migration order.
 The sidecar carries an ownership marker; deferred commands report an unrelated
 relation at that name as a collision, while plain `up` treats it as absent.

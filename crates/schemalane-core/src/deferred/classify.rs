@@ -119,6 +119,7 @@ pub(crate) fn defers_index(index: &IndexStmt, policy: DeferPolicy) -> bool {
         && !index.primary
         && !index.isconstraint
         && !index.if_not_exists
+        && !index.nulls_not_distinct
         && matches!(index.access_method.as_str(), "" | "btree")
         && index.table_space.is_empty()
         && index.options.is_empty()
@@ -853,14 +854,15 @@ mod tests {
             "CREATE INDEX idx ON t USING hash (a)",
             "CREATE INDEX idx ON t (a) TABLESPACE other_space",
             "CREATE INDEX idx ON t (a) WITH (fillfactor = 80)",
+            "CREATE UNIQUE INDEX idx ON t (a) NULLS NOT DISTINCT",
         ] {
-            let classified = classify_sql(sql, default_policy());
+            let classified = classify_sql(sql, default_policy().with_unique_indexes(true));
             assert_eq!(classified.run.as_deref(), Some(sql), "{sql}");
             assert_eq!(classified.deferred, [], "{sql}");
         }
         for sql in [
             "CREATE INDEX idx ON t USING btree (a DESC NULLS FIRST, b) INCLUDE (c)",
-            "CREATE UNIQUE INDEX idx ON t (a) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX idx ON t (a)",
         ] {
             let classified = classify_sql(sql, default_policy().with_unique_indexes(true));
             assert_eq!(classified.run, None, "{sql}");

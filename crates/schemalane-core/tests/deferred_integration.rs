@@ -2093,7 +2093,7 @@ fn flush_preserves_local_settings_after_commit() -> TestResult {
     let (_temp, dir) = migrations(&[
         (
             "V1__local.sql",
-            "CREATE TABLE t(d int); CREATE INDEX idx ON t(d); SET LOCAL DateStyle TO 'ISO, DMY'; ALTER TABLE t ADD COLUMN extra int;",
+            "CREATE TABLE t(d int); CREATE INDEX idx ON t(d); SET LOCAL DateStyle TO 'ISO, DMY'; ALTER TABLE t ALTER COLUMN d TYPE bigint;",
         ),
         (
             "V2__date.sql",
@@ -2103,9 +2103,15 @@ fn flush_preserves_local_settings_after_commit() -> TestResult {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 1)?;
         migrator(&dir, "plain").up(&pool).await?;
-        migrator(&dir, "bulk")
-            .up_deferred(&pool, &DeferPolicy::default())
-            .await?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(&pool).await?;
+        assert!(
+            status
+                .entries
+                .iter()
+                .any(|entry| entry.object_name.as_deref() == Some("idx") && entry.flushed)
+        );
         let client = pool.get().await?;
         let row = client
             .query_one(
