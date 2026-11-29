@@ -41,7 +41,7 @@ impl HistoryRepository {
     }
 
     pub(crate) async fn ensure_table(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let success_idx = quote_ident(&format!("{}_s_idx", self.history_table));
+        let success_idx = quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx"));
         let ddl = format!(
             "\
 CREATE TABLE IF NOT EXISTS {table} (\
@@ -59,7 +59,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
 );\
 CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
             table = self.qualified,
-            pk = quote_ident(&format!("{}_pk", self.history_table)),
+            pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
         );
         client.batch_execute(&ddl).await?;
         Ok(())
@@ -68,7 +68,7 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
     pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
         let row = client
             .query_one(
-                "SELECT to_regclass($1) IS NOT NULL AS exists",
+                "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists",
                 &[&self.qualified],
             )
             .await?;

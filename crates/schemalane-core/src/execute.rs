@@ -1,14 +1,17 @@
 use std::time::Instant;
 
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, GenericClient, Transaction};
+
+use crate::deferred::{Deferral, Prepared};
 
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
-    ParsedSqlStatement, SqlTransactionMode, parse_sql_migration, resolve_sql_transaction_mode,
+    ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
+    resolve_sql_transaction_mode,
 };
 use crate::{
     MigrationInfo, MigrationObserver, RustMigrationExecutor, RustTransactionMode, SchemalaneError,
-    SqlStatementFailed, SqlStatementFinished, SqlStatementStarted,
+    SqlStatementDeferred, SqlStatementFailed, SqlStatementFinished, SqlStatementStarted,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,30 +26,68 @@ pub(crate) async fn execute_sql_migration<O>(
     migration: &MigrationInfo,
     observer: &O,
     history_write: &HistoryWrite<'_>,
+    mut deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
 {
     let started = Instant::now();
+    ensure_lexical_settings(client).await?;
     let statements = parse_sql_migration(sql)?;
     let total_statements = statements.len();
     match resolve_sql_transaction_mode(&statements, &migration.script)? {
         SqlTransactionMode::Transactional => {
+            // Entries here belong to earlier migrations. Materialize constraints needed
+            // by leading utility statements before opening this migration's transaction,
+            // so their catalog work cannot take its first snapshot.
+            if let Some(deferral) = deferral.as_deref_mut() {
+                for statement in &statements {
+                    let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+                    else {
+                        break;
+                    };
+                    match node {
+                        pg_query::NodeEnum::ConstraintsSetStmt(_) => {
+                            flush_pending_in_transaction(client, deferral, Some(node), true)
+                                .await?;
+                        }
+                        pg_query::NodeEnum::VariableSetStmt(_)
+                        | pg_query::NodeEnum::VariableShowStmt(_)
+                        | pg_query::NodeEnum::LockStmt(_)
+                        | pg_query::NodeEnum::ListenStmt(_)
+                        | pg_query::NodeEnum::NotifyStmt(_)
+                        | pg_query::NodeEnum::UnlistenStmt(_)
+                        | pg_query::NodeEnum::CheckPointStmt(_) => {}
+                        _ => break,
+                    }
+                }
+            }
             let transaction = client.transaction().await?;
             for (index, statement) in statements.iter().enumerate() {
-                if let Err(error) = execute_statement(
+                ensure_lexical_settings(&transaction).await?;
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+                    && let Err(error) = deferral.flush_for(&transaction, Some(node)).await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(error);
+                }
+                ensure_lexical_settings(&transaction).await?;
+                if let Err(error) = run_statement(
                     &transaction,
                     statement,
-                    index,
-                    total_statements,
+                    (index, total_statements),
                     migration,
                     observer,
+                    deferral.as_deref_mut(),
+                    true,
                 )
                 .await
                 {
                     let _ = transaction.rollback().await;
-                    return Err(SchemalaneError::Db(error));
+                    return Err(error);
                 }
+                ensure_lexical_settings(&transaction).await?;
             }
             history_write
                 .repository
@@ -61,20 +102,75 @@ where
         }
         SqlTransactionMode::NonTransactional => {
             for (index, statement) in statements.iter().enumerate() {
-                execute_statement(
-                    client,
+                ensure_lexical_settings(&*client).await?;
+                if let Some(deferral) = deferral.as_deref_mut()
+                    && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+                {
+                    flush_pending_in_transaction(client, deferral, Some(node), false).await?;
+                }
+                ensure_lexical_settings(&*client).await?;
+                run_statement(
+                    &*client,
                     statement,
-                    index,
-                    total_statements,
+                    (index, total_statements),
                     migration,
                     observer,
+                    deferral.as_deref_mut(),
+                    false,
                 )
-                .await
-                .map_err(SchemalaneError::Db)?;
+                .await?;
+                ensure_lexical_settings(&*client).await?;
             }
             Ok(Applied::NeedsHistoryRow)
         }
     }
+}
+
+/// Executes one statement, or records it in the deferred set when a deferral is active.
+async fn run_statement<E, O>(
+    executor: &E,
+    statement: &ParsedSqlStatement,
+    position: (usize, usize),
+    migration: &MigrationInfo,
+    observer: &O,
+    deferral: Option<&mut Deferral<'_>>,
+    local: bool,
+) -> Result<(), SchemalaneError>
+where
+    E: BatchExec + GenericClient,
+    O: MigrationObserver + ?Sized,
+{
+    let (index, total_statements) = position;
+    let sql = match deferral {
+        Some(deferral) => match deferral
+            .prepare(executor, migration, index, statement, local)
+            .await?
+        {
+            Prepared::Run(sql) => sql,
+            Prepared::Deferred => {
+                observer.on_sql_statement_deferred(&SqlStatementDeferred {
+                    migration: migration.clone(),
+                    statement_index: index + 1,
+                    total_statements,
+                    statement: statement.sql.clone(),
+                    source_line: Some(statement.source_line),
+                });
+                return Ok(());
+            }
+        },
+        None => statement.sql.clone(),
+    };
+    execute_statement(
+        executor,
+        &sql,
+        statement.source_line,
+        index,
+        total_statements,
+        migration,
+        observer,
+    )
+    .await
+    .map_err(SchemalaneError::Db)
 }
 
 trait BatchExec {
@@ -95,7 +191,8 @@ impl BatchExec for Transaction<'_> {
 
 async fn execute_statement<E, O>(
     executor: &E,
-    statement: &ParsedSqlStatement,
+    sql: &str,
+    source_line: u64,
     index: usize,
     total_statements: usize,
     migration: &MigrationInfo,
@@ -105,22 +202,22 @@ where
     E: BatchExec,
     O: MigrationObserver + ?Sized,
 {
-    let source_line = Some(statement.source_line);
+    let source_line = Some(source_line);
     observer.on_sql_statement_start(&SqlStatementStarted {
         migration: migration.clone(),
         statement_index: index + 1,
         total_statements,
-        statement: statement.sql.clone(),
+        statement: sql.to_owned(),
         source_line,
     });
     let started = Instant::now();
-    match executor.batch(&statement.sql).await {
+    match executor.batch(sql).await {
         Ok(()) => {
             observer.on_sql_statement_finish(&SqlStatementFinished {
                 migration: migration.clone(),
                 statement_index: index + 1,
                 total_statements,
-                statement: statement.sql.clone(),
+                statement: sql.to_owned(),
                 execution_time_ms: millis_i32(started.elapsed().as_millis()),
                 source_line,
             });
@@ -131,7 +228,7 @@ where
                 migration: migration.clone(),
                 statement_index: index + 1,
                 total_statements,
-                statement: statement.sql.clone(),
+                statement: sql.to_owned(),
                 execution_time_ms: millis_i32(started.elapsed().as_millis()),
                 error: error.to_string(),
                 source_line,
@@ -147,20 +244,48 @@ where
 pub(crate) async fn execute_rust_migration(
     client: &mut Client,
     migration: &RustMigrationExecutor,
-) -> Result<(), tokio_postgres::Error> {
-    match migration.transaction_mode() {
-        RustTransactionMode::NoTransaction => migration.up(client).await,
-        RustTransactionMode::Transaction => {
-            client.batch_execute("BEGIN").await?;
-            match migration.up(client).await {
-                Ok(()) => client.batch_execute("COMMIT").await,
-                Err(error) => {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    Err(error)
-                }
-            }
-        }
+    deferral: Option<&mut Deferral<'_>>,
+) -> Result<(), SchemalaneError> {
+    if let Some(deferral) = deferral {
+        flush_pending_in_transaction(client, deferral, None, true).await?;
     }
+    if migration.transaction_mode() == RustTransactionMode::NoTransaction {
+        return Ok(migration.up(client).await?);
+    }
+    client.batch_execute("BEGIN").await?;
+    let result = async {
+        migration.up(client).await?;
+        Ok(())
+    }
+    .await;
+    if result.is_ok() {
+        client.batch_execute("COMMIT").await?;
+    } else {
+        let _ = client.batch_execute("ROLLBACK").await;
+    }
+    result
+}
+
+async fn flush_pending_in_transaction(
+    client: &mut Client,
+    deferral: &mut Deferral<'_>,
+    node: Option<&pg_query::NodeEnum>,
+    read_write: bool,
+) -> Result<(), SchemalaneError> {
+    if deferral.pending.is_empty() {
+        return Ok(());
+    }
+    let transaction = if read_write {
+        client.build_transaction().read_only(false).start().await?
+    } else {
+        client.transaction().await?
+    };
+    if let Err(error) = deferral.flush_for(&transaction, node).await {
+        let _ = transaction.rollback().await;
+        return Err(error);
+    }
+    transaction.commit().await?;
+    Ok(())
 }
 
 #[expect(

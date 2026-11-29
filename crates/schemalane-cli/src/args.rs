@@ -1,7 +1,9 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use schemalane_core::{ApplyDeferredOptions, DeferPolicy, FkMode};
 
 use crate::Verbosity;
 
@@ -72,10 +74,12 @@ pub(crate) enum MigrateCommand {
     /// Apply pending migrations (default).
     Up {
         /// Print the gate-faithful execution plan without applying it.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "defer")]
         dry_run: bool,
         #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
         format: StatusFormat,
+        #[command(flatten)]
+        deferral: DeferArgs,
     },
     /// Show migration status.
     Status {
@@ -96,7 +100,86 @@ pub(crate) enum MigrateCommand {
         /// Pass "yes" to confirm destructive schema drop.
         #[arg(long)]
         confirm: Option<String>,
+        #[command(flatten)]
+        deferral: DeferArgs,
     },
+    /// Apply pending deferred indexes and foreign keys.
+    ApplyDeferred(ApplyDeferredArgs),
+    /// List pending and applied deferred statements.
+    DeferredStatus {
+        #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
+        format: StatusFormat,
+    },
+    /// Check the deferred set against the database catalogs.
+    VerifyDeferred {
+        #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
+        format: StatusFormat,
+    },
+}
+
+#[derive(Debug, Default, Args)]
+pub(crate) struct DeferArgs {
+    /// Defer eligible non-unique indexes and foreign keys for a bulk load.
+    #[arg(long)]
+    pub(crate) defer: bool,
+    /// Also defer eligible standalone unique indexes.
+    #[arg(long, requires = "defer")]
+    pub(crate) defer_unique_indexes: bool,
+}
+
+impl DeferArgs {
+    pub(crate) fn policy(&self) -> Option<DeferPolicy> {
+        self.defer
+            .then(|| DeferPolicy::default().with_unique_indexes(self.defer_unique_indexes))
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ApplyDeferredArgs {
+    /// Build indexes concurrently (PostgreSQL 12+; requires at least two connections).
+    #[arg(long)]
+    pub(crate) concurrently: bool,
+    /// Maximum number of index builds to run in parallel.
+    #[arg(long, default_value = "1")]
+    pub(crate) parallelism: NonZeroUsize,
+    /// How to install deferred foreign keys.
+    #[arg(long, value_enum, default_value_t = DeferredFkMode::NotValidThenValidate)]
+    pub(crate) fk_mode: DeferredFkMode,
+    /// Set a PostgreSQL session setting on each connection. May be repeated.
+    #[arg(long = "set", value_name = "NAME=VALUE", value_parser = parse_session_setting)]
+    pub(crate) session_settings: Vec<(String, String)>,
+    #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
+    pub(crate) format: StatusFormat,
+}
+
+impl ApplyDeferredArgs {
+    pub(crate) fn options(self) -> ApplyDeferredOptions {
+        let mode = match self.fk_mode {
+            DeferredFkMode::NotValidThenValidate => FkMode::NotValidThenValidate,
+            DeferredFkMode::Direct => FkMode::Direct,
+        };
+        self.session_settings.into_iter().fold(
+            ApplyDeferredOptions::new()
+                .with_concurrently(self.concurrently)
+                .with_parallelism(self.parallelism.get())
+                .with_fk_mode(mode),
+            |options, (name, value)| options.with_session_setting(name, value),
+        )
+    }
+}
+
+fn parse_session_setting(setting: &str) -> Result<(String, String), &'static str> {
+    let (name, value) = setting
+        .split_once('=')
+        .filter(|(name, _)| !name.trim().is_empty())
+        .ok_or("expected NAME=VALUE with a non-empty setting name")?;
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum DeferredFkMode {
+    NotValidThenValidate,
+    Direct,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -122,10 +205,15 @@ impl MigrateCommand {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Up { dry_run: true, .. } => "migrate up (dry run)",
+            Self::Up { deferral, .. } if deferral.defer => "migrate up (deferred)",
             Self::Up { .. } => "migrate up",
             Self::Status { .. } => "migrate status",
             Self::Validate { .. } => "migrate validate",
+            Self::Fresh { deferral, .. } if deferral.defer => "migrate fresh (deferred)",
             Self::Fresh { .. } => "migrate fresh",
+            Self::ApplyDeferred(_) => "migrate apply-deferred",
+            Self::DeferredStatus { .. } => "migrate deferred-status",
+            Self::VerifyDeferred { .. } => "migrate verify-deferred",
         }
     }
 }

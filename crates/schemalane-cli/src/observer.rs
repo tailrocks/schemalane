@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use owo_colors::{OwoColorize, Stream, Style};
 use pg_query_fmt::highlight::highlight_sql_line;
 use schemalane_core::{
-    MigrationFailed, MigrationFinished, MigrationObserver, MigrationStarted, SqlStatementFailed,
-    SqlStatementFinished, SqlStatementStarted, StatusReport,
+    MigrationFailed, MigrationFinished, MigrationObserver, MigrationStarted, SqlStatementDeferred,
+    SqlStatementFailed, SqlStatementFinished, SqlStatementStarted, StatusReport,
 };
 
 use crate::render::{
@@ -157,27 +157,12 @@ impl MigrationObserver for CliProgressObserver {
         if self.verbosity != Verbosity::Detailed {
             return;
         }
-
-        let line_info = event
-            .source_line
-            .map_or_else(String::new, |l| format!(" (line: {l})"));
-        let header = format!(
-            "-- Query {} of {}{}",
-            event.statement_index, event.total_statements, line_info
+        print_detailed_statement(
+            event.statement_index,
+            event.total_statements,
+            event.source_line,
+            &event.statement,
         );
-        eprintln!(
-            "{INDENT}{}",
-            header.if_supports_color(Stream::Stderr, |text| text.bright_black())
-        );
-        let pretty = pg_query_fmt::format_statement(&event.statement)
-            .unwrap_or_else(|_| event.statement.clone());
-        for line in pretty.lines() {
-            let sanitized = sanitize_terminal(line);
-            eprintln!(
-                "{INDENT}{}",
-                sanitized.if_supports_color(Stream::Stderr, |value| highlight_sql_line(value))
-            );
-        }
     }
 
     fn on_sql_statement_finish(&self, event: &SqlStatementFinished) {
@@ -219,6 +204,34 @@ impl MigrationObserver for CliProgressObserver {
                 eprintln!();
             }
             Verbosity::Minimal => {}
+        }
+    }
+
+    fn on_sql_statement_deferred(&self, event: &SqlStatementDeferred) {
+        match self.verbosity {
+            Verbosity::Minimal => {}
+            Verbosity::Compact => {
+                let preview = truncate_preview(
+                    &sanitize_terminal(&pg_query_fmt::preview::preview_sql(&event.statement)),
+                    MAX_PREVIEW_WIDTH,
+                );
+                let index = pad_index(event.statement_index, event.total_statements);
+                let total = pad_index(event.total_statements, event.total_statements);
+                let padded = format!("{preview:<MAX_PREVIEW_WIDTH$}");
+                eprintln!(
+                    "{INDENT}{index}/{total}    {}     DEFERRED",
+                    padded.if_supports_color(Stream::Stderr, |value| highlight_sql_line(value))
+                );
+            }
+            Verbosity::Detailed => {
+                print_detailed_statement(
+                    event.statement_index,
+                    event.total_statements,
+                    event.source_line,
+                    &event.statement,
+                );
+                eprintln!("{INDENT}-- DEFERRED\n");
+            }
         }
     }
 
@@ -269,4 +282,24 @@ impl MigrationObserver for CliProgressObserver {
     }
 }
 
-// ── Embedded runner ─────────────────────────────────────────────────────────
+fn print_detailed_statement(
+    statement_index: usize,
+    total_statements: usize,
+    source_line: Option<u64>,
+    statement: &str,
+) {
+    let line_info = source_line.map_or_else(String::new, |line| format!(" (line: {line})"));
+    let header = format!("-- Query {statement_index} of {total_statements}{line_info}");
+    eprintln!(
+        "{INDENT}{}",
+        header.if_supports_color(Stream::Stderr, |text| text.bright_black())
+    );
+    let pretty = pg_query_fmt::format_statement(statement).unwrap_or_else(|_| statement.to_owned());
+    for line in pretty.lines() {
+        let sanitized = sanitize_terminal(line);
+        eprintln!(
+            "{INDENT}{}",
+            sanitized.if_supports_color(Stream::Stderr, |value| highlight_sql_line(value))
+        );
+    }
+}

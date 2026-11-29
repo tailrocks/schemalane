@@ -20,6 +20,7 @@ Schemalane v1 is a PostgreSQL-only, forward-only migration toolkit with a Flyway
   - `status`
   - `validate`
   - `fresh`
+  - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - Driver stack:
   - tokio-postgres driver
 
@@ -38,6 +39,9 @@ Schemalane CLI namespace:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate apply-deferred`
+- `schemalane migrate deferred-status`
+- `schemalane migrate verify-deferred`
 
 `init` lives at the CLI root. Database commands live under `migrate`.
 
@@ -74,8 +78,19 @@ certificate supports it.
 - `schemalane migrate up`
   - `--dry-run` (build and print the pending execution plan without applying it)
   - `--format table|json` (dry-run output; default: `table`)
+  - `--defer` (postpone secondary indexes and foreign keys)
+  - `--defer-unique-indexes` (also postpone unique indexes; requires `--defer`)
 - `schemalane migrate fresh`
   - `--confirm yes` (required when non-interactive; interactive terminals prompt)
+  - `--defer` and `--defer-unique-indexes` (as for `up`)
+- `schemalane migrate apply-deferred`
+  - `--concurrently` (build indexes concurrently)
+  - `--parallelism <n>` (number of index builds; default: 1)
+  - `--fk-mode not-valid-then-validate|direct` (default: `not-valid-then-validate`)
+  - `--set <name=value>` (repeatable PostgreSQL session setting)
+  - `--format table|json` (default: `table`)
+- `schemalane migrate deferred-status` and `verify-deferred`
+  - `--format table|json` (default: `table`)
 
 When `--migration-dir` points to a migration crate with `Cargo.toml`, CLI execution delegates to:
 `cargo run --manifest-path <migration_dir>/Cargo.toml -- ...`.
@@ -95,7 +110,103 @@ Rust source is reported as not previewable. JSON output serializes `UpPlan`. Dry
 does not acquire the advisory lock and may become stale if another runner migrates
 concurrently.
 
-### 2.4 `init` Scaffold Output
+### 2.4 Deferred Objects
+
+`up --defer` and `fresh --defer` record deferred SQL in a sidecar table named
+`<history table>_deferred` in the target schema; long names are shortened with a
+stable hash to fit PostgreSQL's identifier limit. Migration files, checksums, and
+history rows retain their normal meaning. Primary keys and constraints other than
+foreign keys are not deferred. Unique indexes are opt-in because deferring them
+postpones uniqueness enforcement. Later migrations may force an object to be
+created before the deferred set is applied when their statements depend on it.
+When a transactional migration starts with utility statements that set constraint
+mode, pending foreign keys from earlier completed migrations may be installed in a
+separate transaction before the migration starts. That installation remains
+committed if the later migration fails. Entries from incomplete migrations are not
+installed by this preflight.
+An index is eligible for deferral only on an ordinary table, with plain column keys
+and the default btree access method and operator classes. Every key and included
+column must be non-generated, non-collatable, and have the built-in `smallint`,
+`integer`, `bigint`, `boolean`, `uuid`, or `bytea` type. Schemalane checks for the
+expected default operator class in `pg_catalog`. Expressions, predicates, explicit
+collations or operator classes, storage options, tablespaces, and other access
+methods run in migration order. Indexes on partitioned tables, materialized views,
+or unsupported column types also run in migration order. `IF NOT EXISTS`,
+`NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. Schemalane may apply earlier pending
+indexes before an index that runs in migration order.
+Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
+When any event trigger exists, Schemalane runs new statements in migration order
+instead of deferring them. If an event trigger appears while deferred work is
+pending, Schemalane refuses to flush or apply that work. Remove the trigger before
+continuing. Unrelated utility statements can still run without a flush.
+The sidecar carries an ownership marker; deferred commands report an unrelated
+relation at that name as a collision, while plain `up` treats it as absent.
+Retried statements must match their recorded definitions.
+Deferred commands require a schema owned by the migration role, with no `CREATE`
+grant to other roles. The PostgreSQL `pg_database_owner` schema owner is accepted
+when the migration role owns the database. History and sidecar tables must be
+ordinary tables owned by the migration role, without grants to other roles, row
+security, user triggers, rewrite rules, or inherited children. Roles that can assume the migration
+role, database superusers, and roles with `pg_write_all_data` remain trusted;
+`pg_write_all_data` bypasses table ACLs. Pending entries must match their
+migration statement and contain exactly one SQL statement.
+The sidecar's `seq` identity sequence must be owned by the table owner and have
+no privileges granted to other roles. Sidecar creation and validation run in a
+single transaction, so incompatible default privileges cause creation to roll back.
+Migration files and objects in their search paths must also be trusted and stable.
+At recording and replay, each search-path schema must be owned by the migration
+role or a superuser, or by `pg_database_owner` when the database owner is the
+migration role or a superuser. CREATE grants are allowed only to the schema owner,
+the migration role, and superusers; other non-superuser roles must not have
+effective CREATE privilege, including through membership. Role membership
+administrators remain trusted. Existing objects in those schemas and their
+owners must also remain trusted; the ACL check does not pin object definitions.
+The role's own temporary schema is accepted. Recorded schemas must remain
+visible at replay.
+On installations where `public` grants CREATE to PUBLIC, revoke that grant or
+remove `public` from the migration search path before deferring statements.
+Checksums detect migration drift; they are not cryptographic authentication.
+Schemalane records the search path and the values of `DateStyle`, `IntervalStyle`,
+`TimeZone`, `standard_conforming_strings`, `backslash_quote`,
+`default_text_search_config`, and `xmloption` with each deferred statement.
+It restores those values when executing the statement. Other session settings and
+session-dependent functions are not captured and must be stable across sessions.
+Migration parsing and splitting currently use libpg_query default lexical settings
+(`standard_conforming_strings = on` and `backslash_quote = safe_encoding`),
+and require `client_encoding = UTF8`. Schemalane rejects other session values
+before schema or history changes and detects changes between statements.
+Deferred entries recorded with other lexical values and replay sessions with a
+non-UTF8 client encoding are rejected. Dry-run checks the current session but
+cannot predict settings changed during execution.
+Sidecars created by earlier builds lack these settings and cannot be replayed by
+this version. Apply them with the build that created them before upgrading. Then retire the old
+sidecar table before running this version: applying leaves the old table in place,
+and this version cannot read its old layout. Retiring it removes the deferred
+status and verification record; preserve any needed audit record first.
+
+After loading data, `apply-deferred` builds pending indexes before foreign keys.
+Its default foreign-key mode adds constraints without validating existing rows,
+then validates them; foreign keys involving a partitioned table execute directly
+to preserve PostgreSQL's partition constraint state. `direct` executes the
+original statements. Failed work can
+be retried. Applying deferred work also checks migration history for failed or
+drifted migrations before executing anything. `deferred-status` reports pending and applied entries, and
+`verify-deferred` checks the deferred set against PostgreSQL catalogs and exits
+with code 2 when verification fails. `--dry-run` and `--defer` cannot be combined.
+Plain `up` and `up --dry-run` reject a pending deferred set with exit code 8;
+apply it first or continue with `up --defer`.
+Concurrent deferred builds require PostgreSQL 12 or newer and at least two pool
+connections. Schemalane records the creating backend's index OID while the build is
+in progress, then checks that identity under a table lock before marking it applied.
+Before starting any concurrent builds, Schemalane rejects missing targets and
+partitioned parents; PostgreSQL cannot build an index concurrently on a partitioned
+parent. Other execution failures can still leave earlier entries applied.
+Concurrent indexes are built one at a time. A retry can resume a captured, valid
+index. If a build fails before its identity is captured, or leaves an invalid or
+missing index, it stops for manual inspection; it does not adopt or drop an object
+based on catalog differences.
+
+### 2.5 `init` Scaffold Output
 
 `schemalane init` creates a standalone migration crate with:
 
@@ -104,7 +215,7 @@ concurrently.
 - SQL and Rust sample migrations in one folder (`./migrations`)
 - `embed_migrations!("./migrations")` in `src/lib.rs` for auto Rust migration detection
 
-### 2.5 Embedded Registration
+### 2.6 Embedded Registration
 
 Embedded mode uses macro-based registration:
 
@@ -300,6 +411,7 @@ Drift is any migration in:
 - `5`: pending migrations found with `--fail-on-pending`
 - `6`: destructive guard violation (`fresh` without `--confirm yes`)
 - `7`: migration mixes transactional and non-transactional statements
+- `8`: a plain `up` or its dry run found pending deferred statements
 
 ## 9. `fresh` Semantics
 
@@ -340,6 +452,11 @@ registered with `register_rust_migration` and a `RustMigrationExecutor`.
 `init_migration_project(&Path, force)` scaffolds embedded-crate mode, whose
 generated entry point uses `schemalane_macros::embed_migrations!` and
 `schemalane_cli::EmbeddedRunner`.
+
+For bulk loading, `up_deferred` and `fresh_deferred` accept a `DeferPolicy`;
+`apply_deferred` accepts `ApplyDeferredOptions`, while `deferred_status` and
+`verify_deferred` report progress and catalog state. The default policy defers
+non-unique indexes and foreign keys.
 
 Transactional SQL migrations commit their successful history row atomically
 with their SQL. Non-transactional SQL and Rust migrations record history only

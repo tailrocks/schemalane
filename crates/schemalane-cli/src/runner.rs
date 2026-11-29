@@ -117,8 +117,9 @@ mod tests {
         StatusFormat, Verbosity, delegation_command_parts, format_postgres_target,
         latest_database_version, parse_postgres_target,
     };
-    use clap::Parser;
-    use schemalane_core::{MigrationState, StatusEntry, StatusReport, StatusSummary};
+    use crate::args::{DeferArgs, EmbeddedCli};
+    use clap::{Parser, error::ErrorKind};
+    use schemalane_core::{FkMode, MigrationState, StatusEntry, StatusReport, StatusSummary};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -162,6 +163,7 @@ mod tests {
             command: &MigrateCommand::Up {
                 dry_run: false,
                 format: StatusFormat::Table,
+                deferral: DeferArgs::default(),
             },
             verbosity: Verbosity::Minimal,
         };
@@ -200,6 +202,7 @@ mod tests {
         let (args, envs) = delegated_args(&MigrateCommand::Up {
             dry_run: false,
             format: StatusFormat::Table,
+            deferral: DeferArgs::default(),
         });
         assert_eq!(
             args,
@@ -248,6 +251,7 @@ mod tests {
         let command = MigrateCommand::Up {
             dry_run: true,
             format: StatusFormat::Json,
+            deferral: DeferArgs::default(),
         };
         let (args, _) = delegated_args(&command);
         assert!(args.ends_with(&[
@@ -277,9 +281,125 @@ mod tests {
     fn delegation_fresh_forwards_confirmation() {
         let command = MigrateCommand::Fresh {
             confirm: Some("yes".to_owned()),
+            deferral: DeferArgs::default(),
         };
         let (args, _) = delegated_args(&command);
         assert!(args.ends_with(&["fresh".to_owned(), "--confirm".to_owned(), "yes".to_owned()]));
+    }
+
+    fn delegated_embedded_command(args: &[&str]) -> MigrateCommand {
+        let cli = Cli::try_parse_from(
+            ["schemalane", "migrate"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .expect("parse standalone command");
+        let command = unwrap_migrate(cli).command.expect("explicit command");
+        let (args, _) = delegated_args(&command);
+        let embedded = EmbeddedCli::try_parse_from(
+            ["migration", "--database-url", "postgres://u@h/db"]
+                .into_iter()
+                .chain(args[4..].iter().map(String::as_str)),
+        )
+        .expect("parse forwarded command");
+        embedded.command
+    }
+
+    #[test]
+    fn delegated_up_and_fresh_keep_deferral_policy_and_confirmation() {
+        let MigrateCommand::Up { deferral, .. } =
+            delegated_embedded_command(&["up", "--defer", "--defer-unique-indexes"])
+        else {
+            panic!("expected up");
+        };
+        let policy = deferral.policy().expect("up deferral enabled");
+        assert!(policy.secondary_indexes && policy.foreign_keys && policy.unique_indexes);
+
+        let MigrateCommand::Fresh { confirm, deferral } =
+            delegated_embedded_command(&["fresh", "--confirm", "yes", "--defer"])
+        else {
+            panic!("expected fresh");
+        };
+        let policy = deferral.policy().expect("fresh deferral enabled");
+        assert!(policy.secondary_indexes && policy.foreign_keys && !policy.unique_indexes);
+        assert_eq!(confirm.as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn delegated_apply_deferred_keeps_build_options() {
+        let MigrateCommand::ApplyDeferred(args) = delegated_embedded_command(&[
+            "apply-deferred",
+            "--concurrently",
+            "--parallelism",
+            "3",
+            "--fk-mode",
+            "direct",
+            "--set",
+            "maintenance_work_mem=64MB",
+            "--set",
+            "application_name=load=restore",
+            "--format",
+            "json",
+        ]) else {
+            panic!("expected apply-deferred");
+        };
+        assert!(matches!(args.format, StatusFormat::Json));
+        let options = args.options();
+        assert!(options.concurrently);
+        assert_eq!(options.parallelism, 3);
+        assert_eq!(options.fk_mode, FkMode::Direct);
+        assert_eq!(
+            options.session_settings,
+            [
+                ("maintenance_work_mem".to_owned(), "64MB".to_owned()),
+                ("application_name".to_owned(), "load=restore".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn delegated_deferred_reports_keep_json_format() {
+        assert!(matches!(
+            delegated_embedded_command(&["deferred-status", "--format", "json"]),
+            MigrateCommand::DeferredStatus {
+                format: StatusFormat::Json
+            }
+        ));
+        assert!(matches!(
+            delegated_embedded_command(&["verify-deferred", "--format", "json"]),
+            MigrateCommand::VerifyDeferred {
+                format: StatusFormat::Json
+            }
+        ));
+    }
+
+    #[test]
+    fn deferred_cli_rejects_ambiguous_or_invalid_arguments() {
+        for (arguments, kind) in [
+            (
+                ["up", "--dry-run", "--defer"].as_slice(),
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                ["fresh", "--defer-unique-indexes"].as_slice(),
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                ["apply-deferred", "--parallelism", "0"].as_slice(),
+                ErrorKind::ValueValidation,
+            ),
+            (
+                ["apply-deferred", "--set", "maintenance_work_mem"].as_slice(),
+                ErrorKind::ValueValidation,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["schemalane", "migrate"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            );
+            assert_eq!(cli.expect_err("invalid deferred arguments").kind(), kind);
+        }
     }
 
     #[test]
@@ -460,7 +580,8 @@ mod tests {
             args.command,
             Some(MigrateCommand::Up {
                 dry_run: true,
-                format: StatusFormat::Json
+                format: StatusFormat::Json,
+                ..
             })
         ));
     }

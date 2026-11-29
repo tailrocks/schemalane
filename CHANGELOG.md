@@ -4,6 +4,12 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Deferred secondary index and foreign-key creation for bulk loads, with CLI
+  and library operations to apply, inspect, and verify the deferred set. Unique
+  indexes can be deferred explicitly.
+
 ### Changed
 
 - Advisory-lock defaults are now derived from `(schema, history table)` instead of the

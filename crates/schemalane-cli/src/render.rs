@@ -1,7 +1,10 @@
 use clap::ValueEnum;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Table, presets};
 use owo_colors::{OwoColorize, Stream, Style};
-use schemalane_core::{MigrationState, SchemalaneError, StatusEntry, StatusReport};
+use schemalane_core::{
+    DeferredEntry, DeferredKind, DeferredStatus, MigrationState, SchemalaneError, StatusEntry,
+    StatusReport, VerifiedEntry,
+};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -211,6 +214,78 @@ pub(crate) fn print_status_table(report: &StatusReport) {
         ]);
     }
 
+    println!("{table}");
+}
+
+pub(crate) fn deferred_state(entry: &DeferredEntry) -> (&DeferredEntry, &'static str) {
+    let state = match entry.status {
+        DeferredStatus::Pending => "pending",
+        DeferredStatus::Applied if entry.flushed => "flushed",
+        DeferredStatus::Applied => "applied",
+        _ => "unknown",
+    };
+    (entry, state)
+}
+
+pub(crate) fn verified_deferred_state(verified: &VerifiedEntry) -> (&DeferredEntry, &'static str) {
+    let entry = &verified.entry;
+    if entry.status != DeferredStatus::Applied || entry.flushed {
+        return deferred_state(entry);
+    }
+    let state = match (
+        verified.exists,
+        verified.valid,
+        verified.expected_validation,
+    ) {
+        (false, _, _) => "missing",
+        (true, true, _) => "verified",
+        (true, false, false) => "not valid (expected)",
+        (true, false, true) => "invalid",
+    };
+    (entry, state)
+}
+
+pub(crate) fn print_deferred_table<'a>(
+    rows: impl IntoIterator<Item = (&'a DeferredEntry, &'static str)>,
+) {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return;
+    }
+    let mut table = Table::new();
+    table
+        .load_style(presets::UTF8_FULL)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header([
+            "Seq",
+            "Script",
+            "Statement",
+            "Kind",
+            "Table",
+            "Name",
+            "State",
+        ]);
+    for (entry, state) in rows {
+        let kind = match entry.kind {
+            DeferredKind::Index => "Index",
+            DeferredKind::UniqueIndex => "Unique index",
+            DeferredKind::ForeignKey => "Foreign key",
+            _ => "Unknown",
+        };
+        let relation = entry.relation_schema.as_ref().map_or_else(
+            || entry.relation_name.clone(),
+            |schema| format!("{schema}.{}", entry.relation_name),
+        );
+        table.add_row([
+            entry.seq.to_string(),
+            sanitize_terminal(&entry.script),
+            entry.statement_ordinal.to_string(),
+            kind.to_owned(),
+            sanitize_terminal(&relation),
+            sanitize_terminal(entry.created_name().unwrap_or("-")),
+            state.to_owned(),
+        ]);
+    }
     println!("{table}");
 }
 

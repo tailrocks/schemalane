@@ -30,8 +30,8 @@ tokio-postgres = "0.7.18"
 thiserror = "2.0.18"
 schemalane-version = { version = "0.1.0", path = "crates/schemalane-version" }
 
-schemalane-core = { version = "0.2.0", path = "crates/schemalane-core" }
-schemalane-cli = { version = "0.2.0", path = "crates/schemalane-cli" }
+schemalane-core = { version = "0.3.0", path = "crates/schemalane-core" }
+schemalane-cli = { version = "0.3.0", path = "crates/schemalane-cli" }
 schemalane-macros = { version = "0.1.1", path = "crates/schemalane-macros" }
 pg_query_fmt = { version = "0.1.4", path = "crates/pg_query_fmt" }
 
