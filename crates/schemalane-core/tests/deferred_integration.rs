@@ -2682,3 +2682,98 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__comments.sql",
+        r"CREATE TABLE parent(id int PRIMARY KEY);
+          CREATE TABLE child(parent_id int);
+          ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id);
+          COMMENT ON CONSTRAINT child_parent_fk ON child IS 'earlier';
+          COMMENT ON CONSTRAINT child_parent_fk ON child IS NULL;
+          CREATE INDEX child_parent_idx ON child(parent_id);
+          COMMENT ON INDEX child_parent_idx IS 'earlier';
+          COMMENT ON INDEX child_parent_idx IS E'parent''s path \\ lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "comment_plain").up(&pool).await?;
+        for (schema, options) in [
+            ("comment_staged", ApplyDeferredOptions::new()),
+            ("comment_concurrent", ApplyDeferredOptions::new().with_concurrently(true).with_fk_mode(FkMode::Direct)),
+        ] {
+            let runner = migrator(&dir, schema);
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            let pending = runner.deferred_status(&pool).await?;
+            assert_eq!(pending.pending, 6, "{pending:#?}");
+            assert_eq!(pending.entries.iter().filter(|row| row.kind == DeferredKind::IndexComment).count(), 2);
+            assert_eq!(pending.entries.iter().filter(|row| row.kind == DeferredKind::ForeignKeyComment).count(), 2);
+
+            if schema == "comment_staged" {
+                let client = pool.get().await?;
+                client.batch_execute("INSERT INTO comment_staged.child VALUES (999)").await?;
+                let error = runner.apply_deferred(&pool, &options).await.expect_err("orphan must fail validation");
+                assert!(matches!(error, SchemalaneError::MigrationExecution { source, .. } if source.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
+                let staged = runner.deferred_status(&pool).await?;
+                assert_eq!((staged.pending, staged.applied), (3, 3));
+                assert!(staged.entries.iter().filter(|row| row.kind == DeferredKind::ForeignKeyComment).all(|row| row.status == DeferredStatus::Pending));
+                let described: bool = client.query_one("SELECT obj_description(oid, 'pg_constraint') IS NOT NULL FROM pg_constraint WHERE conrelid = 'comment_staged.child'::regclass AND conname = 'child_parent_fk' AND NOT convalidated", &[]).await?.get(0);
+                assert!(!described);
+                client.batch_execute("DELETE FROM comment_staged.child").await?;
+            }
+
+            runner.apply_deferred(&pool, &options).await?;
+            let verified = runner.verify_deferred(&pool).await?;
+            assert!(verified.ok, "{verified:#?}");
+            assert_eq!(verified.entries.iter().filter(|row| matches!(row.entry.kind, DeferredKind::IndexComment | DeferredKind::ForeignKeyComment) && row.expected_validation && row.valid).count(), 2);
+            assert!(runner.apply_deferred(&pool, &options).await?.applied.is_empty());
+
+            let query = "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child_parent_idx'";
+            let client = pool.get().await?;
+            let actual: String = client.query_one(query, &[&schema]).await?.get(0);
+            let plain: String = client.query_one(query, &[&"comment_plain"]).await?.get(0);
+            assert_eq!(actual, plain);
+            client.batch_execute(&format!("COMMENT ON INDEX {schema}.child_parent_idx IS 'changed'")).await?;
+            assert!(!runner.verify_deferred(&pool).await?.ok);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn later_index_comment_flushes_parent_and_earlier_same_migration_comment() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__index.sql",
+            "CREATE TABLE t (a int); CREATE INDEX idx ON t (a); COMMENT ON INDEX idx IS 'first';",
+        ),
+        ("V2__later_comment.sql", "COMMENT ON INDEX idx IS 'second';"),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "later_comments");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        assert_eq!(status.entries[1].kind, DeferredKind::IndexComment);
+        let client = pool.get().await?;
+        let value: String = client
+            .query_one(
+                "SELECT obj_description('later_comments.idx'::regclass, 'pg_class')",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(value, "second");
+        assert!(runner.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
