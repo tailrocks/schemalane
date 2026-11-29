@@ -282,7 +282,7 @@ fn parent_column_rename_preserves_deferred_child_foreign_key() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn deferred_index_uses_migration_date_style() -> TestResult {
+fn partial_index_uses_migration_date_style() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
@@ -318,7 +318,7 @@ fn deferred_index_uses_migration_date_style() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn flush_restores_migration_date_style() -> TestResult {
+fn partial_index_preserves_later_migration_date_style() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(

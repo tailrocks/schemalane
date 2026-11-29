@@ -4,7 +4,7 @@
 use pg_query::NodeEnum;
 use pg_query::protobuf::{
     AlterTableCmd, AlterTableStmt, AlterTableType, ColumnDef, ConstrType, Constraint, CreateStmt,
-    DropBehavior, IndexStmt, Node, ObjectType, RangeVar,
+    DropBehavior, IndexStmt, Node, ObjectType, RangeVar, SortByDir, SortByNulls,
 };
 
 use super::{DeferPolicy, DeferredEntry, DeferredKind};
@@ -112,15 +112,57 @@ pub(crate) fn defers_index(index: &IndexStmt, policy: DeferPolicy) -> bool {
     } else {
         policy.secondary_indexes
     };
-    // Constraint-backed indexes (primary key, unique constraint) are never deferred.
+    // Restrict the syntax eligible for deferral. Expressions, predicates, explicit operator
+    // classes and similar forms run at their original position. This syntax check cannot establish
+    // the trustworthiness of a column's implicit type, operator class or collation dependencies.
     wanted
         && !index.primary
         && !index.isconstraint
         && !index.if_not_exists
+        && matches!(index.access_method.as_str(), "" | "btree")
+        && index.table_space.is_empty()
+        && index.options.is_empty()
+        && index.where_clause.is_none()
+        && index.exclude_op_names.is_empty()
+        && index.idxcomment.is_empty()
+        && index.index_oid == 0
+        && index.old_number == 0
+        && index.old_create_subid == 0
+        && index.old_first_relfilelocator_subid == 0
+        && !index.iswithoutoverlaps
+        && !index.deferrable
+        && !index.initdeferred
+        && !index.transformed
+        && !index.reset_default_tblspc
+        && !index.index_params.is_empty()
+        && index.index_params.iter().all(plain_index_column)
+        && index.index_including_params.iter().all(plain_index_column)
         && index
             .relation
             .as_ref()
             .is_some_and(|relation| relation.relpersistence != "t")
+}
+
+fn plain_index_column(node: &Node) -> bool {
+    let Some(NodeEnum::IndexElem(column)) = node.node.as_ref() else {
+        return false;
+    };
+    !column.name.is_empty()
+        && column.expr.is_none()
+        && column.indexcolname.is_empty()
+        && column.collation.is_empty()
+        && column.opclass.is_empty()
+        && column.opclassopts.is_empty()
+        && matches!(
+            SortByDir::try_from(column.ordering),
+            Ok(SortByDir::SortbyDefault | SortByDir::SortbyAsc | SortByDir::SortbyDesc)
+        )
+        && matches!(
+            SortByNulls::try_from(column.nulls_ordering),
+            Ok(SortByNulls::SortbyNullsDefault
+                | SortByNulls::SortbyNullsFirst
+                | SortByNulls::SortbyNullsLast)
+        )
 }
 
 fn foreign_key(node: &Node) -> Option<&Constraint> {
@@ -790,7 +832,7 @@ mod tests {
 
     #[test]
     fn defers_secondary_index_verbatim() {
-        let sql = "CREATE INDEX idx_a ON t (a) WHERE a > 1";
+        let sql = "CREATE INDEX idx_a ON t (a)";
         let classified = classify_sql(sql, default_policy());
         assert_eq!(classified.run, None);
         assert_eq!(classified.deferred.len(), 1);
@@ -799,6 +841,31 @@ mod tests {
         assert_eq!(entry.relation_name, "t");
         assert_eq!(entry.object_name.as_deref(), Some("idx_a"));
         assert_eq!(entry.sql, sql);
+    }
+
+    #[test]
+    fn defers_only_recognized_plain_index_syntax() {
+        for sql in [
+            "CREATE INDEX idx ON t (lower(a))",
+            "CREATE INDEX idx ON t (a) WHERE a IS NOT NULL",
+            "CREATE INDEX idx ON t (a COLLATE \"C\")",
+            "CREATE INDEX idx ON t (a text_pattern_ops)",
+            "CREATE INDEX idx ON t USING hash (a)",
+            "CREATE INDEX idx ON t (a) TABLESPACE other_space",
+            "CREATE INDEX idx ON t (a) WITH (fillfactor = 80)",
+        ] {
+            let classified = classify_sql(sql, default_policy());
+            assert_eq!(classified.run.as_deref(), Some(sql), "{sql}");
+            assert_eq!(classified.deferred, [], "{sql}");
+        }
+        for sql in [
+            "CREATE INDEX idx ON t USING btree (a DESC NULLS FIRST, b) INCLUDE (c)",
+            "CREATE UNIQUE INDEX idx ON t (a) NULLS NOT DISTINCT",
+        ] {
+            let classified = classify_sql(sql, default_policy().with_unique_indexes(true));
+            assert_eq!(classified.run, None, "{sql}");
+            assert_eq!(classified.deferred.len(), 1, "{sql}");
+        }
     }
 
     #[test]
