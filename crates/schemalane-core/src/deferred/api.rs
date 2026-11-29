@@ -2,8 +2,7 @@
 
 use deadpool_postgres::Pool;
 use futures_util::StreamExt;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 use tokio_postgres::Client;
 
@@ -21,23 +20,8 @@ use crate::{
     MigrationObserver, NoopMigrationObserver, RunReport, SchemalaneError, SchemalaneMigrator,
 };
 
-// A concurrent build needs a coordinator and a worker. Reserve the pool for
-// one apply before acquiring either, including for different migration targets.
-fn apply_pool_lock(pool: &Pool) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<usize, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let key = std::ptr::from_ref(pool.manager()) as usize;
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    lock
-}
+const WORKER_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const APPLY_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl SchemalaneMigrator {
     pub(crate) fn deferred_repository(&self) -> DeferredRepository {
@@ -136,18 +120,36 @@ impl SchemalaneMigrator {
         // The task owns its coordinator session until every worker has completed, even
         // when the caller drops its future with writes still in flight.
         tokio::spawn(async move {
-            let lock = apply_pool_lock(&pool);
-            loop {
-                let guard = lock.lock().await;
-                if let Some((session, lock_id)) = migrator.try_acquire_locked_session(&pool).await?
-                {
-                    return migrator
-                        .apply_deferred_locked(&pool, &options, session, lock_id)
-                        .await;
+            let (session, lock_id, worker) = tokio::time::timeout(APPLY_ACQUIRE_TIMEOUT, async {
+                loop {
+                    let (session, lock_id) = migrator.acquire_locked_session(&pool).await?;
+                    // Never wait indefinitely for a second connection while holding the
+                    // target lock. A timed-out attempt releases both before retrying.
+                    let worker = if options.concurrently && pool.status().max_size >= 2 {
+                        match tokio::time::timeout(WORKER_ACQUIRE_TIMEOUT, pool.get()).await {
+                            Ok(result) => Some(crate::migrator::OwnedSession::new(result?)),
+                            Err(_) => {
+                                drop(session);
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    break Ok::<_, SchemalaneError>((session, lock_id, worker));
                 }
-                drop(guard);
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+            })
+            .await
+            .map_err(|_| {
+                SchemalaneError::Internal(
+                    "timed out acquiring the deferred apply coordinator, target lock, and worker"
+                        .to_owned(),
+                )
+            })??;
+            migrator
+                .apply_deferred_locked(&pool, &options, session, lock_id, worker)
+                .await
         })
         .await
         .map_err(|error| SchemalaneError::Internal(format!("deferred apply task: {error}")))?
@@ -159,6 +161,7 @@ impl SchemalaneMigrator {
         options: &ApplyDeferredOptions,
         mut session: crate::migrator::OwnedSession,
         lock_id: i64,
+        mut worker: Option<crate::migrator::OwnedSession>,
     ) -> Result<ApplyDeferredReport, SchemalaneError> {
         let repository = self.deferred_repository();
         let result = async {
@@ -193,7 +196,7 @@ impl SchemalaneMigrator {
                 .filter(|entry| entry.status == DeferredStatus::Pending)
                 .partition(|entry| entry.kind.is_index());
             let mut applied = self
-                .apply_indexes(pool, client, &repository, indexes, options)
+                .apply_indexes(pool, client, &repository, indexes, options, &mut worker)
                 .await?;
             for entry in foreign_keys {
                 let result = apply_foreign_key(client, &repository, &entry, options.fk_mode).await;
@@ -215,6 +218,7 @@ impl SchemalaneMigrator {
         repository: &DeferredRepository,
         indexes: Vec<DeferredEntry>,
         options: &ApplyDeferredOptions,
+        worker: &mut Option<crate::migrator::OwnedSession>,
     ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
         if options.concurrently {
             preflight_concurrent_index_targets(session, &indexes).await?;
@@ -227,7 +231,7 @@ impl SchemalaneMigrator {
             let mut applied = Vec::with_capacity(indexes.len());
             for entry in indexes {
                 let result =
-                    apply_concurrent_index(pool, session, repository, &entry, options).await;
+                    apply_concurrent_index(worker, session, repository, &entry, options).await;
                 applied.push(result.map_err(|error| entry_error(error, &entry))?);
             }
             return Ok(applied);
@@ -266,7 +270,14 @@ impl SchemalaneMigrator {
                 .map(|entries| async move {
                     // The connection is detached: it carries session settings and must not
                     // return to the caller's pool.
-                    let mut connection = crate::migrator::OwnedSession::new(pool.get().await?);
+                    let object = tokio::time::timeout(WORKER_ACQUIRE_TIMEOUT, pool.get())
+                        .await
+                        .map_err(|_| {
+                            SchemalaneError::Internal(
+                                "timed out acquiring a deferred apply worker connection".to_owned(),
+                            )
+                        })??;
+                    let mut connection = crate::migrator::OwnedSession::new(object);
                     self.set_search_path(&connection).await?;
                     apply_session_settings(&connection, &options.session_settings).await?;
                     apply_index_group(&mut connection, repository, entries, options.concurrently)
@@ -431,7 +442,7 @@ async fn apply_index(
 }
 
 async fn apply_concurrent_index(
-    pool: &Pool,
+    worker: &mut Option<crate::migrator::OwnedSession>,
     client: &mut Client,
     repository: &DeferredRepository,
     entry: &DeferredEntry,
@@ -451,10 +462,12 @@ async fn apply_concurrent_index(
             "concurrent deferred index builds require PostgreSQL 12 or newer".to_owned(),
         ));
     }
-    let worker = crate::migrator::OwnedSession::new(pool.get().await?);
-    apply_session_settings(&worker, &options.session_settings).await?;
-    use_entry_context(&*worker, entry).await?;
-    let backend = worker.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
+    let connection = worker
+        .take()
+        .expect("concurrent worker reserved before apply");
+    apply_session_settings(&connection, &options.session_settings).await?;
+    use_entry_context(&*connection, entry).await?;
+    let backend = connection.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
     let sql = index_sql(&entry.sql, true)?;
@@ -480,8 +493,13 @@ async fn apply_concurrent_index(
         )
         .await?;
     blocker.batch_execute("SAVEPOINT progress_poll").await?;
-    repository.record_index_start(&*worker, entry.seq).await?;
-    let builder = tokio::spawn(async move { worker.batch_execute(&sql).await });
+    repository
+        .record_index_start(&*connection, entry.seq)
+        .await?;
+    let builder = tokio::spawn(async move {
+        let result = connection.batch_execute(&sql).await;
+        (connection, result)
+    });
     let observation: Result<Option<u32>, SchemalaneError> = async {
         for _ in 0..600 {
             if builder.is_finished() { break; }
@@ -533,8 +551,9 @@ async fn apply_concurrent_index(
         let release = blocker.rollback().await;
         (result, release)
     };
-    let result = result
+    let (connection, result) = result
         .map_err(|error| SchemalaneError::Internal(format!("concurrent index task: {error}")))?;
+    *worker = Some(connection);
     release?;
     if let Err(error) = result {
         if !matches!(&observation, Ok(Some(_))) {
