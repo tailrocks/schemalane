@@ -48,6 +48,13 @@ Concurrent application requires PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index identity before the
 build finishes and checks it before marking the entry applied. An interrupted build
 whose identity could not be captured requires manual inspection before retrying.
+Deferred applications using the same connection pool are serialized. To bound
+PostgreSQL lock waits while building objects, set an appropriate timeout for your
+workload, for example `schemalane migrate apply-deferred --set lock_timeout=5s`.
+The library equivalent is `ApplyDeferredOptions::new().with_session_setting("lock_timeout", "5s")`.
+Choose a timeout that allows for expected database activity and retry if it expires.
+This setting does not bound the wait for the shared-pool guard or checks performed
+before the setting is applied.
 Concurrent application checks every pending target first and rejects partitioned
 parents or missing tables before starting any index build.
 Applying deferred work also checks migration history for failures and drift before
