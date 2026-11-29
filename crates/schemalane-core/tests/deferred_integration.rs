@@ -1278,7 +1278,7 @@ fn staged_foreign_key_replacement_is_rejected() -> TestResult {
         let client = pool.get().await?;
         client.batch_execute("INSERT INTO bulk.c VALUES (1)").await?;
         drop(client);
-        assert!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.is_err());
+        assert!(matches!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await, Err(SchemalaneError::Db(error)) if error.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)));
         let client = pool.get().await?;
         client.batch_execute("ALTER TABLE bulk.c DROP CONSTRAINT c_fk; ALTER TABLE bulk.c ADD CONSTRAINT c_fk FOREIGN KEY (p) REFERENCES bulk.p(id) NOT VALID; DELETE FROM bulk.c").await?;
         drop(client);
@@ -1731,6 +1731,74 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
         assert!(again.applied.is_empty());
         let plain_up = migrator(&dir, "bulk").up(&pool).await?;
         assert!(plain_up.applied.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent(id integer PRIMARY KEY); CREATE TABLE child(id integer PRIMARY KEY, parent_id integer); COMMENT ON TABLE child IS 'child records'; COMMENT ON COLUMN child.parent_id IS 'parent reference';",
+        ),
+        (
+            "V2__function.sql",
+            "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
+        ),
+        (
+            "V3__indexes_and_fk.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); CREATE INDEX child_parent_idx ON child(parent_id); CREATE TRIGGER child_before_update BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION child_noop(); COMMENT ON INDEX child_parent_idx IS 'parent lookup'; COMMENT ON CONSTRAINT child_parent_fk ON child IS 'parent integrity';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "ordinary_plain").up(&pool).await?;
+        let deferred = migrator(&dir, "ordinary_bulk");
+        assert_eq!(deferred.up_deferred(&pool, &DeferPolicy::default()).await?.applied.len(), 3);
+        let status = deferred.deferred_status(&pool).await?;
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::Index && entry.status == DeferredStatus::Pending));
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::ForeignKey && entry.status == DeferredStatus::Pending));
+        assert!(matches!(deferred.up(&pool).await, Err(SchemalaneError::DeferredPending(_))));
+        assert_eq!(history_rows(&pool, "ordinary_bulk").await?, history_rows(&pool, "ordinary_plain").await?);
+
+        let client = pool.get().await?;
+        client.batch_execute("INSERT INTO ordinary_bulk.child VALUES (1, 999)").await?;
+        drop(client);
+        assert!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await.is_err());
+        assert!(matches!(deferred.up(&pool).await, Err(SchemalaneError::DeferredPending(_))));
+        let client = pool.get().await?;
+        client.batch_execute("DELETE FROM ordinary_bulk.child WHERE id = 1").await?;
+        drop(client);
+        drop(deferred);
+        drop(pool);
+        let pool = create_pool(&db_url, 3)?;
+        let deferred = migrator(&dir, "ordinary_bulk");
+        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        let client = pool.get().await?;
+        let error = client.batch_execute("INSERT INTO ordinary_bulk.child VALUES (2, 999)").await.expect_err("finalized foreign key must reject an orphan");
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION));
+        drop(client);
+        let finalized = deferred.deferred_status(&pool).await?;
+        assert_eq!(finalized.pending, 0);
+        assert_eq!(finalized.applied, status.pending + status.applied);
+        assert!(deferred.verify_deferred(&pool).await?.ok);
+        assert!(deferred.up(&pool).await?.applied.is_empty());
+        assert!(deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?.applied.is_empty());
+        assert_eq!(history_rows(&pool, "ordinary_bulk").await?, history_rows(&pool, "ordinary_plain").await?);
+        assert_eq!(index_definitions(&pool, "ordinary_bulk").await?, index_definitions(&pool, "ordinary_plain").await?);
+        assert_eq!(constraint_definitions(&pool, "ordinary_bulk").await?, constraint_definitions(&pool, "ordinary_plain").await?);
+        let pool_ref = &pool;
+        let object_details = |schema: &'static str| async move {
+            strings(pool_ref, "SELECT 'table:' || c.relname || ':' || coalesce(obj_description(c.oid, 'pg_class'), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child' UNION ALL SELECT 'column:' || a.attname || ':' || coalesce(col_description(c.oid, a.attnum), '') FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child' AND a.attname = 'parent_id' UNION ALL SELECT 'index:' || c.relname || ':' || coalesce(obj_description(c.oid, 'pg_class'), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child_parent_idx' UNION ALL SELECT 'constraint:' || k.conname || ':' || coalesce(obj_description(k.oid, 'pg_constraint'), '') FROM pg_constraint k JOIN pg_namespace n ON n.oid = k.connamespace WHERE n.nspname = $1 AND k.conname = 'child_parent_fk' UNION ALL SELECT 'trigger:' || t.tgname || ':' || replace(pg_get_triggerdef(t.oid), $1 || '.', '') FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT t.tgisinternal", &[&schema]).await
+        };
+        let details = object_details("ordinary_bulk").await?;
+        assert_eq!(details, object_details("ordinary_plain").await?);
+        assert!(details.contains("index:child_parent_idx:parent lookup"));
+        assert!(details.contains("constraint:child_parent_fk:parent integrity"));
         Ok(())
     })
 }
