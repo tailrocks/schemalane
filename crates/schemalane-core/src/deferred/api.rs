@@ -3,6 +3,7 @@
 use deadpool_postgres::Pool;
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio_postgres::Client;
 
@@ -22,6 +23,12 @@ use crate::{
 
 const WORKER_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const APPLY_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn contention_delay() -> std::time::Duration {
+    static NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % 8;
+    std::time::Duration::from_millis(50 + slot * 1_250)
+}
 
 fn apply_acquire_timeout() -> SchemalaneError {
     SchemalaneError::Internal(
@@ -141,9 +148,10 @@ impl SchemalaneMigrator {
                 {
                     Some(report) => return Ok(report),
                     None => {
+                        // Separate simultaneous retries by more than a worker checkout
+                        // attempt so they do not repeatedly take the last pool slots together.
                         tokio::time::sleep_until(
-                            (tokio::time::Instant::now() + std::time::Duration::from_millis(50))
-                                .min(deadline),
+                            (tokio::time::Instant::now() + contention_delay()).min(deadline),
                         )
                         .await;
                     }

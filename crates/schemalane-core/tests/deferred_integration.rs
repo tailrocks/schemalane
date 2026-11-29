@@ -297,12 +297,12 @@ fn distinct_targets_share_two_connection_pool_without_deadlock() -> TestResult {
         let b = tokio::spawn(async move { runner_b.apply_deferred(&pool_b, &ApplyDeferredOptions::new().with_concurrently(true)).await });
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if pool.status().available < pool.status().size { break; }
+                let waiting: i64 = transaction.query_one("SELECT count(*) FROM pg_catalog.pg_locks WHERE relation IN ('a.flyway_schema_history'::regclass, 'b.flyway_schema_history'::regclass) AND NOT granted", &[]).await?.get(0);
+                if waiting == 2 { break; }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok::<(), tokio_postgres::Error>(())
         }).await??;
-        tokio::time::sleep(Duration::from_millis(300)).await;
         transaction.commit().await?;
         tokio::time::timeout(Duration::from_secs(30), async { a.await??; b.await??; Ok::<(), Box<dyn Error>>(()) }).await.expect("appliers must not exhaust the shared pool")?;
         Ok(())
