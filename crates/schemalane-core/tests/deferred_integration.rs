@@ -78,6 +78,34 @@ type TestResult = Result<(), Box<dyn Error + 'static>>;
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn deferred_partition_and_generated_names_match_plain_execution() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let cases = [
+            "CREATE TABLE r(id int PRIMARY KEY); CREATE TABLE p(k int, x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES r) PARTITION BY RANGE(k); CREATE TABLE c(k int, x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES r); ALTER TABLE p ATTACH PARTITION c FOR VALUES FROM (0) TO (10);",
+            "CREATE TABLE p(id int PRIMARY KEY) PARTITION BY RANGE(id); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE TABLE r(pid int REFERENCES c(id)); ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE;",
+            "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE q(id int PRIMARY KEY); CREATE TABLE c (FOREIGN KEY(id) REFERENCES p, id int REFERENCES q DEFERRABLE); ALTER TABLE c DROP CONSTRAINT c_id_fkey;",
+            "CREATE TABLE z(x int); CREATE TABLE p(x int) PARTITION BY RANGE(x); CREATE TABLE c PARTITION OF p FOR VALUES FROM (0) TO (10); CREATE INDEX c_x_idx ON z(x); CREATE INDEX parentidx ON p(x);",
+        ];
+        let pool = create_pool(&db_url, 4)?;
+        for (i, sql) in cases.iter().enumerate() {
+            let (_temp, dir) = migrations(&[("V1__case.sql", sql)])?;
+            let plain = format!("ordering_plain_{i}");
+            let bulk = format!("ordering_bulk_{i}");
+            migrator(&dir, &plain).up(&pool).await?;
+            let runner = migrator(&dir, &bulk);
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            runner.apply_deferred(&pool, &ApplyDeferredOptions::new().with_parallelism(3)).await?;
+            assert_eq!(constraint_definitions(&pool, &bulk).await?, constraint_definitions(&pool, &plain).await?, "case {i}");
+            assert_eq!(index_definitions(&pool, &bulk).await?, index_definitions(&pool, &plain).await?, "case {i}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn added_check_cannot_write_around_pending_foreign_key() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;

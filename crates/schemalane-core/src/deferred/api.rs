@@ -228,6 +228,19 @@ impl SchemalaneMigrator {
         if workers == 1 || indexes.len() < 2 {
             return apply_index_group(session, repository, indexes, options.concurrently).await;
         }
+        // A partitioned build creates child indexes with generated names, potentially
+        // in other schemas. Preserve origin order against every other index build.
+        let targets: Vec<String> = indexes
+            .iter()
+            .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
+            .collect();
+        let has_partitioned_target: bool = session.query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')",
+            &[&targets],
+        ).await?.get(0);
+        if has_partitioned_target {
+            return apply_index_group(session, repository, indexes, options.concurrently).await;
+        }
         // Named indexes on different tables can build in parallel. PostgreSQL chooses
         // unnamed indexes' names from the entire schema's namespace, so any schema
         // with unnamed indexes must preserve origin order across its tables.

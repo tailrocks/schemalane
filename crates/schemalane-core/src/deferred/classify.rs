@@ -254,6 +254,13 @@ fn classify_alter_table(
             let mut column = (**column).clone();
             let foreign_keys = take_column_foreign_keys(&mut column);
             if foreign_keys.is_empty() {
+                if column
+                    .constraints
+                    .iter()
+                    .any(|node| foreign_key(node).is_some())
+                {
+                    return Ok(Classified::passthrough(statement));
+                }
                 kept.push(cmd_node.clone());
                 continue;
             }
@@ -303,7 +310,15 @@ fn classify_create_table(
         match element.node.as_ref() {
             Some(NodeEnum::ColumnDef(column)) => {
                 let mut column = (**column).clone();
-                constraints.extend(take_column_foreign_keys(&mut column));
+                let foreign_keys = take_column_foreign_keys(&mut column);
+                if column
+                    .constraints
+                    .iter()
+                    .any(|node| foreign_key(node).is_some())
+                {
+                    return Ok(Classified::passthrough(statement));
+                }
+                constraints.extend(foreign_keys);
                 elements.push(wrap(NodeEnum::ColumnDef(Box::new(column))));
             }
             _ => {
@@ -592,7 +607,11 @@ fn flush_for_alter_table<'a>(
             continue;
         }
         let is = |kind: AlterTableType| kind as i32 == cmd.subtype;
-        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtDropColumn) {
+        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtAttachPartition) {
+            // Attachment can reuse constraints and indexes on either side, including
+            // descendants whose names are not present in this statement.
+            pending.iter().collect()
+        } else if is(AlterTableType::AtDropColumn) {
             // Parent column drops propagate to descendants and their dependencies.
             pending.iter().collect()
         } else if is(AlterTableType::AtAlterColumnType)
@@ -600,18 +619,20 @@ fn flush_for_alter_table<'a>(
             || is(AlterTableType::AtDropExpression)
         {
             entries_using_column(pending, relation, &cmd.name)
-        } else if is(AlterTableType::AtDropConstraint)
-            || is(AlterTableType::AtAlterConstraint)
-            || is(AlterTableType::AtValidateConstraint)
+        } else if is(AlterTableType::AtDropConstraint) {
+            // A parent constraint can own indexes on descendants referenced by FKs.
+            pending
+                .iter()
+                .filter(|entry| entry.kind == DeferredKind::ForeignKey)
+                .collect()
+        } else if is(AlterTableType::AtAlterConstraint) || is(AlterTableType::AtValidateConstraint)
         {
             pending
                 .iter()
                 .filter(|entry| {
                     entry.kind == DeferredKind::ForeignKey
                         && (entry.relation_name == relation
-                            && entry.created_name().is_none_or(|name| name == cmd.name)
-                            || is(AlterTableType::AtDropConstraint)
-                                && entry.referenced_relation.as_deref() == Some(relation))
+                            && entry.created_name().is_none_or(|name| name == cmd.name))
                 })
                 .collect()
         } else {
@@ -725,6 +746,33 @@ mod tests {
             .as_ref()
             .and_then(|node| node.node.clone())
             .expect("node")
+    }
+
+    #[test]
+    fn partition_attachment_and_parent_constraint_drop_flush_foreign_keys() {
+        let foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("fk"));
+        for sql in [
+            "ALTER TABLE parent ATTACH PARTITION child FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE parent DROP CONSTRAINT parent_pkey CASCADE",
+        ] {
+            assert_eq!(
+                entries_to_flush(&node_of(sql), std::slice::from_ref(&foreign_key)).len(),
+                1,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_inline_foreign_key_preserves_generated_name_order() {
+        for sql in [
+            "CREATE TABLE c (FOREIGN KEY(id) REFERENCES p, id int REFERENCES q DEFERRABLE)",
+            "ALTER TABLE c ADD FOREIGN KEY(id) REFERENCES p, ADD COLUMN other int REFERENCES q DEFERRABLE",
+        ] {
+            let classified = classify_sql(sql, default_policy());
+            assert_eq!(classified.run.as_deref(), Some(sql));
+            assert!(classified.deferred.is_empty());
+        }
     }
 
     #[test]
