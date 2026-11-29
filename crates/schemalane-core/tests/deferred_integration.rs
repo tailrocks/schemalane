@@ -2899,6 +2899,34 @@ fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn potentially_executable_sql_flushes_pending_comments_before_commit() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__index.sql",
+        "CREATE TABLE records (id int); CREATE INDEX described_idx ON records (id); \
+         COMMENT ON INDEX described_idx IS 'record lookup';",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "bulk_commit_barrier");
+        let policy = DeferPolicy::default();
+        runner.up_deferred(&pool, &policy).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 2);
+        fs::write(
+            dir.join("V2__set.sql"),
+            "SET application_name = 'migration';",
+        )?;
+        runner.up_deferred(&pool, &policy).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().all(|entry| entry.flushed));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn unrelated_deferred_trigger_does_not_flush_new_declarative_ddl() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;

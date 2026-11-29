@@ -405,16 +405,8 @@ impl Deferral<'_> {
         client: &Transaction<'_>,
     ) -> Result<(), SchemalaneError> {
         if self.pending.iter().any(|entry| entry.kind.is_comment()) {
-            let row = client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgdeferrable)",
-                    &[],
-                )
-                .await?;
-            // A previous write may have queued a trigger that runs at commit.
-            if row.get(0) {
-                self.flush_for(client, None).await?;
-            }
+            // Earlier SQL may have queued a trigger that observes these objects at commit.
+            self.flush_for(client, None).await?;
         }
         Ok(())
     }

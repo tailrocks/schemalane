@@ -142,6 +142,9 @@ continuing. A regular BEFORE UPDATE trigger on an ordinary non-inherited table c
 be created without flushing pending work when it has no column list, WHEN clause,
 transition relations, or constraint attributes. Other trigger forms flush pending
 work. Unrelated utility statements can still run without a flush.
+When a transactional migration executes SQL that may queue deferred triggers,
+pending comments and their objects are flushed before commit, even if no trigger
+was queued. This preserves what a trigger can observe at commit.
 Schemalane can defer a comment on a named index or foreign key when it can
 identify the pending object in the same migration. A comment on an object from
 an earlier migration or on an ambiguous target runs in migration order.
