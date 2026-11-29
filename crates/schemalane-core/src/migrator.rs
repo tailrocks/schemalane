@@ -576,8 +576,6 @@ impl SchemalaneMigrator {
         }
     }
 
-    pub(crate) async fn finish_locked_session<T>(
-        session: &Client,
     pub(crate) async fn try_acquire_locked_session(
         &self,
         pool: &Pool,
@@ -593,6 +591,8 @@ impl SchemalaneMigrator {
         Ok(acquired.then_some((session, lock_id)))
     }
 
+    pub(crate) async fn finish_locked_session<T>(
+        session: &Client,
         lock_id: i64,
         result: Result<T, SchemalaneError>,
     ) -> Result<T, SchemalaneError> {
