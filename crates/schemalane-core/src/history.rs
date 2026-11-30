@@ -41,9 +41,11 @@ impl HistoryRepository {
     }
 
     pub(crate) async fn ensure_table(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let success_idx = quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx"));
-        let ddl = format!(
-            "\
+        crate::deferred::run::with_catalog_path(client, false, async {
+            let success_idx =
+                quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx"));
+            let ddl = format!(
+                "\
 CREATE TABLE IF NOT EXISTS {table} (\
 \"installed_rank\" INTEGER NOT NULL,\
 \"version\" VARCHAR(50),\
@@ -58,44 +60,52 @@ CREATE TABLE IF NOT EXISTS {table} (\
 CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
 );\
 CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
-            table = self.qualified,
-            pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
-        );
-        client.batch_execute(&ddl).await?;
-        Ok(())
+                table = self.qualified,
+                pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
+            );
+            client.batch_execute(&ddl).await?;
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
-        let row = client
-            .query_one(
-                "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists",
-                &[&self.qualified],
-            )
-            .await?;
-        Ok(row.get("exists"))
+        crate::deferred::run::with_catalog_path(client, false, async {
+            let row = client
+                .query_one(
+                    "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists",
+                    &[&self.qualified],
+                )
+                .await?;
+            Ok(row.get("exists"))
+        })
+        .await
     }
 
     pub(crate) async fn load(&self, client: &Client) -> Result<Vec<HistoryRow>, SchemalaneError> {
-        let query = format!(
-            "SELECT {} FROM {} ORDER BY \"installed_rank\" ASC",
-            Self::SELECT_COLUMNS,
-            self.qualified
-        );
-        let rows = client.query(&query, &[]).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| HistoryRow {
-                installed_rank: row.get("installed_rank"),
-                version: row.get("version"),
-                description: row.get("description"),
-                migration_type: row.get("type"),
-                script: row.get("script"),
-                checksum: row.get("checksum"),
-                installed_on: row.get("installed_on"),
-                execution_time: row.get("execution_time"),
-                success: row.get("success"),
-            })
-            .collect())
+        crate::deferred::run::with_catalog_path(client, false, async {
+            let query = format!(
+                "SELECT {} FROM {} ORDER BY \"installed_rank\" ASC",
+                Self::SELECT_COLUMNS,
+                self.qualified
+            );
+            let rows = client.query(&query, &[]).await?;
+            Ok(rows
+                .into_iter()
+                .map(|row| HistoryRow {
+                    installed_rank: row.get("installed_rank"),
+                    version: row.get("version"),
+                    description: row.get("description"),
+                    migration_type: row.get("type"),
+                    script: row.get("script"),
+                    checksum: row.get("checksum"),
+                    installed_on: row.get("installed_on"),
+                    execution_time: row.get("execution_time"),
+                    success: row.get("success"),
+                })
+                .collect())
+        })
+        .await
     }
 
     pub(crate) async fn insert_client(
@@ -105,25 +115,28 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-            self.qualified,
-            Self::INSERT_COLUMNS
-        );
-        let version = Some(history.version);
-        let params: Vec<&(dyn ToSql + Sync)> = vec![
-            &history.installed_rank,
-            &version,
-            &history.description,
-            &history.migration_type,
-            &history.script,
-            &history.checksum,
-            &history.installed_by,
-            &execution_time,
-            &success,
-        ];
-        client.execute(&sql, &params).await?;
-        Ok(())
+        crate::deferred::run::with_catalog_path(client, false, async {
+            let sql = format!(
+                "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                self.qualified,
+                Self::INSERT_COLUMNS
+            );
+            let version = Some(history.version);
+            let params: Vec<&(dyn ToSql + Sync)> = vec![
+                &history.installed_rank,
+                &version,
+                &history.description,
+                &history.migration_type,
+                &history.script,
+                &history.checksum,
+                &history.installed_by,
+                &execution_time,
+                &success,
+            ];
+            client.execute(&sql, &params).await?;
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn insert_transaction(
@@ -132,26 +145,29 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
         history: &HistoryWrite<'_>,
         execution_time: i32,
     ) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-            self.qualified,
-            Self::INSERT_COLUMNS
-        );
-        let version = Some(history.version);
-        let success = true;
-        let params: Vec<&(dyn ToSql + Sync)> = vec![
-            &history.installed_rank,
-            &version,
-            &history.description,
-            &history.migration_type,
-            &history.script,
-            &history.checksum,
-            &history.installed_by,
-            &execution_time,
-            &success,
-        ];
-        transaction.execute(&sql, &params).await?;
-        Ok(())
+        crate::deferred::run::with_catalog_path(transaction, true, async {
+            let sql = format!(
+                "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                self.qualified,
+                Self::INSERT_COLUMNS
+            );
+            let version = Some(history.version);
+            let success = true;
+            let params: Vec<&(dyn ToSql + Sync)> = vec![
+                &history.installed_rank,
+                &version,
+                &history.description,
+                &history.migration_type,
+                &history.script,
+                &history.checksum,
+                &history.installed_by,
+                &execution_time,
+                &success,
+            ];
+            transaction.execute(&sql, &params).await?;
+            Ok(())
+        })
+        .await
     }
 }
 use crate::SchemalaneError;

@@ -399,6 +399,38 @@ fn deferred_record_and_apply_ignore_shadowed_catalogs() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn catalog_boundary_preserves_ordinary_role_search_path() -> TestResult {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[(
+            "V1__boundary.sql",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);",
+        )])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let admin = create_pool(&db_url, 1)?;
+            let client = admin.get().await?;
+            client.batch_execute("CREATE ROLE boundary_runner NOLOGIN; GRANT CREATE ON DATABASE postgres TO boundary_runner; CREATE SCHEMA boundary_lookup; GRANT USAGE ON SCHEMA boundary_lookup TO boundary_runner; CREATE TABLE boundary_lookup.pg_class (id integer)").await?;
+            drop(client);
+            let mut config: tokio_postgres::Config = db_url.parse()?;
+            config.options("-c role=boundary_runner -c search_path=boundary_lookup,pg_catalog");
+            let pool = pool_from_config(config, 2)?;
+            let runner = migrator(&dir, "boundary_target");
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+            runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+            assert!(runner.verify_deferred(&pool).await?.ok);
+            let client = pool.get().await?;
+            let path: String = client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).await?.get(0);
+            assert_eq!(path, "boundary_lookup,pg_catalog");
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partitioned_only_index_is_available_for_child_attachment() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;

@@ -56,7 +56,7 @@ impl Deferral<'_> {
             self.held_entries.retain(|entry| entry.script != script);
             self.pending = self
                 .repository
-                .load(client)
+                .load(client, false)
                 .await?
                 .into_iter()
                 .filter(|entry| {
@@ -125,7 +125,17 @@ impl Deferral<'_> {
             } else {
                 crate::ident::qualified_table(&relation.schemaname, &relation.relname)
             };
-            let immediate: bool = client.query_one("SELECT COALESCE((SELECT relkind = 'm' OR (relkind = 'p' AND $2) FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)), FALSE)", &[&name, &(!relation.inh)]).await?.get(0);
+            // Resolve the migration's target before isolating the catalog query.
+            let oid: Option<u32> = client
+                .query_one(
+                    "SELECT pg_catalog.to_regclass($1)::pg_catalog.oid",
+                    &[&name],
+                )
+                .await?
+                .get(0);
+            let immediate: bool = with_catalog_path(client, true, async {
+                Ok(client.query_one("SELECT COALESCE((SELECT relkind = 'm' OR (relkind = 'p' AND $2) FROM pg_catalog.pg_class WHERE oid = $1), FALSE)", &[&oid, &(!relation.inh)]).await?.get(0))
+            }).await?;
             if immediate {
                 due.extend(
                     self.pending
@@ -317,7 +327,7 @@ impl Deferral<'_> {
         }
         self.pending = self
             .repository
-            .load(client)
+            .load(client, local)
             .await?
             .into_iter()
             .filter(|entry| {
@@ -531,6 +541,30 @@ async fn validate_search_path(
         )));
     }
     Ok(())
+}
+
+pub(crate) async fn with_catalog_path<C, T>(
+    client: &C,
+    local: bool,
+    operation: impl std::future::Future<Output = Result<T, SchemalaneError>>,
+) -> Result<T, SchemalaneError>
+where
+    C: GenericClient,
+{
+    let path: String = client
+        .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
+        .await?
+        .get(0);
+    set_search_path(client, "pg_catalog, pg_temp", local).await?;
+    let result = operation.await;
+    let restored = set_search_path(client, &path, local).await;
+    match result {
+        Err(error) => Err(error),
+        Ok(value) => {
+            restored?;
+            Ok(value)
+        }
+    }
 }
 
 async fn set_search_path(

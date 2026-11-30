@@ -9,7 +9,7 @@
 
 mod api;
 mod classify;
-mod run;
+pub(crate) mod run;
 mod store;
 
 use serde::Serialize;

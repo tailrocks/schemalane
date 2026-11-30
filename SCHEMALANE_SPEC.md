@@ -148,6 +148,11 @@ the migration role, and superusers; other non-superuser roles must not have
 effective CREATE privilege, including through membership. Role membership
 administrators remain trusted. Existing objects in those schemas and their
 owners must also remain trusted; the ACL check does not pin object definitions.
+Database administrators and other roles able to alter the trusted catalogs,
+schema ownership, role membership, or ACLs must not change them concurrently
+with validation or deferred execution. These checks do not lock that state.
+Internal metadata and catalog checks use a catalog-first path; relation lookup
+for migration statements uses the migration's own path.
 The role's own temporary schema is accepted. Recorded schemas must remain
 visible at replay.
 On installations where `public` grants CREATE to PUBLIC, revoke that grant or

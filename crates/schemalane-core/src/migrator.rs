@@ -159,8 +159,8 @@ impl SchemalaneMigrator {
             self.ensure_target_schema(client).await?;
             self.set_search_path(client).await?;
             if defer.is_some() {
-                deferred_repository.validate_namespace(client).await?;
-                deferred_repository.validate_history(client, &self.config.history_table).await?;
+                deferred_repository.validate_namespace(client, false).await?;
+                deferred_repository.validate_history(client, &self.config.history_table, false).await?;
             }
             history_repository.ensure_table(client).await?;
             let installed_by = self.resolve_installed_by(client).await?;
@@ -168,7 +168,7 @@ impl SchemalaneMigrator {
             Self::ensure_no_blocking_history(&migrations, &history)?;
             let mut deferral = if let Some(policy) = defer {
                 deferred_repository.ensure_table(client).await?;
-                let entries = deferred_repository.load(client).await?;
+                let entries = deferred_repository.load(client, false).await?;
                 let latest = latest_history_by_script(&history);
                 if entries.iter().any(|entry| entry.status == DeferredStatus::Applied && entry.flushed && !latest.contains_key(entry.script.as_str())) {
                     return Err(SchemalaneError::Validation("cannot safely replay an interrupted migration after it flushed deferred work; inspect and repair its database state".to_owned()));
@@ -240,7 +240,7 @@ impl SchemalaneMigrator {
 
     /// Compares discovered migrations with schema history without changing either.
     pub async fn status(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
-        let client = pool.get().await?;
+        let client = OwnedSession::new(pool.get().await?);
         let migrations = self.discover_migrations()?;
         let history_repository = self.history_repository();
 
@@ -264,7 +264,7 @@ impl SchemalaneMigrator {
     /// migrations return exit condition 3. Pending migrations are valid.
     pub async fn validate(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
         let migrations = self.discover_migrations()?;
-        let client = pool.get().await?;
+        let client = OwnedSession::new(pool.get().await?);
         let repository = self.history_repository();
         let history = if repository.exists(&client).await? {
             repository.load(&client).await?
@@ -289,8 +289,8 @@ impl SchemalaneMigrator {
     pub async fn plan_up(&self, pool: &Pool) -> Result<UpPlan, SchemalaneError> {
         let migrations = self.discover_migrations()?;
         self.ensure_rust_executors_registered(&migrations)?;
-        let client = pool.get().await?;
-        crate::sql_analysis::ensure_lexical_settings(&**client).await?;
+        let client = OwnedSession::new(pool.get().await?);
+        crate::sql_analysis::ensure_lexical_settings(&*client).await?;
         let repository = self.history_repository();
         let history = if repository.exists(&client).await? {
             repository.load(&client).await?
@@ -395,9 +395,11 @@ impl SchemalaneMigrator {
             self.reset_target_schema(client).await?;
             self.set_search_path(client).await?;
             if defer.is_some() {
-                deferred_repository.validate_namespace(client).await?;
                 deferred_repository
-                    .validate_history(client, &self.config.history_table)
+                    .validate_namespace(client, false)
+                    .await?;
+                deferred_repository
+                    .validate_history(client, &self.config.history_table, false)
                     .await?;
             }
             history_repository.ensure_table(client).await?;

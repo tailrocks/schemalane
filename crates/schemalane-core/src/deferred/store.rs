@@ -3,6 +3,7 @@
 use tokio_postgres::{Client, GenericClient, Row};
 
 use super::classify::NewEntry;
+use super::run::with_catalog_path;
 use super::{DeferredEntry, DeferredKind, DeferredStatus};
 use crate::SchemalaneError;
 use crate::ident::{bounded_name, qualified_table, quote_ident};
@@ -32,8 +33,8 @@ impl DeferredRepository {
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         let transaction = client.transaction().await?;
-        self.validate_namespace(&transaction).await?;
-        if self.exists(&transaction).await? {
+        self.validate_namespace(&transaction, true).await?;
+        if self.exists(&transaction, true).await? {
             transaction.commit().await?;
             return Ok(());
         }
@@ -74,8 +75,12 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             pk = quote_ident(&bounded_name(&self.table, "_pk")),
             origin = quote_ident(&bounded_name(&self.table, "_origin_uq")),
         );
-        transaction.batch_execute(&ddl).await?;
-        if !self.exists(&transaction).await? {
+        with_catalog_path(&transaction, true, async {
+            transaction.batch_execute(&ddl).await?;
+            Ok(())
+        })
+        .await?;
+        if !self.exists(&transaction, true).await? {
             return Err(SchemalaneError::Validation(format!(
                 "{} was not created as a trusted deferred sidecar",
                 self.qualified
@@ -88,7 +93,9 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
     pub(crate) async fn validate_namespace(
         &self,
         client: &impl GenericClient,
+        local: bool,
     ) -> Result<(), SchemalaneError> {
+        with_catalog_path(client, local, async {
         let row = client.query_opt("SELECT (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) OR (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'pg_database_owner') AND (SELECT datdba FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user))) AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a WHERE a.grantee <> n.nspowner AND a.privilege_type = 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = $1", &[&self.schema]).await?;
         if row.is_none_or(|row| row.get::<_, Option<bool>>(0) != Some(true)) {
             return Err(SchemalaneError::Validation(format!(
@@ -97,13 +104,16 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             )));
         }
         Ok(())
+        }).await
     }
 
     pub(crate) async fn validate_history(
         &self,
         client: &impl GenericClient,
         history: &str,
+        local: bool,
     ) -> Result<(), SchemalaneError> {
+        with_catalog_path(client, local, async {
         let name = qualified_table(&self.schema, history);
         let row = client.query_one("SELECT c.oid IS NULL OR (c.relkind = 'r' AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid) AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a WHERE a.grantee <> c.relowner) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE a.attrelid = c.oid AND x.grantee <> c.relowner)) FROM (SELECT pg_catalog.to_regclass($1::text) AS oid) target LEFT JOIN pg_catalog.pg_class c ON c.oid = target.oid", &[&name]).await?;
         if !row.get::<_, bool>(0) {
@@ -112,13 +122,16 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             )));
         }
         Ok(())
+        }).await
     }
 
     pub(crate) async fn exists(
         &self,
         client: &impl GenericClient,
+        local: bool,
     ) -> Result<bool, SchemalaneError> {
-        self.validate_namespace(client).await?;
+        with_catalog_path(client, local, async {
+        self.validate_namespace(client, local).await?;
         let row = client
             .query_one(
                 "SELECT c.oid IS NOT NULL AS exists, pg_catalog.obj_description(c.oid, 'pg_class') AS marker, \
@@ -160,40 +173,47 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             )));
         }
         Ok(exists)
+        }).await
     }
 
     /// Loads every entry in execution order; an absent table means no entries.
     pub(crate) async fn load(
         &self,
         client: &impl GenericClient,
+        local: bool,
     ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
-        if !self.exists(client).await? {
-            return Ok(Vec::new());
-        }
-        let query = format!(
-            "SELECT {} FROM {} ORDER BY \"seq\" ASC",
-            Self::COLUMNS,
-            self.qualified
-        );
-        let rows = client.query(&query, &[]).await?;
-        rows.iter().map(entry_from_row).collect()
+        with_catalog_path(client, local, async {
+            if !self.exists(client, local).await? {
+                return Ok(Vec::new());
+            }
+            let query = format!(
+                "SELECT {} FROM {} ORDER BY \"seq\" ASC",
+                Self::COLUMNS,
+                self.qualified
+            );
+            let rows = client.query(&query, &[]).await?;
+            rows.iter().map(entry_from_row).collect()
+        })
+        .await
     }
 
     pub(crate) async fn count_pending(
         &self,
         client: &impl GenericClient,
     ) -> Result<usize, SchemalaneError> {
+        with_catalog_path(client, false, async {
         let row = client.query_one("SELECT pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
         if row.get::<_, Option<bool>>(0) != Some(true) {
             return Ok(0);
         }
-        self.exists(client).await?;
+        self.exists(client, false).await?;
         let query = format!(
             "SELECT count(*) AS pending FROM {} WHERE \"status\" = 'pending'",
             self.qualified
         );
         let count: i64 = client.query_one(&query, &[]).await?.get("pending");
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
+        }).await
     }
 
     /// Records an entry once per origin; a retried migration does not duplicate it.
@@ -246,6 +266,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         script: &str,
         checksum: Option<i32>,
     ) -> Result<(), SchemalaneError> {
+        with_catalog_path(client, false, async {
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM {} WHERE \"script\" = $1 AND \"migration_checksum\" IS DISTINCT FROM $2)",
             self.qualified
@@ -257,6 +278,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             )));
         }
         Ok(())
+        }).await
     }
 
     pub(crate) async fn record_staged_foreign_key(

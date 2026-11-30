@@ -10,7 +10,7 @@ use tokio_postgres::Client;
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
     has_partitioned_index_target, index_catalog, index_sql, use_entry_context,
-    validate_foreign_key,
+    validate_foreign_key, with_catalog_path,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -103,8 +103,8 @@ impl SchemalaneMigrator {
 
     /// Lists the deferred set without changing the database.
     pub async fn deferred_status(&self, pool: &Pool) -> Result<DeferredReport, SchemalaneError> {
-        let client = pool.get().await?;
-        let entries = self.deferred_repository().load(&**client).await?;
+        let client = crate::migrator::OwnedSession::new(pool.get().await?);
+        let entries = self.deferred_repository().load(&*client, false).await?;
         let pending = entries
             .iter()
             .filter(|entry| entry.status == DeferredStatus::Pending)
@@ -165,9 +165,9 @@ impl SchemalaneMigrator {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             self.set_search_path(client).await?;
-            repository.validate_namespace(client).await?;
+            repository.validate_namespace(client, false).await?;
             repository
-                .validate_history(client, &self.config.history_table)
+                .validate_history(client, &self.config.history_table, false)
                 .await?;
             let history = self.history_repository();
             if history.exists(client).await? {
@@ -176,7 +176,7 @@ impl SchemalaneMigrator {
             }
             apply_session_settings(client, &options.session_settings).await?;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            let entries = repository.load(client).await?;
+            let entries = repository.load(client, false).await?;
             let migrations = self.discover_migrations()?;
             let history_rows = if history.exists(client).await? {
                 history.load(client).await?
@@ -301,8 +301,8 @@ impl SchemalaneMigrator {
         &self,
         pool: &Pool,
     ) -> Result<DeferredVerification, SchemalaneError> {
-        let client = pool.get().await?;
-        let entries = self.deferred_repository().load(&**client).await?;
+        let client = crate::migrator::OwnedSession::new(pool.get().await?);
+        let entries = self.deferred_repository().load(&*client, false).await?;
         let mut verified = Vec::with_capacity(entries.len());
         let mut ok = true;
         for entry in entries {
@@ -332,6 +332,7 @@ impl SchemalaneMigrator {
         client: &Client,
         entry: &DeferredEntry,
     ) -> Result<(bool, bool), SchemalaneError> {
+        with_catalog_path(client, false, async {
         let Some(name) = entry.created_name() else {
             return Ok((false, false));
         };
@@ -367,6 +368,7 @@ impl SchemalaneMigrator {
                 .await?
         };
         Ok(row.map_or((false, false), |row| (true, row.get("valid"))))
+        }).await
     }
 }
 
@@ -374,6 +376,7 @@ async fn preflight_concurrent_index_targets(
     client: &impl tokio_postgres::GenericClient,
     indexes: &[DeferredEntry],
 ) -> Result<(), SchemalaneError> {
+    with_catalog_path(client, false, async {
     if indexes.is_empty() {
         return Ok(());
     }
@@ -395,6 +398,7 @@ async fn preflight_concurrent_index_targets(
         }
     }
     Ok(())
+    }).await
 }
 
 async fn apply_index_group(
