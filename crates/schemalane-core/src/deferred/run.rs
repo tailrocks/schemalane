@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{classify, defers_index};
-use super::comments::{Work, attached_comments, classify_comment, commented_parents, finish_work};
+use super::comments::{
+    Work, attached_comments, classify_comment, commented_parents, finish_work,
+    is_existing_primary_key,
+};
 use super::store::{DeferredRepository, Origin};
 use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
@@ -215,11 +218,25 @@ impl Deferral<'_> {
             }
             _ => false,
         };
+        let harmless_comment = if self.pending.iter().all(|entry| {
+            matches!(
+                entry.kind,
+                super::DeferredKind::ForeignKey | super::DeferredKind::ForeignKeyComment
+            )
+        }) {
+            if let Some(node @ NodeEnum::CommentStmt(_)) = node {
+                is_existing_primary_key(client, node, &self.pending).await?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let mut due: Vec<DeferredEntry> = node
             .map_or_else(
                 || self.pending.iter().collect(),
                 |node| {
-                    if harmless_trigger {
+                    if harmless_trigger || harmless_comment {
                         Vec::new()
                     } else {
                         entries_to_flush(node, &self.pending)

@@ -2685,6 +2685,38 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn primary_key_comment_keeps_unrelated_foreign_key_pending() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, parent_id int);",
+        ),
+        (
+            "V2__constraint.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id); COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "comment_primary_key");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (1, 0));
+        let client = pool.get().await?;
+        let comment: String = client.query_one("SELECT obj_description(oid, 'pg_constraint') FROM pg_catalog.pg_constraint WHERE conrelid = 'comment_primary_key.child'::regclass AND conname = 'child_pkey'", &[]).await?.get(0);
+        assert_eq!(comment, "primary key");
+        drop(client);
+        runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+        assert!(runner.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> TestResult {
     let node = Postgres::default().with_tag("18").start()?;
     let db_url = connection_string(&node)?;

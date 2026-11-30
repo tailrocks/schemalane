@@ -163,6 +163,42 @@ impl<'a> Target<'a> {
     }
 }
 
+/// Only an existing primary key is known not to be a pending foreign key.
+pub(super) async fn is_existing_primary_key(
+    client: &impl GenericClient,
+    node: &NodeEnum,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let Some(target) = Target::parse(node) else {
+        return Ok(false);
+    };
+    let Some(table) = target.table else {
+        return Ok(false);
+    };
+    if pending.iter().any(|entry| {
+        target.matches_parent_kind(entry)
+            && entry.relation_name == table
+            && entry
+                .object_name
+                .as_deref()
+                .is_none_or(|name| name == target.name)
+    }) {
+        return Ok(false);
+    }
+    let relation = target.schema.map_or_else(
+        || quote_ident(table),
+        |schema| qualified_table(schema, table),
+    );
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+         WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2 AND k.contype = 'p')",
+            &[&relation, &target.name],
+        )
+        .await?
+        .get(0))
+}
+
 /// Classifies comments only after their exact target is known.
 pub(super) async fn classify_comment<'a>(
     client: &impl GenericClient,
