@@ -2685,17 +2685,17 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn primary_key_comment_keeps_unrelated_foreign_key_pending() -> TestResult {
+fn existing_constraint_comments_keep_unrelated_foreign_key_pending() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
             "V1__tables.sql",
-            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, parent_id int);",
+            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, parent_id int, CONSTRAINT child_unique UNIQUE (parent_id), CONSTRAINT child_check CHECK (id > 0));",
         ),
         (
             "V2__constraint.sql",
-            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id); COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key';",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id); COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key'; COMMENT ON CONSTRAINT child_unique ON child IS 'unique'; COMMENT ON CONSTRAINT child_check ON child IS 'check';",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -2705,12 +2705,45 @@ fn primary_key_comment_keeps_unrelated_foreign_key_pending() -> TestResult {
         let status = runner.deferred_status(&pool).await?;
         assert_eq!((status.pending, status.applied), (1, 0));
         let client = pool.get().await?;
-        let comment: String = client.query_one("SELECT obj_description(oid, 'pg_constraint') FROM pg_catalog.pg_constraint WHERE conrelid = 'comment_primary_key.child'::regclass AND conname = 'child_pkey'", &[]).await?.get(0);
-        assert_eq!(comment, "primary key");
+        let comments: i64 = client.query_one("SELECT count(*) FROM pg_catalog.pg_constraint WHERE conrelid = 'comment_primary_key.child'::regclass AND (conname, obj_description(oid, 'pg_constraint')) IN (('child_pkey', 'primary key'), ('child_unique', 'unique'), ('child_check', 'check'))", &[]).await?.get(0);
+        assert_eq!(comments, 3);
         drop(client);
         runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
         assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
         assert!(runner.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn existing_and_pending_constraint_comments_match_plain_finalization() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, parent_id int, CONSTRAINT child_unique UNIQUE (parent_id), CONSTRAINT child_check CHECK (id > 0));",
+        ),
+        (
+            "V2__comments.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id); COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key'; COMMENT ON CONSTRAINT child_unique ON child IS 'unique'; COMMENT ON CONSTRAINT child_check ON child IS 'check'; COMMENT ON CONSTRAINT child_parent_fk ON child IS 'foreign key';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        migrator(&dir, "comment_plain_constraints").up(&pool).await?;
+        let runner = migrator(&dir, "comment_deferred_constraints");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (0, 2));
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::ForeignKeyComment && entry.flushed));
+        runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert!(runner.verify_deferred(&pool).await?.ok);
+        let query = "SELECT conname || ':' || coalesce(pg_catalog.obj_description(oid, 'pg_constraint'), '') FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass(format('%I.child', $1::text))";
+        assert_eq!(strings(&pool, query, &[&"comment_plain_constraints"]).await?, strings(&pool, query, &[&"comment_deferred_constraints"]).await?);
+        assert_eq!(constraint_definitions(&pool, "comment_plain_constraints").await?, constraint_definitions(&pool, "comment_deferred_constraints").await?);
+        assert_eq!(history_rows(&pool, "comment_plain_constraints").await?, history_rows(&pool, "comment_deferred_constraints").await?);
         Ok(())
     })
 }

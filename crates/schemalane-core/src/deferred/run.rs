@@ -7,7 +7,7 @@ use tokio_postgres::{GenericClient, Transaction};
 use super::classify::{classify, defers_index};
 use super::comments::{
     Work, attached_comments, classify_comment, commented_parents, finish_work,
-    is_existing_primary_key,
+    is_existing_unrelated_constraint,
 };
 use super::store::{DeferredRepository, Origin};
 use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
@@ -225,7 +225,7 @@ impl Deferral<'_> {
             )
         }) {
             if let Some(node @ NodeEnum::CommentStmt(_)) = node {
-                is_existing_primary_key(client, node, &self.pending).await?
+                is_existing_unrelated_constraint(client, node, &self.pending).await?
             } else {
                 false
             }

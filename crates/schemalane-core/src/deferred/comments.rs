@@ -163,8 +163,8 @@ impl<'a> Target<'a> {
     }
 }
 
-/// Only an existing primary key is known not to be a pending foreign key.
-pub(super) async fn is_existing_primary_key(
+/// Existing primary, unique and check constraints are not pending foreign keys.
+pub(super) async fn is_existing_unrelated_constraint(
     client: &impl GenericClient,
     node: &NodeEnum,
     pending: &[DeferredEntry],
@@ -192,7 +192,8 @@ pub(super) async fn is_existing_primary_key(
     Ok(client
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-         WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2 AND k.contype = 'p')",
+         WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2 \
+         AND k.contype IN ('p', 'u', 'c'))",
             &[&relation, &target.name],
         )
         .await?
