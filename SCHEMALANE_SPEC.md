@@ -98,8 +98,11 @@ When `--migration-dir` points to a migration crate with `Cargo.toml`, CLI execut
 ### 2.3 Read-only Validation and Planning
 
 `validate` compares discovered migrations with database history without applying
-migrations. Failed history is invalid with exit code 4. Missing or checksum-mismatched
-history is invalid with exit code 3. Pending migrations are valid unless
+migrations. Failed history is invalid with exit code 4. A missing older migration
+or a checksum mismatch is invalid with exit code 3. A successful applied migration
+whose version is newer than every local migration is future: it is allowed, and
+table output warns. With no local versioned migration, every successful history
+row that has a parseable version is future. Pending migrations are valid unless
 `--fail-on-pending` is set, which exits 5. Table output is the status report; JSON
 output is `{ "report": <status>, "validation": { "valid": <bool> } }`.
 
@@ -409,8 +412,13 @@ This produces byte-identical `checksum` values to Flyway for SQL files that don'
   - History row exists with `success = false`
 - `Missing`:
   - Successful history row has no corresponding local migration
+  - Its version is absent, unparseable, or not newer than the highest local version
 - `ChecksumMismatch`:
   - Successful history row exists for same migration identity, checksum differs
+- `Future`:
+  - Successful history row has no corresponding local migration
+  - Its version is newer than every local migration
+  - With no local versioned migration, every parseable applied version is future
 
 ### 7.1 Drift Definition
 
@@ -418,6 +426,9 @@ Drift is any migration in:
 
 - `Missing`
 - `ChecksumMismatch`
+
+`Future` is not drift. A failed history row is still invalid when its version is
+newer than the local set.
 
 ## 8. Exit Codes
 

@@ -12,6 +12,10 @@ All notable changes to Schemalane are documented here.
 
 ### Changed
 
+- A successful applied migration newer than every local migration is future.
+  `validate` and `migrate` allow it, and the CLI warns. A missing older
+  migration, a failed history row, and a checksum change still fail. With no
+  local versioned migration, every parseable applied version is future.
 - Advisory-lock defaults are now derived from `(schema, history table)` instead of the
   legacy fixed key `7333654209921337`. This removes guaranteed global contention
   between different migration targets in one database; because the target suffix is a

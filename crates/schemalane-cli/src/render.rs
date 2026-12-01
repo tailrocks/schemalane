@@ -129,11 +129,21 @@ pub(crate) fn print_status_overview(report: &StatusReport) {
     if s.checksum_mismatch > 0 {
         parts.push(format!("checksum_mismatch={}", s.checksum_mismatch));
     }
+    if s.future > 0 {
+        parts.push(format!("future={}", s.future));
+    }
     if !parts.is_empty() {
         eprintln!(
             "{} {}",
             "Status:".if_supports_color(Stream::Stderr, |text| text.bright_black()),
             parts.join(" ")
+        );
+    }
+    if s.future > 0 {
+        eprintln!(
+            "{}",
+            "Warning: applied migrations newer than the local set were ignored."
+                .if_supports_color(Stream::Stderr, |text| text.bright_yellow())
         );
     }
     eprintln!();
@@ -143,7 +153,7 @@ fn state_cell(state: MigrationState) -> Cell {
     let label = format!("{state:?}").to_ascii_uppercase();
     let color = match state {
         MigrationState::Success => Color::Green,
-        MigrationState::Pending => Color::Yellow,
+        MigrationState::Pending | MigrationState::Future => Color::Yellow,
         MigrationState::Failed | MigrationState::Missing | MigrationState::ChecksumMismatch => {
             Color::Red
         }

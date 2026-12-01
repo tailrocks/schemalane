@@ -16,10 +16,15 @@ pub enum MigrationState {
     Pending,
     /// The latest history row records an unsuccessful execution.
     Failed,
-    /// A history row has no corresponding local migration.
+    /// A successful history row has no local migration and is not newer than the local set.
     Missing,
     /// Local content differs from the checksum stored in history.
     ChecksumMismatch,
+    /// A successful applied migration whose version is newer than every local migration.
+    ///
+    /// With no local versioned migration, every successful history row that has a
+    /// parseable version is future. Future migrations are allowed and are not drift.
+    Future,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,10 +89,12 @@ pub struct StatusSummary {
     pub pending: usize,
     /// Number of migrations whose latest history row failed.
     pub failed: usize,
-    /// Number of history migrations missing locally.
+    /// Number of history migrations missing locally, excluding future versions.
     pub missing: usize,
     /// Number of applied migrations whose local checksum changed.
     pub checksum_mismatch: usize,
+    /// Number of successful applied migrations newer than the local set.
+    pub future: usize,
 }
 impl StatusSummary {
     /// Creates summary counts in state order.
@@ -97,6 +104,7 @@ impl StatusSummary {
         failed: usize,
         missing: usize,
         checksum_mismatch: usize,
+        future: usize,
     ) -> Self {
         Self {
             success,
@@ -104,6 +112,7 @@ impl StatusSummary {
             failed,
             missing,
             checksum_mismatch,
+            future,
         }
     }
 }
@@ -216,6 +225,24 @@ pub struct UpPlan {
     /// Pending migrations in execution order.
     pub migrations: Vec<PlannedMigration>,
 }
+/// A successful applied version is future when it is newer than every local
+/// version. An empty local set has no highest version, so every parseable
+/// applied version is future. A missing version, or a version that cannot be
+/// parsed, is not future.
+pub(crate) fn applied_version_is_future(
+    version: Option<&str>,
+    migrations: &[DiscoveredMigration],
+) -> bool {
+    let Some(applied) = version.and_then(|value| ParsedVersion::parse(value).ok()) else {
+        return false;
+    };
+    migrations
+        .iter()
+        .map(|migration| &migration.version)
+        .max()
+        .is_none_or(|highest| applied > *highest)
+}
+
 pub(crate) fn build_status_report(
     schema: &str,
     history_table: &str,
@@ -281,6 +308,11 @@ pub(crate) fn build_status_report(
 
     for row in latest.values() {
         if row.success && !local_by_script.contains_key(row.script.as_str()) {
+            let state = if applied_version_is_future(row.version.as_deref(), migrations) {
+                MigrationState::Future
+            } else {
+                MigrationState::Missing
+            };
             entries.push(StatusEntry {
                 version: row.version.clone(),
                 description: row.description.clone(),
@@ -290,7 +322,7 @@ pub(crate) fn build_status_report(
                 installed_rank: Some(row.installed_rank),
                 installed_on: Some(row.installed_on.clone()),
                 execution_time_ms: Some(row.execution_time),
-                state: MigrationState::Missing,
+                state,
             });
         }
     }
@@ -319,6 +351,7 @@ pub(crate) fn build_status_report(
             MigrationState::Failed => summary.failed += 1,
             MigrationState::Missing => summary.missing += 1,
             MigrationState::ChecksumMismatch => summary.checksum_mismatch += 1,
+            MigrationState::Future => summary.future += 1,
         }
     }
 

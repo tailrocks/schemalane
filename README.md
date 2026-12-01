@@ -161,10 +161,12 @@ Validate local migrations against database history without applying anything:
 DATABASE_URL="$DATABASE_URL" cargo run -p schemalane-cli -- migrate validate
 ```
 
-`validate` rejects failed history with exit code 4 and missing or checksum-mismatched
-history with exit code 3. Pending migrations are valid unless
-`--fail-on-pending` is set. `--format table|json` controls output; JSON wraps the
-status report with `"validation": { "valid": ... }`.
+`validate` rejects failed history with exit code 4 and a missing older migration
+or checksum mismatch with exit code 3. A successful applied migration newer than
+the highest local version is reported as future, with a warning, and does not
+fail validation. Pending migrations are valid unless `--fail-on-pending` is set.
+`--format table|json` controls output; JSON wraps the status report with
+`"validation": { "valid": ... }`.
 
 Preview the exact pending `up` plan without applying it:
 
