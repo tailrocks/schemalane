@@ -48,7 +48,15 @@ impl HistoryRepository {
 
     pub(crate) async fn ensure_table(&self, client: &Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
-        if !self.exists(client).await? {
+        let table_present = intended_present(
+            client,
+            CatalogObject::Table {
+                schema: &self.schema,
+                name: &self.history_table,
+            },
+        )
+        .await?;
+        if !table_present {
             let ddl = format!(
                 "\
 CREATE TABLE {table} (\
@@ -80,7 +88,16 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         }
         let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
         let qualified_index = qualified_table(&self.schema, &index);
-        if !relation_exists(client, &qualified_index).await? {
+        let index_present = intended_present(
+            client,
+            CatalogObject::Index {
+                schema: &self.schema,
+                name: &index,
+                table: &self.history_table,
+            },
+        )
+        .await?;
+        if !index_present {
             let ddl = format!(
                 "CREATE INDEX {} ON {} (\"success\")",
                 quote_ident(&index),
