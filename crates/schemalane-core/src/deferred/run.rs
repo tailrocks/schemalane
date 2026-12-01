@@ -598,7 +598,8 @@ impl Deferral<'_> {
             entry.script == migration.script && entry.statement_ordinal == statement_ordinal
         });
         if let Some(NodeEnum::IndexStmt(index)) = node
-            && !eligible_index(client, index, self.policy).await?
+            && (index_name_taken(client, index).await?
+                || !eligible_index(client, index, self.policy).await?)
         {
             if held_here {
                 return Err(SchemalaneError::Validation(format!(
@@ -692,6 +693,18 @@ impl Deferral<'_> {
         };
         let search_path: String = context.get(1);
         validate_search_path(client, Some(&search_path), local).await?;
+        // A key that plain PostgreSQL would reject is executed now, inside this
+        // migration. Deferring it would commit the earlier statements and fail
+        // only when the key is built.
+        if key_conflicts_with_catalog(client, &classified, &target_schema).await? {
+            if held_here {
+                return Err(SchemalaneError::Validation(format!(
+                    "interrupted deferred key target changed for {}",
+                    migration.script
+                )));
+            }
+            return Ok(Prepared::Run(statement.sql.clone()));
+        }
         let settings = semantic_settings(client).await?;
         for entry in &mut classified.deferred {
             if !bind_entry_relations(client, entry, &target_schema, is_create_table).await? {
@@ -1571,6 +1584,89 @@ async fn server_version_num(client: &impl GenericClient) -> Result<u32, Schemala
         .await?
         .get(0);
     Ok(version.parse().unwrap_or(0))
+}
+
+async fn index_name_taken(
+    client: &impl GenericClient,
+    index: &IndexStmt,
+) -> Result<bool, SchemalaneError> {
+    if index.idxname.is_empty() {
+        return Ok(false);
+    }
+    let Some(relation) = index.relation.as_ref() else {
+        return Ok(false);
+    };
+    let table = if relation.schemaname.is_empty() {
+        quote_ident(&relation.relname)
+    } else {
+        crate::ident::qualified_table(&relation.schemaname, &relation.relname)
+    };
+    // The index is created in the table's schema. A pending key flushed ahead of
+    // this statement already owns that name, so plain PostgreSQL rejects it.
+    let taken: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class existing \
+             WHERE existing.relname = $2 AND existing.relnamespace = ( \
+               SELECT c.relnamespace FROM pg_catalog.pg_class c \
+               WHERE c.oid = pg_catalog.to_regclass($1))) \
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+             JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
+             WHERE k.conname = $2 AND r.relnamespace = ( \
+               SELECT c.relnamespace FROM pg_catalog.pg_class c \
+               WHERE c.oid = pg_catalog.to_regclass($1)))",
+            &[&table, &index.idxname],
+        )
+        .await?
+        .get(0);
+    Ok(taken)
+}
+
+async fn key_conflicts_with_catalog(
+    client: &impl GenericClient,
+    classified: &super::classify::Classified,
+    schema: &str,
+) -> Result<bool, SchemalaneError> {
+    for entry in classified
+        .deferred
+        .iter()
+        .filter(|entry| entry.kind.is_key_constraint())
+    {
+        let relation = crate::ident::qualified_table(schema, &entry.relation_name);
+        if entry.kind == super::DeferredKind::PrimaryKey {
+            let exists: bool = client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                     WHERE k.conrelid = pg_catalog.to_regclass($1) \
+                       AND k.contype = 'p' AND k.conparentid = 0)",
+                    &[&relation],
+                )
+                .await?
+                .get(0);
+            if exists {
+                return Ok(true);
+            }
+        }
+        let Some(name) = entry.object_name.as_deref() else {
+            continue;
+        };
+        let taken: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2) \
+                 OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                 JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
+                 WHERE n.nspname = $1 AND k.conname = $2)",
+                &[&schema, &name],
+            )
+            .await?
+            .get(0);
+        if taken {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn keys_still_eligible(
