@@ -566,36 +566,55 @@ fn volatile_default_binds_foreign_key_before_search_path_change() -> TestResult 
     })
 }
 
-#[test]
-#[ignore = "requires Docker daemon"]
-fn randomized_migrations_match_plain_catalog_and_observations() -> TestResult {
-    let runtime = tokio::runtime::Runtime::new()?;
-    for version in ["14", "15", "16", "17", "18", "19"] {
-        let node = postgres(version)
-            .with_container_name(format!("schemalane-sch56b-pg{version}"))
-            .start()?;
-        let pool = create_pool(&connection_string(&node)?, 2)?;
-        runtime.block_on(async {
-            let server: i32 = pool
-                .get()
-                .await?
-                .query_one("SELECT current_setting('server_version_num')::int", &[])
-                .await?
-                .get(0);
-            assert_eq!((server / 10_000).to_string(), version);
-            for seed in [1, 2, 3, 7, 11, 19, 42, 100] {
-                compare_generated_migrations(&pool, &format!("pg{version}_{seed}"), seed)
-                    .await
-                    .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error:?}"))?;
-            }
-            assert_rowtype_error_matches(&pool).await?;
-            if version == "18" {
-                assert_role_change_preserves_index_installation(&pool).await?;
-            }
-            Ok::<(), Box<dyn Error>>(())
-        })?;
+mod randomized_migrations_match_plain_catalog_and_observations {
+    use super::*;
+
+    macro_rules! postgres_versions {
+        ($($test:ident => $version:literal),+ $(,)?) => {
+            $(
+                #[test]
+                #[ignore = "requires Docker daemon"]
+                fn $test() -> TestResult {
+                    check_generated_migrations($version)
+                }
+            )+
+        };
     }
-    Ok(())
+
+    postgres_versions! {
+        postgres_14 => "14",
+        postgres_15 => "15",
+        postgres_16 => "16",
+        postgres_17 => "17",
+        postgres_18 => "18",
+        postgres_19 => "19",
+    }
+}
+
+fn check_generated_migrations(version: &str) -> TestResult {
+    let node = postgres(version)
+        .with_container_name(format!("schemalane-sch56b-pg{version}"))
+        .start()?;
+    let pool = create_pool(&connection_string(&node)?, 2)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let server: i32 = pool
+            .get()
+            .await?
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .await?
+            .get(0);
+        assert_eq!((server / 10_000).to_string(), version);
+        for seed in [1, 2, 3, 7, 11, 19, 42, 100] {
+            compare_generated_migrations(&pool, &format!("pg{version}_{seed}"), seed)
+                .await
+                .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error:?}"))?;
+        }
+        assert_rowtype_error_matches(&pool).await?;
+        if version == "18" {
+            assert_role_change_preserves_index_installation(&pool).await?;
+        }
+        Ok(())
+    })
 }
 
 fn generated_migrations(seed: u64) -> Result<Vec<String>, std::fmt::Error> {
@@ -724,10 +743,14 @@ async fn assert_role_change_preserves_index_installation(pool: &Pool) -> TestRes
         let (_temp, dir) = migrations(&[
             ("V1__index.sql", &setup),
             (
-                "V2__write.sql",
+                "V2__isolation.sql",
                 "SET \"ROLE\" TO 'migration_writer'; \
-                 SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; \
-                 INSERT INTO target VALUES (1); RESET ROLE;",
+                 SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; RESET ROLE;",
+            ),
+            (
+                "V3__write.sql",
+                "CREATE INDEX other_lookup ON target(id); \
+                 SET \"ROLE\" TO 'migration_writer'; INSERT INTO target VALUES (1); RESET ROLE;",
             ),
         ])?;
         let migrator = migrator(&dir, schema);
