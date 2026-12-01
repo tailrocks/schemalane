@@ -146,6 +146,16 @@
               "requires_features": false
             },
             {
+              "name": "deferred_review_threads",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/deferred_review_threads.rs",
+              "requires_features": false
+            },
+            {
               "name": "documentation_examples",
               "kinds": [
                 "test"

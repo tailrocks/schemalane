@@ -503,15 +503,26 @@ pub(crate) fn entries_to_flush<'a>(
                 })
                 .collect()
         }
+        // A regclass or regproc literal is bound while the statement runs.
+        NodeEnum::IndexStmt(_) if contains_reg_literal(node) => pending
+            .iter()
+            .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+            .collect(),
         NodeEnum::IndexStmt(index) if !index.idxname.is_empty() => pending
             .iter()
             .filter(|entry| {
                 entry.kind.is_index() && entry.created_name() == Some(index.idxname.as_str())
             })
             .collect(),
+        // SQL-standard bodies are parsed at creation. A string body is not, unless it
+        // contains a regclass or regproc literal that PostgreSQL would bind early.
+        NodeEnum::CreateFunctionStmt(function)
+            if function.sql_body.is_some() || contains_reg_literal(node) =>
+        {
+            pending.iter().collect()
+        }
         // These utility statements do not depend on deferred indexes or foreign keys.
         // In particular, locking a table does not require its indexes or constraints.
-        // Creating a function parses its body and does not build indexes or foreign keys.
         NodeEnum::CreateEnumStmt(_)
         | NodeEnum::CreateFunctionStmt(_)
         | NodeEnum::IndexStmt(_)
@@ -574,7 +585,13 @@ pub(crate) fn entries_to_flush<'a>(
     due
 }
 
-fn comment_object_name(node: &NodeEnum) -> Option<&str> {
+pub(crate) struct CommentTarget<'a> {
+    pub(crate) schema: Option<&'a str>,
+    pub(crate) table: Option<&'a str>,
+    pub(crate) name: &'a str,
+}
+
+pub(crate) fn comment_target(node: &NodeEnum) -> Option<CommentTarget<'_>> {
     let NodeEnum::CommentStmt(comment) = node else {
         return None;
     };
@@ -589,13 +606,61 @@ fn comment_object_name(node: &NodeEnum) -> Option<&str> {
             _ => None,
         })
         .collect::<Option<_>>()?;
-    match (
+    let (schema, table, name) = match (
         ObjectType::try_from(comment.objtype).ok()?,
         parts.as_slice(),
     ) {
-        (ObjectType::ObjectIndex, [name] | [_, name])
-        | (ObjectType::ObjectTabconstraint, [_, name] | [_, _, name]) => Some(*name),
-        _ => None,
+        (ObjectType::ObjectIndex, [name]) => (None, None, *name),
+        (ObjectType::ObjectIndex, [schema, name]) => (Some(*schema), None, *name),
+        (ObjectType::ObjectTabconstraint, [table, name]) => (None, Some(*table), *name),
+        (ObjectType::ObjectTabconstraint, [schema, table, name]) => {
+            (Some(*schema), Some(*table), *name)
+        }
+        _ => return None,
+    };
+    Some(CommentTarget {
+        schema,
+        table,
+        name,
+    })
+}
+
+fn comment_object_name(node: &NodeEnum) -> Option<&str> {
+    comment_target(node).map(|target| target.name)
+}
+
+/// True when the statement binds a regclass, regproc, or regprocedure value.
+///
+/// A failure to inspect the statement is treated as a literal: the caller flushes.
+fn contains_reg_literal(node: &NodeEnum) -> bool {
+    let Ok(value) = serde_json::to_value(node) else {
+        return true;
+    };
+    reg_literal_value(&value)
+}
+
+fn reg_literal_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("typeCast") || map.contains_key("TypeCast") {
+                let text = value.to_string().to_ascii_lowercase();
+                if text.contains("\"regclass\"")
+                    || text.contains("\"regproc\"")
+                    || text.contains("\"regprocedure\"")
+                {
+                    return true;
+                }
+            }
+            map.values().any(reg_literal_value)
+        }
+        serde_json::Value::Array(items) => items.iter().any(reg_literal_value),
+        serde_json::Value::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("::regclass")
+                || lower.contains("::regproc")
+                || lower.contains("::regprocedure")
+        }
+        _ => false,
     }
 }
 
@@ -1129,6 +1194,52 @@ mod tests {
         assert_eq!(flush("ALTER TABLE t RENAME TO t2"), ["t"]);
         assert_eq!(flush("DROP TABLE unrelated").len(), 2);
         assert_eq!(flush("DO $$ BEGIN PERFORM 1; END $$").len(), 2);
+    }
+
+    #[test]
+    fn sql_standard_bodies_and_reg_literals_flush_pending_objects() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        let flush = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
+        assert_eq!(
+            flush("CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'"),
+            0
+        );
+        assert_eq!(
+            flush("CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql RETURN 1"),
+            1
+        );
+        assert_eq!(
+            flush(
+                "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql RETURN 't_idx'::regclass"
+            ),
+            1
+        );
+        assert_eq!(
+            flush(
+                "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::regclass; END $$"
+            ),
+            1
+        );
+        assert_eq!(
+            flush(
+                "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"
+            ),
+            0
+        );
+        assert_eq!(
+            flush("CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'"),
+            0
+        );
+        assert_eq!(
+            flush(
+                "CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL AND 't_idx'::regclass IS NOT NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            flush("CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL"),
+            0
+        );
     }
 
     #[test]

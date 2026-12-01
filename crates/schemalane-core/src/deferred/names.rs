@@ -12,6 +12,12 @@ const NAMEDATALEN: usize = 64;
 const MAX_IDENT: usize = NAMEDATALEN - 1;
 const PASS_LIMIT: u32 = 10_000;
 
+/// Generated names below count UTF-8 bytes. That matches PostgreSQL only when
+/// the server encoding is UTF8. Callers must not allocate names otherwise.
+pub(crate) fn generated_names_match_server(server_encoding: &str) -> bool {
+    server_encoding.eq_ignore_ascii_case("UTF8")
+}
+
 /// A computed name, a name that is already reserved, or an unknowable name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NameDecision {
@@ -414,6 +420,14 @@ mod tests {
             index_column_names(&labeled).expect("columns"),
             vec!["lower".to_owned()]
         );
+    }
+
+    #[test]
+    fn generated_names_require_a_utf8_server() {
+        assert!(generated_names_match_server("UTF8"));
+        assert!(generated_names_match_server("utf8"));
+        assert!(!generated_names_match_server("LATIN1"));
+        assert!(!generated_names_match_server("SQL_ASCII"));
     }
 
     #[test]

@@ -5,12 +5,14 @@ use pg_query::protobuf::ConstrType;
 use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
-use super::classify::{Classified, NewEntry, classify, defers_index};
+use super::classify::{Classified, NewEntry, classify, comment_target, defers_index};
 use super::comments::{
     Work, attached_comments, classify_comment, commented_parents, finish_work,
     is_existing_unrelated_constraint,
 };
-use super::names::{IndexNameColumn, NameDecision, Namespace, index_column_names};
+use super::names::{
+    IndexNameColumn, NameDecision, Namespace, generated_names_match_server, index_column_names,
+};
 use super::store::{DeferredRepository, Origin};
 use super::{DeferPolicy, DeferredEntry, DeferredKind, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
@@ -267,6 +269,27 @@ impl Deferral<'_> {
             .filter(|entry| !entry.kind.is_comment())
             .cloned()
             .collect();
+        // A comment on a generated name has nothing to match until that object exists.
+        if !harmless_comment
+            && let Some(node) = node
+            && let Some(target) = comment_target(node)
+            && !self.pending.iter().any(|entry| {
+                entry.object_name.as_deref() == Some(target.name)
+                    || entry.resolved_name.as_deref() == Some(target.name)
+            })
+            && comment_target_absent(client, &target).await?
+        {
+            due.extend(
+                self.pending
+                    .iter()
+                    .filter(|entry| {
+                        entry.object_name.is_none()
+                            && entry.resolved_name.is_none()
+                            && (entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+                    })
+                    .cloned(),
+            );
+        }
         // Partitioned indexes allocate child names that are absent from their SQL.
         // An index-targeting statement may refer to one of those names.
         if matches!(
@@ -379,6 +402,7 @@ impl Deferral<'_> {
             Some(
                 NodeEnum::CreateStmt(_)
                     | NodeEnum::CreateEnumStmt(_)
+                    | NodeEnum::CreateFunctionStmt(_)
                     | NodeEnum::IndexStmt(_)
                     | NodeEnum::AlterTableStmt(_)
                     | NodeEnum::CommentStmt(_)
@@ -470,14 +494,10 @@ impl Deferral<'_> {
         &mut self,
         client: &Transaction<'_>,
     ) -> Result<(), SchemalaneError> {
-        if !self.pending.iter().any(|entry| entry.kind.is_comment()) {
-            return Ok(());
-        }
-        // Ordinary DDL records a deferred comment and must leave its index and
-        // foreign key pending. A user deferrable constraint trigger fires at
-        // commit and can read that comment, so only then is the commented
-        // object installed. Uncommented partners stay pending.
-        let observes_comments: bool = client
+        // A user deferrable trigger already queued for this commit can write rows
+        // and read comments. Constraints have to be installed first. A commented
+        // index is installed with them; an uncommented index can stay pending.
+        let queued: bool = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
                  WHERE tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')",
@@ -485,10 +505,18 @@ impl Deferral<'_> {
             )
             .await?
             .get(0);
-        if !observes_comments {
+        if !queued {
             return Ok(());
         }
-        let mut due: Vec<_> = commented_parents(&self.pending).cloned().collect();
+        let mut due: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|entry| {
+                entry.kind == DeferredKind::ForeignKey || entry.kind == DeferredKind::UniqueIndex
+            })
+            .cloned()
+            .collect();
+        due.extend(commented_parents(&self.pending).cloned());
         due.sort_unstable_by_key(|entry| entry.seq);
         due.dedup_by_key(|entry| entry.seq);
         self.apply_due(client, due, false).await
@@ -708,6 +736,18 @@ impl Deferral<'_> {
             if explicit_name_taken(&classified.deferred, &namespace) {
                 return Ok(Prepared::Run(site.statement_sql.to_owned()));
             }
+            // Bind references before the immediate SQL can change search_path.
+            // Name allocation still happens after that SQL, in commit_awaiting.
+            for entry in &mut classified.deferred {
+                if !bind_entry_relations(client, entry, &site.target_schema, site.creating_table)
+                    .await?
+                {
+                    if site.held_here {
+                        return Err(interrupted(site.migration));
+                    }
+                    return Ok(Prepared::Run(site.statement_sql.to_owned()));
+                }
+            }
             let Some(sql) = classified.run else {
                 return Ok(Prepared::Run(site.statement_sql.to_owned()));
             };
@@ -842,6 +882,23 @@ impl Deferral<'_> {
             let outcome =
                 name_entry(client, &mut namespace, &awaiting.target_schema, &mut entry).await?;
             if outcome != NameOutcome::Named {
+                if !recorded.is_empty() {
+                    self.refresh_pending(client, &awaiting.script, awaiting.statement_ordinal)
+                        .await?;
+                    let due: Vec<_> = self
+                        .pending
+                        .iter()
+                        .filter(|pending| {
+                            pending.script == awaiting.script
+                                && pending.statement_ordinal == awaiting.statement_ordinal
+                                && (pending.kind.is_index()
+                                    || pending.kind == DeferredKind::ForeignKey)
+                        })
+                        .cloned()
+                        .collect();
+                    self.apply_due(client, due, true).await?;
+                    recorded.clear();
+                }
                 let sql = entry.sql.clone();
                 client.batch_execute(&sql).await?;
                 if outcome == NameOutcome::Collision {
@@ -1009,6 +1066,44 @@ fn interrupted(migration: &crate::observer::MigrationInfo) -> SchemalaneError {
     ))
 }
 
+async fn comment_target_absent(
+    client: &impl GenericClient,
+    target: &super::classify::CommentTarget<'_>,
+) -> Result<bool, SchemalaneError> {
+    if let Some(table) = target.table {
+        let relation = target.schema.map_or_else(
+            || quote_ident(table),
+            |schema| crate::ident::qualified_table(schema, table),
+        );
+        let exists: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                 WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2)",
+                &[&relation, &target.name],
+            )
+            .await?
+            .get(0);
+        return Ok(!exists);
+    }
+    let index = target.schema.map_or_else(
+        || quote_ident(target.name),
+        |schema| crate::ident::qualified_table(schema, target.name),
+    );
+    let exists: bool = client
+        .query_one("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&index])
+        .await?
+        .get(0);
+    Ok(!exists)
+}
+
+async fn utf8_server(client: &impl GenericClient) -> Result<bool, SchemalaneError> {
+    let encoding: String = client
+        .query_one("SELECT pg_catalog.current_setting('server_encoding')", &[])
+        .await?
+        .get(0);
+    Ok(generated_names_match_server(&encoding))
+}
+
 fn unnamed_pending(pending: &[DeferredEntry], schema: &str, skip: (&str, i32)) -> bool {
     pending.iter().any(|entry| {
         entry.target_schema == schema
@@ -1096,6 +1191,9 @@ async fn generated_index_name(
     index: &pg_query::protobuf::IndexStmt,
     pending: &[DeferredEntry],
 ) -> Result<Option<String>, SchemalaneError> {
+    if !utf8_server(client).await? {
+        return Ok(None);
+    }
     if index.if_not_exists || index.primary || !index.exclude_op_names.is_empty() {
         return Ok(None);
     }
@@ -1230,6 +1328,9 @@ async fn name_entry(
             NameDecision::Taken => NameOutcome::Collision,
             NameDecision::Unknown => NameOutcome::Unknown,
         });
+    }
+    if !utf8_server(client).await? {
+        return Ok(NameOutcome::Unknown);
     }
     if entry.kind.is_index() {
         let Some(columns) = index_columns_from_sql(&entry.sql)? else {
