@@ -614,7 +614,6 @@ async fn apply_concurrent_index(
             connection
                 .batch_execute(&sql.expect("index sql"))
                 .await
-                .map(|_| ())
                 .map_err(SchemalaneError::from)
         };
         (connection, result)
@@ -690,26 +689,25 @@ async fn apply_concurrent_index(
         }
         return with_key_recovery(Err(error), recovering, entry);
     }
-    let oid = match observation? {
-        Some(oid) => oid,
-        None => {
-            let Some(name) = key_name.as_deref() else {
-                return Err(SchemalaneError::Validation(format!(
-                    "could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying",
-                    entry.seq
-                )));
-            };
-            let found = index_catalog(client, entry)
-                .await?
-                .into_iter()
-                .find(|index| index.name == name)
-                .map(|index| index.oid)
-                .ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
-            repository
-                .record_index_oid(client, entry.seq, found)
-                .await?;
-            found
-        }
+    let oid = if let Some(oid) = observation? {
+        oid
+    } else {
+        let Some(name) = key_name.as_deref() else {
+            return Err(SchemalaneError::Validation(format!(
+                "could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying",
+                entry.seq
+            )));
+        };
+        let found = index_catalog(client, entry)
+            .await?
+            .into_iter()
+            .find(|index| index.name == name)
+            .map(|index| index.oid)
+            .ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
+        repository
+            .record_index_oid(client, entry.seq, found)
+            .await?;
+        found
     };
     if let Some(name) = &key_name {
         let promoted =
