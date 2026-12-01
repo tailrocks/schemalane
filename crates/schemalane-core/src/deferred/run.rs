@@ -47,7 +47,12 @@ pub(super) async fn has_partitioned_index_target(
     if targets.is_empty() {
         return Ok(false);
     }
-    Ok(client.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::text[]) AS target(name) JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) WHERE c.relkind = 'p')", &[&targets]).await?.get(0))
+    Ok(client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.unnest($1::pg_catalog.text[]) AS target(name) \
+         JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(target.name) \
+         WHERE c.relkind OPERATOR(pg_catalog.=) 'p')",
+        &[&targets],
+    ).await?.get(0))
 }
 
 pub(crate) async fn has_event_triggers(
@@ -70,16 +75,18 @@ async fn eligible_index(
     if !defers_index(index, policy) {
         return Ok(false);
     }
-    builtin_index_dependencies(client, index, "btree").await
+    Ok(builtin_index_schema(client, index, "btree")
+        .await?
+        .is_some())
 }
 
-async fn builtin_index_dependencies(
+async fn builtin_index_schema(
     client: &impl GenericClient,
     index: &pg_query::protobuf::IndexStmt,
     method: &str,
-) -> Result<bool, SchemalaneError> {
+) -> Result<Option<String>, SchemalaneError> {
     let Some(relation) = &index.relation else {
-        return Ok(false);
+        return Ok(None);
     };
     let name = if relation.schemaname.is_empty() {
         quote_ident(&relation.relname)
@@ -96,37 +103,53 @@ async fn builtin_index_dependencies(
         })
         .collect();
     if columns.len() != index.index_params.len() + index.index_including_params.len() {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(client.query_one(
-        "SELECT (NOT $3 OR pg_catalog.current_setting('server_version_num')::integer >= 150000) \
-         AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-         WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' AND c.relam IN (0, 2) \
-         AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::text[]) AS k(name) \
-         WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
-         WHERE a.attrelid = c.oid AND a.attname = k.name AND a.attnum > 0 \
-         AND NOT a.attisdropped AND a.attcollation = 0 \
-         AND COALESCE(pg_catalog.to_jsonb(a)->>'attgenerated', '') = '' \
-         AND a.atttypid IN ('pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, \
-         'pg_catalog.int8'::pg_catalog.regtype, 'pg_catalog.bool'::pg_catalog.regtype, \
-         'pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype) \
-         AND EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc \
-         JOIN pg_catalog.pg_namespace ns ON ns.oid = oc.opcnamespace \
-         JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod \
-         WHERE ns.nspname = 'pg_catalog' AND am.amname = $4 AND oc.opcdefault \
-         AND oc.opcintype = a.atttypid AND oc.oid < 16384 \
-         AND oc.opcname = CASE WHEN $4 = 'brin' THEN CASE a.atttypid \
-         WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_minmax_ops' \
-         WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_minmax_ops' \
-         WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_minmax_ops' END ELSE CASE a.atttypid \
-         WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_ops' \
-         WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_ops' \
-         WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_ops' \
-         WHEN 'pg_catalog.bool'::pg_catalog.regtype THEN 'bool_ops' \
-         WHEN 'pg_catalog.uuid'::pg_catalog.regtype THEN 'uuid_ops' \
-         WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END END))))",
-        &[&name, &columns, &index.unique, &method],
-    ).await?.get(0))
+    // Ordinary heaps have no table AM OID before PostgreSQL 12 and use OID 2 afterwards.
+    let row = client
+        .query_opt(
+            "SELECT n.nspname::pg_catalog.text
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+             WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+             AND c.relkind OPERATOR(pg_catalog.=) 'r'
+             AND c.relam OPERATOR(pg_catalog.=) ANY (ARRAY[0, 2]::pg_catalog.oid[])
+             AND (NOT $3 OR pg_catalog.current_setting('server_version_num')::pg_catalog.int4
+                  OPERATOR(pg_catalog.>=) 150000)
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_catalog.unnest($2::pg_catalog.text[]) AS k(name)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_attribute a
+                     JOIN pg_catalog.pg_opclass oc ON oc.opcintype OPERATOR(pg_catalog.=) a.atttypid
+                     JOIN pg_catalog.pg_namespace ns ON ns.oid OPERATOR(pg_catalog.=) oc.opcnamespace
+                     JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod
+                     JOIN (VALUES
+                         ('pg_catalog.int2'::pg_catalog.regtype, 'int2_ops', 'int2_minmax_ops'),
+                         ('pg_catalog.int4'::pg_catalog.regtype, 'int4_ops', 'int4_minmax_ops'),
+                         ('pg_catalog.int8'::pg_catalog.regtype, 'int8_ops', 'int8_minmax_ops'),
+                         ('pg_catalog.bool'::pg_catalog.regtype, 'bool_ops', NULL),
+                         ('pg_catalog.uuid'::pg_catalog.regtype, 'uuid_ops', NULL),
+                         ('pg_catalog.bytea'::pg_catalog.regtype, 'bytea_ops', NULL)
+                     ) AS expected(type_oid, btree, brin)
+                       ON expected.type_oid::pg_catalog.oid OPERATOR(pg_catalog.=) a.atttypid
+                     WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+                     AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) k.name
+                     AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped
+                     AND a.attcollation OPERATOR(pg_catalog.=) 0
+                     AND COALESCE(pg_catalog.to_jsonb(a) OPERATOR(pg_catalog.->>) 'attgenerated', '')
+                         OPERATOR(pg_catalog.=) ''
+                     AND ns.nspname OPERATOR(pg_catalog.=) 'pg_catalog'
+                     AND am.amname::pg_catalog.text OPERATOR(pg_catalog.=) $4 AND oc.opcdefault
+                     AND oc.oid OPERATOR(pg_catalog.<) 16384
+                     AND oc.opcname::pg_catalog.text OPERATOR(pg_catalog.=)
+                         CASE WHEN $4 OPERATOR(pg_catalog.=) 'brin' THEN expected.brin
+                              ELSE expected.btree END
+                 )
+             )",
+            &[&name, &columns, &index.unique, &method],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
 }
 
 pub(crate) async fn validate_index_replay(
@@ -167,15 +190,27 @@ async fn stable_builtin_brin(
         || index.unique
         || !index.index_including_params.is_empty()
         || !simple_index_syntax(index)
-        || !builtin_index_dependencies(client, index, "brin").await?
     {
         return Ok(false);
     }
+    let Some(schema) = builtin_index_schema(client, index, "brin").await? else {
+        return Ok(false);
+    };
     if !index.idxname.is_empty() {
         return Ok(true);
     }
-    let live = generated_index_name(client, index, &[]).await?;
-    Ok(live.is_some() && live == generated_index_name(client, index, pending).await?)
+    if !utf8_server(client).await? {
+        return Ok(false);
+    }
+    let (Some(relation), Some(columns)) = (&index.relation, index_columns(index)) else {
+        return Ok(false);
+    };
+    let mut live = load_namespace(client, &schema, &[], None).await?;
+    let mut with_pending = live.clone();
+    reserve_pending_names(&mut with_pending, &schema, pending, None);
+    let live = live.allocate_index(&relation.relname, &columns);
+    let with_pending = with_pending.allocate_index(&relation.relname, &columns);
+    Ok(matches!(live, NameDecision::Assigned(_)) && live == with_pending)
 }
 
 async fn stable_table_names(
@@ -189,16 +224,17 @@ async fn stable_table_names(
     let Ok(key) = generated_table_key(create) else {
         return Ok(false);
     };
+    let stated_schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
     let row = client
         .query_one(
-            "SELECT COALESCE(NULLIF($1, ''), pg_catalog.current_schema()::pg_catalog.text), \
+            "SELECT COALESCE($1::pg_catalog.text, pg_catalog.current_schema()::pg_catalog.text), \
                     COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') \
                         OPERATOR(pg_catalog.=) 'heap' \
                     AND pg_catalog.current_setting('max_identifier_length') OPERATOR(pg_catalog.=) '63' \
                     AND pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'UTF8', \
                     pg_catalog.current_setting('server_version_num')::pg_catalog.int4 \
                         OPERATOR(pg_catalog.>=) 180000",
-            &[&relation.schemaname],
+            &[&stated_schema],
         )
         .await?;
     let schema: Option<String> = row.get(0);
@@ -258,7 +294,11 @@ async fn harmless_update_trigger(
         crate::ident::qualified_table(&relation.schemaname, &relation.relname)
     };
     Ok(client.query_one(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' AND NOT c.relispartition AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid OR i.inhrelid = c.oid))",
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+         WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+         AND c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition \
+         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i \
+         WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid))",
         &[&name],
     ).await?.get(0))
 }
@@ -1088,11 +1128,16 @@ fn interrupted(migration: &crate::observer::MigrationInfo) -> SchemalaneError {
 }
 
 async fn utf8_server(client: &impl GenericClient) -> Result<bool, SchemalaneError> {
-    let encoding: String = client
-        .query_one("SELECT pg_catalog.current_setting('server_encoding')", &[])
-        .await?
-        .get(0);
-    Ok(generated_names_match_server(&encoding))
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.current_setting('server_encoding'), \
+             pg_catalog.current_setting('max_identifier_length') OPERATOR(pg_catalog.=) '63'",
+            &[],
+        )
+        .await?;
+    let encoding: &str = row.get(0);
+    let standard_name_length: bool = row.get(1);
+    Ok(standard_name_length && generated_names_match_server(encoding))
 }
 
 fn unnamed_pending(pending: &[DeferredEntry], schema: &str, skip: (&str, i32)) -> bool {
@@ -1136,9 +1181,9 @@ async fn load_namespace(
     let mut namespace = Namespace::default();
     for row in client
         .query(
-            "SELECT c.relname::text FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1",
+            "SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+             WHERE n.nspname OPERATOR(pg_catalog.=) $1",
             &[&schema],
         )
         .await?
@@ -1147,9 +1192,9 @@ async fn load_namespace(
     }
     for row in client
         .query(
-            "SELECT k.conname::text FROM pg_catalog.pg_constraint k \
-             JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace \
-             WHERE n.nspname = $1",
+            "SELECT k.conname::pg_catalog.text FROM pg_catalog.pg_constraint k \
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) k.connamespace \
+             WHERE n.nspname OPERATOR(pg_catalog.=) $1",
             &[&schema],
         )
         .await?
@@ -1184,63 +1229,6 @@ fn reserve_pending_names(
             namespace.reserve_constraint(name);
         }
     }
-}
-
-async fn generated_index_name(
-    client: &impl GenericClient,
-    index: &pg_query::protobuf::IndexStmt,
-    pending: &[DeferredEntry],
-) -> Result<Option<String>, SchemalaneError> {
-    if !utf8_server(client).await? {
-        return Ok(None);
-    }
-    if index.if_not_exists || index.primary || !index.exclude_op_names.is_empty() {
-        return Ok(None);
-    }
-    let Some(relation) = &index.relation else {
-        return Ok(None);
-    };
-    if relation.relpersistence == "t" {
-        return Ok(None);
-    }
-    let qualified = if relation.schemaname.is_empty() {
-        quote_ident(&relation.relname)
-    } else {
-        crate::ident::qualified_table(&relation.schemaname, &relation.relname)
-    };
-    let row = client
-        .query_opt(
-            "SELECT n.nspname::text, c.relkind::text \
-             FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.oid = pg_catalog.to_regclass($1)",
-            &[&qualified],
-        )
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let schema: String = row.get(0);
-    let kind: String = row.get(1);
-    if schema.starts_with("pg_temp_") || !matches!(kind.as_str(), "r" | "m") {
-        return Ok(None);
-    }
-    if !schema_trusted_for_pinning(client, &schema).await? {
-        return Ok(None);
-    }
-    if unnamed_pending(pending, &schema, ("", -1)) {
-        return Ok(None);
-    }
-    let Some(columns) = index_columns(index) else {
-        return Ok(None);
-    };
-    let mut namespace = load_namespace(client, &schema, pending, None).await?;
-    Ok(
-        match namespace.allocate_index(&relation.relname, &columns) {
-            NameDecision::Assigned(name) => Some(name),
-            NameDecision::Taken | NameDecision::Unknown => None,
-        },
-    )
 }
 
 fn index_columns(index: &pg_query::protobuf::IndexStmt) -> Option<Vec<String>> {

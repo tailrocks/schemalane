@@ -730,6 +730,8 @@ pub(super) fn generated_table_key(create: &CreateStmt) -> Result<Option<TableKey
         let primary = match ConstrType::try_from(constraint.contype) {
             Ok(ConstrType::ConstrPrimary) => true,
             Ok(ConstrType::ConstrUnique) => false,
+            // A named NOT NULL constraint can also occupy a name in pg_constraint.
+            Ok(ConstrType::ConstrNotnull) if !constraint.conname.is_empty() => return Err(()),
             _ => continue,
         };
         if seen || constraint.without_overlaps {

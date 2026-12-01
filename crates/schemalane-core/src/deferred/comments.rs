@@ -192,8 +192,9 @@ pub(super) async fn is_existing_unrelated_constraint(
     Ok(client
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-         WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2 \
-         AND k.contype IN ('p', 'u', 'c'))",
+             WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+             AND k.conname OPERATOR(pg_catalog.=) $2 \
+             AND k.contype::pg_catalog.text OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'c']))",
             &[&relation, &target.name],
         )
         .await?
