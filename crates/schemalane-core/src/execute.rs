@@ -22,6 +22,45 @@ pub(crate) enum Applied {
     NeedsHistoryRow,
 }
 
+/// What the execution path observed when a migration did not finish.
+///
+/// The history writer records `success = false` only for [`FailureKind::NonTransactional`].
+/// The other kinds left no committed work from this attempt, so the next run retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// `BEGIN` succeeded and `ROLLBACK` undid that same transaction.
+    RolledBack,
+    /// The failure happened before this migration's `BEGIN`.
+    BeforeBegin,
+    /// `pg_query` rejected the script before it was sent.
+    ClientParse,
+    /// Statements ran without a transaction this attempt still owned.
+    NonTransactional,
+}
+
+#[derive(Debug)]
+pub(crate) struct ExecutionFailure {
+    pub(crate) error: SchemalaneError,
+    kind: FailureKind,
+}
+
+impl ExecutionFailure {
+    pub(crate) const fn records_failed_row(&self) -> bool {
+        matches!(self.kind, FailureKind::NonTransactional)
+    }
+
+    pub(crate) fn before_begin(error: SchemalaneError) -> Self {
+        execution_failed(FailureKind::BeforeBegin, error)
+    }
+}
+
+fn execution_failed(kind: FailureKind, error: impl Into<SchemalaneError>) -> ExecutionFailure {
+    ExecutionFailure {
+        error: error.into(),
+        kind,
+    }
+}
+
 pub(crate) async fn execute_sql_migration<O>(
     client: &mut Client,
     sql: &str,
@@ -29,143 +68,271 @@ pub(crate) async fn execute_sql_migration<O>(
     observer: &O,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
-    mut deferral: Option<&mut Deferral<'_>>,
-) -> Result<Applied, SchemalaneError>
+    deferral: Option<&mut Deferral<'_>>,
+) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
 {
     let started = Instant::now();
-    ensure_lexical_settings(client).await?;
-    let statements = parse_sql_migration(sql)?;
+    ensure_lexical_settings(client)
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
+    let statements = parse_sql_migration(sql)
+        .map_err(|error| execution_failed(FailureKind::ClientParse, error))?;
     let total_statements = statements.len();
-    match resolve_sql_transaction_mode(&statements, &migration.script)? {
+    match resolve_sql_transaction_mode(&statements, &migration.script)
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?
+    {
         SqlTransactionMode::Transactional => {
-            // Entries here belong to earlier migrations. Materialize constraints needed
-            // by leading utility statements before opening this migration's transaction,
-            // so their catalog work cannot take its first snapshot.
-            if let Some(deferral) = deferral.as_deref_mut() {
-                for statement in &statements {
-                    let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
-                    else {
-                        break;
-                    };
-                    match node {
-                        pg_query::NodeEnum::ConstraintsSetStmt(_) => {
-                            flush_pending_in_transaction(client, deferral, Some(node), true)
-                                .await?;
-                        }
-                        pg_query::NodeEnum::VariableSetStmt(_)
-                        | pg_query::NodeEnum::VariableShowStmt(_)
-                        | pg_query::NodeEnum::LockStmt(_)
-                        | pg_query::NodeEnum::ListenStmt(_)
-                        | pg_query::NodeEnum::NotifyStmt(_)
-                        | pg_query::NodeEnum::UnlistenStmt(_)
-                        | pg_query::NodeEnum::CheckPointStmt(_) => {}
-                        _ => break,
-                    }
-                }
-            }
-            let transaction = client.transaction().await?;
-            let mut may_have_queued_triggers = false;
-            for (index, statement) in statements.iter().enumerate() {
-                ensure_lexical_settings(&transaction).await?;
-                if let Some(deferral) = deferral.as_deref_mut()
-                    && deferral
-                        .prepare_comment(&transaction, migration, index, statement)
-                        .await?
-                {
-                    observe_deferred(observer, migration, statement, index, total_statements);
-                    continue;
-                }
-                if let Some(deferral) = deferral.as_deref_mut()
-                    && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
-                    && let Err(error) = deferral.flush_for(&transaction, Some(node)).await
-                {
-                    let _ = transaction.rollback().await;
-                    return Err(error);
-                }
-                ensure_lexical_settings(&transaction).await?;
-                let harmless_ddl = harmless_ddl(statement);
-                let event_trigger_may_run = if harmless_ddl && deferral.is_some() {
-                    has_event_triggers(&transaction).await?
-                        || (matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()), Some(pg_query::NodeEnum::CreateStmt(_)))
-                            && !transaction.query_one("SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') = 'heap'", &[]).await?.get::<_, bool>(0))
-                } else {
-                    false
-                };
-                let ran = match run_statement(
-                    &transaction,
-                    statement,
-                    (index, total_statements),
-                    migration,
-                    observer,
-                    deferral.as_deref_mut(),
-                    true,
-                )
-                .await
-                {
-                    Ok(ran) => ran,
-                    Err(error) => {
-                        let _ = transaction.rollback().await;
-                        return Err(error);
-                    }
-                };
-                may_have_queued_triggers |=
-                    ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
-                supersede_comment(&transaction, deferred_repository, statement).await?;
-                ensure_lexical_settings(&transaction).await?;
-            }
-            if let Some(deferral) = deferral {
-                deferred_repository
-                    .validate_history(&transaction, history_write.repository.table_name())
-                    .await?;
-                if may_have_queued_triggers {
-                    deferral.flush_before_commit(&transaction).await?;
-                }
-            }
-            history_write
-                .repository
-                .insert_transaction(
-                    &transaction,
-                    history_write,
-                    millis_i32(started.elapsed().as_millis()),
-                )
-                .await?;
-            transaction.commit().await?;
-            Ok(Applied::HistoryRecorded)
+            execute_transactional(
+                client,
+                &statements,
+                total_statements,
+                migration,
+                observer,
+                history_write,
+                deferred_repository,
+                deferral,
+                started,
+            )
+            .await
         }
         SqlTransactionMode::NonTransactional => {
-            for (index, statement) in statements.iter().enumerate() {
-                ensure_lexical_settings(&*client).await?;
-                if let Some(deferral) = deferral.as_deref_mut()
-                    && deferral
-                        .prepare_comment(&*client, migration, index, statement)
-                        .await?
-                {
-                    observe_deferred(observer, migration, statement, index, total_statements);
-                    continue;
-                }
-                if let Some(deferral) = deferral.as_deref_mut()
-                    && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
-                {
-                    flush_pending_in_transaction(client, deferral, Some(node), false).await?;
-                }
-                ensure_lexical_settings(&*client).await?;
-                run_statement(
-                    &*client,
-                    statement,
-                    (index, total_statements),
-                    migration,
-                    observer,
-                    deferral.as_deref_mut(),
-                    false,
-                )
-                .await?;
-                ensure_lexical_settings(&*client).await?;
-            }
-            Ok(Applied::NeedsHistoryRow)
+            execute_nontransactional(
+                client,
+                &statements,
+                total_statements,
+                migration,
+                observer,
+                deferral,
+            )
+            .await
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)] // The transaction body needs the same context the caller already holds.
+async fn execute_transactional<O>(
+    client: &mut Client,
+    statements: &[ParsedSqlStatement],
+    total_statements: usize,
+    migration: &MigrationInfo,
+    observer: &O,
+    history_write: &HistoryWrite<'_>,
+    deferred_repository: &DeferredRepository,
+    mut deferral: Option<&mut Deferral<'_>>,
+    started: Instant,
+) -> Result<Applied, ExecutionFailure>
+where
+    O: MigrationObserver + ?Sized,
+{
+    // Entries here belong to earlier migrations. Materialize constraints needed
+    // by leading utility statements before opening this migration's transaction,
+    // so their catalog work cannot take its first snapshot.
+    if let Some(deferral) = deferral.as_deref_mut() {
+        for statement in statements {
+            let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref()) else {
+                break;
+            };
+            match node {
+                pg_query::NodeEnum::ConstraintsSetStmt(_) => {
+                    flush_pending_in_transaction(client, deferral, Some(node), true)
+                        .await
+                        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
+                }
+                pg_query::NodeEnum::VariableSetStmt(_)
+                | pg_query::NodeEnum::VariableShowStmt(_)
+                | pg_query::NodeEnum::LockStmt(_)
+                | pg_query::NodeEnum::ListenStmt(_)
+                | pg_query::NodeEnum::NotifyStmt(_)
+                | pg_query::NodeEnum::UnlistenStmt(_)
+                | pg_query::NodeEnum::CheckPointStmt(_) => {}
+                _ => break,
+            }
+        }
+    }
+    let transaction = client
+        .transaction()
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
+    let executed = run_open_transaction(
+        &transaction,
+        statements,
+        total_statements,
+        migration,
+        observer,
+        history_write,
+        deferred_repository,
+        deferral,
+        started,
+    )
+    .await;
+    match executed {
+        Ok(()) => match transaction.commit().await {
+            Ok(()) => Ok(Applied::HistoryRecorded),
+            Err(error) => {
+                let _ = client.batch_execute("ROLLBACK").await;
+                Err(execution_failed(FailureKind::RolledBack, error))
+            }
+        },
+        Err(error) => {
+            let kind = if owns_migration_transaction(&transaction).await {
+                FailureKind::RolledBack
+            } else {
+                FailureKind::NonTransactional
+            };
+            let _ = transaction.rollback().await;
+            Err(execution_failed(kind, error))
+        }
+    }
+}
+
+async fn execute_nontransactional<O>(
+    client: &mut Client,
+    statements: &[ParsedSqlStatement],
+    total_statements: usize,
+    migration: &MigrationInfo,
+    observer: &O,
+    deferral: Option<&mut Deferral<'_>>,
+) -> Result<Applied, ExecutionFailure>
+where
+    O: MigrationObserver + ?Sized,
+{
+    run_without_transaction(
+        client,
+        statements,
+        total_statements,
+        migration,
+        observer,
+        deferral,
+    )
+    .await
+    .map(|()| Applied::NeedsHistoryRow)
+    .map_err(|error| execution_failed(FailureKind::NonTransactional, error))
+}
+
+#[allow(clippy::too_many_arguments)] // Same run context as the transactional body, minus the client owner.
+async fn run_open_transaction<O>(
+    transaction: &Transaction<'_>,
+    statements: &[ParsedSqlStatement],
+    total_statements: usize,
+    migration: &MigrationInfo,
+    observer: &O,
+    history_write: &HistoryWrite<'_>,
+    deferred_repository: &DeferredRepository,
+    mut deferral: Option<&mut Deferral<'_>>,
+    started: Instant,
+) -> Result<(), SchemalaneError>
+where
+    O: MigrationObserver + ?Sized,
+{
+    let mut may_have_queued_triggers = false;
+    for (index, statement) in statements.iter().enumerate() {
+        ensure_lexical_settings(transaction).await?;
+        if let Some(deferral) = deferral.as_deref_mut()
+            && deferral
+                .prepare_comment(transaction, migration, index, statement)
+                .await?
+        {
+            observe_deferred(observer, migration, statement, index, total_statements);
+            continue;
+        }
+        if let Some(deferral) = deferral.as_deref_mut()
+            && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+        {
+            deferral.flush_for(transaction, Some(node)).await?;
+        }
+        ensure_lexical_settings(transaction).await?;
+        let harmless_ddl = harmless_ddl(statement);
+        let event_trigger_may_run = if harmless_ddl && deferral.is_some() {
+            has_event_triggers(transaction).await?
+                || (matches!(
+                    statement.node.as_ref().and_then(|node| node.node.as_ref()),
+                    Some(pg_query::NodeEnum::CreateStmt(_))
+                ) && !transaction
+                    .query_one(
+                        "SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') = 'heap'",
+                        &[],
+                    )
+                    .await?
+                    .get::<_, bool>(0))
+        } else {
+            false
+        };
+        let ran = run_statement(
+            transaction,
+            statement,
+            (index, total_statements),
+            migration,
+            observer,
+            deferral.as_deref_mut(),
+            true,
+        )
+        .await?;
+        may_have_queued_triggers |=
+            ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
+        supersede_comment(transaction, deferred_repository, statement).await?;
+        ensure_lexical_settings(transaction).await?;
+    }
+    if let Some(deferral) = deferral {
+        deferred_repository
+            .validate_history(transaction, history_write.repository.table_name())
+            .await?;
+        if may_have_queued_triggers {
+            deferral.flush_before_commit(transaction).await?;
+        }
+    }
+    history_write
+        .repository
+        .insert_transaction(
+            transaction,
+            history_write,
+            millis_i32(started.elapsed().as_millis()),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn run_without_transaction<O>(
+    client: &mut Client,
+    statements: &[ParsedSqlStatement],
+    total_statements: usize,
+    migration: &MigrationInfo,
+    observer: &O,
+    mut deferral: Option<&mut Deferral<'_>>,
+) -> Result<(), SchemalaneError>
+where
+    O: MigrationObserver + ?Sized,
+{
+    for (index, statement) in statements.iter().enumerate() {
+        ensure_lexical_settings(&*client).await?;
+        if let Some(deferral) = deferral.as_deref_mut()
+            && deferral
+                .prepare_comment(&*client, migration, index, statement)
+                .await?
+        {
+            observe_deferred(observer, migration, statement, index, total_statements);
+            continue;
+        }
+        if let Some(deferral) = deferral.as_deref_mut()
+            && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+        {
+            flush_pending_in_transaction(client, deferral, Some(node), false).await?;
+        }
+        ensure_lexical_settings(&*client).await?;
+        run_statement(
+            &*client,
+            statement,
+            (index, total_statements),
+            migration,
+            observer,
+            deferral.as_deref_mut(),
+            false,
+        )
+        .await?;
+        ensure_lexical_settings(&*client).await?;
+    }
+    Ok(())
 }
 
 // These forms have no expressions or extension hooks that execute user SQL.
@@ -383,25 +550,60 @@ pub(crate) async fn execute_rust_migration(
     client: &mut Client,
     migration: &RustMigrationExecutor,
     deferral: Option<&mut Deferral<'_>>,
-) -> Result<(), SchemalaneError> {
+) -> Result<(), ExecutionFailure> {
     if let Some(deferral) = deferral {
-        flush_pending_in_transaction(client, deferral, None, true).await?;
+        flush_pending_in_transaction(client, deferral, None, true)
+            .await
+            .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     }
     if migration.transaction_mode() == RustTransactionMode::NoTransaction {
-        return Ok(migration.up(client).await?);
+        return migration
+            .up(client)
+            .await
+            .map_err(|error| execution_failed(FailureKind::NonTransactional, error));
     }
-    client.batch_execute("BEGIN").await?;
-    let result = async {
-        migration.up(client).await?;
-        Ok(())
-    }
-    .await;
-    if result.is_ok() {
-        client.batch_execute("COMMIT").await?;
-    } else {
+    client
+        .batch_execute("BEGIN")
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
+    if let Err(error) = migration.up(client).await {
+        let kind = if owns_migration_transaction(&*client).await {
+            FailureKind::RolledBack
+        } else {
+            FailureKind::NonTransactional
+        };
         let _ = client.batch_execute("ROLLBACK").await;
+        return Err(execution_failed(kind, error));
     }
-    result
+    if let Err(error) = client.batch_execute("COMMIT").await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(execution_failed(FailureKind::RolledBack, error));
+    }
+    Ok(())
+}
+
+/// True when the transaction opened for this migration is still current.
+///
+/// Called only after a failure. A query before the migration body would take a
+/// snapshot, and `SET TRANSACTION` must be that transaction's first command.
+/// An aborted transaction answers `25P02`. This uses the simple protocol: one
+/// extended-protocol statement is several messages, so its timestamps differ
+/// even when that statement started the transaction.
+async fn owns_migration_transaction(client: &impl GenericClient) -> bool {
+    match client
+        .simple_query("SELECT transaction_timestamp() IS DISTINCT FROM statement_timestamp()")
+        .await
+    {
+        Ok(messages) => messages.iter().any(|message| {
+            matches!(
+                message,
+                tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")
+            )
+        }),
+        Err(error) => {
+            error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
+        }
+    }
 }
 
 async fn flush_pending_in_transaction(
