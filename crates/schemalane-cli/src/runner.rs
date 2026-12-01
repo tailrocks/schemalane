@@ -457,6 +457,8 @@ mod tests {
             (MigrationState::Missing, "\"Missing\""),
             (MigrationState::ChecksumMismatch, "\"ChecksumMismatch\""),
             (MigrationState::Future, "\"Future\""),
+            (MigrationState::BelowBaseline, "\"BelowBaseline\""),
+            (MigrationState::Baseline, "\"Baseline\""),
         ] {
             assert_eq!(serde_json::to_string(&state).expect("serialize"), expected);
         }
