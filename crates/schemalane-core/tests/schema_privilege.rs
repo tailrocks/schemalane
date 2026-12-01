@@ -370,8 +370,17 @@ fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator
     )
 }
 
-fn postgres_error(version: &str, error: impl std::fmt::Display) -> Box<dyn Error> {
-    std::io::Error::other(format!("postgres {version}: {error}")).into()
+fn postgres_error(version: &str, error: Box<dyn Error>) -> Box<dyn Error> {
+    let mut detail = String::new();
+    let mut current = Some(error.as_ref());
+    while let Some(next) = current {
+        if !detail.is_empty() {
+            detail.push_str(": ");
+        }
+        detail.push_str(&next.to_string());
+        current = next.source();
+    }
+    std::io::Error::other(format!("postgres {version}: {detail}")).into()
 }
 
 async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Error>> {
