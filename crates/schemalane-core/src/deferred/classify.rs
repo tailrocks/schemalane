@@ -1053,8 +1053,7 @@ fn flush_for_named_objects<'a>(
         .filter(|entry| {
             entry_names(entry).any(|name| names.iter().any(|n| n == name))
                 || (entry.created_name().is_none() && entry.kind.is_index())
-                || (targets_key_name
-                    && names.iter().any(|name| may_claim_key_name(entry, name)))
+                || (targets_key_name && names.iter().any(|name| may_claim_key_name(entry, name)))
         })
         .collect()
 }
@@ -1096,9 +1095,11 @@ fn flush_for_alter_table<'a>(
         // that is not on this safe list installs pending keys on the relation first,
         // so the statement sees the same constraints a plain migration already has.
         if !alter_keeps_pending_keys(cmd.subtype) {
-            due.extend(pending.iter().filter(|entry| {
-                entry.kind.is_key_constraint() && entry.relation_name == relation
-            }));
+            due.extend(
+                pending.iter().filter(|entry| {
+                    entry.kind.is_key_constraint() && entry.relation_name == relation
+                }),
+            );
         }
         if cmd.subtype == AlterTableType::AtAddColumn as i32
             || cmd.subtype == AlterTableType::AtAlterColumnType as i32
@@ -1309,10 +1310,7 @@ mod tests {
             "SET CONSTRAINTS ALL DEFERRED",
             "CREATE INDEX unrelated_idx ON t(a)",
         ] {
-            assert!(
-                entries_to_flush(&node_of(sql), pending).is_empty(),
-                "{sql}"
-            );
+            assert!(entries_to_flush(&node_of(sql), pending).is_empty(), "{sql}");
         }
     }
 

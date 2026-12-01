@@ -234,9 +234,7 @@ fn deferred_key_backend_termination_replays_each_phase() -> TestResult {
             let locked_runner = migrator(&locked_dir, "key_matrix");
             runtime.block_on(interrupt_migration(&pool, &locked_runner))?;
             runtime.block_on(async {
-                locked_runner
-                    .up_deferred(&pool, &all_key_policy())
-                    .await?;
+                locked_runner.up_deferred(&pool, &all_key_policy()).await?;
                 locked_runner
                     .apply_deferred(&pool, &ApplyDeferredOptions::new())
                     .await?;
@@ -267,6 +265,28 @@ fn deferred_key_backend_termination_replays_each_phase() -> TestResult {
                     plain,
                     key_schema_dump(&node)?,
                     "PostgreSQL {tag}: {columns}, concurrently={concurrently}"
+                );
+                runtime.block_on(clear_key_matrix(&pool))?;
+            }
+
+            for concurrently in [false, true] {
+                runtime.block_on(async {
+                    runner.up_deferred(&pool, &all_key_policy()).await?;
+                    assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+                    interrupt_promote(&pool, &runner, concurrently).await?;
+                    runner
+                        .apply_deferred(
+                            &pool,
+                            &ApplyDeferredOptions::new().with_concurrently(concurrently),
+                        )
+                        .await?;
+                    assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+                    Ok::<(), Box<dyn Error>>(())
+                })?;
+                assert_eq!(
+                    plain,
+                    key_schema_dump(&node)?,
+                    "PostgreSQL {tag}: promote {columns}, concurrently={concurrently}"
                 );
                 runtime.block_on(clear_key_matrix(&pool))?;
             }
@@ -304,10 +324,7 @@ fn deferred_key_diagnostics_and_recovery_on_retry() -> TestResult {
                 .apply_deferred(&pool, &options)
                 .await
                 .expect_err("duplicate values must leave an invalid index");
-            assert!(
-                error.to_string().contains("duplicate"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("duplicate"), "{error}");
             let error = runner
                 .apply_deferred(&pool, &options)
                 .await
@@ -368,15 +385,13 @@ async fn interrupt_migration(pool: &Pool, runner: &SchemalaneMigrator) -> TestRe
     gate.batch_execute("LOCK TABLE public.schemapk3_gate IN ACCESS EXCLUSIVE MODE")
         .await?;
     let session = pool.get().await?;
-    let apply = runner.up_deferred(pool, &all_key_policy());
+    let policy = all_key_policy();
+    let apply = runner.up_deferred(pool, &policy);
     let stop = async {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if let Some(pid) = active_backend(
-                    &session,
-                    "LOCK TABLE public.schemapk3_gate%",
-                )
-                .await?
+                if let Some(pid) =
+                    active_backend(&session, "LOCK TABLE public.schemapk3_gate%").await?
                 {
                     terminate_backend(&session, pid).await?;
                     break;
@@ -438,6 +453,107 @@ async fn interrupt_apply(
     let (result, stopped) = tokio::join!(apply, stop);
     stopped?;
     result.expect_err("terminating the build backend must interrupt apply");
+    Ok(())
+}
+
+async fn interrupt_promote(
+    pool: &Pool,
+    runner: &SchemalaneMigrator,
+    concurrently: bool,
+) -> TestResult {
+    pool.get()
+        .await?
+        .batch_execute(
+            "INSERT INTO key_matrix.t (a, b) \
+         SELECT g, g FROM pg_catalog.generate_series(1, 250000) g",
+        )
+        .await?;
+    let options = ApplyDeferredOptions::new().with_concurrently(concurrently);
+    let apply = runner.apply_deferred(pool, &options);
+    let stop = async {
+        let watcher = pool.get().await?;
+        let holder = pool.get().await?;
+        holder.batch_execute("SET lock_timeout = '200ms'").await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lock_finished = finished.clone();
+        let killed = async {
+            let outcome: Result<(), Box<dyn Error>> = async {
+                loop {
+                    if tokio::time::Instant::now() > deadline {
+                        return Err("timed out waiting to kill key promotion".into());
+                    }
+                    if let Some(pid) = active_backend(&watcher, "%USING INDEX%").await? {
+                        terminate_backend(&watcher, pid).await?;
+                        return Ok(());
+                    }
+                    if let Some(pid) = active_backend(&watcher, "%SHARE UPDATE EXCLUSIVE%").await? {
+                        terminate_backend(&watcher, pid).await?;
+                        return Ok(());
+                    }
+                    let promoted: bool = watcher
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                             JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
+                             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                             WHERE n.nspname = 'key_matrix' AND c.relname = 't' \
+                               AND k.contype IN ('p', 'u'))",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if promoted {
+                        return Err("key promotion finished before it could be killed".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            .await;
+            finished.store(true, std::sync::atomic::Ordering::Relaxed);
+            outcome
+        };
+        let lock_gate = async {
+            let mut holding = false;
+            while !lock_finished.load(std::sync::atomic::Ordering::Relaxed)
+                && tokio::time::Instant::now() <= deadline
+            {
+                let ready: bool = holder
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
+                         JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = 'key_matrix' AND c.relname = 't' \
+                           AND i.indisunique AND i.indisvalid AND NOT i.indisprimary \
+                           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                             WHERE k.conrelid = c.oid AND k.contype IN ('p', 'u')))",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if ready && !holding {
+                    match holder
+                        .batch_execute("BEGIN; LOCK TABLE key_matrix.t IN ACCESS EXCLUSIVE MODE")
+                        .await
+                    {
+                        Ok(()) => holding = true,
+                        Err(_) => {
+                            let _ = holder.batch_execute("ROLLBACK").await;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(if holding { 20 } else { 5 })).await;
+            }
+            let _ = holder.batch_execute("ROLLBACK").await;
+            Ok::<(), tokio_postgres::Error>(())
+        };
+        let (killed, locked) = tokio::join!(killed, lock_gate);
+        locked?;
+        killed?;
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (result, stopped) = tokio::join!(apply, stop);
+    stopped?;
+    result.expect_err("terminating the promotion backend must interrupt apply");
     Ok(())
 }
 

@@ -693,30 +693,32 @@ async fn apply_concurrent_index(
         Some(oid) => oid,
         None => {
             let Some(name) = key_name.as_deref() else {
-                return Err(SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)));
+                return Err(SchemalaneError::Validation(format!(
+                    "could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying",
+                    entry.seq
+                )));
             };
-            index_catalog(client, entry)
+            let found = index_catalog(client, entry)
                 .await?
                 .into_iter()
                 .find(|index| index.name == name)
                 .map(|index| index.oid)
-                .ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?
+                .ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
+            repository
+                .record_index_oid(client, entry.seq, found)
+                .await?;
+            found
         }
     };
     if let Some(name) = &key_name {
-        let promoted = match resume_key_constraint(
-            client,
-            repository,
-            work,
-            Some(name),
-            Some(oid),
-            started,
-        )
-        .await?
-        {
-            KeyResume::Applied(entries) => Ok(entries),
-            KeyResume::Rebuild(cause) => Err(SchemalaneError::Validation(cause)),
-        };
+        let promoted =
+            match resume_key_constraint(client, repository, work, Some(name), Some(oid), started)
+                .await
+            {
+                Ok(KeyResume::Applied(entries)) => Ok(entries),
+                Ok(KeyResume::Rebuild(cause)) => Err(SchemalaneError::Validation(cause)),
+                Err(error) => Err(error),
+            };
         return with_key_recovery(promoted, recovering, entry);
     }
     finish_concurrent_index(client, repository, work, Some(oid), started).await
