@@ -99,21 +99,6 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
-    pub(crate) async fn validate_history(
-        &self,
-        client: &impl GenericClient,
-        history: &str,
-    ) -> Result<(), SchemalaneError> {
-        let name = qualified_table(&self.schema, history);
-        let row = client.query_one("SELECT c.oid IS NULL OR (c.relkind = 'r' AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid) AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a WHERE a.grantee <> c.relowner) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE a.attrelid = c.oid AND x.grantee <> c.relowner)) FROM (SELECT pg_catalog.to_regclass($1::text) AS oid) target LEFT JOIN pg_catalog.pg_class c ON c.oid = target.oid", &[&name]).await?;
-        if !row.get::<_, bool>(0) {
-            return Err(SchemalaneError::Validation(format!(
-                "{name} is not a trusted migration history relation"
-            )));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn exists(
         &self,
         client: &impl GenericClient,

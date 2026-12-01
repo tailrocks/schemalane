@@ -218,6 +218,7 @@ mod tests {
                 "tenant",
                 "--history-table",
                 "history",
+                "--allow-superuser-history-owner",
                 "--installed-by",
                 "tester",
                 "--advisory-lock-id",

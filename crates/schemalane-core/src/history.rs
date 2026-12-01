@@ -51,21 +51,48 @@ impl HistoryRepository {
         self
     }
 
-    pub(crate) async fn validate_if_present(
+    async fn validate_if_present(
         &self,
-        client: &impl GenericClient,
+        transaction: &Transaction<'_>,
+        lock_mode: Option<&str>,
     ) -> Result<bool, SchemalaneError> {
-        let row = client
+        // Migration SQL may have put a writable schema ahead of pg_catalog.
+        // The protected operation is the last work in this transaction.
+        transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp").await?;
+        let row = transaction
             .query_opt(
-                "SELECT c.relkind = 'r' AND NOT EXISTS (
+                "WITH RECURSIVE actor AS (
+                     SELECT oid, rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user
+                 ), superuser_memberships(oid) AS (
+                     -- pg_has_role would give a superuser implicit USAGE on any role.
+                     SELECT oid FROM actor WHERE rolsuper
+                     UNION
+                     SELECT m.roleid FROM superuser_memberships inherited
+                     JOIN pg_catalog.pg_auth_members m ON m.member = inherited.oid
+                     JOIN pg_catalog.pg_roles member_role ON member_role.oid = m.member
+                     WHERE COALESCE((pg_catalog.to_jsonb(m)->>'inherit_option')::boolean,
+                                    member_role.rolinherit)
+                 ), trusted_roles AS (
+                     SELECT r.oid FROM pg_catalog.pg_roles r CROSS JOIN actor
+                     WHERE r.oid = actor.oid OR (NOT r.rolsuper AND CASE WHEN actor.rolsuper THEN EXISTS (
+                        SELECT 1 FROM superuser_memberships m WHERE m.oid = r.oid
+                     ) ELSE pg_catalog.pg_has_role(actor.oid, r.oid, 'USAGE') END)
+                 )
+                 SELECT c.relkind = 'r' AND NOT EXISTS (
                             SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid
                         ) AS ordinary,
                         owner.rolname::text AS owner,
                         owner.rolsuper AS superuser_owner,
-                        owner.oid = actor.oid OR (
-                            NOT actor.rolsuper AND NOT owner.rolsuper
-                            AND pg_catalog.pg_has_role(actor.oid, owner.oid, 'USAGE')
-                        ) AS trusted_owner,
+                        EXISTS (SELECT 1 FROM trusted_roles r WHERE r.oid = owner.oid) AS trusted_owner,
+                        ns_owner.rolname::text AS schema_owner,
+                        ns_owner.rolsuper OR EXISTS (
+                            SELECT 1 FROM trusted_roles r WHERE r.oid = ns_owner.oid
+                        ) AS trusted_schema,
+                        $3::text IS NULL OR EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_locks l
+                            WHERE l.pid = pg_catalog.pg_backend_pid() AND l.relation = c.oid
+                              AND l.mode = $3 AND l.granted
+                        ) AS locked,
                         c.relrowsecurity OR c.relforcerowsecurity AS row_security,
                         (SELECT t.tgname::text FROM pg_catalog.pg_trigger t
                          WHERE t.tgrelid = c.oid AND NOT t.tgisinternal
@@ -89,16 +116,23 @@ impl HistoryRepository {
                         ) ELSE false END AS extra_grants
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid = c.relowner
-                 JOIN pg_catalog.pg_roles actor ON actor.rolname = session_user
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_catalog.pg_roles ns_role ON ns_role.oid = n.nspowner
+                 JOIN pg_catalog.pg_roles ns_owner ON ns_owner.oid = CASE
+                     WHEN ns_role.rolname = 'pg_database_owner' THEN (
+                         SELECT d.datdba FROM pg_catalog.pg_database d
+                         WHERE d.datname = pg_catalog.current_database()
+                     ) ELSE ns_role.oid END
+                 CROSS JOIN actor
                  WHERE c.oid = pg_catalog.to_regclass($1::text)",
-                &[&self.qualified, &self.deferred],
+                &[&self.qualified, &self.deferred, &lock_mode],
             )
             .await?;
         let Some(row) = row else { return Ok(false) };
-        let reason = if !row.get::<_, bool>("ordinary") {
+        let reason = if !row.get::<_, bool>("locked") {
+            "the relation changed while acquiring its lock. Restore the history table and retry".to_owned()
+        } else if !row.get::<_, bool>("ordinary") {
             "use a regular table without inheritance children".to_owned()
-        // pg_has_role gives a superuser implicit USAGE on every role. That
-        // privilege says nothing about whether a less privileged owner is trusted.
         } else if !(row.get::<_, bool>("trusted_owner")
             || self.allow_superuser_owner && row.get::<_, bool>("superuser_owner"))
         {
@@ -112,6 +146,10 @@ impl HistoryRepository {
                 "owner {} is not trusted. Transfer ownership to the session user or a role it inherits{opt_in}",
                 quote_ident(owner)
             )
+        } else if !row.get::<_, bool>("trusted_schema") {
+            // LOCK TABLE pins a relation, but its containing schema can be renamed.
+            let owner: &str = row.get("schema_owner");
+            format!("schema owner {} can change the history table's qualified name. Transfer schema ownership to a trusted role", quote_ident(owner))
         } else if let Some(trigger) = row.get::<_, Option<&str>>("trigger") {
             format!("drop user trigger {}", quote_ident(trigger))
         } else if let Some(rule) = row.get::<_, Option<&str>>("rule") {
@@ -132,7 +170,10 @@ impl HistoryRepository {
     pub(crate) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
         // CREATE TRIGGER takes SHARE ROW EXCLUSIVE, which permits concurrent
         // INSERTs but conflicts with this lock. ONLY avoids locking children.
-        let sql = format!("LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE", self.qualified);
+        let sql = format!(
+            "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
+            self.qualified
+        );
         if let Err(error) = transaction.batch_execute(&sql).await {
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
                 return Err(SchemalaneError::InsufficientPrivilege {
@@ -147,11 +188,22 @@ impl HistoryRepository {
         Ok(())
     }
 
-    async fn lock_and_validate(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
+    async fn lock_and_validate(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<(), SchemalaneError> {
         self.lock(transaction).await?;
-        if !self.validate_if_present(transaction).await? {
+        self.require_valid_locked_relation(transaction, "ShareUpdateExclusiveLock").await
+    }
+
+    async fn require_valid_locked_relation(
+        &self,
+        transaction: &Transaction<'_>,
+        lock_mode: &str,
+    ) -> Result<(), SchemalaneError> {
+        if !self.validate_if_present(transaction, Some(lock_mode)).await? {
             return Err(SchemalaneError::Validation(format!(
-                "{} disappeared while acquiring the history write lock. Restore the history table and retry",
+                "{} disappeared while acquiring its lock. Restore the history table and retry",
                 self.qualified
             )));
         }
@@ -160,7 +212,10 @@ impl HistoryRepository {
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
-        if !self.validate_if_present(client).await? {
+        let preflight = history_transaction(client).await?;
+        let present = self.validate_if_present(&preflight, None).await?;
+        preflight.commit().await?;
+        if !present {
             let ddl = format!(
                 "\
 CREATE TABLE {table} (\
@@ -171,7 +226,7 @@ CREATE TABLE {table} (\
 \"script\" VARCHAR(1000) NOT NULL,\
 \"checksum\" INTEGER,\
 \"installed_by\" VARCHAR(100) NOT NULL,\
-\"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),\
+\"installed_on\" TIMESTAMP NOT NULL DEFAULT pg_catalog.now(),\
 \"execution_time\" INTEGER NOT NULL,\
 \"success\" BOOLEAN NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
@@ -196,10 +251,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         if self.success_index_present(client).await? {
             return Ok(());
         }
-        // Spellings that PostgreSQL stores as one table do not share the
-        // migration advisory lock. Hold one lock for the stored name across
-        // the recheck and the create, then release it before returning.
-        let mut transaction = client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await?;
+        // Lock the stored relation across the index recheck and creation. This
+        // also serializes spellings that use different migration advisory locks.
+        let mut transaction = history_transaction(client).await?;
         self.lock_and_validate(&transaction).await?;
         if !self.success_index_present(&transaction).await? {
             let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
@@ -214,11 +268,17 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 Ok(()) => attempt.commit().await?,
                 Err(error) => {
                     attempt.rollback().await?;
-                    handle_create_error(&transaction, error, &format!("index {qualified_index}"), CatalogObject::Index {
-                        schema: &self.schema,
-                        name: &index,
-                        table: &self.history_table,
-                    }).await?;
+                    handle_create_error(
+                        &transaction,
+                        error,
+                        &format!("index {qualified_index}"),
+                        CatalogObject::Index {
+                            schema: &self.schema,
+                            name: &index,
+                            table: &self.history_table,
+                        },
+                    )
+                    .await?;
                 }
             }
         }
@@ -226,7 +286,10 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         Ok(())
     }
 
-    async fn success_index_present(&self, client: &impl GenericClient) -> Result<bool, SchemalaneError> {
+    async fn success_index_present(
+        &self,
+        client: &impl GenericClient,
+    ) -> Result<bool, SchemalaneError> {
         let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
         let stored_index =
             crate::ident::bounded_name(crate::ident::postgres_name(&self.history_table), "_s_idx");
@@ -263,7 +326,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
     async fn require_schema_usage(&self, client: &Client) -> Result<(), SchemalaneError> {
         let allowed: bool = client
             .query_one(
-                "SELECT pg_catalog.has_schema_privilege(current_user, $1::text::name, 'USAGE')",
+                "SELECT pg_catalog.has_schema_privilege(current_user, $1::pg_catalog.text::pg_catalog.name, 'USAGE')",
                 &[&self.schema],
             )
             .await?
@@ -299,7 +362,27 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         relation_exists(client, &self.qualified).await
     }
 
+    pub(crate) async fn load_checked(
+        &self,
+        client: &mut Client,
+    ) -> Result<Vec<HistoryRow>, SchemalaneError> {
+        let transaction = history_transaction(client).await?;
+        let rows = if self.validate_if_present(&transaction, None).await? {
+            transaction.batch_execute(&format!("LOCK TABLE ONLY {} IN ACCESS SHARE MODE", self.qualified)).await?;
+            self.require_valid_locked_relation(&transaction, "AccessShareLock").await?;
+            self.load_rows(&transaction).await?
+        } else {
+            Vec::new()
+        };
+        transaction.commit().await?;
+        Ok(rows)
+    }
+
     pub(crate) async fn load(&self, client: &Client) -> Result<Vec<HistoryRow>, SchemalaneError> {
+        self.load_rows(client).await
+    }
+
+    async fn load_rows(&self, client: &impl GenericClient) -> Result<Vec<HistoryRow>, SchemalaneError> {
         let query = format!(
             "SELECT {} FROM {} ORDER BY \"installed_rank\" ASC",
             Self::SELECT_COLUMNS,
@@ -324,29 +407,15 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
 
     pub(crate) async fn insert_client(
         &self,
-        client: &Client,
+        client: &mut Client,
         history: &HistoryWrite<'_>,
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-            self.qualified,
-            Self::INSERT_COLUMNS
-        );
-        let version = Some(history.version);
-        let params: Vec<&(dyn ToSql + Sync)> = vec![
-            &history.installed_rank,
-            &version,
-            &history.description,
-            &history.migration_type,
-            &history.script,
-            &history.checksum,
-            &history.installed_by,
-            &execution_time,
-            &success,
-        ];
-        client.execute(&sql, &params).await?;
+        let transaction = history_transaction(client).await?;
+        self.insert_transaction(&transaction, history, execution_time, success)
+            .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -355,14 +424,15 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         transaction: &Transaction<'_>,
         history: &HistoryWrite<'_>,
         execution_time: i32,
+        success: bool,
     ) -> Result<(), SchemalaneError> {
+        self.lock_and_validate(transaction).await?;
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
             self.qualified,
             Self::INSERT_COLUMNS
         );
         let version = Some(history.version);
-        let success = true;
         let params: Vec<&(dyn ToSql + Sync)> = vec![
             &history.installed_rank,
             &version,
@@ -384,9 +454,14 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<(i32, String)>, SchemalaneError> {
-        let transaction = client.transaction().await?;
+        let transaction = history_transaction(client).await?;
+        if !self.validate_if_present(&transaction, None).await? {
+            transaction.commit().await?;
+            return Ok(Vec::new());
+        }
+        self.lock_and_validate(&transaction).await?;
         let sql = format!(
-            "DELETE FROM {} WHERE NOT \"success\" RETURNING \"installed_rank\", \"script\"",
+            "DELETE FROM ONLY {} WHERE NOT \"success\" RETURNING \"installed_rank\", \"script\"",
             self.qualified
         );
         let rows = transaction.query(&sql, &[]).await?;
@@ -404,7 +479,11 @@ use crate::ident::{qualified_table, quote_ident};
 use std::collections::HashMap;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, GenericClient, Transaction};
+use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
+
+async fn history_transaction(client: &mut Client) -> Result<Transaction<'_>, tokio_postgres::Error> {
+    client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await
+}
 
 /// Object `create_object` must find after a catalog name conflict.
 ///
@@ -452,45 +531,53 @@ pub(crate) async fn create_object(
     intended: CatalogObject<'_>,
 ) -> Result<(), SchemalaneError> {
     if let Err(error) = client.batch_execute(sql).await {
-        if already_present(&error) {
-            if intended_present(client, intended).await? {
-                return Ok(());
-            }
-            return Err(error.into());
-        }
-        if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
-            let postgres_message = error
-                .as_db_error()
-                .map_or_else(|| error.to_string(), |db| db.message().to_owned());
-            let (privilege, message) = match intended {
-                CatalogObject::Schema(_) => ("CREATE", postgres_message),
-                CatalogObject::Table { schema, .. } => {
-                    let Some(denial) =
-                        table_privilege_denial(client, schema, &postgres_message).await
-                    else {
-                        return Err(error.into());
-                    };
-                    denial
-                }
-                CatalogObject::Index { schema, table, .. } => {
-                    let Some(denial) =
-                        index_privilege_denial(client, schema, table, &postgres_message).await
-                    else {
-                        return Err(error.into());
-                    };
-                    denial
-                }
-            };
-            return Err(SchemalaneError::InsufficientPrivilege {
-                privilege,
-                object: object.to_owned(),
-                message,
-                source: error,
-            });
+        return handle_create_error(client, error, object, intended).await;
+    }
+    Ok(())
+}
+
+async fn handle_create_error(
+    client: &impl GenericClient,
+    error: tokio_postgres::Error,
+    object: &str,
+    intended: CatalogObject<'_>,
+) -> Result<(), SchemalaneError> {
+    if already_present(&error) {
+        if intended_present(client, intended).await? {
+            return Ok(());
         }
         return Err(error.into());
     }
-    Ok(())
+    if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+        let postgres_message = error
+            .as_db_error()
+            .map_or_else(|| error.to_string(), |db| db.message().to_owned());
+        let (privilege, message) = match intended {
+            CatalogObject::Schema(_) => ("CREATE", postgres_message),
+            CatalogObject::Table { schema, .. } => {
+                let Some(denial) = table_privilege_denial(client, schema, &postgres_message).await
+                else {
+                    return Err(error.into());
+                };
+                denial
+            }
+            CatalogObject::Index { schema, table, .. } => {
+                let Some(denial) =
+                    index_privilege_denial(client, schema, table, &postgres_message).await
+                else {
+                    return Err(error.into());
+                };
+                denial
+            }
+        };
+        return Err(SchemalaneError::InsufficientPrivilege {
+            privilege,
+            object: object.to_owned(),
+            message,
+            source: error,
+        });
+    }
+    return Err(error.into());
 }
 
 async fn table_privilege_denial(
@@ -635,18 +722,6 @@ pub(crate) async fn intended_present(
         }
     };
     Ok(row.get("present"))
-}
-
-/// Advisory lock for the history table PostgreSQL stores.
-///
-/// Bit 62 keeps this key off the migration lock's namespace. The low bits are
-/// the stored schema and table, so spellings that truncate together share it.
-fn success_index_lock_id(schema: &str, history_table: &str) -> i64 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(crate::ident::postgres_name(schema).as_bytes());
-    hasher.update(&[0]);
-    hasher.update(crate::ident::postgres_name(history_table).as_bytes());
-    i64::from(hasher.finalize()) | (1 << 62)
 }
 
 async fn success_column_indexed(

@@ -6,6 +6,10 @@ All notable changes to Schemalane are documented here.
 
 ### Fixed
 
+- History writers validate table ownership, user triggers and rules, and
+  row-level security under a PostgreSQL lock held through the write. A history
+  table owned by another superuser requires `--allow-superuser-history-owner`
+  or the corresponding Rust configuration option.
 - A runner that can use the target schema and read history no longer needs
   `CREATE` when the schema, history table, and history index already exist.
   PostgreSQL checks that privilege before `IF NOT EXISTS`. Startup reads the

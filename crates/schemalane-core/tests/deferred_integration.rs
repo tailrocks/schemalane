@@ -2326,11 +2326,11 @@ fn quoted_role_and_inherited_metadata() -> TestResult {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 1)?;
         let client = pool.get().await?;
-        client.batch_execute("CREATE ROLE \"Mixed Role\"; GRANT CREATE ON DATABASE postgres TO \"Mixed Role\"; CREATE SCHEMA quoted AUTHORIZATION \"Mixed Role\"; SET ROLE \"Mixed Role\"").await?;
+        client.batch_execute("CREATE ROLE \"Mixed Role\"; GRANT CREATE ON DATABASE postgres TO \"Mixed Role\"; CREATE SCHEMA quoted AUTHORIZATION \"Mixed Role\"; SET SESSION AUTHORIZATION \"Mixed Role\"").await?;
         drop(client);
         migrator(&dir, "quoted").up_deferred(&pool, &DeferPolicy::default()).await?;
         let client = pool.get().await?;
-        client.batch_execute("RESET ROLE; CREATE SCHEMA inherited_history; CREATE TABLE inherited_history.flyway_schema_history (id int); CREATE TABLE inherited_history.child () INHERITS (inherited_history.flyway_schema_history); CREATE SCHEMA inherited_sidecar; CREATE TABLE inherited_sidecar.flyway_schema_history_deferred (id int); COMMENT ON TABLE inherited_sidecar.flyway_schema_history_deferred IS 'schemalane deferred sidecar v1'; CREATE TABLE inherited_sidecar.child () INHERITS (inherited_sidecar.flyway_schema_history_deferred)").await?;
+        client.batch_execute("RESET SESSION AUTHORIZATION; CREATE SCHEMA inherited_history; CREATE TABLE inherited_history.flyway_schema_history (id int); CREATE TABLE inherited_history.child () INHERITS (inherited_history.flyway_schema_history); CREATE SCHEMA inherited_sidecar; CREATE TABLE inherited_sidecar.flyway_schema_history_deferred (id int); COMMENT ON TABLE inherited_sidecar.flyway_schema_history_deferred IS 'schemalane deferred sidecar v1'; CREATE TABLE inherited_sidecar.child () INHERITS (inherited_sidecar.flyway_schema_history_deferred)").await?;
         drop(client);
         assert!(matches!(migrator(&dir, "inherited_history").up_deferred(&pool, &DeferPolicy::default()).await, Err(SchemalaneError::Validation(_))));
         assert!(matches!(migrator(&dir, "inherited_sidecar").deferred_status(&pool).await, Err(SchemalaneError::Validation(_))));
@@ -2706,7 +2706,7 @@ fn inherited_schema_create_privilege_is_rejected() -> TestResult {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 1)?;
         let client = pool.get().await?;
-        client.batch_execute("CREATE ROLE path_owner NOLOGIN; CREATE ROLE path_member NOLOGIN; GRANT path_owner TO path_member; GRANT CREATE ON DATABASE postgres TO path_owner; CREATE SCHEMA inherited_path AUTHORIZATION path_owner; CREATE SCHEMA inherited_target AUTHORIZATION path_owner; SET ROLE path_owner").await?;
+        client.batch_execute("CREATE ROLE path_owner NOLOGIN; CREATE ROLE path_member NOLOGIN; GRANT path_owner TO path_member; GRANT CREATE ON DATABASE postgres TO path_owner; CREATE SCHEMA inherited_path AUTHORIZATION path_owner; CREATE SCHEMA inherited_target AUTHORIZATION path_owner; SET SESSION AUTHORIZATION path_owner").await?;
         drop(client);
         let error = migrator(&dir, "inherited_target").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("inherited CREATE must be rejected");
         assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("not trusted for deferred search path")), "{error}");
@@ -2735,7 +2735,7 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
             };
             client.batch_execute(membership).await?;
             assert!(client.query_one("SELECT pg_catalog.has_schema_privilege('grant_member', 'grant_path', 'CREATE WITH GRANT OPTION')", &[]).await?.get::<_, bool>(0));
-            client.batch_execute("SET ROLE grant_owner").await?;
+            client.batch_execute("SET SESSION AUTHORIZATION grant_owner").await?;
             drop(client);
             let error = migrator(&dir, "grant_target").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("inherited grant option must be rejected");
             assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("schema grant_path is not trusted for deferred search path")), "{error}");
