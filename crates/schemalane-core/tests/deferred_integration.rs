@@ -3660,6 +3660,164 @@ async fn compare_case(pool: &Pool, case: Case<'_>) -> Result<String, Box<dyn Err
     }
 }
 
+struct LaterIndexCase {
+    name: &'static str,
+    setup: &'static str,
+    later: &'static str,
+    expected_sqlstate: Option<&'static str>,
+}
+
+const LATER_INDEX_CASES: &[LaterIndexCase] = &[
+    LaterIndexCase {
+        name: "partial_index_callback",
+        setup: "INSERT INTO t VALUES (1); \
+                CREATE FUNCTION keep_row(int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql AS \
+                $$ BEGIN PERFORM '{schema}.t_idx'::regclass; RETURN $1 > 0; END $$;",
+        later: "CREATE INDEX partial_idx ON t(a) WHERE keep_row(a);",
+        expected_sqlstate: None,
+    },
+    LaterIndexCase {
+        name: "brin_index_callback",
+        setup: "INSERT INTO t VALUES (1); \
+                CREATE FUNCTION index_value(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \
+                $$ BEGIN PERFORM '{schema}.t_idx'::regclass; RETURN $1; END $$;",
+        later: "CREATE INDEX brin_idx ON t USING brin (index_value(a));",
+        expected_sqlstate: None,
+    },
+    LaterIndexCase {
+        name: "sql_body_implicit_regclass",
+        setup: "",
+        later: "CREATE FUNCTION index_size() RETURNS bigint LANGUAGE sql AS \
+                $$ SELECT pg_catalog.pg_relation_size('{schema}.t_idx') $$;",
+        expected_sqlstate: None,
+    },
+    LaterIndexCase {
+        name: "function_parameter_type",
+        setup: "",
+        later: "CREATE FUNCTION input_type(t_idx.a%TYPE) RETURNS int LANGUAGE plpgsql AS \
+                $$ BEGIN RETURN $1; END $$;",
+        expected_sqlstate: None,
+    },
+    LaterIndexCase {
+        name: "procedural_language_validator",
+        setup: "CREATE FUNCTION validate_index(oid) RETURNS void LANGUAGE plpgsql AS \
+                $$ BEGIN PERFORM 't_idx'::regclass; END $$; \
+                CREATE PROCEDURAL LANGUAGE {schema}_lang HANDLER pg_catalog.plpgsql_call_handler \
+                VALIDATOR validate_index;",
+        later: "CREATE FUNCTION validated() RETURNS int LANGUAGE {schema}_lang AS \
+                $$ BEGIN RETURN 1; END $$;",
+        expected_sqlstate: None,
+    },
+    LaterIndexCase {
+        name: "lock_index",
+        setup: "",
+        later: "LOCK TABLE t_idx IN ACCESS SHARE MODE;",
+        expected_sqlstate: Some("42809"),
+    },
+    LaterIndexCase {
+        name: "comment_on_view",
+        setup: "",
+        later: "COMMENT ON VIEW t_idx IS 'fixture';",
+        expected_sqlstate: Some("42809"),
+    },
+];
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn later_migration_index_dependencies_pg18() -> TestResult {
+    later_migration_index_dependencies("18")
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn later_migration_index_dependencies_pg19() -> TestResult {
+    later_migration_index_dependencies("19")
+}
+
+fn later_migration_index_dependencies(tag: &str) -> TestResult {
+    let node = Postgres::default()
+        .with_tag(tag)
+        .with_container_name(format!("schemalane-deferred-classes-pg{tag}"))
+        .start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url, 2)?;
+        let mut failures = Vec::new();
+        for case in LATER_INDEX_CASES {
+            if let Err(error) = compare_later_index_case(&pool, case).await {
+                failures.push(format!("{}: {error}", case.name));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "PostgreSQL {tag} differences:\n{}",
+            failures.join("\n")
+        );
+        Ok(())
+    })
+}
+
+async fn compare_later_index_case(pool: &Pool, case: &LaterIndexCase) -> TestResult {
+    for (mode, defer) in [("plain", false), ("bulk", true)] {
+        let schema = format!("{}_{mode}", case.name);
+        let first = format!(
+            "CREATE TABLE t (a int); {} CREATE INDEX t_idx ON t(a);",
+            case.setup.replace("{schema}", &schema)
+        );
+        let (_temp, dir) = migrations(&[("V1__setup.sql", &first)])?;
+        let runner = migrator(&dir, &schema);
+        let policy = DeferPolicy::default();
+        if defer {
+            runner.up_deferred(pool, &policy).await?;
+            let pending = runner.deferred_status(pool).await?.pending;
+            if pending != 1 {
+                return Err(format!("expected one pending index after V1, found {pending}").into());
+            }
+        } else {
+            runner.up(pool).await?;
+        }
+        // Add V2 after V1 commits so the test crosses a persisted deferral boundary.
+        fs::write(
+            dir.join("V2__later.sql"),
+            case.later.replace("{schema}", &schema),
+        )?;
+        let later = if defer {
+            runner.up_deferred(pool, &policy).await
+        } else {
+            runner.up(pool).await
+        };
+        if let Some(expected) = case.expected_sqlstate {
+            let state = later.err().and_then(sqlstate);
+            if state.as_deref() != Some(expected) {
+                return Err(
+                    format!("{mode} V2 expected SQLSTATE {expected}, got {state:?}").into(),
+                );
+            }
+            continue;
+        }
+        if let Err(error) = later {
+            return Err(format!("{mode} V2 failed: {}", later_index_error(&error)).into());
+        }
+        if defer
+            && let Err(error) = runner
+                .apply_deferred(pool, &ApplyDeferredOptions::new())
+                .await
+        {
+            return Err(format!("{mode} replay failed: {}", later_index_error(&error)).into());
+        }
+    }
+    Ok(())
+}
+
+fn later_index_error(error: &SchemalaneError) -> String {
+    if let SchemalaneError::MigrationExecution { source, .. } = error
+        && let Some(db) = source.as_db_error()
+    {
+        return format!("{} ({})", db.message(), db.code().code());
+    }
+    error.to_string()
+}
+
 fn sqlstate(error: SchemalaneError) -> Option<String> {
     match error {
         SchemalaneError::MigrationExecution { source, .. } => {
