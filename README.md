@@ -57,9 +57,13 @@ the target schema on `search_path` for migration SQL. `fresh` checks the
 existing schema and history before dropping the schema. If other roles have
 `CREATE`, initialize runner-owned history with `up` before using `fresh`.
 
-### Upgrading from 0.4.0
+### Upgrading from 0.4.0 to 0.5.0
 
-Schemalane 0.4.1 can reuse canonical 0.4.0 migration history in place. Upgrade
+Schemalane 0.4.0 remains available. Cargo requirements such as `^0.4` do not
+select 0.5.0. To stay on exactly 0.4.0, use `=0.4.0`. To upgrade, change your
+Schemalane dependency requirements to `0.5` and run `cargo update`.
+
+Schemalane 0.5.0 can reuse canonical 0.4.0 migration history in place. Upgrade
 tests cover PostgreSQL 14 through 19 with a 0.4.0 history fixture and check that
 the applied migration and its success index are preserved.
 
@@ -87,7 +91,7 @@ PostgreSQL 16 and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE`
 for that lock, so a role with only read privileges cannot read delegated
 history through Schemalane on those versions.
 
-See the [0.4.1 release notes](CHANGELOG.md#041---2026-12-02) for the complete
+See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.
 
 ### Deferred objects

@@ -58,7 +58,7 @@ Schemalane CLI namespace:
 - `--verbosity <minimal|compact|detailed>` (default: `minimal`; affects `up`
   and `fresh` progress output)
 - `--advisory-lock-id <i64>` (default: derived from target schema and history table)
-- `--allow-delegated-history-owner` (require the canonical history structure when the effective role differs from the owner)
+- `--allow-delegated-history-owner` (explicit opt-in to use history owned by another role in ordinary migration mode, off by default)
 
 `--database-url` also reads `DATABASE_URL`. Its PostgreSQL `sslmode` supports
 `disable` (plaintext), `prefer` (verified TLS when offered, otherwise plaintext), and
@@ -416,7 +416,17 @@ effective role to own the table and impose the schema restrictions in §2.4.
 History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 History may grant table and column privileges only to its owner and the
-effective role. See the README for required privileges and the 0.4.0 upgrade path.
+effective role. Delegated operations hold an `ACCESS EXCLUSIVE` relation lock
+through validation and use. PostgreSQL 17 and newer accept `MAINTAIN` for this
+lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
+delegated role. The role also needs the privileges for its history operation.
+
+These ownership rules take effect in Schemalane 0.5.0. An existing canonical
+0.4.0 history table can be reused in place. A separate login can `SET ROLE` to
+the history owner on every connection or opt in to delegated ownership for
+ordinary migration operations. No `CREATE` privilege is required to reuse an
+existing schema, history table, and success index. See the
+[0.4.0 to 0.5.0 upgrade guide](README.md#upgrading-from-040-to-050).
 
 A successful migration inserts one row with:
 

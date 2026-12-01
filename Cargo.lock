@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "jni-sys"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6377a88cb3910bee9b0fa88d4f42e1d2da8e79915598f65fb0c7ee14c878af2"
 dependencies = [
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "jni-sys-macros"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
 dependencies = [
@@ -2310,7 +2310,7 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc_version"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "schemalane-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "clap",
  "comfy-table",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "schemalane-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "deadpool-postgres",
@@ -3658,7 +3658,7 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-result"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
