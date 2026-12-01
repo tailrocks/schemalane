@@ -157,6 +157,27 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
         transaction.execute(&sql, &params).await?;
         Ok(())
     }
+
+    /// Deletes every failed history row. Rank gaps are left in place, and no
+    /// application object is touched. Callers hold the migration advisory lock.
+    pub(crate) async fn delete_failed(
+        &self,
+        client: &mut Client,
+    ) -> Result<Vec<(i32, String)>, SchemalaneError> {
+        let transaction = client.transaction().await?;
+        let sql = format!(
+            "DELETE FROM {} WHERE NOT \"success\" RETURNING \"installed_rank\", \"script\"",
+            self.qualified
+        );
+        let rows = transaction.query(&sql, &[]).await?;
+        let mut removed = rows
+            .into_iter()
+            .map(|row| (row.get("installed_rank"), row.get("script")))
+            .collect::<Vec<(i32, String)>>();
+        transaction.commit().await?;
+        removed.sort_by_key(|row| row.0);
+        Ok(removed)
+    }
 }
 use crate::SchemalaneError;
 use crate::ident::{qualified_table, quote_ident};

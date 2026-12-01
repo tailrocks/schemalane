@@ -50,7 +50,9 @@ pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
 }
 
 use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
-use crate::execute::{Applied, execute_rust_migration, execute_sql_migration, millis_i32};
+use crate::execute::{
+    Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
+};
 use crate::history::latest_history_by_script;
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
@@ -63,8 +65,8 @@ use crate::{SchemalaneConfig, SchemalaneError};
 
 use crate::{
     AppliedMigration, MigrationFailed, MigrationFinished, MigrationObserver, MigrationStarted,
-    NoopMigrationObserver, PlannedMigration, PlannedTransactionMode, RunReport, StatusReport,
-    UpPlan,
+    NoopMigrationObserver, PlannedMigration, PlannedTransactionMode, RemovedFailedMigration,
+    RepairReport, RunReport, StatusReport, UpPlan,
 };
 
 #[cfg(test)]
@@ -119,17 +121,20 @@ impl SchemalaneMigrator {
     }
 
     /// Transactional SQL migrations commit their history row atomically with the migration.
-    /// Non-transactional SQL and Rust migrations record history after execution and therefore
-    /// have at-least-once semantics; make those migrations idempotent. A pool size of one is
-    /// sufficient because one detached connection owns the complete migration session.
+    /// A rolled-back transactional migration, including a lock timeout, leaves no failed
+    /// history row, and the next call retries it. Non-transactional SQL and Rust migrations
+    /// record a failed history row after execution and therefore have at-least-once semantics;
+    /// make those migrations idempotent. A pool size of one is sufficient because one detached
+    /// connection owns the complete migration session.
     pub async fn up(&self, pool: &Pool) -> Result<RunReport, SchemalaneError> {
         self.up_with_observer(pool, &NoopMigrationObserver).await
     }
 
     /// Applies pending migrations while reporting lifecycle events.
     ///
-    /// Transactional SQL and its history row commit atomically. Non-transactional
-    /// SQL and Rust migrations have at-least-once semantics and should be idempotent.
+    /// Transactional SQL and its history row commit atomically. A rollback leaves no
+    /// failed history row. Non-transactional SQL and Rust migrations have at-least-once
+    /// semantics and should be idempotent.
     pub async fn up_with_observer<O>(
         &self,
         pool: &Pool,
@@ -549,9 +554,12 @@ impl SchemalaneMigrator {
                         execution_time_ms,
                     });
                 }
-                Err(err) => {
-                    let mut error_message = err.to_string();
-                    if !matches!(err, SchemalaneError::MixedStatements { .. }) {
+                Err(failure) => {
+                    let mut error_message = failure.error.to_string();
+                    // Only a non-transactional run may have committed part of the migration.
+                    // A rollback, a failure before BEGIN, and a client-side parse error leave
+                    // no row, matching the retry Flyway performs for those failures.
+                    if failure.records_failed_row() {
                         match history_repository
                             .insert_client(client, &history_write, execution_time_ms, false)
                             .await
@@ -572,7 +580,7 @@ impl SchemalaneMigrator {
                         execution_time_ms,
                         error: error_message,
                     });
-                    return Err(match err {
+                    return Err(match failure.error {
                         SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
                             script: migration.script.clone(),
                             source,
@@ -756,7 +764,7 @@ impl SchemalaneMigrator {
         observer: &O,
         history_write: &HistoryWrite<'_>,
         deferral: Option<&mut Deferral<'_>>,
-    ) -> Result<Applied, SchemalaneError>
+    ) -> Result<Applied, ExecutionFailure>
     where
         O: MigrationObserver + ?Sized,
     {
@@ -783,11 +791,11 @@ impl SchemalaneMigrator {
                     .rust_migrations
                     .get(migration.script.as_str())
                     .ok_or_else(|| {
-                        SchemalaneError::Validation(format!(
+                        ExecutionFailure::before_begin(SchemalaneError::Validation(format!(
                             "missing Rust migration executor for script {} ({})",
                             migration.script,
                             path.display()
-                        ))
+                        )))
                     })?;
                 execute_rust_migration(client, executor, deferral).await?;
                 Ok(Applied::NeedsHistoryRow)
@@ -815,6 +823,37 @@ impl SchemalaneMigrator {
 
     pub(crate) fn history_repository(&self) -> HistoryRepository {
         HistoryRepository::new(&self.config.schema, &self.config.history_table)
+    }
+
+    /// Deletes failed history rows so a later `up` can retry them.
+    ///
+    /// This matches Flyway `repair` for a non-transactional failure: every
+    /// `success = false` row is removed, ranks are not renumbered, and
+    /// application objects are left as they are. A history table that does not
+    /// exist yet is unchanged. A failed row already stored by an older
+    /// Schemalane still blocks `up` until repair removes it. Successful rows
+    /// stay in place.
+    pub async fn repair(&self, pool: &Pool) -> Result<RepairReport, SchemalaneError> {
+        let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
+        let result = async {
+            let client: &mut Client = &mut session;
+            let repository = self.history_repository();
+            if !repository.exists(client).await? {
+                return Ok(RepairReport::default());
+            }
+            let removed = repository.delete_failed(client).await?;
+            Ok(RepairReport {
+                failed_rows_removed: removed
+                    .into_iter()
+                    .map(|(installed_rank, script)| RemovedFailedMigration {
+                        installed_rank,
+                        script,
+                    })
+                    .collect(),
+            })
+        }
+        .await;
+        Self::finish_locked_session(&session, lock_id, result).await
     }
 
     async fn ensure_no_pending_deferred(&self, client: &Client) -> Result<(), SchemalaneError> {
@@ -915,6 +954,19 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn client_parser_rejects_statement_postgres_accepts() {
+        let sql = "SELECT lag(1) IGNORE NULLS OVER ()";
+        let Err(error) = parse_sql_migration(sql) else {
+            panic!("pg_query accepted the statement");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to parse") || message.contains("failed to split"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn delegated_error_exit_code_is_forwarded_verbatim() {

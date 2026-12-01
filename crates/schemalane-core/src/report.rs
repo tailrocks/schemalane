@@ -169,6 +169,24 @@ pub struct AppliedMigration {
     /// Wall-clock application duration in milliseconds.
     pub execution_time_ms: i32,
 }
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
+/// One failed history row removed by [`crate::SchemalaneMigrator::repair`].
+pub struct RemovedFailedMigration {
+    /// `installed_rank` of the deleted row. Later ranks are not renumbered.
+    pub installed_rank: i32,
+    /// `script` value stored on the deleted row.
+    pub script: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+#[non_exhaustive]
+/// Failed history rows removed by repair. Application objects are unchanged.
+pub struct RepairReport {
+    /// Failed rows deleted by this repair, ordered by `installed_rank`.
+    pub failed_rows_removed: Vec<RemovedFailedMigration>,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[non_exhaustive]
 /// Result of applying or freshly reapplying migrations.

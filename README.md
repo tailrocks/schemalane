@@ -34,6 +34,7 @@ Schemalane CLI supports:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate repair`
 - `schemalane migrate apply-deferred`
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
@@ -170,14 +171,21 @@ not applied. If any applied row is future, a pending local migration fails
 `validate`, `up`, and `up --dry-run` with exit code 2 (`resolved migration not applied`),
 including `up --defer`. `RunReport.future` and the dry-run plan list those future
 scripts. Pending migrations are otherwise valid unless `--fail-on-pending` is set.
+
+A transactional migration that rolls back, including a lock timeout, leaves no
+failed history row. The next `up` retries it. A non-transactional failure records
+`success = false` and blocks until `migrate repair` deletes that row. Repair
+does not drop objects created before the failure, does not renumber history,
+and does not realign checksums or mark missing migrations deleted. A failed row
+already present from an older run still blocks `up` until repair removes it.
 `--format table|json` controls output; JSON wraps the status report with
 `"validation": { "valid": ... }`.
 
 A failed history row whose version is newer than the local set still fails here
 with exit code 4. Flyway OSS 13.13.0 exits 0 and warns for that row: its default
 future ignore pattern treats the row as outside the local set. Schemalane keeps
-the failed row, including after a rolled-back transactional migration, so ignoring
-it would continue past a migration that did not succeed.
+that failed row, so ignoring it would continue past a migration that did not
+succeed. A rolled-back transactional migration leaves no such row.
 
 Preview the exact pending `up` plan without applying it:
 
@@ -217,7 +225,7 @@ client certificates are also not supported yet. Channel binding accepts
   filename approach: underscores in versions are normalized to dots, and the
   raw description is everything after the first `__` separator. As in Flyway,
   the separator and description may be omitted when the description is empty.
-- SQL runs in a transaction by default.
+- SQL runs in a transaction by default. A rolled-back migration is retried on the next `up`.
 - Rust migration transaction mode is controlled by executor registration.
 - `src/lib.rs` uses `embed_migrations!("./migrations")` to auto-register Rust migration files by script name.
 - generated `src/main.rs` is minimal and uses shared CLI via `embedded::migrations::runner().run().await` (backed by `schemalane-cli`).

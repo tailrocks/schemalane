@@ -18,11 +18,11 @@
 //! A difference this pinned build shows is asserted in place. The assertion
 //! text starts with `known-difference`. Checksum change, a missing older
 //! migration, pending `info`, a repeat migrate, mixed transactional
-//! statements, and a successful version newer than the local set agree.
-//! A Flyway `BASELINE` row is not drift. Pending `validate`, a failed
-//! transactional migration, out-of-order versions, baseline `installed_rank`,
-//! repeatable migrations, and `CREATE INDEX CONCURRENTLY` under Flyway's
-//! default lock do not agree.
+//! statements, a successful version newer than the local set, a failed
+//! transactional migration, and `repair` after a non-transactional failure
+//! agree. A Flyway `BASELINE` row is not drift. Pending `validate`,
+//! out-of-order versions, baseline `installed_rank`, repeatable migrations,
+//! and `CREATE INDEX CONCURRENTLY` under Flyway's default lock do not agree.
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
@@ -217,11 +217,20 @@ fn repeatable_and_nontransactional() -> Result<(), Box<dyn Error>> {
     tokio::runtime::Runtime::new()?.block_on(async {
         create_databases(
             &admin,
-            &["rep_fw", "lock_fw", "lock_sl", "free_fw", "free_sl"],
+            &[
+                "rep_fw",
+                "lock_fw",
+                "lock_sl",
+                "free_fw",
+                "free_sl",
+                "repair_fw",
+                "repair_sl",
+            ],
         )
         .await?;
         compare_repeatable(&admin, &flyway, sql.path()).await?;
         compare_nontransactional(&admin, &flyway, sql.path()).await?;
+        compare_repair(&admin, &flyway, sql.path()).await?;
         Ok(())
     })
 }
@@ -546,54 +555,130 @@ async fn compare_failed(admin: &str, flyway: &Flyway, root: &Path) -> Result<(),
     let sl = pool(&with_database(admin, "fail_sl")?)?;
     let flyway_history = history(&fw).await?;
     let lane_history = history(&sl).await?;
+    assert_eq!(flyway_history, lane_history);
     assert_eq!(flyway_history.len(), 1);
     assert!(flyway_history[0].success);
-    assert_eq!(lane_history.len(), 2);
-    assert!(lane_history[0].success);
-    assert!(
-        !lane_history[1].success,
-        "known-difference failed-row: Schemalane records success=false after a rolled-back transactional migration. Flyway leaves no row for that version."
-    );
-    assert_eq!(lane_history[1].script, "V2__add_rolled.sql");
-    assert_eq!(lane_history[1].version.as_deref(), Some("2"));
-    assert_eq!(lane_history[1].kind, "SQL");
+    assert_eq!(flyway_history[0].script, "V1__create_item.sql");
     assert!(regclass(&fw, "item").await? && regclass(&sl, "item").await?);
     assert!(!regclass(&fw, "rolled").await? && !regclass(&sl, "rolled").await?);
     drop(fw);
     drop(sl);
 
-    clone_database(admin, "fail_fw", "fail_retry").await?;
     fs::write(
         dir.join("V2__add_rolled.sql"),
         "CREATE TABLE rolled (id integer);\n",
     )?;
     require_success(
-        &flyway.exec("fail_retry", "failed", &["migrate"])?,
+        &flyway.exec("fail_fw", "failed", &["migrate"])?,
         "flyway retries a rolled-back migration",
     )?;
     let accepted = migrator
-        .up(&pool(&with_database(admin, "fail_fw")?)?)
+        .up(&pool(&with_database(admin, "fail_sl")?)?)
         .await?;
     assert_eq!(accepted.applied.len(), 1);
     let retried_fw = history(&pool(&with_database(admin, "fail_fw")?)?).await?;
-    let retried_copy = history(&pool(&with_database(admin, "fail_retry")?)?).await?;
+    let retried_sl = history(&pool(&with_database(admin, "fail_sl")?)?).await?;
+    assert_eq!(retried_fw, retried_sl);
     assert_eq!(retried_fw.len(), 2);
     assert!(retried_fw.iter().all(|row| row.success));
-    assert_eq!(payload(&retried_fw[1]), payload(&retried_copy[1]));
+    assert_eq!(retried_fw[1].script, "V2__add_rolled.sql");
     assert!(regclass(&pool(&with_database(admin, "fail_fw")?)?, "rolled").await?);
+    assert!(regclass(&pool(&with_database(admin, "fail_sl")?)?, "rolled").await?);
+    Ok(())
+}
 
-    let blocked = migrator.up(&pool(&with_database(admin, "fail_sl")?)?).await;
-    assert!(matches!(blocked, Err(SchemalaneError::FailedHistory(_))));
-    let flyway_blocked = flyway.exec("fail_sl", "failed", &["migrate"])?;
+async fn compare_repair(admin: &str, flyway: &Flyway, root: &Path) -> Result<(), Box<dyn Error>> {
+    let dir = place(
+        root,
+        "repair",
+        &[
+            (
+                "V1__create_item.sql",
+                "CREATE TABLE item (id integer PRIMARY KEY);\n",
+            ),
+            (
+                "V2__index.sql",
+                "CREATE INDEX CONCURRENTLY idx_item ON item (id);\n\
+                 CREATE INDEX CONCURRENTLY missing_idx ON no_such (id);\n",
+            ),
+        ],
+    )?;
+    let unlocked = "-postgresql.transactional.lock=false";
+    let flyway_run = flyway.exec("repair_fw", "repair", &[unlocked, "migrate"])?;
+    assert!(!flyway_run.status.success(), "{}", flyway_text(&flyway_run));
+    let migrator = open(&dir);
+    assert!(matches!(
+        migrator
+            .up(&pool(&with_database(admin, "repair_sl")?)?)
+            .await,
+        Err(SchemalaneError::MigrationExecution { .. })
+    ));
+
+    let fw = pool(&with_database(admin, "repair_fw")?)?;
+    let sl = pool(&with_database(admin, "repair_sl")?)?;
+    let failed_fw = history(&fw).await?;
+    let failed_sl = history(&sl).await?;
+    assert_eq!(failed_fw, failed_sl);
+    assert_eq!(failed_fw.len(), 2);
+    assert!(failed_fw[0].success);
+    assert!(!failed_fw[1].success);
+    assert_eq!(failed_fw[1].script, "V2__index.sql");
+    assert_eq!(failed_fw[1].rank, 2);
+    assert_eq!(index_valid(&fw, "idx_item").await?, Some(true));
+    assert_eq!(index_valid(&sl, "idx_item").await?, Some(true));
+    assert_eq!(index_valid(&fw, "missing_idx").await?, None);
+    assert_eq!(index_valid(&sl, "missing_idx").await?, None);
+
+    let flyway_blocked = flyway.exec("repair_fw", "repair", &[unlocked, "migrate"])?;
     assert!(
         !flyway_blocked.status.success(),
         "{}",
         flyway_text(&flyway_blocked)
     );
-    let still = history(&pool(&with_database(admin, "fail_sl")?)?).await?;
-    assert_eq!(still.len(), 2);
-    assert!(!still[1].success);
-    assert!(!regclass(&pool(&with_database(admin, "fail_sl")?)?, "rolled").await?);
+    assert!(matches!(
+        migrator.up(&sl).await,
+        Err(SchemalaneError::FailedHistory(_))
+    ));
+    assert_eq!(history(&fw).await?, failed_fw);
+    assert_eq!(history(&sl).await?, failed_sl);
+
+    require_success(
+        &flyway.exec("repair_fw", "repair", &[unlocked, "repair"])?,
+        "flyway repair",
+    )?;
+    let removed = migrator.repair(&sl).await?;
+    assert_eq!(removed.failed_rows_removed.len(), 1);
+    assert_eq!(removed.failed_rows_removed[0].installed_rank, 2);
+    assert_eq!(removed.failed_rows_removed[0].script, "V2__index.sql");
+    let repaired_fw = history(&fw).await?;
+    let repaired_sl = history(&sl).await?;
+    assert_eq!(repaired_fw, repaired_sl);
+    assert_eq!(repaired_fw.len(), 1);
+    assert_eq!(repaired_fw[0].rank, 1);
+    assert!(repaired_fw[0].success);
+    assert_eq!(repaired_fw[0].script, "V1__create_item.sql");
+    assert_eq!(index_valid(&fw, "idx_item").await?, Some(true));
+    assert_eq!(index_valid(&sl, "idx_item").await?, Some(true));
+    assert_eq!(index_valid(&fw, "missing_idx").await?, None);
+
+    fs::write(
+        dir.join("V2__index.sql"),
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_item ON item (id);\n",
+    )?;
+    require_success(
+        &flyway.exec("repair_fw", "repair", &[unlocked, "migrate"])?,
+        "flyway retries after repair",
+    )?;
+    assert_eq!(migrator.up(&sl).await?.applied.len(), 1);
+    let retried_fw = history(&fw).await?;
+    let retried_sl = history(&sl).await?;
+    assert_eq!(retried_fw, retried_sl);
+    assert_eq!(retried_fw.len(), 2);
+    assert!(retried_fw.iter().all(|row| row.success));
+    assert_eq!(retried_fw[0].rank, 1);
+    assert_eq!(retried_fw[1].script, "V2__index.sql");
+    assert_eq!(index_valid(&fw, "idx_item").await?, Some(true));
+    assert_eq!(index_valid(&sl, "idx_item").await?, Some(true));
     Ok(())
 }
 
@@ -1058,20 +1143,6 @@ async fn create_databases(admin: &str, names: &[&str]) -> Result<(), Box<dyn Err
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .await?;
     }
-    Ok(())
-}
-
-async fn clone_database(admin: &str, source: &str, target: &str) -> Result<(), Box<dyn Error>> {
-    let admin_pool = pool(admin)?;
-    let client = admin_pool.get().await?;
-    let terminate = format!(
-        "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity \
-         WHERE datname = '{source}' AND pid <> pg_catalog.pg_backend_pid()"
-    );
-    client.query(&terminate, &[]).await?;
-    client
-        .batch_execute(&format!("CREATE DATABASE {target} TEMPLATE {source}"))
-        .await?;
     Ok(())
 }
 

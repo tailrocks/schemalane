@@ -20,6 +20,7 @@ Schemalane v1 is a PostgreSQL-only, forward-only migration toolkit with a Flyway
   - `status`
   - `validate`
   - `fresh`
+  - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - Driver stack:
   - tokio-postgres driver
@@ -39,13 +40,14 @@ Schemalane CLI namespace:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate repair`
 - `schemalane migrate apply-deferred`
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
 
 `init` lives at the CLI root. Database commands live under `migrate`.
 
-### 2.1 Common Flags (`up`, `status`, `validate`, `fresh`)
+### 2.1 Common Flags (`up`, `status`, `validate`, `fresh`, `repair`)
 
 - `-d, --migration-dir <path>` (env: `MIGRATION_DIR`, default: `./migration`)
 - `--database-url <postgres://...>`
@@ -83,6 +85,8 @@ certificate supports it.
 - `schemalane migrate fresh`
   - `--confirm yes` (required when non-interactive; interactive terminals prompt)
   - `--defer` and `--defer-unique-indexes` (as for `up`)
+- `schemalane migrate repair`
+  - `--format table|json` (default: `table`)
 - `schemalane migrate apply-deferred`
   - `--concurrently` (build indexes concurrently)
   - `--parallelism <n>` (number of index builds; default: 1)
@@ -326,7 +330,7 @@ transaction.commit().await?;
 Requirements:
 
 - One SQL file may contain multiple SQL statements.
-- On failure, rollback when possible.
+- On failure, rollback when possible. A rolled-back transactional migration records no failed history row.
 
 Transaction handling: SQL files are parsed with PostgreSQL's parser. Statements
 that cannot run in a transaction block (`CREATE INDEX CONCURRENTLY`, `DROP INDEX
@@ -386,17 +390,22 @@ CREATE INDEX IF NOT EXISTS "flyway_schema_history_s_idx"
 
 ### 6.2 Write Semantics
 
-For every migration attempt:
+A successful migration inserts one row with:
 
-- Insert one row with:
-  - next `installed_rank`
-  - migration metadata (`version`, `description`, `type`, `script`)
-  - `checksum`
-  - `installed_by`
-  - `execution_time` in milliseconds
-  - `success = true|false`
+- next `installed_rank`
+- migration metadata (`version`, `description`, `type`, `script`)
+- `checksum`
+- `installed_by`
+- `execution_time` in milliseconds
+- `success = true`
 
-Failed attempts are recorded (`success = false`) and surfaced in `status`.
+Transactional SQL, and a Rust migration that runs in a transaction, commit that row with the migration. If PostgreSQL rolls the transaction back, including when `lock_timeout` or `statement_timeout` aborts it, Schemalane leaves no history row for the attempt and returns the error. The next `up` retries that migration.
+
+A non-transactional SQL migration, and a Rust migration that does not use a transaction, inserts `success = false` after the failure. Statements before the failure may already have committed. That failed row blocks a later `up`, `validate`, or `fresh` with exit code 4.
+
+`repair` deletes every history row with `success = false`, leaves `installed_rank` gaps, and does not change application objects or successful rows. It does not realign checksums or mark missing migrations deleted. After `repair`, the next `up` retries a removed migration. A failed row already stored in an older history table still blocks until `repair` removes it.
+
+Failed rows are surfaced in `status`.
 
 ### 6.3 Checksum Algorithm
 
@@ -510,9 +519,11 @@ For bulk loading, `up_deferred` and `fresh_deferred` accept a `DeferPolicy`;
 non-unique indexes and foreign keys.
 
 Transactional SQL migrations commit their successful history row atomically
-with their SQL. Non-transactional SQL and Rust migrations record history only
-after execution and therefore have at-least-once semantics; those migrations
-must be idempotent.
+with their SQL. A rolled-back transactional migration leaves no failed history
+row, so the next run retries it. Non-transactional SQL and Rust migrations
+record a failed history row after execution and therefore have at-least-once
+semantics; those migrations must be idempotent. `repair` removes failed history
+rows without changing application objects.
 
 All four usage modes (crate, embedded, CLI, and programmatic) share this core
 engine. Rustdoc owns exact signatures; this specification owns behavior.
