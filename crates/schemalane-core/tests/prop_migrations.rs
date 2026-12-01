@@ -396,7 +396,7 @@ async fn history_digest(pool: &Pool, schema: &str) -> Result<String, Box<dyn Err
     let client = pool.get().await?;
     let sql = format!(
         "SELECT coalesce(string_agg(installed_rank::text || ':' || script || ':' || \
-         coalesce(checksum::text, '') || ':' || success::text, chr(10) ORDER BY installed_rank), '') \
+         coalesce(checksum::text, '') || ':' || success::text, chr(10)::text ORDER BY installed_rank), '') \
          FROM \"{schema}\".\"flyway_schema_history\""
     );
     let row = client.query_one(&sql, &[]).await?;
@@ -896,25 +896,25 @@ impl World {
 }
 
 const CATALOG_DIGEST: &str = "\
-SELECT coalesce(string_agg(line, chr(10) ORDER BY line), '')
+SELECT coalesce(string_agg(line, chr(10)::text ORDER BY line), '')
 FROM (
-    SELECT 'class ' || c.relkind || ' ' || c.relname AS line
+    SELECT 'class ' || c.relkind::text || ' ' || c.relname::text AS line
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = $1
     UNION ALL
-    SELECT 'proc ' || p.proname || ' ' || pg_catalog.pg_get_function_identity_arguments(p.oid)
+    SELECT 'proc ' || p.proname::text || ' ' || pg_catalog.pg_get_function_identity_arguments(p.oid)
     FROM pg_catalog.pg_proc p
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = $1
     UNION ALL
-    SELECT 'trigger ' || tg.tgname || ' ' || c.relname
+    SELECT 'trigger ' || tg.tgname::text || ' ' || c.relname::text
     FROM pg_catalog.pg_trigger tg
     JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = $1 AND NOT tg.tgisinternal
     UNION ALL
-    SELECT 'constraint ' || con.conname || ' ' || con.contype
+    SELECT 'constraint ' || con.conname::text || ' ' || con.contype::text
     FROM pg_catalog.pg_constraint con
     JOIN pg_catalog.pg_namespace n ON n.oid = con.connamespace
     WHERE n.nspname = $1
