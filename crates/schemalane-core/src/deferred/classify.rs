@@ -507,7 +507,8 @@ pub(crate) fn entries_to_flush<'a>(
             .collect(),
         // These utility statements do not depend on deferred indexes or foreign keys.
         // In particular, locking a table does not require its indexes or constraints.
-        NodeEnum::IndexStmt(_)
+        NodeEnum::CreateEnumStmt(_)
+        | NodeEnum::IndexStmt(_)
         | NodeEnum::VariableSetStmt(_)
         | NodeEnum::VariableShowStmt(_)
         | NodeEnum::LockStmt(_)
@@ -1049,6 +1050,7 @@ mod tests {
         for sql in [
             "ALTER TABLE t ADD COLUMN b int",
             "CREATE INDEX idx_b ON t (b)",
+            "CREATE TYPE mood AS ENUM ('calm', 'busy')",
             "COMMENT ON TABLE t IS 'x'",
             "LISTEN migration_events",
             "NOTIFY migration_events",
@@ -1067,6 +1069,14 @@ mod tests {
         }
         assert_eq!(
             entries_to_flush(&node_of("SELECT 1 FROM t"), &pending).len(),
+            1
+        );
+        assert_eq!(
+            entries_to_flush(
+                &node_of("CREATE DOMAIN positive_int AS int CHECK (VALUE > 0)"),
+                &pending
+            )
+            .len(),
             1
         );
     }
