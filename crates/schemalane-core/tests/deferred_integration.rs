@@ -932,17 +932,22 @@ fn concurrent_index_recording_blocks_replacement() -> TestResult {
         let mut holder = external.get().await?;
         let holder_tx = holder.transaction().await?;
         holder_tx.query_one("SELECT seq FROM bulk.flyway_schema_history_deferred FOR UPDATE", &[]).await?;
+        // Drop the snapshot before the table lock is released. CREATE INDEX
+        // CONCURRENTLY waits for it, and a later statement would publish another.
+        holder_tx.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
         writer_tx.commit().await?;
         drop(writer);
+        let observer = external.get().await?;
         tokio::time::timeout(Duration::from_secs(45), async {
             loop {
-                holder_tx.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
-                let found: bool = holder_tx.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE query LIKE 'UPDATE %created_oid%' AND wait_event_type = 'Lock')", &[]).await?.get(0);
+                observer.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
+                let found: bool = observer.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE query LIKE 'UPDATE %created_oid%' AND wait_event_type = 'Lock')", &[]).await?.get(0);
                 if found { break; }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok::<(), tokio_postgres::Error>(())
         }).await.expect("index completion must wait on the sidecar row")?;
+        drop(observer);
         let attacker = external.get().await?;
         let replace = tokio::spawn(async move { attacker.batch_execute("DROP INDEX bulk.target_idx; CREATE INDEX target_idx ON bulk.t(b)").await });
         tokio::time::timeout(Duration::from_secs(45), async {
