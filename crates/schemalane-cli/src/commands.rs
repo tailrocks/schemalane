@@ -3,7 +3,9 @@ use std::time::Instant;
 
 use deadpool_postgres::Pool;
 use owo_colors::{OwoColorize, Stream, Style};
-use schemalane_core::{DeferPolicy, SchemalaneError, SchemalaneMigrator, should_fail_on_pending};
+use schemalane_core::{
+    DeferPolicy, RepairReport, SchemalaneError, SchemalaneMigrator, should_fail_on_pending,
+};
 
 use crate::args::{MigrateCommand, StatusFormat};
 use crate::connect::{create_pool, format_postgres_target};
@@ -174,8 +176,27 @@ pub(crate) async fn run_db_command(
                 ));
             }
         }
+        MigrateCommand::Repair { format } => {
+            render_repair(&migrator.repair(pool).await?, format)?;
+        }
     }
 
+    Ok(())
+}
+
+fn render_repair(report: &RepairReport, format: StatusFormat) -> Result<(), SchemalaneError> {
+    match format {
+        StatusFormat::Table => {
+            println!(
+                "Removed {} failed history row(s).",
+                report.failed_rows_removed.len()
+            );
+            for row in &report.failed_rows_removed {
+                println!("{} {}", row.installed_rank, sanitize_terminal(&row.script));
+            }
+        }
+        StatusFormat::Json => print_json(serde_json::to_string_pretty(report))?,
+    }
     Ok(())
 }
 

@@ -1,97 +1,51 @@
-# Repair command design
+# Repair
 
-## Evidence and scope decision
+`schemalane migrate repair` deletes every history row with `success = false`.
+It leaves `installed_rank` numbers as they are, so a gap remains when a later
+successful row has a higher rank. It does not change application objects,
+successful rows, checksums, or descriptions, and it does not append a
+`DELETED` row for a missing migration.
 
-Flyway 12.11.0 documents three repair actions: remove failed migrations,
-realign applied checksums/descriptions/types, and mark missing migrations as
-deleted. A PostgreSQL 17 container characterization confirmed the physical
-history changes. Schemalane v1 should implement only failed-row removal and
-checksum alignment. Missing-as-deleted requires a new history type/state and is
-therefore deferred under the spike's schema-change stop condition.
+That is the Flyway `repair` action required after a non-transactional failure.
+Flyway also realigns checksums, descriptions, and types of applied migrations,
+and it can mark a missing migration deleted. Schemalane does neither. A failed
+row already stored in history still blocks `up` until repair removes it. A
+rolled-back transactional migration never writes that row, so it needs no
+repair.
 
-Official references checked on 2026-07-16:
-
-- Redgate Flyway `repair` command documentation.
-- Redgate Flyway schema-history states documentation.
-- Flyway 12.11.0 Community container against PostgreSQL 17.
-
-## Flyway parity table
-
-| Action | Observed history mutation |
-|---|---|
-| Remove failed | Deletes every row where `success = false`; user objects are untouched. Rank gaps remain. |
-| Align resolved applied migration | Updates `description`, `type`, and `checksum` from the resolved migration. The original `script`, `installed_by`, `installed_on`, `execution_time`, `success`, and `installed_rank` remain unchanged. |
-| Mark missing as deleted | Appends a successful row with the next `installed_rank`, the missing migration's `version`, `description`, `script`, and `checksum`, `type = 'DELETE'`, `execution_time = 0`, and the repair operator as `installed_by`. The original successful row remains. |
-
-Container transcript summary: V1's description and checksum were updated while
-its original script and timing remained; a synthetic failed V3 row disappeared;
-missing V2 gained a second row at rank 3 with type `DELETE`. A migration above
-the highest locally resolved version was initially classified `Future`, not
-missing; deletion marking occurred once validation classified it missing.
-
-## Command and confirmation
+## Command
 
 ```text
 schemalane migrate repair [OPTIONS]
 
 Options:
-  --remove-failed       Delete failed history rows
-  --align-checksums     Replace applied checksums with local checksums
-  --confirm <CONFIRM>   Pass "yes" to execute the displayed plan
-  --format <table|json> Output format [default: table]
+  --format <table|json>   Output format [default: table]
 ```
 
-Bare `repair` selects both supported actions for Flyway familiarity. Every run
-first prints the exact row plan, then requires interactive `yes` or
-`--confirm yes`. Non-interactive input without confirmation returns the existing
-destructive-guard exit 6. The operation takes the same advisory lock as `up`
-and performs all history mutations in one database transaction. It never
-renumbers ranks and never changes application objects.
+Repair takes the same advisory lock as `up`. The delete runs in one database
+transaction. A missing history table is a no-op. Nothing-to-do is success with
+an empty `failed_rows_removed` list. Repair adds no exit code.
 
-## `RepairReport`
+## Report
 
 ```json
 {
   "failed_rows_removed": [
-    { "installed_rank": 3, "script": "V3__failed.sql" }
-  ],
-  "checksums_aligned": [
-    { "script": "V1__first.sql", "old": 123, "new": 456 }
+    { "installed_rank": 2, "script": "V2__index.sql" }
   ]
 }
 ```
 
-Nothing-to-do is success with empty arrays. No observer events are added. Drift
-or failed-state discovery uses existing exit meanings; repair itself introduces
-no new exit code.
+Rows are ordered by `installed_rank`. Table output prints the count, then
+`installed_rank` and `script` on each line.
 
-## Edge-case decisions and test matrix
+## What a run does
 
-1. Clean history: no changes, empty report, exit 0.
-2. One failed local script: delete its failed rows; leave rank gaps.
-3. Failed script absent locally: still delete failed rows when requested.
-4. Failed row followed by success: delete all stale failed rows, retain success.
-5. Applied checksum mismatch: update only checksum; report old and new values.
-6. Failed script whose file changed: failed removal wins; do not align a row
-   being deleted.
-7. Concurrent `up`: repair waits on the shared advisory lock.
-8. Any mutation failure: transaction rolls back the entire repair.
-
-## Build-plan sketch
-
-1. Add serializable repair report entries to core.
-2. Add repository methods for selecting repair candidates, deleting failed
-   rows, and updating checksums; keep all SQL in `HistoryRepository`.
-3. Add locked `SchemalaneMigrator::repair` with a preview/execute split.
-4. Wire CLI, delegation, confirmation, table, and JSON output.
-5. Add the eight integration cases above plus cancellation/lock cleanup.
-6. Treat missing-as-deleted as a separate compatibility plan that first adds a
-   `DELETE` history type and deleted status semantics.
-
-## Why no prototype was retained
-
-The parity investigation hit the explicit stop condition: full Flyway repair
-requires a history-schema/state decision (`DELETE` rows). A remove-failed-only
-prototype would prematurely commit mutation and confirmation APIs before that
-compatibility decision. The repository seam is ready; this document is the
-maintainer review boundary.
+1. Clean history, or no history table: no changes, empty report, exit 0.
+2. One failed script: delete its failed rows. Objects created before the
+   failure stay, including an index built by an earlier statement in that file.
+3. The failed script is absent locally: still delete the failed rows.
+4. A failed row followed by a later success: delete the failed rows and keep
+   the success. Do not renumber.
+5. The next `up` uses `max(installed_rank) + 1` and retries a removed migration.
+   It does not realign a checksum.

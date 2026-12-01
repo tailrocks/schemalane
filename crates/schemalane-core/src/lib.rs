@@ -17,8 +17,11 @@
 //! ```
 //!
 //! Transactional SQL migrations commit their history row atomically with the
-//! migration. Non-transactional SQL and Rust migrations record history after
+//! migration. When that transaction rolls back, including after a lock timeout,
+//! no failed history row is recorded and the next `up` retries the migration.
+//! Non-transactional SQL and Rust migrations record a failed history row after
 //! execution and therefore have at-least-once semantics; make them idempotent.
+//! `repair` deletes failed history rows and leaves application objects in place.
 
 #![deny(missing_docs)]
 
@@ -53,7 +56,8 @@ pub use observer::{
 };
 pub use report::{
     AppliedMigration, InitReport, MigrationState, PlannedMigration, PlannedTransactionMode,
-    RunReport, StatusEntry, StatusReport, StatusSummary, UpPlan,
+    RemovedFailedMigration, RepairReport, RunReport, StatusEntry, StatusReport, StatusSummary,
+    UpPlan,
 };
 pub use rust_migration::{RustMigrationExecutor, RustMigrationFuture, RustTransactionMode};
 pub use schemalane_macros::embed_migrations;
