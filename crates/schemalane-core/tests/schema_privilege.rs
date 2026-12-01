@@ -116,7 +116,7 @@ fn with_postgres(
     let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     tokio::runtime::Runtime::new()?
         .block_on(scenario(&admin_url))
-        .map_err(|error| postgres_error(version, error))
+        .map_err(|error| postgres_error(version, error.as_ref()))
 }
 
 async fn scenario(admin_url: &str) -> Result<(), Box<dyn Error>> {
@@ -373,9 +373,9 @@ fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator
     )
 }
 
-fn postgres_error(version: &str, error: Box<dyn Error>) -> Box<dyn Error> {
+fn postgres_error(version: &str, error: &dyn Error) -> Box<dyn Error> {
     let mut detail = String::new();
-    let mut current = Some(error.as_ref());
+    let mut current = Some(error);
     while let Some(next) = current {
         if !detail.is_empty() {
             detail.push_str(": ");

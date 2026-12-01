@@ -86,7 +86,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
+        // Spellings PostgreSQL stores as one table share one success index.
+        let stored_table = crate::ident::postgres_name(&self.history_table);
+        let index = crate::ident::bounded_name(stored_table, "_s_idx");
         let qualified_index = qualified_table(&self.schema, &index);
         let index_present = intended_present(
             client,
@@ -302,7 +304,9 @@ pub(crate) enum CatalogObject<'a> {
 /// returned unchanged.
 ///
 /// An index requires ownership of its table and `CREATE` on its schema.
-/// A table requires `CREATE` on its schema. A schema requires `CREATE` on the database.
+/// A table requires `CREATE` on its schema. When that privilege is present, a
+/// denial is `CREATE` on another tablespace only if that privilege is missing.
+/// Anything else keeps PostgreSQL's own error. A schema requires `CREATE` on the database.
 pub(crate) async fn create_object(
     client: &impl GenericClient,
     sql: &str,
@@ -322,10 +326,14 @@ pub(crate) async fn create_object(
                 .map_or_else(|| error.to_string(), |db| db.message().to_owned());
             let (privilege, message) = match intended {
                 CatalogObject::Schema(_) => ("CREATE", postgres_message),
-                CatalogObject::Table { schema, .. } => (
-                    "CREATE",
-                    format!("CREATE on the schema {schema} is required: {postgres_message}"),
-                ),
+                CatalogObject::Table { schema, .. } => {
+                    let Some(denial) =
+                        table_privilege_denial(client, schema, &postgres_message).await
+                    else {
+                        return Err(error.into());
+                    };
+                    denial
+                }
                 CatalogObject::Index { schema, table, .. } => {
                     let Some(denial) =
                         index_privilege_denial(client, schema, table, &postgres_message).await
@@ -345,6 +353,61 @@ pub(crate) async fn create_object(
         return Err(error.into());
     }
     Ok(())
+}
+
+async fn table_privilege_denial(
+    client: &impl GenericClient,
+    schema: &str,
+    postgres_message: &str,
+) -> Option<(&'static str, String)> {
+    let schema_create: bool = client
+        .query_one(
+            "SELECT pg_catalog.has_schema_privilege(current_user, $1::text::name, 'CREATE')",
+            &[&schema],
+        )
+        .await
+        .ok()?
+        .get(0);
+    if !schema_create {
+        return Some((
+            "CREATE",
+            format!("CREATE on the schema {schema} is required: {postgres_message}"),
+        ));
+    }
+    // PostgreSQL skips the tablespace check when the target is the database
+    // default. An empty or unknown default_tablespace means that tablespace.
+    let row = client
+        .query_opt(
+            "SELECT ts.spcname,
+                    ts.oid <> d.dattablespace AS other_tablespace,
+                    pg_catalog.has_tablespace_privilege(current_user, ts.oid, 'CREATE')
+             FROM pg_catalog.pg_database d
+             JOIN pg_catalog.pg_tablespace ts ON ts.spcname = CASE
+                 WHEN EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_tablespace
+                     WHERE spcname = pg_catalog.current_setting('default_tablespace')
+                 )
+                 THEN pg_catalog.current_setting('default_tablespace')
+                 ELSE (
+                     SELECT t.spcname FROM pg_catalog.pg_tablespace t
+                     WHERE t.oid = d.dattablespace
+                 )
+             END
+             WHERE d.datname = pg_catalog.current_database()",
+            &[],
+        )
+        .await
+        .ok()??;
+    let tablespace: String = row.get(0);
+    let other_tablespace: bool = row.get(1);
+    let can_create: bool = row.get(2);
+    if other_tablespace && !can_create {
+        return Some((
+            "CREATE",
+            format!("CREATE on the tablespace {tablespace} is required: {postgres_message}"),
+        ));
+    }
+    None
 }
 
 async fn index_privilege_denial(
