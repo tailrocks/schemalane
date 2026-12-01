@@ -589,6 +589,9 @@ fn randomized_migrations_match_plain_catalog_and_observations() -> TestResult {
                     .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error:?}"))?;
             }
             assert_rowtype_error_matches(&pool).await?;
+            if version == "18" {
+                assert_role_change_preserves_index_installation(&pool).await?;
+            }
             Ok::<(), Box<dyn Error>>(())
         })?;
     }
@@ -706,6 +709,36 @@ async fn assert_rowtype_error_matches(pool: &Pool) -> TestResult {
         assert_eq!(database_error(deferred), plain);
     }
     Ok(())
+}
+
+async fn assert_role_change_preserves_index_installation(pool: &Pool) -> TestResult {
+    pool.get()
+        .await?
+        .batch_execute("CREATE ROLE migration_writer")
+        .await?;
+    for (schema, defer) in [("role_plain", false), ("role_bulk", true)] {
+        let setup = format!(
+            "CREATE TABLE target(id int); GRANT USAGE ON SCHEMA {schema} TO migration_writer; \
+             GRANT INSERT ON target TO migration_writer; CREATE INDEX lookup ON target(id);"
+        );
+        let (_temp, dir) = migrations(&[
+            ("V1__index.sql", &setup),
+            (
+                "V2__write.sql",
+                "SET \"ROLE\" TO 'migration_writer'; \
+                 SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; \
+                 INSERT INTO target VALUES (1); RESET ROLE;",
+            ),
+        ])?;
+        let migrator = migrator(&dir, schema);
+        if defer {
+            migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+            assert_eq!(migrator.deferred_status(pool).await?.pending, 0);
+        } else {
+            migrator.up(pool).await?;
+        }
+    }
+    compare_catalogs(pool, "role switch", "role_plain", "role_bulk").await
 }
 
 async fn compare_generated_migrations(pool: &Pool, schema: &str, seed: u64) -> TestResult {

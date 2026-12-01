@@ -143,8 +143,8 @@ foreign keys are not deferred. Unique indexes are opt-in because deferring them
 postpones uniqueness enforcement. Later migrations may force an object to be
 created before the deferred set is applied when their statements depend on it.
 When a transactional migration starts with utility statements that set constraint
-mode, pending foreign keys from earlier completed migrations may be installed in a
-separate transaction before the migration starts. That installation remains
+mode or change roles, pending objects from earlier completed migrations may be
+installed in a separate transaction before the migration starts. That installation remains
 committed if the later migration fails. Entries from incomplete migrations are not
 installed by this preflight.
 An index is eligible for deferral only on an ordinary table, with plain column keys
@@ -166,7 +166,9 @@ flushes if the result changes. Definitions with defaults, checks, inherited
 columns, or aspects of name generation that cannot be established flush first.
 An eligible index build, a basic built-in integer BRIN index with an independent
 name, a comment on an unrelated object, an enum type, and utilities such as
-`SET`, `SHOW`, `LISTEN`, `NOTIFY`, and `CHECKPOINT` can retain pending work.
+`SET search_path`, `SHOW`, `LISTEN`, `NOTIFY`, and `CHECKPOINT` can retain pending
+work. Role changes flush first. Statements under a different effective role run
+immediately.
 Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
 When any event trigger exists, Schemalane runs new statements in migration order
 instead of deferring them. If an event trigger appears while deferred work is

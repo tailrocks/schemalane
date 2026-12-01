@@ -534,9 +534,31 @@ fn observes_nothing(node: &NodeEnum) -> bool {
             | NodeEnum::NotifyStmt(_)
             | NodeEnum::UnlistenStmt(_)
             | NodeEnum::CheckPointStmt(_)
-    ) || matches!(node, NodeEnum::VariableSetStmt(stmt)
-        if !matches!(stmt.name.as_str(), "role" | "session_authorization")
-            && stmt.kind() != pg_query::protobuf::VariableSetKind::VarResetAll)
+    ) || matches!(node, NodeEnum::VariableSetStmt(stmt) if !set_must_flush(stmt))
+}
+
+pub(crate) fn set_must_flush(stmt: &pg_query::protobuf::VariableSetStmt) -> bool {
+    if stmt.kind() == pg_query::protobuf::VariableSetKind::VarSetMulti {
+        return false;
+    }
+    !matches!(
+        stmt.name.to_ascii_lowercase().as_str(),
+        "application_name"
+            | "backslash_quote"
+            | "client_encoding"
+            | "datestyle"
+            | "default_text_search_config"
+            | "default_transaction_isolation"
+            | "default_transaction_read_only"
+            | "intervalstyle"
+            | "search_path"
+            | "standard_conforming_strings"
+            | "timezone"
+            | "transaction_deferrable"
+            | "transaction_isolation"
+            | "transaction_read_only"
+            | "xmloption"
+    )
 }
 
 fn plain_index_build(index: &IndexStmt) -> bool {

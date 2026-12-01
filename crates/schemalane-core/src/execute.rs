@@ -4,7 +4,7 @@ use pg_query::protobuf::TransactionStmtKind;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::deferred::{
-    Deferral, DeferredRepository, Prepared, has_event_triggers, supersede_comment,
+    Deferral, DeferredRepository, Prepared, has_event_triggers, set_must_flush, supersede_comment,
 };
 
 use crate::history::HistoryWrite;
@@ -127,7 +127,7 @@ async fn execute_transactional<O>(
 where
     O: MigrationObserver + ?Sized,
 {
-    // Entries here belong to earlier migrations. Materialize constraints needed
+    // Entries here belong to earlier migrations. Materialize objects needed
     // by leading utility statements before opening this migration's transaction,
     // so their catalog work cannot take its first snapshot.
     if let Some(deferral) = deferral.as_deref_mut() {
@@ -135,14 +135,15 @@ where
             let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref()) else {
                 break;
             };
-            match node {
-                pg_query::NodeEnum::ConstraintsSetStmt(_) => {
-                    flush_pending_in_transaction(client, deferral, Some(node), true)
-                        .await
-                        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-                }
-                node if is_snapshot_free(node) => {}
-                _ => break,
+            if !is_snapshot_free(node) {
+                break;
+            }
+            if matches!(node, pg_query::NodeEnum::ConstraintsSetStmt(_))
+                || matches!(node, pg_query::NodeEnum::VariableSetStmt(stmt) if set_must_flush(stmt))
+            {
+                flush_pending_in_transaction(client, deferral, Some(node), true)
+                    .await
+                    .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
             }
         }
     }
