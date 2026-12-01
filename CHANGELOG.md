@@ -4,7 +4,7 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
-## [0.4.1] - 2026-12-02
+## [0.5.0] - 2026-12-02
 
 ### Security
 
@@ -53,13 +53,25 @@ All notable changes to Schemalane are documented here.
 
 ### Upgrade from 0.4.0
 
+- Schemalane 0.4.0 remains available. A Cargo requirement of `^0.4` does not
+  select 0.5.0. Change the requirement to `0.5` and run `cargo update` to opt in.
 - Existing canonical 0.4.0 migration history can be reused in place. The
   upgrade tests cover PostgreSQL 14, 15, 16, 17, 18, and 19, using a 0.4.0
   history fixture with an applied migration and the release's success index.
-  They verify that the migration stays applied and the index is preserved.
+  They verify that the migration stays applied and the index is preserved (#65).
 - Review the ownership and privilege changes above before upgrading. For a
   separate login, configure `SET ROLE` to the history owner on every connection
-  or use the documented delegation option for ordinary migrations.
+  or follow the [delegated ownership setup](README.md#upgrading-from-040-to-050)
+  for ordinary migrations. Startup can reuse an existing schema, history table,
+  and success index without `CREATE` privileges.
+
+### Tests
+
+- Add generated migration sets on PostgreSQL 18 and 19 to check Flyway-compatible
+  migration behavior, including checksum drift, missing older migrations, and
+  successful applied migrations newer than the local set (#63).
+- Pull PostgreSQL images for integration tests through a public registry mirror
+  (#64).
 
 ## [0.4.0] - 2026-12-01
 
