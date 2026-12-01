@@ -47,6 +47,7 @@ impl HistoryRepository {
     }
 
     pub(crate) async fn ensure_table(&self, client: &Client) -> Result<(), SchemalaneError> {
+        self.require_schema_usage(client).await?;
         if !self.exists(client).await? {
             let ddl = format!(
                 "\
@@ -66,7 +67,16 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 table = self.qualified,
                 pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
             );
-            create_object(client, &ddl, &format!("history table {}", self.qualified)).await?;
+            create_object(
+                client,
+                &ddl,
+                &format!("history table {}", self.qualified),
+                CatalogObject::Table {
+                    schema: &self.schema,
+                    name: &self.history_table,
+                },
+            )
+            .await?;
         }
         let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
         let qualified_index = qualified_table(&self.schema, &index);
@@ -76,9 +86,57 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 quote_ident(&index),
                 self.qualified
             );
-            create_object(client, &ddl, &format!("index {qualified_index}")).await?;
+            create_object(
+                client,
+                &ddl,
+                &format!("index {qualified_index}"),
+                CatalogObject::Index {
+                    schema: &self.schema,
+                    name: &index,
+                    table: &self.history_table,
+                },
+            )
+            .await?;
         }
         Ok(())
+    }
+
+    /// `to_regclass` hides every relation when the role cannot see the schema.
+    /// Report that before `CREATE`, which would otherwise blame a different privilege.
+    async fn require_schema_usage(&self, client: &Client) -> Result<(), SchemalaneError> {
+        let allowed: bool = client
+            .query_one(
+                "SELECT pg_catalog.has_schema_privilege(current_user, $1::name, 'USAGE')",
+                &[&self.schema],
+            )
+            .await?
+            .get(0);
+        if allowed {
+            return Ok(());
+        }
+        let probe = format!("SELECT 1 FROM {} LIMIT 0", self.qualified);
+        match client.batch_execute(&probe).await {
+            Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+                let detail = error
+                    .as_db_error()
+                    .map(|db| db.message().to_owned())
+                    .unwrap_or_else(|| error.to_string());
+                Err(SchemalaneError::InsufficientPrivilege {
+                    privilege: "USAGE",
+                    object: format!("schema {}", quote_ident(&self.schema)),
+                    message: format!(
+                        "schema {} exists but the role lacks USAGE: {detail}",
+                        self.schema
+                    ),
+                    source: error,
+                })
+            }
+            Err(error) => Err(error.into()),
+            Ok(()) => Err(SchemalaneError::Internal(format!(
+                "schema {} denies USAGE but a catalog probe succeeded",
+                self.schema
+            ))),
+        }
     }
 
     pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
@@ -192,34 +250,141 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
+/// Object `create_object` must find after a catalog name conflict.
+///
+/// A duplicate name is success only when this object is visible and has this
+/// kind. An index also has to belong to `table`.
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogObject<'a> {
+    /// A row in `pg_namespace`.
+    Schema(&'a str),
+    /// An ordinary table (`relkind = 'r'`).
+    Table {
+        /// Schema that owns the table.
+        schema: &'a str,
+        /// Table name.
+        name: &'a str,
+    },
+    /// An index (`relkind = 'i'`) on `table` in `schema`.
+    Index {
+        /// Schema that owns the index and the table.
+        schema: &'a str,
+        /// Index name.
+        name: &'a str,
+        /// Table the index must index.
+        table: &'a str,
+    },
+}
+
 /// Create `object` with `sql` when the caller has already found it missing.
 ///
 /// PostgreSQL checks `CREATE` before `IF NOT EXISTS`, so startup must not send
 /// the statement when the object is present. A concurrent session can commit
 /// in the gap after that catalog read. A duplicate-object error or a catalog
-/// `unique_violation` means the object is present, and startup continues.
+/// `unique_violation` is success only when `intended` then exists with the
+/// right kind. A primary-key or index name owned by another relation is
+/// returned unchanged.
+///
+/// An index requires ownership of its table. A table requires `CREATE` on its
+/// schema. A schema requires `CREATE` on the database.
 pub(crate) async fn create_object(
     client: &impl GenericClient,
     sql: &str,
     object: &str,
+    intended: CatalogObject<'_>,
 ) -> Result<(), SchemalaneError> {
     if let Err(error) = client.batch_execute(sql).await {
         if already_present(&error) {
-            return Ok(());
+            if intended_present(client, intended).await? {
+                return Ok(());
+            }
+            return Err(error.into());
         }
         if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
             let detail = error.as_db_error().map(|db| db.message().to_owned());
-            let message = detail.unwrap_or_else(|| error.to_string());
+            let postgres_message = detail.unwrap_or_else(|| error.to_string());
             return Err(SchemalaneError::InsufficientPrivilege {
-                privilege: "CREATE",
+                privilege: privilege_name(intended),
                 object: object.to_owned(),
-                message,
+                message: privilege_message(intended, &postgres_message),
                 source: error,
             });
         }
         return Err(error.into());
     }
     Ok(())
+}
+
+fn privilege_name(intended: CatalogObject<'_>) -> &'static str {
+    match intended {
+        CatalogObject::Schema(_) | CatalogObject::Table { .. } => "CREATE",
+        CatalogObject::Index { .. } => "table ownership",
+    }
+}
+
+fn privilege_message(intended: CatalogObject<'_>, postgres_message: &str) -> String {
+    match intended {
+        CatalogObject::Schema(_) => postgres_message.to_owned(),
+        CatalogObject::Table { schema, .. } => {
+            format!("CREATE on the schema {schema} is required: {postgres_message}")
+        }
+        CatalogObject::Index { .. } => {
+            format!("table ownership is required to create the index: {postgres_message}")
+        }
+    }
+}
+
+async fn intended_present(
+    client: &impl GenericClient,
+    intended: CatalogObject<'_>,
+) -> Result<bool, SchemalaneError> {
+    let row = match intended {
+        CatalogObject::Schema(name) => {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1
+                    ) AS present",
+                    &[&name],
+                )
+                .await?
+        }
+        CatalogObject::Table { schema, name } => {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class c
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'r'
+                    ) AS present",
+                    &[&schema, &name],
+                )
+                .await?
+        }
+        CatalogObject::Index {
+            schema,
+            name,
+            table,
+        } => {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class c
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+                        JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                        JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+                        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'
+                          AND tn.nspname = $1 AND t.relname = $3
+                    ) AS present",
+                    &[&schema, &name, &table],
+                )
+                .await?
+        }
+    };
+    Ok(row.get("present"))
 }
 
 fn already_present(error: &tokio_postgres::Error) -> bool {

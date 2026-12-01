@@ -53,8 +53,8 @@ use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
 use crate::execute::{
     Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
 };
-use crate::history::create_object;
 use crate::history::latest_history_by_script;
+use crate::history::{CatalogObject, create_object};
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
 use crate::report::{
@@ -907,6 +907,7 @@ impl SchemalaneMigrator {
             client,
             &format!("CREATE SCHEMA {}", quote_ident(schema)),
             &format!("schema {}", quote_ident(schema)),
+            CatalogObject::Schema(schema),
         )
         .await
     }
