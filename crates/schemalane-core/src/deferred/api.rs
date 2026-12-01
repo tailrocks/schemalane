@@ -212,23 +212,28 @@ impl SchemalaneMigrator {
             let (indexes, foreign_keys): (Vec<_>, Vec<_>) = Work::pending(entries)
                 .into_iter()
                 .partition(|work| work.entry.kind.is_build());
-            let mut worker =
-                if options.concurrently && indexes.iter().any(|work| !work.entry.index_started) {
-                    if pool.status().max_size < 2 {
-                        return Err(SchemalaneError::Validation(
+            // A key whose build already started can still need a new concurrent index
+            // after an invalid or missing leftover is discarded.
+            let mut worker = if options.concurrently
+                && indexes
+                    .iter()
+                    .any(|work| !work.entry.index_started || work.entry.kind.is_key_constraint())
+            {
+                if pool.status().max_size < 2 {
+                    return Err(SchemalaneError::Validation(
                         "concurrent deferred index builds need a pool of at least two connections"
                             .to_owned(),
                     ));
-                    }
-                    let worker_deadline =
-                        (tokio::time::Instant::now() + WORKER_ACQUIRE_TIMEOUT).min(deadline);
-                    match tokio::time::timeout_at(worker_deadline, pool.get()).await {
-                        Ok(result) => Some(crate::migrator::OwnedSession::new(result?)),
-                        Err(_) => return Ok(None),
-                    }
-                } else {
-                    None
-                };
+                }
+                let worker_deadline =
+                    (tokio::time::Instant::now() + WORKER_ACQUIRE_TIMEOUT).min(deadline);
+                match tokio::time::timeout_at(worker_deadline, pool.get()).await {
+                    Ok(result) => Some(crate::migrator::OwnedSession::new(result?)),
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                None
+            };
             let mut applied = self
                 .apply_indexes(pool, client, &repository, indexes, options, &mut worker)
                 .await?;
@@ -577,16 +582,12 @@ async fn apply_concurrent_index(
         .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
         .start()
         .await?;
-    // A key build names its index before this transaction. ACCESS SHARE keeps the
-    // snapshot CREATE INDEX CONCURRENTLY waits on, without blocking that statement's
-    // SHARE UPDATE EXCLUSIVE lock. ROW EXCLUSIVE would deadlock the build.
-    let lock_mode = if key_name.is_some() {
-        "ACCESS SHARE"
-    } else {
-        "ROW EXCLUSIVE"
-    };
+    // ROW EXCLUSIVE is compatible with the build's SHARE UPDATE EXCLUSIVE lock and
+    // holds CREATE INDEX CONCURRENTLY in "waiting for writers before build" until
+    // this transaction commits. ACCESS SHARE lets that phase pass; the build then
+    // waits on this snapshot, which the poll does not record.
     blocker
-        .batch_execute(&format!("LOCK TABLE {relation} IN {lock_mode} MODE"))
+        .batch_execute(&format!("LOCK TABLE {relation} IN ROW EXCLUSIVE MODE"))
         .await?;
     let baseline: Vec<u32> = index_catalog(&blocker, entry)
         .await?

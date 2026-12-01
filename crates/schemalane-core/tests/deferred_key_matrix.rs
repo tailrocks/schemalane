@@ -461,36 +461,58 @@ async fn interrupt_promote(
     runner: &SchemalaneMigrator,
     concurrently: bool,
 ) -> TestResult {
+    // Non-concurrent builds can take a lock queued behind CREATE UNIQUE INDEX.
+    // Concurrent builds deadlock with that lock, so the table has to be large
+    // enough that ADD CONSTRAINT stays visible to a poll.
+    let rows: i64 = if concurrently { 8_000_000 } else { 100_000 };
     pool.get()
         .await?
-        .batch_execute(
+        .batch_execute(&format!(
             "INSERT INTO key_matrix.t (a, b) \
-         SELECT g, g FROM pg_catalog.generate_series(1, 250000) g",
-        )
+             SELECT g, g FROM pg_catalog.generate_series(1, {rows}) g"
+        ))
         .await?;
     let options = ApplyDeferredOptions::new().with_concurrently(concurrently);
     let apply = runner.apply_deferred(pool, &options);
     let stop = async {
         let watcher = pool.get().await?;
         let holder = pool.get().await?;
-        holder.batch_execute("SET lock_timeout = '200ms'").await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let lock_finished = finished.clone();
-        let killed = async {
-            let outcome: Result<(), Box<dyn Error>> = async {
-                loop {
-                    if tokio::time::Instant::now() > deadline {
-                        return Err("timed out waiting to kill key promotion".into());
-                    }
-                    if let Some(pid) = active_backend(&watcher, "%USING INDEX%").await? {
-                        terminate_backend(&watcher, pid).await?;
-                        return Ok(());
-                    }
-                    if let Some(pid) = active_backend(&watcher, "%SHARE UPDATE EXCLUSIVE%").await? {
-                        terminate_backend(&watcher, pid).await?;
-                        return Ok(());
-                    }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        if !concurrently {
+            loop {
+                if tokio::time::Instant::now() > deadline {
+                    return Err("timed out waiting for the key index build".into());
+                }
+                if active_backend(&watcher, "%CREATE UNIQUE INDEX%")
+                    .await?
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            holder
+                .batch_execute("BEGIN; LOCK TABLE key_matrix.t IN ACCESS EXCLUSIVE MODE")
+                .await?;
+        }
+        let outcome: Result<(), Box<dyn Error>> = async {
+            let mut spins = 0u32;
+            loop {
+                if tokio::time::Instant::now() > deadline {
+                    return Err("timed out waiting to kill key promotion".into());
+                }
+                if let Some(pid) = active_backend(&watcher, "%USING INDEX%").await? {
+                    terminate_backend(&watcher, pid).await?;
+                    return Ok(());
+                }
+                if !concurrently
+                    && let Some(pid) = active_backend(&watcher, "%SHARE UPDATE EXCLUSIVE%").await?
+                {
+                    terminate_backend(&watcher, pid).await?;
+                    return Ok(());
+                }
+                spins += 1;
+                if concurrently && spins.is_multiple_of(50) {
                     let promoted: bool = watcher
                         .query_one(
                             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
@@ -505,50 +527,13 @@ async fn interrupt_promote(
                     if promoted {
                         return Err("key promotion finished before it could be killed".into());
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            .await;
-            finished.store(true, std::sync::atomic::Ordering::Relaxed);
-            outcome
-        };
-        let lock_gate = async {
-            let mut holding = false;
-            while !lock_finished.load(std::sync::atomic::Ordering::Relaxed)
-                && tokio::time::Instant::now() <= deadline
-            {
-                let ready: bool = holder
-                    .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
-                         JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
-                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                         WHERE n.nspname = 'key_matrix' AND c.relname = 't' \
-                           AND i.indisunique AND i.indisvalid AND NOT i.indisprimary \
-                           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-                             WHERE k.conrelid = c.oid AND k.contype IN ('p', 'u')))",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                if ready && !holding {
-                    match holder
-                        .batch_execute("BEGIN; LOCK TABLE key_matrix.t IN ACCESS EXCLUSIVE MODE")
-                        .await
-                    {
-                        Ok(()) => holding = true,
-                        Err(_) => {
-                            let _ = holder.batch_execute("ROLLBACK").await;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(if holding { 20 } else { 5 })).await;
-            }
-            let _ = holder.batch_execute("ROLLBACK").await;
-            Ok::<(), tokio_postgres::Error>(())
-        };
-        let (killed, locked) = tokio::join!(killed, lock_gate);
-        locked?;
-        killed?;
+        }
+        .await;
+        let _ = holder.batch_execute("ROLLBACK").await;
+        outcome?;
         Ok::<(), Box<dyn Error>>(())
     };
     let (result, stopped) = tokio::join!(apply, stop);
