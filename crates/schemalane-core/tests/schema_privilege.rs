@@ -353,7 +353,7 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(logged, 4);
     ddl.batch_execute("ALTER SCHEMA history_trust OWNER TO history_owner")
         .await?;
-    assert_history_rejection(migrator.up(&runner).await, "Transfer schema ownership");
+    assert_history_rejection(migrator.up(&runner).await, "schema owner \"history_owner\"");
     ddl.batch_execute("ALTER SCHEMA history_trust OWNER TO postgres")
         .await?;
 

@@ -15,8 +15,8 @@ All notable changes to Schemalane are documented here.
   history is superuser-owned, must explicitly opt in with
   `--allow-delegated-history-owner` or
   `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Delegated
-  history must match the Schemalane table structure and delegated reads now
-  require the same lock privilege as writes. Revoke table and column grants to
+  history must match the Schemalane table structure. Delegated reads and
+  writes now require an `ACCESS EXCLUSIVE` lock. Revoke table and column grants to
   roles other than the owner and effective role.
 
 ### Fixed

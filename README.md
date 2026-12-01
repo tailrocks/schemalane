@@ -61,7 +61,7 @@ must match the columns, types, default, constraints, and two indexes Schemalane
 creates. Generated columns, domains, triggers (including foreign key triggers),
 and row-level security policies are excluded. Grant the runner the privileges
 its operation uses (`SELECT` to read, `INSERT` to migrate, `DELETE` to repair)
-and `MAINTAIN` to hold the relation lock through validation and use. On
+and `MAINTAIN` to hold an `ACCESS EXCLUSIVE` lock through validation and use. On
 PostgreSQL 16 and earlier, `UPDATE`, `DELETE`, or `TRUNCATE` supplies the lock
 privilege.
 
