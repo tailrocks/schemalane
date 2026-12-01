@@ -65,8 +65,17 @@ SELECT
             AND a.attislocal AND a.attinhcount = 0 AND NOT a.atthasmissing) IS NOT TRUE
     )
     AND (SELECT count(*) = 1 AND bool_and(canonical) FROM default_matches)
-    AND (SELECT count(*) = 2 AND bool_and(canonical IS TRUE) FROM indexes)
-    AND EXISTS (SELECT 1 FROM indexes WHERE NOT indisprimary AND num = 10)
+    AND (SELECT count(*) FILTER (WHERE indisprimary) = 1
+            AND bool_and(canonical IS TRUE)
+            AND count(*) FILTER (WHERE NOT indisprimary AND num IS DISTINCT FROM 10) = 0
+            AND count(*) FILTER (WHERE NOT indisprimary) <= 1
+         FROM indexes)
+    -- $2 requires the success index. The owner may create that index when it is
+    -- the only missing canonical piece; every other use requires it already.
+    AND (NOT $2 OR (
+        (SELECT count(*) = 2 FROM indexes)
+        AND EXISTS (SELECT 1 FROM indexes WHERE NOT indisprimary AND num = 10)
+    ))
     AND (SELECT count(*) = 1 FROM constraints WHERE contype = 'p')
     AND EXISTS (
         SELECT 1 FROM constraints k JOIN indexes i ON i.indexrelid = k.conindid
@@ -86,6 +95,10 @@ SELECT
     AND (SELECT count(*) FROM constraints WHERE contype = 'n') = CASE
         WHEN current_setting('server_version_num')::integer >= 180000
         THEN (SELECT count(*) FROM expected_columns WHERE required) ELSE 0 END
+    AND NOT EXISTS (
+        SELECT 1 FROM pg_constraint fk
+        WHERE fk.confrelid = $1 OR (fk.conrelid = $1 AND fk.contype = 'f')
+    )
     AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = $1)
     AND NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = $1)
     AND NOT EXISTS (SELECT 1 FROM pg_statistic_ext WHERE stxrelid = $1)

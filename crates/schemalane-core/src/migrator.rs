@@ -894,6 +894,7 @@ impl SchemalaneMigrator {
     /// there — e.g. `citext` referenced as an unqualified type by tokio-postgres
     /// when binding parameters of `public.citext` columns.
     pub(crate) async fn set_search_path(&self, client: &Client) -> Result<(), SchemalaneError> {
+        self.history_repository().validate_schema(client).await?;
         let original: String = client
             .query_one(
                 "SELECT pg_catalog.current_setting('search_path') AS path",
@@ -927,6 +928,7 @@ impl SchemalaneMigrator {
     /// `fresh` is scoped to this single schema per `SCHEMALANE_SPEC.md` §9 —
     /// it must never touch other schemas in the database.
     async fn reset_target_schema(&self, client: &Client) -> Result<(), SchemalaneError> {
+        self.history_repository().validate_schema(client).await?;
         let sql = format!(
             "DROP SCHEMA IF EXISTS {} CASCADE",
             quote_ident(&self.config.schema)

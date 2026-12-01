@@ -44,7 +44,13 @@ Schemalane checks the history relation before reading or writing it, including
 in `status`, `info`, and `validate`. Use an ordinary table without inheritance,
 partitions, user triggers, rules, or enabled row-level security. The containing
 schema must be owned by the effective PostgreSQL role (`current_user`) or a
-superuser. Table and column privileges may be granted only to the history owner
+superuser. A schema owned by `pg_database_owner` is trusted when that database
+owner is the effective role or a superuser. No other role may have `CREATE` on
+the schema. `up` and `fresh` put the schema on `search_path` only after that
+check, and `fresh` does not drop a schema that fails it. The history table
+itself must match Schemalane's canonical structure for every role, including
+its owner: no extra constraints, no foreign keys to or from the table, and no
+triggers. Table and column privileges may be granted only to the history owner
 and the effective role.
 
 Run as the history table owner. If your 0.4.0 deployment uses a separate login,

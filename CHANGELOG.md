@@ -6,6 +6,14 @@ All notable changes to Schemalane are documented here.
 
 ### Breaking changes
 
+- The history schema is trusted only when its owner is the effective role or a
+  superuser. A schema owned by `pg_database_owner` uses the database owner for
+  that check. No other role may have `CREATE`, including through membership.
+  `up` and `fresh` change `search_path` only after that check. `fresh` refuses
+  an untrusted schema instead of dropping it. Every mode, including the table
+  owner, requires the canonical history table: no extra constraints, no foreign
+  keys to or from the table, and no triggers. On PostgreSQL 14 and earlier,
+  revoke `CREATE` on `public` from `PUBLIC` before using that schema.
 - All history reads and writes, including `status`, `info`, and `validate`, check
   the history table against the effective PostgreSQL role. Inherited ownership
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
