@@ -33,7 +33,7 @@ DROP FUNCTION IF EXISTS slow_catalog_race_fn();";
 #[ignore = "requires Docker daemon"]
 fn unprivileged_start_checks_catalogs_before_create() -> Result<(), Box<dyn Error>> {
     for version in ["18", "19"] {
-        with_postgres(version, "startup", scenario)?;
+        with_postgres(version, "startup", &scenario)?;
     }
     Ok(())
 }
@@ -41,38 +41,39 @@ fn unprivileged_start_checks_catalogs_before_create() -> Result<(), Box<dyn Erro
 #[test]
 #[ignore = "requires Docker daemon"]
 fn index_schema_create_postgres_18() -> Result<(), Box<dyn Error>> {
-    with_postgres("18", "index-create", index_requires_create_on_schema)
+    with_postgres("18", "index-create", &index_requires_create_on_schema)
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn index_schema_create_postgres_19() -> Result<(), Box<dyn Error>> {
-    with_postgres("19", "index-create", index_requires_create_on_schema)
+    with_postgres("19", "index-create", &index_requires_create_on_schema)
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn long_identifiers_postgres_18() -> Result<(), Box<dyn Error>> {
-    with_postgres("18", "long-identifiers", long_identifiers)
+    with_postgres("18", "long-identifiers", &long_identifiers)
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn long_identifiers_postgres_19() -> Result<(), Box<dyn Error>> {
-    with_postgres("19", "long-identifiers", long_identifiers)
+    with_postgres("19", "long-identifiers", &long_identifiers)
 }
 
 fn with_postgres(
     version: &str,
     case: &str,
-    scenario: impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
+    scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let node = Postgres::default()
         .with_tag(version)
         .with_container_name(format!("schemalane-schema-exists4-{case}-{version}"))
         .start()?;
+    let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
-    let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     tokio::runtime::Runtime::new()?
         .block_on(scenario(&admin_url))
         .map_err(|error| postgres_error(version, error))
