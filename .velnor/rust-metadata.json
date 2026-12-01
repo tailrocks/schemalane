@@ -185,6 +185,16 @@
               "requires_features": false
             },
             {
+              "name": "prop_migrations",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/prop_migrations.rs",
+              "requires_features": false
+            },
+            {
               "name": "schema_privilege",
               "kinds": [
                 "test"
@@ -461,5 +471,5 @@
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "813e029df853505cfecd17c4d8e6349becd98750bee203ef53e7500de89767ef"
+  "layout": "3ce401793b9cfca3341c0837346ae590b88652b14a28b74ff77a867b48a6e0c5"
 }
