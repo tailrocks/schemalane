@@ -138,6 +138,13 @@ pub(crate) fn resolve_sql_transaction_mode(
     let mut first_transactional_line = None;
     let mut first_non_transactional_line = None;
     for statement in statements {
+        if matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(pg_query::NodeEnum::VariableSetStmt(set)) if set.name == "TRANSACTION SNAPSHOT")
+        {
+            return Err(SchemalaneError::Validation(format!(
+                "{script} imports a transaction snapshot. Remove SET TRANSACTION SNAPSHOT so history validation can see current PostgreSQL catalog state"
+            )));
+        }
         let slot = if is_non_transactional(statement) {
             &mut first_non_transactional_line
         } else {

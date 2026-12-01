@@ -83,6 +83,16 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         migrator.up(&runner).await,
         "--allow-superuser-history-owner",
     );
+    let plan_error = migrator
+        .plan_up(&runner)
+        .await
+        .expect_err("dry run must check the history owner");
+    assert!(
+        plan_error
+            .to_string()
+            .contains("--allow-superuser-history-owner"),
+        "{plan_error}"
+    );
     assert_eq!(
         with_superuser_history("history_trust", dir.path())
             .up(&runner)
@@ -91,6 +101,9 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
             .len(),
         1
     );
+    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner")
+        .await?;
+    assert_eq!(migrator.up(&admin).await?.skipped, 2);
 
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
         .await?;
@@ -185,11 +198,22 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
             .contains("Remove SET TRANSACTION SNAPSHOT"),
         "{error}"
     );
+    let plan_error = migrator
+        .plan_up(&runner)
+        .await
+        .expect_err("dry run must reject imported snapshots");
+    assert!(
+        plan_error
+            .to_string()
+            .contains("Remove SET TRANSACTION SNAPSHOT"),
+        "{plan_error}"
+    );
     fs::remove_file(snapshot)?;
     drop(ddl);
 
     history_owner_change_is_rechecked(&admin, &runner, &dir).await?;
     failed_migration_reports_history_rejection(&admin).await?;
+    history_with_explicit_transactions(&admin).await?;
 
     let deferred_dir = TempDir::new()?;
     fs::write(
@@ -208,6 +232,39 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         "{error}"
     );
     assert_eq!(history_rows(&admin, "history_trust_deferred").await?, 0);
+    Ok(())
+}
+
+async fn history_with_explicit_transactions(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__commit.sql"),
+        "CREATE TABLE items (id int); COMMIT;",
+    )?;
+    fs::write(
+        dir.path().join("V2__begin.sql"),
+        "COMMIT; BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT fixture;
+         INSERT INTO items VALUES (1); ROLLBACK TO SAVEPOINT fixture; INSERT INTO items VALUES (2)",
+    )?;
+    fs::write(
+        dir.path().join("V3__chain.sql"),
+        "COMMIT AND CHAIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; INSERT INTO items VALUES (3)",
+    )?;
+    let migrator = configured("history_trust_transactions", dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 3);
+    assert_eq!(history_rows(admin, "history_trust_transactions").await?, 3);
+    let rows: Vec<i32> = admin
+        .get()
+        .await?
+        .query(
+            "SELECT id FROM history_trust_transactions.items ORDER BY id",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(rows, [2, 3]);
     Ok(())
 }
 

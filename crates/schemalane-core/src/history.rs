@@ -68,6 +68,11 @@ impl HistoryRepository {
                      -- pg_has_role would give a superuser implicit USAGE on any role.
                      SELECT oid FROM actor WHERE rolsuper
                      UNION
+                     SELECT r.oid FROM actor
+                     JOIN pg_catalog.pg_database d ON d.datdba = actor.oid
+                     JOIN pg_catalog.pg_roles r ON r.rolname = 'pg_database_owner'
+                     WHERE actor.rolsuper AND d.datname = pg_catalog.current_database()
+                     UNION
                      SELECT m.roleid FROM superuser_memberships inherited
                      JOIN pg_catalog.pg_auth_members m ON m.member = inherited.oid
                      JOIN pg_catalog.pg_roles member_role ON member_role.oid = m.member

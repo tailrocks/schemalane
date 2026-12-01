@@ -314,14 +314,10 @@ impl SchemalaneMigrator {
     pub async fn plan_up(&self, pool: &Pool) -> Result<UpPlan, SchemalaneError> {
         let migrations = self.discover_migrations()?;
         self.ensure_rust_executors_registered(&migrations)?;
-        let client = pool.get().await?;
+        let mut client = pool.get().await?;
         crate::sql_analysis::ensure_lexical_settings(&**client).await?;
         let repository = self.history_repository();
-        let history = if repository.exists(&client).await? {
-            repository.load(&client).await?
-        } else {
-            Vec::new()
-        };
+        let history = repository.load_checked(&mut client).await?;
         Self::ensure_no_blocking_history(&migrations, &history)?;
         self.ensure_no_pending_deferred(&client).await?;
         let latest = latest_history_by_script(&history);
