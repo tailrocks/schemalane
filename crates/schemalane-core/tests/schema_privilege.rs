@@ -55,6 +55,176 @@ fn history_trust_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "history-trust", &history_trust)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn exact_history_contract_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "exact-history-contract", &exact_history_contract)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn exact_history_contract_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "exact-history-contract", &exact_history_contract)
+}
+
+async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    let migrator = with_superuser_history("contract", dir.path());
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int)",
+    )?;
+    migrator.up(&admin).await?;
+    let ddl = admin.get().await?;
+    ddl.batch_execute(
+        "GRANT USAGE ON SCHEMA contract TO app_runner;
+         GRANT SELECT, INSERT, MAINTAIN ON contract.flyway_schema_history TO app_runner;
+         CREATE ROLE other_reader;
+         CREATE DOMAIN contract.rank_domain AS integer;
+         CREATE TABLE contract.link (rank int REFERENCES contract.flyway_schema_history);
+         ALTER TABLE contract.link DROP CONSTRAINT link_rank_fkey;
+         CREATE TABLE contract.history_parent
+           (LIKE contract.flyway_schema_history INCLUDING ALL)
+           PARTITION BY RANGE (installed_rank)",
+    )
+    .await?;
+    migrator.up(&runner).await?;
+    let mut failures = Vec::new();
+    for (case, add, remove) in [
+        (
+            "default",
+            "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT '2000-01-01'",
+            "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT now()",
+        ),
+        (
+            "check",
+            "ALTER TABLE contract.flyway_schema_history ADD CHECK (installed_rank >= 0)",
+            "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT flyway_schema_history_installed_rank_check",
+        ),
+        (
+            "generated",
+            "ALTER TABLE contract.flyway_schema_history ADD COLUMN extra_rank int GENERATED ALWAYS AS (installed_rank) STORED",
+            "ALTER TABLE contract.flyway_schema_history DROP COLUMN extra_rank",
+        ),
+        (
+            "domain",
+            "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE contract.rank_domain",
+            "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE integer",
+        ),
+        (
+            "exclusion",
+            "ALTER TABLE contract.flyway_schema_history ADD CONSTRAINT no_duplicate_rank EXCLUDE USING btree (installed_rank WITH =)",
+            "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT no_duplicate_rank",
+        ),
+        (
+            "attached partition",
+            "ALTER TABLE contract.history_parent ATTACH PARTITION contract.flyway_schema_history FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE contract.history_parent DETACH PARTITION contract.flyway_schema_history",
+        ),
+        (
+            "inactive policy",
+            "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true)",
+            "DROP POLICY history_policy ON contract.flyway_schema_history",
+        ),
+        (
+            "active policy",
+            "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true); ALTER TABLE contract.flyway_schema_history ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE contract.flyway_schema_history DISABLE ROW LEVEL SECURITY; DROP POLICY history_policy ON contract.flyway_schema_history",
+        ),
+        (
+            "incoming foreign key",
+            "ALTER TABLE contract.link ADD FOREIGN KEY (rank) REFERENCES contract.flyway_schema_history",
+            "ALTER TABLE contract.link DROP CONSTRAINT link_rank_fkey",
+        ),
+        (
+            "table grant",
+            "GRANT INSERT ON contract.flyway_schema_history TO other_reader",
+            "REVOKE INSERT ON contract.flyway_schema_history FROM other_reader",
+        ),
+        (
+            "column grant",
+            "GRANT UPDATE (success) ON contract.flyway_schema_history TO other_reader",
+            "REVOKE UPDATE (success) ON contract.flyway_schema_history FROM other_reader",
+        ),
+        (
+            "extra index",
+            "CREATE INDEX other_idx ON contract.flyway_schema_history (description)",
+            "DROP INDEX contract.other_idx",
+        ),
+        (
+            "view",
+            "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT ON contract.flyway_schema_history TO app_runner",
+            "DROP VIEW contract.flyway_schema_history; ALTER TABLE contract.history_saved RENAME TO flyway_schema_history",
+        ),
+    ] {
+        ddl.batch_execute(add).await?;
+        record_history_rejection(
+            &mut failures,
+            case,
+            "status",
+            migrator.status(&runner).await,
+        );
+        record_history_rejection(
+            &mut failures,
+            case,
+            "validate",
+            migrator.validate(&runner).await,
+        );
+        record_history_rejection(&mut failures, case, "up", migrator.up(&runner).await);
+        ddl.batch_execute(remove).await?;
+    }
+
+    ddl.batch_execute(
+        "CREATE ROLE history_owner NOLOGIN;
+         ALTER ROLE app_runner NOINHERIT;
+         GRANT history_owner TO app_runner WITH INHERIT FALSE;
+         GRANT USAGE ON SCHEMA contract TO history_owner;
+         ALTER TABLE contract.flyway_schema_history OWNER TO history_owner",
+    )
+    .await?;
+    let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
+    let mut role_config: tokio_postgres::Config = runner_url.parse()?;
+    role_config.options("-c role=history_owner");
+    let role_pool = configured_pool(role_config, 1)?;
+    let identities: (String, String) = {
+        let connection = role_pool.get().await?;
+        let row = connection
+            .query_one("SELECT session_user::text, current_user::text", &[])
+            .await?;
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(
+        identities,
+        ("app_runner".to_owned(), "history_owner".to_owned())
+    );
+    let owner_migrator = configured("contract", dir.path());
+    if let Err(error) = owner_migrator.up(&role_pool).await {
+        failures.push(format!("effective owner after SET ROLE: {error}"));
+    }
+    if let Err(error) = migrator.up(&runner).await {
+        failures.push(format!(
+            "explicit delegation to a non-superuser owner: {error}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+fn record_history_rejection<T>(
+    failures: &mut Vec<String>,
+    case: &str,
+    operation: &str,
+    result: Result<T, SchemalaneError>,
+) {
+    match result {
+        Ok(_) => failures.push(format!("{case}: {operation} accepted changed history")),
+        Err(SchemalaneError::Validation(message)) if message.contains("flyway_schema_history") => {}
+        Err(error) => failures.push(format!("{case}: {operation}: {error}")),
+    }
+}
+
 async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 2)?;
     let runner = create_runner(&admin, admin_url).await?;
@@ -510,7 +680,7 @@ fn with_postgres(
 ) -> Result<(), Box<dyn Error>> {
     let node = Postgres::default()
         .with_tag(version)
-        .with_container_name(format!("schemalane-schema-owner2-{case}-{version}"))
+        .with_container_name(format!("schemalane-schema-owner3-{case}-{version}"))
         .start()?;
     if case == "tablespace" {
         let mut created = node.exec(ExecCommand::new([
@@ -1562,7 +1732,13 @@ fn with_superuser_history(schema: &str, dir: &Path) -> SchemalaneMigrator {
 }
 
 fn pool(url: &str, max_size: usize) -> Result<Pool, Box<dyn Error>> {
-    let pg_config: tokio_postgres::Config = url.parse()?;
+    configured_pool(url.parse()?, max_size)
+}
+
+fn configured_pool(
+    pg_config: tokio_postgres::Config,
+    max_size: usize,
+) -> Result<Pool, Box<dyn Error>> {
     let manager = deadpool_postgres::Manager::from_config(
         pg_config,
         NoTls,
