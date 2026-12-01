@@ -508,9 +508,15 @@ async fn create_grant_blocks_delegated_up_and_fresh(admin: &Pool) -> Result<(), 
     )
     .await?;
     let migrator = with_delegated_history(schema, dir.path());
-    assert_history_rejection(
-        migrator.fresh(admin, true).await,
-        "Initialize canonical history",
+    let fresh_without_history = migrator
+        .fresh(admin, true)
+        .await
+        .expect_err("CREATE grant must block fresh until history can be locked");
+    assert!(
+        matches!(fresh_without_history, SchemalaneError::Validation(ref message)
+            if message.contains("\"create_grant\".\"flyway_schema_history\"")
+                && message.contains("Initialize canonical history")),
+        "{fresh_without_history}"
     );
     assert!(relation_present(admin, "create_grant.kept").await?);
     migrator.up(admin).await?;
