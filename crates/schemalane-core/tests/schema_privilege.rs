@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
-use schemalane_core::{SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
+use schemalane_core::{RunReport, SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
 use tempfile::TempDir;
 use testcontainers_modules::{
     postgres::Postgres,
@@ -86,6 +86,18 @@ fn tablespace_denial_is_not_schema_create_postgres_19() -> Result<(), Box<dyn Er
     with_postgres("19", "tablespace", &tablespace_denial_is_not_schema_create)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "upgrade", &released_success_index_is_kept)
+}
+
 fn with_postgres(
     version: &str,
     case: &str,
@@ -93,7 +105,7 @@ fn with_postgres(
 ) -> Result<(), Box<dyn Error>> {
     let node = Postgres::default()
         .with_tag(version)
-        .with_container_name(format!("schemalane-schema-exists5-{case}-{version}"))
+        .with_container_name(format!("schemalane-schema-exists6-{case}-{version}"))
         .start()?;
     if case == "tablespace" {
         let mut created = node.exec(ExecCommand::new([
@@ -362,6 +374,129 @@ async fn tablespace_denial_is_not_schema_create(admin_url: &str) -> Result<(), B
     assert!(!message.contains("CREATE on the schema"), "{message}");
     assert!(!relation_present(&admin, "ts_hist.flyway_schema_history").await?);
     Ok(())
+}
+
+/// Signed CRC-32 of `CREATE TABLE items (id int);`, excluding the line terminator.
+const ITEMS_MIGRATION_CHECKSUM: i32 = 249159437;
+
+async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    // 64 bytes, so 0.4.0's index name and the stored-name hash differ.
+    let history = "a".repeat(64);
+    let stored_table = "a".repeat(63);
+    let legacy = format!("{}{}", "a".repeat(48), "_89b46555_s_idx");
+    let stored = format!("{}{}", "a".repeat(48), "_6824c5de_s_idx");
+    let pk = format!("{}{}", "a".repeat(51), "_89b46555_pk");
+    assert_eq!(legacy.len(), 63);
+    assert_eq!(stored.len(), 63);
+    assert_eq!(pk.len(), 63);
+    assert_ne!(legacy, stored);
+
+    install_history(&admin, "from_040", &history, &pk, &legacy).await?;
+    let report = migrate(&runner, "from_040", &history).await?;
+    assert!(report.applied.is_empty(), "{:?}", report.applied);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "from_040", &stored_table).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "from_040", &stored_table).await?,
+        legacy
+    );
+    let owner = migrate(&admin, "from_040", &history).await?;
+    assert_eq!(owner.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "from_040", &stored_table).await?,
+        1
+    );
+    assert!(!relation_present(&admin, &format!("from_040.\"{stored}\"")).await?);
+
+    install_history(&admin, "from_stored", &history, &pk, &stored).await?;
+    let kept = migrate(&admin, "from_stored", &history).await?;
+    assert_eq!(kept.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "from_stored", &stored_table).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "from_stored", &stored_table).await?,
+        stored
+    );
+    assert!(!relation_present(&admin, &format!("from_stored.\"{legacy}\"")).await?);
+    let reader = migrate(&runner, "from_stored", &history).await?;
+    assert!(reader.applied.is_empty(), "{:?}", reader.applied);
+    assert_eq!(
+        success_index_count(&admin, "from_stored", &stored_table).await?,
+        1
+    );
+
+    assert_eq!(
+        migrate(&admin, "from_new", &history).await?.applied.len(),
+        1
+    );
+    assert_eq!(
+        success_index_count(&admin, "from_new", &stored_table).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "from_new", &stored_table).await?,
+        legacy
+    );
+    assert!(!relation_present(&admin, &format!("from_new.\"{stored}\"")).await?);
+    Ok(())
+}
+
+async fn install_history(
+    admin: &Pool,
+    schema: &str,
+    history: &str,
+    pk: &str,
+    index: &str,
+) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.\"{history}\" (
+               \"installed_rank\" INTEGER NOT NULL,
+               \"version\" VARCHAR(50),
+               \"description\" VARCHAR(200) NOT NULL,
+               \"type\" VARCHAR(20) NOT NULL,
+               \"script\" VARCHAR(1000) NOT NULL,
+               \"checksum\" INTEGER,
+               \"installed_by\" VARCHAR(100) NOT NULL,
+               \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),
+               \"execution_time\" INTEGER NOT NULL,
+               \"success\" BOOLEAN NOT NULL,
+               CONSTRAINT \"{pk}\" PRIMARY KEY (\"installed_rank\")
+             );
+             CREATE INDEX \"{index}\" ON {schema}.\"{history}\" (\"success\");
+             INSERT INTO {schema}.\"{history}\" (
+               \"installed_rank\", \"version\", \"description\", \"type\", \"script\",
+               \"checksum\", \"installed_by\", \"execution_time\", \"success\"
+             ) VALUES (
+               1, '1', 'items', 'SQL', 'V1__items.sql', {ITEMS_MIGRATION_CHECKSUM}, 'postgres', 0, true
+             );
+             CREATE TABLE {schema}.items (id int);
+             GRANT USAGE ON SCHEMA {schema} TO app_runner;
+             GRANT SELECT ON TABLE {schema}.\"{history}\" TO app_runner;"
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn migrate(pool: &Pool, schema: &str, history: &str) -> Result<RunReport, Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    Ok(history_migrator(schema, history, dir.path())
+        .up(pool)
+        .await?)
 }
 
 fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator {
