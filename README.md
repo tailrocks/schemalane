@@ -57,14 +57,22 @@ checks the existing schema and history before dropping the schema. If other
 roles have `CREATE`, initialize runner-owned history with `up` before using
 `fresh`.
 
-**Warning:** Schemalane puts the target schema first on `search_path` for user
-migration SQL. A role with `CREATE` on that schema can shadow functions called
-by unqualified name and have its code run with the migration role's privileges.
-Revoke `CREATE` from untrusted roles, including `PUBLIC` where applicable, or
-schema-qualify names in migration SQL. Schemalane trusts the database owner as
-a target schema owner, including through `pg_database_owner`. Run migrations
-only in databases whose owner you trust, since that owner can create functions
-in schemas it owns that unqualified migration SQL can resolve and execute.
+**Warning:** Schemalane prepends the target schema to `search_path` for user
+migration SQL and keeps the connection's original entries after it. Ordinary
+migrations do not check `CREATE` on those retained schemas. PostgreSQL walks
+the path for an unqualified function and stops at the first schema that
+contains a function of that name. A role with `CREATE` on any remaining schema
+can install a function there. Migration SQL runs that function with the
+migration role's privileges when no earlier schema defines the name. A later
+schema does not replace a function that an earlier schema already defines.
+Revoke `CREATE` on every schema that remains on the path from roles you do not
+trust, including `PUBLIC` where that grant exists. You can instead remove
+those schemas from the connection `search_path` before migration, or
+schema-qualify names in migration SQL. Deferred execution checks each recorded
+search-path schema separately. Schemalane trusts the database owner as a
+target schema owner, including through `pg_database_owner`. Run migrations
+only in databases whose owner you trust. That owner can create functions in
+schemas it owns, and unqualified migration SQL can resolve and execute them.
 
 ### Upgrading from 0.4.0
 

@@ -364,15 +364,24 @@ Before running migrations, schemalane:
 
 Both behaviors mirror Flyway's handling of `-schemas=<name>`. They ensure unqualified DDL in user migrations (e.g. `CREATE TABLE foo (...)`) lands in the target schema rather than `public`.
 
-**Warning:** With the target schema first on `search_path`, a role with
-`CREATE` on that schema can shadow functions called by unqualified name in
-migration SQL and have its code run with the migration role's privileges.
-Revoke `CREATE` from untrusted roles, including `PUBLIC` where applicable, or
-schema-qualify names in migration SQL. Schemalane trusts the database owner as
-a target schema owner, including through `pg_database_owner` (see §6.2). Run
-migrations only in databases whose owner you trust, since that owner can create
-functions in schemas it owns that unqualified migration SQL can resolve and
-execute.
+**Warning:** The runner prepends the configured schema to the session
+`search_path` and keeps the original entries after it. Ordinary migrations
+validate the history schema (§6.2). They do not validate `CREATE` on the other
+schemas that remain on the path. PostgreSQL walks that path for an unqualified
+function and stops at the first schema that contains a function of that name.
+A role with `CREATE` on any remaining schema can install a function there.
+Migration SQL runs that function with the migration role's privileges when no
+earlier schema defines the name. A later schema does not replace a function
+that an earlier schema, including the target schema, already defines. Revoke
+`CREATE` on every schema that remains on the path from roles you do not trust,
+including `PUBLIC` where that grant exists. You can instead remove those
+schemas from the connection `search_path` before migration, or schema-qualify
+names in migration SQL. Deferred execution already requires each recorded
+search-path schema to satisfy §2.4. Schemalane trusts the database owner as a
+target schema owner, including through `pg_database_owner` (see §6.2). Run
+migrations only in databases whose owner you trust. That owner can create
+functions in schemas it owns, and unqualified migration SQL can resolve and
+execute them.
 
 ## 5. PostgreSQL Locking
 
