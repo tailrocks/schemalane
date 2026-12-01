@@ -62,6 +62,30 @@ fn long_identifiers_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "long-identifiers", &long_identifiers)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn truncated_names_share_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "spellings", &truncated_names_share_success_index)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn truncated_names_share_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "spellings", &truncated_names_share_success_index)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn tablespace_denial_is_not_schema_create_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "tablespace", &tablespace_denial_is_not_schema_create)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn tablespace_denial_is_not_schema_create_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "tablespace", &tablespace_denial_is_not_schema_create)
+}
+
 fn with_postgres(
     version: &str,
     case: &str,
@@ -69,7 +93,7 @@ fn with_postgres(
 ) -> Result<(), Box<dyn Error>> {
     let node = Postgres::default()
         .with_tag(version)
-        .with_container_name(format!("schemalane-schema-exists4-{case}-{version}"))
+        .with_container_name(format!("schemalane-schema-exists5-{case}-{version}"))
         .start()?;
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
@@ -197,6 +221,138 @@ async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
     assert!(report.applied.is_empty());
     assert_eq!(report.skipped, 1);
     Ok(())
+}
+
+async fn truncated_names_share_success_index(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    // The next three-byte character starts past the stored identifier.
+    let stored = format!("t{}", "雪".repeat(20));
+    assert!(stored.len() + "雪".len() > 63);
+    let first = format!("{stored}雪_one");
+    let second = format!("{stored}雪_two");
+
+    let dir_one = TempDir::new()?;
+    fs::write(
+        dir_one.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let dir_two = TempDir::new()?;
+    fs::write(
+        dir_two.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    history_migrator("spell_one", &first, dir_one.path())
+        .up(&admin)
+        .await?;
+    history_migrator("spell_two", &second, dir_two.path())
+        .up(&admin)
+        .await?;
+    let index_one = success_index_name(&admin, "spell_one", &stored).await?;
+    let index_two = success_index_name(&admin, "spell_two", &stored).await?;
+    assert_eq!(
+        index_one, index_two,
+        "spellings that store one table name need one success index name"
+    );
+
+    let shared = TempDir::new()?;
+    fs::write(
+        shared.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    assert_eq!(
+        history_migrator("spell_shared", &first, shared.path())
+            .up(&admin)
+            .await?
+            .applied
+            .len(),
+        1
+    );
+    assert_eq!(
+        success_index_count(&admin, "spell_shared", &stored).await?,
+        1
+    );
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA spell_shared TO app_runner;
+             GRANT SELECT ON TABLE spell_shared.\"{stored}\" TO app_runner;"
+        ))
+        .await?;
+    let report = history_migrator("spell_shared", &second, shared.path())
+        .up(&runner)
+        .await?;
+    assert!(report.applied.is_empty());
+    assert_eq!(report.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "spell_shared", &stored).await?,
+        1
+    );
+    let again = history_migrator("spell_shared", &second, shared.path())
+        .up(&admin)
+        .await?;
+    assert_eq!(again.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "spell_shared", &stored).await?,
+        1
+    );
+    Ok(())
+}
+
+async fn tablespace_denial_is_not_schema_create(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "COPY (SELECT '') TO PROGRAM 'mkdir -p /tmp/schemalane_ts && chmod 700 /tmp/schemalane_ts';
+             CREATE TABLESPACE schemalane_ts LOCATION '/tmp/schemalane_ts';
+             CREATE ROLE app_runner LOGIN PASSWORD 'runner';
+             CREATE SCHEMA ts_hist;
+             GRANT USAGE, CREATE ON SCHEMA ts_hist TO app_runner;
+             ALTER ROLE app_runner SET default_tablespace = 'schemalane_ts';",
+        )
+        .await?;
+    let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
+    let runner = pool(&runner_url, 1)?;
+    let grants: (bool, bool, String) = {
+        let row = runner
+            .get()
+            .await?
+            .query_one(
+                "SELECT pg_catalog.has_schema_privilege(current_user, 'ts_hist', 'CREATE'),
+                        pg_catalog.has_tablespace_privilege(current_user, 'schemalane_ts', 'CREATE'),
+                        pg_catalog.current_setting('default_tablespace')",
+                &[],
+            )
+            .await?;
+        (row.get(0), row.get(1), row.get(2))
+    };
+    assert_eq!(grants, (true, false, "schemalane_ts".to_owned()));
+
+    let dir = TempDir::new()?;
+    let error = configured("ts_hist", dir.path())
+        .up(&runner)
+        .await
+        .expect_err("missing tablespace CREATE must stop history table creation");
+    let (_object, message) = expect_privilege(error, "CREATE");
+    assert!(
+        message.contains("permission denied for tablespace schemalane_ts"),
+        "{message}"
+    );
+    assert!(!message.contains("CREATE on the schema"), "{message}");
+    assert!(!relation_present(&admin, "ts_hist.flyway_schema_history").await?);
+    Ok(())
+}
+
+fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_history_table(table)
+            .with_migrations_dir(dir),
+    )
 }
 
 fn postgres_error(version: &str, error: impl std::fmt::Display) -> Box<dyn Error> {
@@ -748,6 +904,51 @@ async fn relation_kind(
         )
         .await?;
     Ok(row.map(|row| row.get(0)))
+}
+
+async fn success_index_name(
+    pool: &Pool,
+    schema: &str,
+    table: &str,
+) -> Result<String, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT c.relname
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+             WHERE n.nspname = $1
+               AND t.relname = $2
+               AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'",
+            &[&schema, &table],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn success_index_count(
+    pool: &Pool,
+    schema: &str,
+    table: &str,
+) -> Result<i64, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*)
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+             WHERE n.nspname = $1
+               AND t.relname = $2
+               AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'",
+            &[&schema, &table],
+        )
+        .await?;
+    Ok(row.get(0))
 }
 
 async fn relation_present(pool: &Pool, qualified: &str) -> Result<bool, Box<dyn Error>> {
