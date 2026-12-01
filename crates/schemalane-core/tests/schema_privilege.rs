@@ -98,6 +98,26 @@ fn released_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "upgrade", &released_success_index_is_kept)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_spellings_keep_one_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "18",
+        "index-lock",
+        &concurrent_spellings_keep_one_success_index,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_spellings_keep_one_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "19",
+        "index-lock",
+        &concurrent_spellings_keep_one_success_index,
+    )
+}
+
 fn with_postgres(
     version: &str,
     case: &str,
@@ -496,6 +516,109 @@ async fn install_history(
         ))
         .await?;
     Ok(())
+}
+
+async fn concurrent_spellings_keep_one_success_index(
+    admin_url: &str,
+) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 4)?;
+    let stored = format!("t{}", "雪".repeat(20));
+    let first = format!("{stored}雪_one");
+    let second = format!("{stored}雪_two");
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "CREATE SCHEMA index_lock;
+             CREATE TABLE index_lock.\"{stored}\" (
+               \"installed_rank\" INTEGER NOT NULL,
+               \"version\" VARCHAR(50),
+               \"description\" VARCHAR(200) NOT NULL,
+               \"type\" VARCHAR(20) NOT NULL,
+               \"script\" VARCHAR(1000) NOT NULL,
+               \"checksum\" INTEGER,
+               \"installed_by\" VARCHAR(100) NOT NULL,
+               \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),
+               \"execution_time\" INTEGER NOT NULL,
+               \"success\" BOOLEAN NOT NULL,
+               CONSTRAINT index_lock_hist_pk PRIMARY KEY (\"installed_rank\")
+             );
+             INSERT INTO index_lock.\"{stored}\" (
+               \"installed_rank\", \"version\", \"description\", \"type\", \"script\",
+               \"checksum\", \"installed_by\", \"execution_time\", \"success\"
+             ) VALUES (
+               1, '1', 'items', 'SQL', 'V1__items.sql', {ITEMS_MIGRATION_CHECKSUM}, 'postgres', 0, true
+             );
+             CREATE TABLE index_lock.items (id int);
+             CREATE OR REPLACE FUNCTION schemalane_index_lock_fn() RETURNS event_trigger
+             LANGUAGE plpgsql AS $fn$
+             BEGIN
+                 PERFORM pg_catalog.pg_sleep(2);
+             END;
+             $fn$;
+             CREATE EVENT TRIGGER schemalane_index_lock ON ddl_command_start
+             WHEN TAG IN ('CREATE INDEX')
+             EXECUTE FUNCTION schemalane_index_lock_fn();"
+        ))
+        .await?;
+
+    let left = admin.clone();
+    let right = admin.clone();
+    let watcher = admin.clone();
+    let left_name = first.clone();
+    let right_name = second.clone();
+    let left_task = tokio::spawn(async move {
+        migrate(&left, "index_lock", &left_name)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let right_task = tokio::spawn(async move {
+        migrate(&right, "index_lock", &right_name)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let saw_wait = wait_for_advisory_lock(&watcher).await?;
+    let left_report = left_task.await?.map_err(std::io::Error::other)?;
+    let right_report = right_task.await?.map_err(std::io::Error::other)?;
+    assert!(
+        saw_wait,
+        "one spelling did not wait for the other's success index"
+    );
+    assert!(left_report.applied.is_empty(), "{:?}", left_report.applied);
+    assert!(
+        right_report.applied.is_empty(),
+        "{:?}",
+        right_report.applied
+    );
+    assert_eq!(success_index_count(&admin, "index_lock", &stored).await?, 1);
+    Ok(())
+}
+
+async fn wait_for_advisory_lock(admin: &Pool) -> Result<bool, Box<dyn Error>> {
+    let started = std::time::Instant::now();
+    loop {
+        let seen: bool = admin
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_stat_activity
+                    WHERE pid <> pg_backend_pid()
+                      AND wait_event_type = 'Lock'
+                      AND wait_event = 'advisory'
+                )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if seen {
+            return Ok(true);
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            return Ok(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 async fn migrate(pool: &Pool, schema: &str, history: &str) -> Result<RunReport, Box<dyn Error>> {
