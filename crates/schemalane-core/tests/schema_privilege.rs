@@ -3,9 +3,14 @@
 use std::error::Error;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
-use schemalane_core::{RunReport, SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
+use schemalane_core::{
+    DeferPolicy, MigrationObserver, MigrationStarted, RunReport, SchemalaneConfig, SchemalaneError,
+    SchemalaneMigrator,
+};
 use tempfile::TempDir;
 use testcontainers_modules::{
     postgres::Postgres,
@@ -35,6 +40,226 @@ fn unprivileged_start_checks_catalogs_before_create() -> Result<(), Box<dyn Erro
     for version in ["18", "19"] {
         with_postgres(version, "startup", &scenario)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_trust_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "history-trust", &history_trust)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_trust_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "history-trust", &history_trust)
+}
+
+async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    let migrator = configured("history_trust", dir.path());
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int)",
+    )?;
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    let ddl = admin.get().await?;
+    ddl.batch_execute(
+        "CREATE ROLE history_owner NOLOGIN;
+         GRANT USAGE ON SCHEMA history_trust TO app_runner;
+         GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner;
+         GRANT INSERT ON history_trust.items TO app_runner;
+         CREATE FUNCTION history_trust.identity_trigger() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
+    ).await?;
+    fs::write(
+        dir.path().join("V2__insert.sql"),
+        "INSERT INTO items VALUES (2)",
+    )?;
+
+    assert_history_rejection(
+        migrator.up(&runner).await,
+        "--allow-superuser-history-owner",
+    );
+    assert_eq!(
+        with_superuser_history("history_trust", dir.path())
+            .up(&runner)
+            .await?
+            .applied
+            .len(),
+        1
+    );
+
+    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
+        .await?;
+    fs::write(
+        dir.path().join("V3__insert.sql"),
+        "INSERT INTO items VALUES (3)",
+    )?;
+    for (add, remove, diagnosis) in [
+        (
+            "CREATE TRIGGER history_insert BEFORE INSERT ON history_trust.flyway_schema_history
+               FOR EACH ROW EXECUTE FUNCTION history_trust.identity_trigger()",
+            "DROP TRIGGER history_insert ON history_trust.flyway_schema_history",
+            "drop user trigger \"history_insert\"",
+        ),
+        (
+            "CREATE RULE history_insert AS ON INSERT TO history_trust.flyway_schema_history DO INSTEAD NOTHING",
+            "DROP RULE history_insert ON history_trust.flyway_schema_history",
+            "drop user rule \"history_insert\"",
+        ),
+        (
+            "ALTER TABLE history_trust.flyway_schema_history FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE history_trust.flyway_schema_history NO FORCE ROW LEVEL SECURITY",
+            "remove FORCE ROW LEVEL SECURITY",
+        ),
+        (
+            "ALTER TABLE history_trust.flyway_schema_history ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE history_trust.flyway_schema_history DISABLE ROW LEVEL SECURITY",
+            "disable row-level security",
+        ),
+    ] {
+        ddl.batch_execute(add).await?;
+        assert_history_rejection(migrator.up(&runner).await, "owner \"history_owner\"");
+        assert_history_rejection(migrator.up(&admin).await, "owner \"history_owner\"");
+        ddl.batch_execute("GRANT history_owner TO app_runner")
+            .await?;
+        assert_history_rejection(migrator.up(&runner).await, diagnosis);
+        let error = migrator
+            .repair(&runner)
+            .await
+            .expect_err("repair must validate history");
+        assert!(error.to_string().contains(diagnosis), "{error}");
+        ddl.batch_execute(remove).await?;
+        ddl.batch_execute("REVOKE history_owner FROM app_runner")
+            .await?;
+        assert_eq!(history_rows(&admin, "history_trust").await?, 2);
+    }
+
+    ddl.batch_execute("GRANT history_owner TO app_runner")
+        .await?;
+    assert_eq!(migrator.up(&runner).await?.applied.len(), 1);
+    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO app_runner")
+        .await?;
+    ddl.batch_execute("REVOKE history_owner FROM app_runner")
+        .await?;
+    fs::write(
+        dir.path().join("V4__insert.sql"),
+        "INSERT INTO items VALUES (4)",
+    )?;
+    assert_eq!(migrator.up(&runner).await?.applied.len(), 1);
+    drop(ddl);
+
+    history_owner_change_is_rechecked(&admin, &runner, &dir).await?;
+
+    let deferred_dir = TempDir::new()?;
+    fs::write(
+        deferred_dir.path().join("V1__history_rls.sql"),
+        "ALTER TABLE flyway_schema_history FORCE ROW LEVEL SECURITY",
+    )?;
+    let deferred = configured("history_trust_deferred", deferred_dir.path());
+    let error = deferred
+        .up_deferred(&admin, &DeferPolicy::default())
+        .await
+        .expect_err("deferred writes must validate changes made by the migration itself");
+    assert!(
+        error
+            .to_string()
+            .contains("remove FORCE ROW LEVEL SECURITY"),
+        "{error}"
+    );
+    assert_eq!(history_rows(&admin, "history_trust_deferred").await?, 0);
+    Ok(())
+}
+
+fn assert_history_rejection(result: Result<RunReport, SchemalaneError>, diagnosis: &str) {
+    let error = result.expect_err("the history table must be rejected");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+        if message.contains("\"history_trust\".\"flyway_schema_history\"")
+            && message.contains(diagnosis)),
+        "{error}"
+    );
+}
+
+struct PauseBeforeMigration {
+    ready: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    resume: Mutex<mpsc::Receiver<()>>,
+}
+
+impl MigrationObserver for PauseBeforeMigration {
+    fn on_migration_start(&self, _: &MigrationStarted) {
+        if let Some(ready) = self.ready.lock().unwrap().take() {
+            ready.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+}
+
+async fn history_owner_change_is_rechecked(
+    admin: &Pool,
+    runner: &Pool,
+    dir: &TempDir,
+) -> Result<(), Box<dyn Error>> {
+    fs::write(
+        dir.path().join("V5__concurrent_owner.sql"),
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; INSERT INTO items VALUES (5)",
+    )?;
+    let migrator = configured("history_trust", dir.path());
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = mpsc::channel();
+    let observer = PauseBeforeMigration {
+        ready: Mutex::new(Some(ready)),
+        resume: Mutex::new(paused),
+    };
+    let runner = runner.clone();
+    let migration =
+        tokio::spawn(async move { migrator.up_with_observer(&runner, &observer).await });
+    tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+
+    let mut client = admin.get().await?;
+    let ddl = client.transaction().await?;
+    ddl.batch_execute(
+        "ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner;
+        GRANT SELECT, INSERT, MAINTAIN ON history_trust.flyway_schema_history TO app_runner",
+    )
+    .await?;
+    resume.send(())?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = ddl
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks
+                 WHERE relation = 'history_trust.flyway_schema_history'::regclass
+                   AND mode = 'ShareUpdateExclusiveLock' AND NOT granted)",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                break Ok::<_, tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    ddl.commit().await?;
+    assert_history_rejection(migration.await?, "owner \"history_owner\"");
+    assert_eq!(history_rows(admin, "history_trust").await?, 4);
+    let inserted: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM history_trust.items WHERE id = 5)",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(!inserted);
     Ok(())
 }
 
@@ -125,7 +350,7 @@ fn with_postgres(
 ) -> Result<(), Box<dyn Error>> {
     let node = Postgres::default()
         .with_tag(version)
-        .with_container_name(format!("schemalane-schema-exists6-{case}-{version}"))
+        .with_container_name(format!("schemalane-schema-owner2-{case}-{version}"))
         .start()?;
     if case == "tablespace" {
         let mut created = node.exec(ExecCommand::new([
@@ -244,6 +469,7 @@ async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
         SchemalaneConfig::new()
             .with_schema(schema)
             .with_history_table(table)
+            .with_allow_superuser_history_owner(true)
             .with_migrations_dir(dir.path()),
     );
     assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
@@ -334,9 +560,15 @@ async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), B
              GRANT SELECT ON TABLE spell_shared.\"{stored}\" TO app_runner;"
         ))
         .await?;
-    let report = history_migrator("spell_shared", &second, shared.path())
-        .up(&runner)
-        .await?;
+    let report = SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema("spell_shared")
+            .with_history_table(&second)
+            .with_migrations_dir(shared.path())
+            .with_allow_superuser_history_owner(true),
+    )
+    .up(&runner)
+    .await?;
     assert!(report.applied.is_empty());
     assert_eq!(report.skipped, 1);
     assert_eq!(
@@ -660,7 +892,7 @@ async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Err
         dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int);\n",
     )?;
-    let migrator = configured("applied", dir.path());
+    let migrator = with_superuser_history("applied", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     admin
         .get()
@@ -704,7 +936,7 @@ async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Err
         drift_dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int); -- changed\n",
     )?;
-    let drift = configured("applied", drift_dir.path());
+    let drift = with_superuser_history("applied", drift_dir.path());
     let error = drift
         .up(runner)
         .await
@@ -763,14 +995,14 @@ async fn pending_migration_leaves_no_partial_state(
         dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int);\n",
     )?;
-    let migrator = configured("pending", dir.path());
+    let migrator = with_superuser_history("pending", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     admin
         .get()
         .await?
         .batch_execute(
             "GRANT USAGE ON SCHEMA pending TO app_runner;
-             GRANT SELECT ON TABLE pending.flyway_schema_history TO app_runner;
+             GRANT SELECT, MAINTAIN ON TABLE pending.flyway_schema_history TO app_runner;
              GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE pending.items TO app_runner;",
         )
         .await?;
@@ -914,7 +1146,7 @@ async fn missing_index_requires_table_ownership(
         dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int);\n",
     )?;
-    let migrator = configured("owned_table", dir.path());
+    let migrator = with_superuser_history("owned_table", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     admin
         .get()
@@ -922,7 +1154,7 @@ async fn missing_index_requires_table_ownership(
         .batch_execute(
             "DROP INDEX owned_table.flyway_schema_history_s_idx;
              GRANT USAGE ON SCHEMA owned_table TO app_runner;
-             GRANT SELECT ON TABLE owned_table.flyway_schema_history TO app_runner;",
+             GRANT SELECT, MAINTAIN ON TABLE owned_table.flyway_schema_history TO app_runner;",
         )
         .await?;
     let error = migrator
@@ -1155,6 +1387,15 @@ fn configured(schema: &str, dir: &Path) -> SchemalaneMigrator {
         SchemalaneConfig::new()
             .with_schema(schema)
             .with_migrations_dir(dir),
+    )
+}
+
+fn with_superuser_history(schema: &str, dir: &Path) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_migrations_dir(dir)
+            .with_allow_superuser_history_owner(true),
     )
 }
 

@@ -39,6 +39,15 @@ Schemalane CLI supports:
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
 
+The history table must be owned by the PostgreSQL session user or a role it
+inherits. For a table intentionally owned by a different superuser, pass
+`schemalane migrate --allow-superuser-history-owner up` or set
+`SchemalaneConfig::with_allow_superuser_history_owner(true)`. For delegated
+writes, grant the writer the required DML privileges and `MAINTAIN` on the table.
+On PostgreSQL 16 and earlier, `UPDATE`, `DELETE`, or `TRUNCATE` also allows the
+lock. Existing history must have no user triggers, user rules, or row-level
+security, including `FORCE ROW LEVEL SECURITY`.
+
 For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and
 foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,
 then `schemalane migrate verify-deferred` to check the resulting objects. Use
