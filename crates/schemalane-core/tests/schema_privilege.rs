@@ -96,15 +96,17 @@ fn with_postgres(
         .with_container_name(format!("schemalane-schema-exists5-{case}-{version}"))
         .start()?;
     if case == "tablespace" {
-        let created = node.exec(ExecCommand::new([
+        let mut created = node.exec(ExecCommand::new([
             "sh",
             "-c",
             "mkdir -p /tmp/schemalane_ts && chown postgres:postgres /tmp/schemalane_ts && chmod 700 /tmp/schemalane_ts",
         ]))?;
+        let stdout = String::from_utf8_lossy(&created.stdout_to_vec()?).into_owned();
+        let stderr = String::from_utf8_lossy(&created.stderr_to_vec()?).into_owned();
         let code = created.exit_code()?;
         if code != Some(0) {
             return Err(std::io::Error::other(format!(
-                "tablespace directory setup exited {code:?}"
+                "tablespace directory setup exited {code:?}: {stdout} {stderr}"
             ))
             .into());
         }
