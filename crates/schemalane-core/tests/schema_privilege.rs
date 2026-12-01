@@ -7,12 +7,13 @@ use std::path::Path;
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{RunReport, SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
 use tempfile::TempDir;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner},
-};
+use testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner};
+
 use tokio_postgres::NoTls;
 use tokio_postgres::error::SqlState;
+
+mod support;
+use support::postgres;
 
 const SLOW_CATALOG: &str = "\
 CREATE OR REPLACE FUNCTION slow_catalog_race_fn() RETURNS event_trigger
@@ -123,8 +124,7 @@ fn with_postgres(
     case: &str,
     scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default()
-        .with_tag(version)
+    let node = postgres(version)
         .with_container_name(format!("schemalane-schema-exists6-{case}-{version}"))
         .start()?;
     if case == "tablespace" {

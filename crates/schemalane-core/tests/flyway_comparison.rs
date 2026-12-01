@@ -34,8 +34,12 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
-use testcontainers_modules::{postgres::Postgres, testcontainers::runners::SyncRunner};
+use testcontainers::runners::SyncRunner;
+
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 /// Multi-arch manifest for `flyway/flyway:13.13.0` (OSS, Apache-2.0).
 const FLYWAY_IMAGE: &str =
@@ -158,7 +162,7 @@ impl Drop for Flyway {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn clean_repeat_and_cross_accept_match_flyway() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let admin = admin_url(&node)?;
     let sql = TempDir::new_in("/tmp")?;
     write_fixture(sql.path())?;
@@ -169,7 +173,7 @@ fn clean_repeat_and_cross_accept_match_flyway() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn pending_checksum_and_missing() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let admin = admin_url(&node)?;
     let sql = TempDir::new_in("/tmp")?;
     let flyway = Flyway::start(node.id(), sql.path())?;
@@ -189,7 +193,7 @@ fn pending_checksum_and_missing() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn failed_out_of_order_and_baseline() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let admin = admin_url(&node)?;
     let sql = TempDir::new_in("/tmp")?;
     let flyway = Flyway::start(node.id(), sql.path())?;
@@ -211,7 +215,7 @@ fn failed_out_of_order_and_baseline() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn repeatable_and_nontransactional() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let admin = admin_url(&node)?;
     let sql = TempDir::new_in("/tmp")?;
     let flyway = Flyway::start(node.id(), sql.path())?;
@@ -239,7 +243,7 @@ fn repeatable_and_nontransactional() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn newer_than_local_matches_flyway() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let admin = admin_url(&node)?;
     let sql = TempDir::new_in("/tmp")?;
     let flyway = Flyway::start(node.id(), sql.path())?;
@@ -1113,7 +1117,7 @@ fn require_success(output: &Output, action: &str) -> Result<(), Box<dyn Error>> 
 }
 
 fn admin_url(
-    node: &testcontainers_modules::testcontainers::core::Container<Postgres>,
+    node: &testcontainers::Container<testcontainers::GenericImage>,
 ) -> Result<String, Box<dyn Error>> {
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
