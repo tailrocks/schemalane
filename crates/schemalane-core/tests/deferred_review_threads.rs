@@ -5,7 +5,8 @@
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
-    ApplyDeferredOptions, DeferPolicy, SchemalaneConfig, SchemalaneError, SchemalaneMigrator,
+    ApplyDeferredOptions, DeferPolicy, DeferredStatus, SchemalaneConfig, SchemalaneError,
+    SchemalaneMigrator,
 };
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -319,6 +320,171 @@ fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
          CREATE INDEX t_idx ON t(a); \
          CREATE INDEX partial_idx ON t(a) WHERE a IS NOT NULL AND 't_idx'::regclass IS NOT NULL;",
     )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn functional_regclass_cast_matches_plain_execution() -> TestResult {
+    on_servers(
+        "fn_cast",
+        "CREATE TABLE t(a int); \
+         CREATE INDEX t_idx ON t(a); \
+         CREATE INDEX call_idx ON t(a) WHERE regclass('t_idx') IS NOT NULL; \
+         CREATE INDEX qual_idx ON t(a) WHERE pg_catalog.regclass('t_idx') IS NOT NULL; \
+         ALTER TABLE t ADD CONSTRAINT t_idx_seen CHECK (regclass('t_idx') IS NOT NULL);",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn queued_trigger_sees_uncommented_index() -> TestResult {
+    on_servers(
+        "queue_idx",
+        "CREATE TABLE t(a int); CREATE TABLE queue(id int); \
+         CREATE FUNCTION touch_idx() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           PERFORM 'target_idx'::regclass; RETURN NEW; END $$; \
+         CREATE CONSTRAINT TRIGGER touch_idx_trg AFTER INSERT ON queue \
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION touch_idx(); \
+         INSERT INTO queue VALUES (1); \
+         CREATE INDEX target_idx ON t(a); \
+         CREATE INDEX other_idx ON t(a); \
+         COMMENT ON INDEX other_idx IS 'lookup';",
+    )?;
+    on_servers(
+        "set_idx",
+        "CREATE TABLE t(a int); CREATE TABLE queue(id int); \
+         CREATE FUNCTION touch_idx() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           PERFORM 'target_idx'::regclass; RETURN NEW; END $$; \
+         CREATE CONSTRAINT TRIGGER touch_idx_trg AFTER INSERT ON queue \
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION touch_idx(); \
+         INSERT INTO queue VALUES (1); \
+         CREATE INDEX target_idx ON t(a); \
+         SET CONSTRAINTS ALL IMMEDIATE;",
+    )?;
+    on_servers(
+        "row_idx",
+        "CREATE TABLE t(a int); CREATE TABLE queue(id int); \
+         CREATE FUNCTION touch_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           PERFORM 'target_idx'::regclass; RETURN NEW; END $$; \
+         CREATE TRIGGER touch_row_trg AFTER INSERT ON queue \
+           FOR EACH ROW EXECUTE FUNCTION touch_row(); \
+         CREATE INDEX target_idx ON t(a); \
+         INSERT INTO queue VALUES (1);",
+    )?;
+    on_servers(
+        "check_idx",
+        "CREATE TABLE t(a int); CREATE TABLE seen(id int); \
+         ALTER TABLE seen ADD CHECK (pg_catalog.to_regclass('target_idx') IS NOT NULL); \
+         CREATE INDEX target_idx ON t(a); \
+         INSERT INTO seen VALUES (1);",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn qualified_schema_pin_requires_create_trust() -> TestResult {
+    for version in ["18", "19"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 2)?;
+            let admin = pool.get().await?;
+            admin
+                .batch_execute("CREATE ROLE other_creator NOLOGIN")
+                .await?;
+            drop(admin);
+            let open_sql = "CREATE SCHEMA shared_open; \
+                 GRANT USAGE, CREATE ON SCHEMA shared_open TO other_creator; \
+                 CREATE TABLE shared_open.parent(id int PRIMARY KEY); \
+                 CREATE TABLE shared_open.child(parent_id int REFERENCES shared_open.parent(id)); \
+                 CREATE TABLE shared_open.t(a int); \
+                 CREATE INDEX ON shared_open.t(a);";
+            let (_open_dir, open_path) = migrations(&[("V1__open.sql", open_sql)])?;
+            let open = migrator(&open_path, &format!("pin_open_{version}"));
+            open.up_deferred(&pool, &DeferPolicy::default()).await?;
+            assert_eq!(open.deferred_status(&pool).await?.pending, 0);
+            let client = pool.get().await?;
+            let created: bool = client
+                .query_one(
+                    "SELECT pg_catalog.to_regclass('shared_open.t_a_idx') IS NOT NULL \
+                     AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint \
+                       WHERE conrelid = 'shared_open.child'::regclass AND contype = 'f')",
+                    &[],
+                )
+                .await?
+                .get(0);
+            assert!(
+                created,
+                "untrusted schema must run generated names immediately"
+            );
+            drop(client);
+            open.apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+
+            let later_sql = "CREATE SCHEMA shared_later; \
+                 CREATE TABLE shared_later.t(a int); \
+                 CREATE INDEX ON shared_later.t(a);";
+            let (_later_dir, later_path) = migrations(&[("V1__later.sql", later_sql)])?;
+            let later = migrator(&later_path, &format!("pin_later_{version}"));
+            later.up_deferred(&pool, &DeferPolicy::default()).await?;
+            let status = later.deferred_status(&pool).await?;
+            assert_eq!(status.pending, 1);
+            assert!(status.entries.iter().any(|entry| {
+                entry.status == DeferredStatus::Pending
+                    && entry.object_name.as_deref() == Some("t_a_idx")
+            }));
+            let client = pool.get().await?;
+            let absent: bool = client
+                .query_one(
+                    "SELECT pg_catalog.to_regclass('shared_later.t_a_idx') IS NULL",
+                    &[],
+                )
+                .await?
+                .get(0);
+            assert!(absent);
+            client
+                .batch_execute(
+                    "GRANT USAGE, CREATE ON SCHEMA shared_later TO other_creator; \
+                     SET ROLE other_creator; \
+                     CREATE TABLE shared_later.t_a_idx(id int); \
+                     RESET ROLE;",
+                )
+                .await?;
+            drop(client);
+            later
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            let client = pool.get().await?;
+            let name: String = client
+                .query_one(
+                    "SELECT c.relname::text FROM pg_catalog.pg_index i \
+                     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+                     JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+                     WHERE n.nspname = 'shared_later' AND t.relname = 't'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            assert_eq!(name, "t_a_idx1");
+            assert!(later.verify_deferred(&pool).await?.ok);
+            drop(client);
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+fn on_servers(schema: &str, sql: &str) -> TestResult {
+    for version in ["18", "19"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 2)?;
+            same_catalog_on(&pool, &format!("{schema}_{version}"), sql).await
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
