@@ -29,6 +29,11 @@ pub enum MigrationState {
     Future,
     /// A local version at or below the applied baseline version. It is not pending.
     BelowBaseline,
+    /// A local version below the highest successfully applied version.
+    ///
+    /// Flyway's default `outOfOrder=false` reports this state as `Ignored`.
+    /// `validate` and `up` reject it. It is not pending and it is not applied.
+    Ignored,
     /// A successful `BASELINE` history marker. It is not a migration and not drift.
     Baseline,
 }
@@ -91,7 +96,10 @@ impl StatusEntry {
 pub struct StatusSummary {
     /// Number of matching successful migrations.
     pub success: usize,
-    /// Number of unapplied local migrations.
+    /// Number of local migrations still to apply.
+    ///
+    /// Versions below a baseline and versions below the highest applied
+    /// version are not pending.
     pub pending: usize,
     /// Number of migrations whose latest history row failed.
     pub failed: usize,
@@ -292,6 +300,30 @@ pub(crate) fn version_is_covered_by_baseline(
     baseline.is_some_and(|baseline| version <= baseline)
 }
 
+/// Highest successful versioned migration already in history.
+///
+/// `BASELINE`, `SCHEMA`, and `DELETED` rows do not count. A failed row does
+/// not count unless a later successful row for that script replaced it.
+pub(crate) fn highest_applied_version(history: &[HistoryRow]) -> Option<ParsedVersion> {
+    latest_history_by_script(history)
+        .values()
+        .filter(|row| row.success && is_versioned_migration_type(&row.migration_type))
+        .filter_map(|row| row.version.as_deref())
+        .filter_map(|version| ParsedVersion::parse(version).ok())
+        .max()
+}
+
+/// A local version is out of order when it is below the highest applied
+/// version and a baseline does not already cover it.
+pub(crate) fn is_out_of_order(
+    version: &ParsedVersion,
+    baseline: Option<&ParsedVersion>,
+    highest_applied: Option<&ParsedVersion>,
+) -> bool {
+    !version_is_covered_by_baseline(version, baseline)
+        && highest_applied.is_some_and(|highest| version < highest)
+}
+
 /// A successful versioned migration row is future when its version is newer
 /// than every local version. Markers, failed rows, and rows without a numeric
 /// version are not future. An empty local set has no highest version, so every
@@ -347,6 +379,7 @@ pub(crate) fn build_status_report(
     let local_by_script: HashMap<&str, &DiscoveredMigration> =
         migrations.iter().map(|m| (m.script.as_str(), m)).collect();
     let baseline = baseline_version(history);
+    let highest = highest_applied_version(history);
 
     let mut entries = Vec::new();
 
@@ -396,6 +429,8 @@ pub(crate) fn build_status_report(
                 execution_time_ms: None,
                 state: if version_is_covered_by_baseline(&migration.version, baseline.as_ref()) {
                     MigrationState::BelowBaseline
+                } else if is_out_of_order(&migration.version, baseline.as_ref(), highest.as_ref()) {
+                    MigrationState::Ignored
                 } else {
                     MigrationState::Pending
                 },
@@ -482,7 +517,7 @@ pub(crate) fn build_status_report(
             MigrationState::Missing => summary.missing += 1,
             MigrationState::ChecksumMismatch => summary.checksum_mismatch += 1,
             MigrationState::Future => summary.future += 1,
-            MigrationState::BelowBaseline | MigrationState::Baseline => {}
+            MigrationState::BelowBaseline | MigrationState::Baseline | MigrationState::Ignored => {}
         }
     }
 

@@ -12,6 +12,8 @@ All notable changes to Schemalane are documented here.
 
 ### Changed
 
+- A local version below the highest successfully applied version is ignored.
+  `validate` and `migrate` fail with exit code 2 and do not apply it.
 - A rolled-back transactional migration, including a lock timeout, leaves no
   failed history row. The next `up` retries it. A non-transactional failure
   still records `success = false`. `migrate repair` deletes failed history

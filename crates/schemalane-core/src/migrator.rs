@@ -57,8 +57,8 @@ use crate::history::latest_history_by_script;
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
 use crate::report::{
-    baseline_version, build_status_report, future_scripts, is_history_marker, row_is_future,
-    version_is_covered_by_baseline,
+    baseline_version, build_status_report, future_scripts, highest_applied_version,
+    is_history_marker, is_out_of_order, row_is_future, version_is_covered_by_baseline,
 };
 use crate::sql_analysis::{SqlTransactionMode, parse_sql_migration, resolve_sql_transaction_mode};
 use crate::{SchemalaneConfig, SchemalaneError};
@@ -281,10 +281,12 @@ impl SchemalaneMigrator {
     /// Validates local migrations against schema history without changing the database.
     ///
     /// Failed history returns exit condition 4. A missing older migration or a
-    /// checksum mismatch returns exit condition 3. A successful versioned migration
-    /// newer than every local version is future. It is allowed only when no local
-    /// migration is pending; otherwise validation fails. `BASELINE`, `SCHEMA`, and
-    /// `DELETED` rows are never future. Versions at or below a baseline are not pending.
+    /// checksum mismatch returns exit condition 3. A local version below the
+    /// highest successfully applied version is ignored and validation fails.
+    /// A successful versioned migration newer than every local version is future.
+    /// It is allowed only when no local migration is pending; otherwise validation
+    /// fails. `BASELINE`, `SCHEMA`, and `DELETED` rows are never future. Versions
+    /// at or below a baseline are not pending.
     pub async fn validate(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
         let migrations = self.discover_migrations()?;
         let client = pool.get().await?;
@@ -733,9 +735,28 @@ impl SchemalaneMigrator {
             return Err(SchemalaneError::Drift(drift_items.join(", ")));
         }
 
+        let baseline = baseline_version(history);
+        let highest = highest_applied_version(history);
+        let mut ignored: Vec<&str> = migrations
+            .iter()
+            .filter(|migration| {
+                !latest
+                    .get(migration.script.as_str())
+                    .is_some_and(|row| row.success)
+                    && is_out_of_order(&migration.version, baseline.as_ref(), highest.as_ref())
+            })
+            .map(|migration| migration.script.as_str())
+            .collect();
+        if !ignored.is_empty() {
+            ignored.sort_unstable();
+            return Err(SchemalaneError::Validation(format!(
+                "resolved migration not applied: {}",
+                ignored.join(", ")
+            )));
+        }
+
         let future = future_scripts(migrations, history);
         if !future.is_empty() {
-            let baseline = baseline_version(history);
             let pending: Vec<&str> = migrations
                 .iter()
                 .filter(|migration| {
@@ -1164,8 +1185,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["V2__two.sql", "V5__missing.sql", "V10__ten.sql"]
         );
-        assert_eq!(report.summary.pending, 2);
+        assert_eq!(report.summary.pending, 1);
         assert_eq!(report.summary.missing, 1);
+        assert_eq!(
+            report
+                .migrations
+                .iter()
+                .find(|entry| entry.script == "V2__two.sql")
+                .map(|entry| entry.state),
+            Some(MigrationState::Ignored)
+        );
     }
 
     #[test]
@@ -1283,18 +1312,43 @@ mod tests {
     }
 
     #[test]
-    fn gating_allows_pending_gap_when_the_higher_version_is_local() {
+    fn gating_rejects_version_below_highest_applied() {
+        let migrations = [
+            discovered("V1__first.sql", Some(1)),
+            discovered("V2__late.sql", Some(2)),
+            discovered("V3__third.sql", Some(3)),
+        ];
+        let history = [
+            history_row("V1__first.sql", 1, true, Some(1)),
+            history_row("V3__third.sql", 2, true, Some(3)),
+        ];
+        let err = SchemalaneMigrator::ensure_no_blocking_history(&migrations, &history)
+            .expect_err("out of order");
+        assert!(matches!(err, SchemalaneError::Validation(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("V2__late.sql"));
+        let report = state_report(&migrations, &history);
+        assert_eq!(
+            report
+                .migrations
+                .iter()
+                .find(|entry| entry.script == "V2__late.sql")
+                .map(|entry| entry.state),
+            Some(MigrationState::Ignored)
+        );
+        assert_eq!(report.summary.pending, 0);
+    }
+
+    #[test]
+    fn gating_allows_pending_version_above_highest_applied() {
         assert!(
             SchemalaneMigrator::ensure_no_blocking_history(
                 &[
                     discovered("V1__first.sql", Some(1)),
-                    discovered("V2__late.sql", Some(2)),
-                    discovered("V3__third.sql", Some(3)),
+                    discovered("V2__next.sql", Some(2)),
+                    discovered("V3__after.sql", Some(3)),
                 ],
-                &[
-                    history_row("V1__first.sql", 1, true, Some(1)),
-                    history_row("V3__third.sql", 2, true, Some(3)),
-                ],
+                &[history_row("V1__first.sql", 1, true, Some(1))],
             )
             .is_ok()
         );

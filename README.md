@@ -171,6 +171,10 @@ not applied. If any applied row is future, a pending local migration fails
 `validate`, `up`, and `up --dry-run` with exit code 2 (`resolved migration not applied`),
 including `up --defer`. `RunReport.future` and the dry-run plan list those future
 scripts. Pending migrations are otherwise valid unless `--fail-on-pending` is set.
+A local version below the highest successfully applied version is `Ignored`.
+`validate`, `up`, and `up --dry-run` fail with exit code 2
+(`resolved migration not applied`) and do not apply it. This matches Flyway's
+default `outOfOrder=false`. Schemalane has no switch that applies that version.
 
 A transactional migration that rolls back, including a lock timeout, leaves no
 failed history row. The next `up` retries it. A non-transactional failure records
@@ -178,8 +182,31 @@ failed history row. The next `up` retries it. A non-transactional failure record
 does not drop objects created before the failure, does not renumber history,
 and does not realign checksums or mark missing migrations deleted. A failed row
 already present from an older run still blocks `up` until repair removes it.
+
 `--format table|json` controls output; JSON wraps the status report with
 `"validation": { "valid": ... }`.
+
+These cases differ from Flyway OSS 13.13.0:
+
+- `validate` exits 0 while a resolved migration is still pending. Flyway exits 1
+  with `Detected resolved migration not applied to database`. Pending migrations
+  are otherwise valid unless `--fail-on-pending` is set, so a check before `up`
+  stays successful.
+- Schemalane has no `baseline` command. It accepts a `BASELINE` history row that
+  is already present: versions at or below that version are not applied, and the
+  row is not drift. Writing the marker is a separate operation. A database
+  baselined by Flyway therefore has one extra history row, and `installed_rank`
+  of the later rows is one higher.
+- A repeatable filename (`R__…`) is rejected. Flyway applies it and, when the
+  checksum changes, appends another successful history row with no version.
+  Schemalane's history is forward-only and versioned, so a script that runs
+  again has no place in it.
+- `CREATE INDEX CONCURRENTLY` runs outside a transaction, and the migration
+  holds one session advisory lock. Flyway's default
+  `postgresql.transactional.lock=true` holds a transactional lock that cancels
+  that statement. History and the index agree when Flyway runs with that lock
+  turned off. Matching the default lock would reject a statement this execution
+  model accepts.
 
 A failed history row whose version is newer than the local set still fails here
 with exit code 4. Flyway OSS 13.13.0 exits 0 and warns for that row: its default

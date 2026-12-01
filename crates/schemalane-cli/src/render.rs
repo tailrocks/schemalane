@@ -3,7 +3,7 @@ use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Tab
 use owo_colors::{OwoColorize, Stream, Style};
 use schemalane_core::{
     DeferredEntry, DeferredKind, DeferredStatus, MigrationState, SchemalaneError, StatusEntry,
-    StatusReport, StatusSummary, VerifiedEntry,
+    StatusReport, VerifiedEntry,
 };
 use std::collections::BTreeSet;
 
@@ -139,7 +139,7 @@ pub(crate) fn print_status_overview(report: &StatusReport) {
             parts.join(" ")
         );
     }
-    if warns_that_future_rows_were_ignored(s) {
+    if warns_that_future_rows_were_ignored(report) {
         eprintln!(
             "{}",
             "Warning: applied migrations newer than the local set were ignored."
@@ -150,9 +150,15 @@ pub(crate) fn print_status_overview(report: &StatusReport) {
 }
 
 /// The ignore warning is only true when a future row is present and nothing local
-/// is still pending. `status` does not refuse that pair; `validate` and `up` do.
-fn warns_that_future_rows_were_ignored(summary: &StatusSummary) -> bool {
-    summary.future > 0 && summary.pending == 0
+/// is still unresolved. An ignored out-of-order version is unresolved, so the
+/// warning stays off and `validate` refuses the pair. `status` does not.
+fn warns_that_future_rows_were_ignored(report: &StatusReport) -> bool {
+    report.summary.future > 0
+        && report.summary.pending == 0
+        && !report
+            .migrations
+            .iter()
+            .any(|entry| entry.state == MigrationState::Ignored)
 }
 
 fn state_cell(state: MigrationState) -> Cell {
@@ -614,9 +620,23 @@ mod tests {
 
     #[test]
     fn future_ignore_warning_requires_nothing_pending() {
-        let pending = StatusSummary::new(0, 1, 0, 0, 0, 1);
-        let clear = StatusSummary::new(0, 0, 0, 0, 0, 1);
+        let pending = status_with(StatusSummary::new(0, 1, 0, 0, 0, 1), vec![]);
+        let clear = status_with(StatusSummary::new(0, 0, 0, 0, 0, 1), vec![]);
+        let ignored = status_with(
+            StatusSummary::new(0, 0, 0, 0, 0, 1),
+            vec![entry("V2__late.sql", MigrationState::Ignored, None)],
+        );
         assert!(!warns_that_future_rows_were_ignored(&pending));
         assert!(warns_that_future_rows_were_ignored(&clear));
+        assert!(!warns_that_future_rows_were_ignored(&ignored));
+    }
+
+    fn status_with(summary: StatusSummary, migrations: Vec<StatusEntry>) -> StatusReport {
+        StatusReport::new(
+            "public".into(),
+            "flyway_schema_history".into(),
+            migrations,
+            summary,
+        )
     }
 }

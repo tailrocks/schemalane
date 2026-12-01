@@ -459,6 +459,7 @@ mod tests {
             (MigrationState::Future, "\"Future\""),
             (MigrationState::BelowBaseline, "\"BelowBaseline\""),
             (MigrationState::Baseline, "\"Baseline\""),
+            (MigrationState::Ignored, "\"Ignored\""),
         ] {
             assert_eq!(serde_json::to_string(&state).expect("serialize"), expected);
         }

@@ -212,7 +212,8 @@ CREATE TABLE price_histories (
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn Error + 'static>> {
+fn characterize_late_migration_below_the_applied_version_is_ignored()
+-> Result<(), Box<dyn Error + 'static>> {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
@@ -248,12 +249,12 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
                 .iter()
                 .find(|entry| entry.script == "V2__late.sql")
                 .map(|entry| entry.state),
-            Some(MigrationState::Pending)
+            Some(MigrationState::Ignored)
         );
 
-        let report = migrator.up(&pool).await?;
-        assert_eq!(report.applied.len(), 1);
-        assert_eq!(report.applied[0].script, "V2__late.sql");
+        let refused = migrator.up(&pool).await.expect_err("version below applied");
+        assert_eq!(refused.exit_code(), 2);
+        assert!(refused.to_string().contains("V2__late.sql"));
         let after = migrator.status(&pool).await?;
         assert_eq!(
             after
@@ -261,7 +262,7 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
                 .iter()
                 .find(|entry| entry.script == "V2__late.sql")
                 .map(|entry| entry.state),
-            Some(MigrationState::Success)
+            Some(MigrationState::Ignored)
         );
 
         let client = pool.get().await?;
@@ -280,9 +281,16 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
             vec![
                 (1, "V1__first.sql".to_owned()),
                 (2, "V3__third.sql".to_owned()),
-                (3, "V2__late.sql".to_owned()),
             ]
         );
+        let late_exists: bool = client
+            .query_one(
+                "SELECT to_regclass('public.late_table') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(!late_exists);
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
     Ok(())
