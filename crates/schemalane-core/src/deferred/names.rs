@@ -116,6 +116,9 @@ fn claim(names: &mut BTreeSet<String>, name: &str) -> NameDecision {
 }
 
 /// Column-name list passed to `ChooseIndexName`, including `INCLUDE` columns.
+///
+/// An expression has no column name in the raw statement. PostgreSQL derives
+/// that label later, so the list is unknown and the index name must not be stamped.
 pub(crate) fn index_column_names(columns: &[IndexNameColumn<'_>]) -> Option<Vec<String>> {
     if columns.is_empty() {
         return None;
@@ -127,7 +130,7 @@ pub(crate) fn index_column_names(columns: &[IndexNameColumn<'_>]) -> Option<Vec<
         } else if !column.name.is_empty() {
             column.name
         } else {
-            "expr"
+            return None;
         };
         let mut chosen = origin.to_owned();
         let mut suffix = 1u32;
@@ -374,7 +377,21 @@ mod tests {
 
     #[test]
     fn duplicate_index_columns_receive_numeric_suffixes() {
-        let columns = [
+        let duplicates = [
+            IndexNameColumn {
+                indexcolname: "",
+                name: "a",
+            },
+            IndexNameColumn {
+                indexcolname: "",
+                name: "a",
+            },
+        ];
+        assert_eq!(
+            index_column_names(&duplicates).expect("columns"),
+            vec!["a".to_owned(), "a1".to_owned()]
+        );
+        let expression = [
             IndexNameColumn {
                 indexcolname: "",
                 name: "a",
@@ -388,9 +405,14 @@ mod tests {
                 name: "",
             },
         ];
+        assert!(index_column_names(&expression).is_none());
+        let labeled = [IndexNameColumn {
+            indexcolname: "lower",
+            name: "",
+        }];
         assert_eq!(
-            index_column_names(&columns).expect("columns"),
-            vec!["a".to_owned(), "a1".to_owned(), "expr".to_owned()]
+            index_column_names(&labeled).expect("columns"),
+            vec!["lower".to_owned()]
         );
     }
 
