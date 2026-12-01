@@ -3048,7 +3048,8 @@ fn primary_key_table_creation_keeps_commented_index_pending() -> TestResult {
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
         "CREATE TABLE records (id int PRIMARY KEY); CREATE INDEX records_idx ON records (id); \
-         COMMENT ON INDEX records_idx IS 'record lookup';",
+         COMMENT ON INDEX records_idx IS 'record lookup'; \
+         CREATE TABLE unrelated (id int PRIMARY KEY);",
     )])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -3202,16 +3203,6 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
                 ][..],
             ),
             (
-                "keep_function",
-                &[
-                    ("V1__objects.sql", KEEP_PENDING),
-                    (
-                        "V2__function.sql",
-                        "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
-                    ),
-                ][..],
-            ),
-            (
                 "keep_comment",
                 &[(
                     "V1__objects.sql",
@@ -3235,16 +3226,24 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
                 assert!(kinds.contains(&DeferredKind::IndexComment), "{kinds:?}");
             } else {
                 assert!(!kinds.contains(&DeferredKind::IndexComment), "{kinds:?}");
-                assert!(!kinds.contains(&DeferredKind::ForeignKeyComment), "{kinds:?}");
+                assert!(
+                    !kinds.contains(&DeferredKind::ForeignKeyComment),
+                    "{kinds:?}"
+                );
             }
             if schema == "keep_pk_comment" {
-                let comments: i64 = pool.get().await?.query_one(
-                    "SELECT count(*) FROM pg_catalog.pg_description d \
+                let comments: i64 = pool
+                    .get()
+                    .await?
+                    .query_one(
+                        "SELECT count(*) FROM pg_catalog.pg_description d \
                      JOIN pg_catalog.pg_constraint k ON k.oid = d.objoid \
                      WHERE k.conrelid = 'keep_pk_comment.child'::regclass \
                      AND k.conname = 'child_pkey' AND d.description = 'primary key'",
-                    &[],
-                ).await?.get(0);
+                        &[],
+                    )
+                    .await?
+                    .get(0);
                 assert_eq!(comments, 1);
             }
             dirs.push((schema, temp, dir));
@@ -3256,12 +3255,23 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
             (temp, dir)
         };
         let deferred = migrator(&plain_dir.1, "keep_only");
-        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
         assert!(deferred.verify_deferred(&pool).await?.ok);
         assert_eq!(deferred.deferred_status(&pool).await?.pending, 0);
-        assert_eq!(index_definitions(&pool, "keep_only").await?, index_definitions(&pool, "keep_plain").await?);
-        assert_eq!(constraint_definitions(&pool, "keep_only").await?, constraint_definitions(&pool, "keep_plain").await?);
-        assert_eq!(history_rows(&pool, "keep_only").await?, history_rows(&pool, "keep_plain").await?);
+        assert_eq!(
+            index_definitions(&pool, "keep_only").await?,
+            index_definitions(&pool, "keep_plain").await?
+        );
+        assert_eq!(
+            constraint_definitions(&pool, "keep_only").await?,
+            constraint_definitions(&pool, "keep_plain").await?
+        );
+        assert_eq!(
+            history_rows(&pool, "keep_only").await?,
+            history_rows(&pool, "keep_plain").await?
+        );
         drop(plain_dir);
         drop(dirs);
         Ok(())
@@ -3270,7 +3280,7 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult {
+fn plpgsql_function_flushes_indexes_and_foreign_key_before_later_files() -> TestResult {
     let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
@@ -3286,13 +3296,13 @@ fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
-        let kinds = pending_kinds(&pool, "keep_later", &dir).await?;
+        let kinds = pending_kinds(&pool, "flush_later", &dir).await?;
         assert_eq!(
             kinds
                 .iter()
                 .filter(|kind| **kind == DeferredKind::Index)
                 .count(),
-            3,
+            0,
             "{kinds:?}"
         );
         assert_eq!(
@@ -3300,18 +3310,20 @@ fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult
                 .iter()
                 .filter(|kind| **kind == DeferredKind::ForeignKey)
                 .count(),
-            1,
+            0,
             "{kinds:?}"
         );
         let present: bool = pool
             .get()
             .await?
             .query_one(
-                "SELECT pg_catalog.to_regclass('keep_later.child_parent') IS NULL \
-             AND pg_catalog.to_regclass('keep_later.child_extra') IS NULL \
-             AND pg_catalog.to_regclass('keep_later.parent_extra') IS NULL \
-             AND pg_catalog.to_regclass('keep_later.child_parent_brin') IS NOT NULL \
-             AND pg_catalog.to_regprocedure('keep_later.child_noop()') IS NOT NULL",
+                "SELECT pg_catalog.to_regclass('flush_later.child_parent') IS NOT NULL \
+             AND pg_catalog.to_regclass('flush_later.child_extra') IS NOT NULL \
+             AND pg_catalog.to_regclass('flush_later.parent_extra') IS NOT NULL \
+             AND pg_catalog.to_regclass('flush_later.child_parent_brin') IS NOT NULL \
+             AND pg_catalog.to_regprocedure('flush_later.child_noop()') IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint \
+               WHERE conrelid = 'flush_later.child'::regclass AND contype = 'f')",
                 &[],
             )
             .await?
@@ -3323,7 +3335,7 @@ fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn sql_body_and_partial_index_flush_pending_work() -> TestResult {
+fn statements_that_can_observe_pending_work_flush_it() -> TestResult {
     let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -3337,6 +3349,8 @@ fn sql_body_and_partial_index_flush_pending_work() -> TestResult {
                 "flush_partial",
                 "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0;",
             ),
+            ("flush_insert", "INSERT INTO parent (id) VALUES (1);"),
+            ("flush_alter", "ALTER TABLE parent ADD COLUMN value text;"),
         ] {
             let (_temp, dir) = migrations(&[
                 ("V1__objects.sql", KEEP_THREE),
@@ -3378,9 +3392,7 @@ fn real_migration_shapes_keep_earlier_indexes_pending() -> TestResult {
             "COMMENT ON TABLE child IS 'child rows'; \
              COMMENT ON COLUMN child.parent_id IS 'parent'; \
              CREATE TABLE notes (id bigint PRIMARY KEY, body bigint NOT NULL); \
-             CREATE INDEX notes_body ON notes (body); \
-             CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
-             CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION notes_touch();",
+             CREATE INDEX notes_body ON notes (body);",
         ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -3392,7 +3404,7 @@ fn real_migration_shapes_keep_earlier_indexes_pending() -> TestResult {
                 .iter()
                 .filter(|kind| **kind == DeferredKind::Index)
                 .count()
-                >= 3,
+                == 4,
             "{kinds:?}"
         );
         let present: bool = pool
@@ -3403,13 +3415,8 @@ fn real_migration_shapes_keep_earlier_indexes_pending() -> TestResult {
                  AND pg_catalog.to_regclass('keep_shapes.child_extra') IS NULL \
                  AND pg_catalog.to_regclass('keep_shapes.parent_extra') IS NULL \
                  AND pg_catalog.to_regclass('keep_shapes.notes') IS NOT NULL \
-                 AND pg_catalog.to_regclass('keep_shapes.notes_body') IS NULL \
-                 AND EXISTS ( \
-                   SELECT 1 FROM pg_catalog.pg_trigger t \
-                   JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
-                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                   WHERE n.nspname = 'keep_shapes' AND t.tgname = 'notes_touch' \
-                   AND NOT t.tgisinternal)",
+                 AND pg_catalog.to_regclass('keep_shapes.notes_pkey') IS NOT NULL \
+                 AND pg_catalog.to_regclass('keep_shapes.notes_body') IS NULL",
                 &[],
             )
             .await?
@@ -3571,7 +3578,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             name: "brin_steal",
             sql: "CREATE TABLE t (a int); CREATE INDEX ON t (a); CREATE INDEX ON t USING brin (a);",
             expect: Expect::Match {
-                indexes: 1,
+                indexes: 0,
                 foreign_keys: 0,
             },
         },
@@ -3636,7 +3643,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (a int); ALTER TABLE child ADD FOREIGN KEY (a) REFERENCES parent (id); ALTER TABLE child ADD FOREIGN KEY (a) REFERENCES parent (id);",
             expect: Expect::Match {
                 indexes: 0,
-                foreign_keys: 2,
+                foreign_keys: 1,
             },
         },
         Case {

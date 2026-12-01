@@ -349,13 +349,6 @@ pub(super) fn attached_comments<'a>(
     entries.iter().filter(|comment| is_child(parent, comment))
 }
 
-pub(super) fn commented_parents(entries: &[DeferredEntry]) -> impl Iterator<Item = &DeferredEntry> {
-    entries
-        .iter()
-        .filter(|entry| entry.kind.is_comment())
-        .filter_map(|comment| entries.iter().find(|parent| is_child(parent, comment)))
-}
-
 pub(super) fn validate_links(entries: &[DeferredEntry]) -> Result<(), SchemalaneError> {
     let mut origins = HashSet::new();
     for comment in entries.iter().filter(|entry| entry.kind.is_comment()) {

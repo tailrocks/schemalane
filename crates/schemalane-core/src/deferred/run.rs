@@ -10,8 +10,7 @@ use super::classify::{
     simple_index_syntax,
 };
 use super::comments::{
-    Work, attached_comments, classify_comment, commented_parents, finish_work,
-    is_existing_unrelated_constraint,
+    Work, attached_comments, classify_comment, finish_work, is_existing_unrelated_constraint,
 };
 use super::names::{
     IndexNameColumn, NameDecision, Namespace, generated_names_match_server, index_column_names,

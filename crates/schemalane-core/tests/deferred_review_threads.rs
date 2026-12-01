@@ -586,7 +586,7 @@ fn randomized_migrations_match_plain_catalog_and_observations() -> TestResult {
             for seed in [1, 2, 3, 7, 11, 19, 42, 100] {
                 compare_generated_migrations(&pool, &format!("pg{version}_{seed}"), seed)
                     .await
-                    .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error}"))?;
+                    .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error:?}"))?;
             }
             Ok::<(), Box<dyn Error>>(())
         })?;
