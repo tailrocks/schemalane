@@ -10,8 +10,8 @@ use tokio_postgres::{Client, Transaction};
 use super::comments::{Work, finish_work, verify_comment};
 use super::run::{
     create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, index_target_names,
-    use_entry_context, validate_foreign_key, validate_index_replay,
+    has_event_triggers, has_partitioned_index_target, index_catalog, index_target_names,
+    prepare_index_replay, use_entry_context, validate_foreign_key, validate_index_replay,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -521,7 +521,7 @@ async fn apply_concurrent_index(
     let backend = connection.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
-    let sql = index_sql(&entry.sql, true)?;
+    let sql = prepare_index_replay(&*connection, entry, true).await?.sql;
     let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
     let blocker = client
         .build_transaction()

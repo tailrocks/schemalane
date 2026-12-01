@@ -342,6 +342,19 @@ impl Deferral<'_> {
         if writes_rows || runs_queued_triggers {
             due.extend(commented_parents(&self.pending).cloned());
         }
+        // SET CONSTRAINTS IMMEDIATE fires queued triggers before commit.
+        // A row write can also run a trigger, rule, policy, or stored expression
+        // that names a pending index. Plain INSERT and COPY do not.
+        if runs_queued_triggers
+            || (writes_rows && write_can_observe_pending(client, &self.pending).await?)
+        {
+            due.extend(
+                self.pending
+                    .iter()
+                    .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+                    .cloned(),
+            );
+        }
         if cascading_write
             || matches!(
                 node,
@@ -473,9 +486,8 @@ impl Deferral<'_> {
         &mut self,
         client: &Transaction<'_>,
     ) -> Result<(), SchemalaneError> {
-        // A user deferrable trigger already queued for this commit can write rows
-        // and read comments. Constraints have to be installed first. A commented
-        // index is installed with them; an uncommented index can stay pending.
+        // A user deferrable trigger already queued for this commit can read any
+        // pending index or foreign key. A comment is not required.
         let queued: bool = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
@@ -490,12 +502,9 @@ impl Deferral<'_> {
         let mut due: Vec<_> = self
             .pending
             .iter()
-            .filter(|entry| {
-                entry.kind == DeferredKind::ForeignKey || entry.kind == DeferredKind::UniqueIndex
-            })
+            .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
             .cloned()
             .collect();
-        due.extend(commented_parents(&self.pending).cloned());
         due.sort_unstable_by_key(|entry| entry.seq);
         due.dedup_by_key(|entry| entry.seq);
         self.apply_due(client, due, false).await
@@ -1174,6 +1183,9 @@ async fn generated_index_name(
     if schema.starts_with("pg_temp_") || !matches!(kind.as_str(), "r" | "m") {
         return Ok(None);
     }
+    if !schema_trusted_for_pinning(client, &schema).await? {
+        return Ok(None);
+    }
     if unnamed_pending(pending, &schema, ("", -1)) {
         return Ok(None);
     }
@@ -1277,6 +1289,11 @@ async fn name_entry(
             NameDecision::Taken => NameOutcome::Collision,
             NameDecision::Unknown => NameOutcome::Unknown,
         });
+    }
+    // Another role that can CREATE in this schema can take the predicted name
+    // before replay. Run the original statement instead of recording a pin.
+    if !schema_trusted_for_pinning(client, schema).await? {
+        return Ok(NameOutcome::Unknown);
     }
     if !utf8_server(client).await? {
         return Ok(NameOutcome::Unknown);
@@ -1394,6 +1411,84 @@ pub(crate) async fn use_entry_context(
     set_semantic_settings(client, &entry.semantic_settings, false).await?;
     set_search_path(client, &entry.search_path, false).await?;
     validate_search_path(client, Some(&entry.search_path), false).await
+}
+
+async fn write_can_observe_pending(
+    client: &impl GenericClient,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let observer: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
+             WHERE NOT tgisinternal AND tgenabled <> 'D') \
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE rulename <> '_RETURN') \
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy)",
+            &[],
+        )
+        .await?
+        .get(0);
+    if observer {
+        return Ok(true);
+    }
+    let names: Vec<String> = pending
+        .iter()
+        .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+        .filter_map(|entry| entry.created_name().map(str::to_owned))
+        .collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let mentioned: bool = client
+        .query_one(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM pg_catalog.pg_attrdef d \
+               CROSS JOIN pg_catalog.unnest($1::text[]) AS n(name) \
+               WHERE pg_catalog.strpos(pg_catalog.pg_get_expr(d.adbin, d.adrelid), n.name) > 0 \
+             ) OR EXISTS ( \
+               SELECT 1 FROM pg_catalog.pg_constraint c \
+               CROSS JOIN pg_catalog.unnest($1::text[]) AS n(name) \
+               WHERE c.conbin IS NOT NULL \
+                 AND pg_catalog.strpos(pg_catalog.pg_get_expr(c.conbin, c.conrelid), n.name) > 0 \
+             )",
+            &[&names],
+        )
+        .await?
+        .get(0);
+    Ok(mentioned)
+}
+
+/// Owner is acceptable and no other non-superuser role can CREATE in `schema`.
+///
+/// The privilege test matches [`validate_search_path`]. A missing schema, or a
+/// temporary schema other than this session's, is not trusted.
+async fn schema_trusted_for_pinning(
+    client: &impl GenericClient,
+    schema: &str,
+) -> Result<bool, SchemalaneError> {
+    let trusted: Option<bool> = client
+        .query_opt(
+            "SELECT NOT (n.nspname LIKE 'pg_temp%' AND n.oid <> pg_catalog.pg_my_temp_schema()) \
+             AND NOT ( \
+               NOT (owner_role.rolsuper OR n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
+                 OR (owner_role.rolname = 'pg_database_owner' AND EXISTS (SELECT 1 FROM pg_catalog.pg_database d \
+                   JOIN pg_catalog.pg_roles db_owner ON db_owner.oid = d.datdba \
+                   WHERE d.datname = pg_catalog.current_database() AND (db_owner.rolname = current_user OR db_owner.rolsuper)))) \
+               OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a \
+                 WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
+                 AND a.grantee <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles grantee WHERE grantee.oid = a.grantee AND grantee.rolsuper)) \
+               OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper AND r.oid <> n.nspowner \
+                 AND r.rolname <> current_user AND (pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') \
+                   OR pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE WITH GRANT OPTION'))) \
+             ) \
+             FROM pg_catalog.pg_namespace n \
+             JOIN pg_catalog.pg_roles owner_role ON owner_role.oid = n.nspowner \
+             WHERE n.nspname = $1",
+            &[&schema],
+        )
+        .await?
+        .map(|row| row.get(0));
+    Ok(trusted == Some(true))
 }
 
 async fn validate_search_path(
@@ -1620,6 +1715,73 @@ pub(crate) fn foreign_key_reference(sql: &str) -> Result<String, SchemalaneError
     ))
 }
 
+fn pins_generated_name(entry: &DeferredEntry) -> bool {
+    entry
+        .object_name
+        .as_ref()
+        .is_some_and(|name| !entry.idents.iter().any(|ident| ident == name))
+}
+
+pub(crate) struct IndexReplay {
+    pub(crate) sql: String,
+    recorded_name: Option<String>,
+}
+
+/// Keeps a recorded generated name only when the target schema is still trusted.
+///
+/// `index_sql` runs first so `CONCURRENTLY` survives clearing the name.
+pub(crate) async fn prepare_index_replay(
+    client: &impl GenericClient,
+    entry: &DeferredEntry,
+    concurrently: bool,
+) -> Result<IndexReplay, SchemalaneError> {
+    let keep_recorded = !pins_generated_name(entry)
+        || schema_trusted_for_pinning(client, &entry.target_schema).await?;
+    let mut sql = index_sql(&entry.sql, concurrently)?;
+    if !keep_recorded {
+        sql = clear_index_name(&sql)?;
+    }
+    let recorded_name = keep_recorded.then(|| entry.object_name.clone()).flatten();
+    Ok(IndexReplay { sql, recorded_name })
+}
+
+fn clear_index_name(sql: &str) -> Result<String, SchemalaneError> {
+    let NodeEnum::IndexStmt(mut index) = parse_statement(sql)? else {
+        return Err(SchemalaneError::Internal(
+            "deferred index entry is not CREATE INDEX".to_owned(),
+        ));
+    };
+    index.idxname.clear();
+    deparse(&NodeEnum::IndexStmt(index))
+}
+
+fn clear_constraint_name(sql: &str) -> Result<String, SchemalaneError> {
+    let NodeEnum::AlterTableStmt(mut alter) = parse_statement(sql)? else {
+        return Err(SchemalaneError::Internal(
+            "deferred foreign-key entry is not ALTER TABLE".to_owned(),
+        ));
+    };
+    let mut cleared = false;
+    for cmd in &mut alter.cmds {
+        let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node.as_mut() else {
+            continue;
+        };
+        let Some(NodeEnum::Constraint(constraint)) =
+            cmd.def.as_mut().and_then(|def| def.node.as_mut())
+        else {
+            continue;
+        };
+        constraint.conname.clear();
+        cleared = true;
+    }
+    if !cleared {
+        return Err(SchemalaneError::Internal(
+            "deferred foreign-key entry has no constraint".to_owned(),
+        ));
+    }
+    deparse(&NodeEnum::AlterTableStmt(alter))
+}
+
 /// Returns `sql` with `CONCURRENTLY` set as requested; the original text when it already is.
 pub(crate) fn index_sql(sql: &str, concurrently: bool) -> Result<String, SchemalaneError> {
     let NodeEnum::IndexStmt(mut index) = parse_statement(sql)? else {
@@ -1720,19 +1882,20 @@ pub(crate) async fn create_index(
         ));
     }
     validate_index_replay(client, entry).await?;
-    if entry.object_name.is_none() {
+    let replay = prepare_index_replay(client, entry, concurrently).await?;
+    if replay.recorded_name.is_none() {
         lock_relation(client, entry).await?;
     }
     let indexes = index_catalog(client, entry).await?;
     let baseline = indexes.iter().map(|index| index.oid).collect::<Vec<_>>();
-    client
-        .batch_execute(&index_sql(&entry.sql, concurrently)?)
-        .await?;
+    client.batch_execute(&replay.sql).await?;
     let indexes = index_catalog(client, entry).await?;
-    let created = if let Some(name) = &entry.object_name {
-        indexes.iter().find(|index| index.name == *name)
+    let created = if let Some(name) = replay.recorded_name.as_deref() {
+        indexes.iter().find(|index| index.name == name)
     } else {
-        find_created_index(entry, &indexes, &baseline)?
+        let mut unnamed = entry.clone();
+        unnamed.object_name = None;
+        find_created_index(&unnamed, &indexes, &baseline)?
     };
     created
         .filter(|index| index.valid)
@@ -1768,13 +1931,20 @@ pub(crate) async fn create_foreign_key(
     entry: &DeferredEntry,
     sql: &str,
 ) -> Result<String, SchemalaneError> {
-    if let Some(name) = &entry.object_name {
+    let keep_pin = !pins_generated_name(entry)
+        || schema_trusted_for_pinning(client, &entry.target_schema).await?;
+    if keep_pin && let Some(name) = &entry.object_name {
         client.batch_execute(sql).await?;
         return Ok(name.clone());
     }
+    let sql = if keep_pin {
+        sql.to_owned()
+    } else {
+        clear_constraint_name(sql)?
+    };
     lock_relation(client, entry).await?;
     let before = foreign_key_catalog(client, entry).await?;
-    client.batch_execute(sql).await?;
+    client.batch_execute(&sql).await?;
     let after = foreign_key_catalog(client, entry).await?;
     let mut created = after
         .into_iter()
@@ -1844,6 +2014,15 @@ pub(crate) async fn foreign_key_oid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_a_generated_index_name_keeps_concurrently() {
+        let concurrent = index_sql("CREATE INDEX t_a_idx ON shared.t (a)", true).expect("sql");
+        let cleared = clear_index_name(&concurrent).expect("clear");
+        assert!(cleared.contains("CONCURRENTLY"), "{cleared}");
+        assert!(!cleared.contains("t_a_idx"), "{cleared}");
+        assert!(cleared.contains("shared"), "{cleared}");
+    }
 
     #[test]
     fn index_sql_toggles_concurrently_and_keeps_matching_text() {

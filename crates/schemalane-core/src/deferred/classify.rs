@@ -469,10 +469,15 @@ pub(crate) fn entries_to_flush<'a>(
     {
         return Vec::new();
     }
+    let depends = depends_on_pending(node, pending);
     let mut due = match node {
         _ if let Some(target) = dml_target(node) => flush_for_dml(node, target, pending),
         NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
-            flush_for_alter_table(alter, pending)
+            let mut due = flush_for_alter_table(alter, pending);
+            if depends {
+                due.extend(catalog_dependencies(pending));
+            }
+            due
         }
         // Inherited constraints can have names absent from the parent FK's SQL.
         NodeEnum::ConstraintsSetStmt(_) => pending
@@ -487,7 +492,7 @@ pub(crate) fn entries_to_flush<'a>(
                     .any(|elt| matches!(elt.node.as_ref(), Some(NodeEnum::TableLikeClause(_)))) =>
         {
             let constraint_names = stated_constraint_names(create);
-            pending
+            let mut due: Vec<&DeferredEntry> = pending
                 .iter()
                 .filter(|entry| {
                     create.relation.as_ref().is_some_and(|rel| {
@@ -501,13 +506,15 @@ pub(crate) fn entries_to_flush<'a>(
                             .iter()
                             .any(|name| entry.created_name() == Some(name.as_str()))
                 })
-                .collect()
+                .collect();
+            if depends {
+                due.extend(catalog_dependencies(pending));
+            }
+            due
         }
-        // A regclass or regproc literal is bound while the statement runs.
-        NodeEnum::IndexStmt(_) if contains_reg_literal(node) => pending
-            .iter()
-            .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
-            .collect(),
+        // A reg* cast, including regclass('name'), is bound while the statement runs.
+        // A predicate that names a pending index or foreign key is not independent either.
+        NodeEnum::IndexStmt(_) if depends => catalog_dependencies(pending),
         NodeEnum::IndexStmt(index) if !index.idxname.is_empty() => pending
             .iter()
             .filter(|entry| {
@@ -611,7 +618,44 @@ fn comment_object_name(node: &NodeEnum) -> Option<&str> {
     }
 }
 
-/// True when the statement binds a regclass, regproc, or regprocedure value.
+fn catalog_dependencies(pending: &[DeferredEntry]) -> Vec<&DeferredEntry> {
+    pending
+        .iter()
+        .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+        .collect()
+}
+
+/// A reg* cast cannot be proved independent of pending indexes, and neither can a
+/// statement that names one of those indexes or foreign keys.
+fn depends_on_pending(node: &NodeEnum, pending: &[DeferredEntry]) -> bool {
+    contains_reg_literal(node) || mentions_pending_object(node, pending)
+}
+
+/// True when `node` names a pending index or foreign key.
+///
+/// The index's own name is not a dependency: `CREATE INDEX idx_t_a ON other (a)`
+/// collides with `idx_t_a` and must not install every other pending index.
+fn mentions_pending_object(node: &NodeEnum, pending: &[DeferredEntry]) -> bool {
+    let idents = idents_in(node);
+    let own_name = match node {
+        NodeEnum::IndexStmt(index) if !index.idxname.is_empty() => Some(index.idxname.as_str()),
+        _ => None,
+    };
+    pending.iter().any(|entry| {
+        if !(entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey) {
+            return false;
+        }
+        let Some(name) = entry.created_name() else {
+            return false;
+        };
+        if own_name == Some(name) {
+            return false;
+        }
+        idents.iter().any(|ident| ident == name)
+    })
+}
+
+/// True when the statement binds a reg* value, including `regclass('name')`.
 ///
 /// A failure to inspect the statement is treated as a literal: the caller flushes.
 fn contains_reg_literal(node: &NodeEnum) -> bool {
@@ -624,26 +668,23 @@ fn contains_reg_literal(node: &NodeEnum) -> bool {
 fn reg_literal_value(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
-            if map.contains_key("typeCast") || map.contains_key("TypeCast") {
-                let text = value.to_string().to_ascii_lowercase();
-                if text.contains("\"regclass\"")
-                    || text.contains("\"regproc\"")
-                    || text.contains("\"regprocedure\"")
-                {
-                    return true;
-                }
-            }
-            map.values().any(reg_literal_value)
+            cast_is_reg(map) || call_is_reg(map) || map.values().any(reg_literal_value)
         }
         serde_json::Value::Array(items) => items.iter().any(reg_literal_value),
-        serde_json::Value::String(text) => {
-            let lower = text.to_ascii_lowercase();
-            lower.contains("::regclass")
-                || lower.contains("::regproc")
-                || lower.contains("::regprocedure")
-        }
+        serde_json::Value::String(text) => text_has_reg_cast(text),
         _ => false,
     }
+}
+
+fn text_has_reg_cast(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("::").any(|(index, _)| {
+        let rest = &lower[index + 2..];
+        let end = rest
+            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .unwrap_or(rest.len());
+        is_reg_type(&rest[..end])
+    })
 }
 
 /// SQL-standard bodies are planned at creation. A `LANGUAGE sql` string body is too,
@@ -1394,8 +1435,27 @@ mod tests {
             ),
             1
         );
+        for sql in [
+            "CREATE INDEX partial_idx ON t (a) WHERE regclass('t_idx') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE pg_catalog.regclass('t_idx') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE regclass('other') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE to_regclass('t_idx') IS NOT NULL",
+            "CREATE INDEX call_idx ON t ((regclass('t_idx')))",
+            "ALTER TABLE t ADD CONSTRAINT t_idx_seen CHECK (regclass('t_idx') IS NOT NULL)",
+            "ALTER TABLE t ALTER COLUMN a SET DEFAULT (regclass('t_idx'))::int",
+            "CREATE TABLE u (a int DEFAULT (regclass('t_idx'))::int)",
+            "CREATE VIEW v AS SELECT 1 FROM t_idx",
+        ] {
+            assert_eq!(flush(sql), 1, "{sql}");
+        }
         assert_eq!(
             flush("CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL"),
+            0
+        );
+        assert_eq!(
+            flush(
+                "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass('t_idx'); END $$"
+            ),
             0
         );
     }
