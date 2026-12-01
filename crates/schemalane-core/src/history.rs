@@ -136,8 +136,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
                 let detail = error
                     .as_db_error()
-                    .map(|db| db.message().to_owned())
-                    .unwrap_or_else(|| error.to_string());
+                    .map_or_else(|| error.to_string(), |db| db.message().to_owned());
                 Err(SchemalaneError::InsufficientPrivilege {
                     privilege: "USAGE",
                     object: format!("schema {}", quote_ident(&self.schema)),

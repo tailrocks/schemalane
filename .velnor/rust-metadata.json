@@ -174,6 +174,16 @@
               "doctest": false,
               "source": "crates/schemalane-core/tests/postgres_integration.rs",
               "requires_features": false
+            },
+            {
+              "name": "schema_privilege",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/schema_privilege.rs",
+              "requires_features": false
             }
           ]
         },
@@ -442,5 +452,5 @@
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "4192613dcc9030ec83cca453ba457af6af52c6e0d2e95a3e36b5dca32215e44c"
+  "layout": "60618d7e5e3bfd4916ae578b47b902998878ce342fc82071b9cf70407a3e79a5"
 }
