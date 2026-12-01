@@ -14,16 +14,17 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::runners::SyncRunner;
+
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn untrusted_sidecar_metadata_is_rejected_before_loading() -> TestResult {
-    let node = Postgres::default().with_tag("11").start()?;
+    let node = postgres("11").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__safe.sql",
@@ -49,7 +50,7 @@ fn untrusted_sidecar_metadata_is_rejected_before_loading() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn altered_sidecar_rows_are_rejected_before_execution() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__safe.sql",
@@ -79,7 +80,7 @@ type TestResult = Result<(), Box<dyn Error + 'static>>;
 #[test]
 #[ignore = "requires Docker daemon"]
 fn event_trigger_writes_observe_foreign_keys_in_migration_order() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__tables.sql",
@@ -106,7 +107,7 @@ fn event_trigger_writes_observe_foreign_keys_in_migration_order() -> TestResult 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn event_trigger_added_after_deferral_blocks_pending_ddl() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -133,7 +134,7 @@ fn event_trigger_added_after_deferral_blocks_pending_ddl() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn descendant_foreign_key_checks_generated_expression_rewrite() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -166,7 +167,7 @@ fn descendant_foreign_key_checks_generated_expression_rewrite() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_partition_and_generated_names_match_plain_execution() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let cases = [
@@ -197,7 +198,7 @@ fn deferred_partition_and_generated_names_match_plain_execution() -> TestResult 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn transaction_settings_precede_internal_queries() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -229,7 +230,7 @@ fn transaction_settings_precede_internal_queries() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn prior_foreign_key_flush_works_with_read_only_default() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -257,7 +258,7 @@ fn prior_foreign_key_flush_works_with_read_only_default() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn added_check_cannot_write_around_pending_foreign_key() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__check.sql",
@@ -275,7 +276,7 @@ fn added_check_cannot_write_around_pending_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn distinct_targets_share_two_connection_pool_without_deadlock() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -312,7 +313,7 @@ fn distinct_targets_share_two_connection_pool_without_deadlock() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn parent_column_rename_preserves_deferred_child_foreign_key() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__rename.sql",
@@ -337,7 +338,7 @@ fn parent_column_rename_preserves_deferred_child_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn partial_index_uses_migration_date_style() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__date.sql",
@@ -373,7 +374,7 @@ fn partial_index_uses_migration_date_style() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn partial_index_preserves_later_migration_date_style() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__date.sql",
@@ -395,7 +396,7 @@ fn partial_index_preserves_later_migration_date_style() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_preflight_ignores_application_pg_class() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__shadow.sql",
@@ -418,7 +419,7 @@ fn concurrent_preflight_ignores_application_pg_class() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_record_and_apply_ignore_shadowed_catalogs() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__shadow.sql",
@@ -454,7 +455,7 @@ fn deferred_record_and_apply_ignore_shadowed_catalogs() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn partitioned_only_index_is_available_for_child_attachment() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__partitioned_index.sql",
@@ -479,7 +480,7 @@ fn partitioned_only_index_is_available_for_child_attachment() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn partitioned_index_flushes_prior_index_in_migration_order() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__indexes.sql",
@@ -506,7 +507,7 @@ fn partitioned_index_flushes_prior_index_in_migration_order() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_missing_target_is_rejected_before_any_build() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__indexes.sql",
@@ -542,7 +543,7 @@ fn concurrent_missing_target_is_rejected_before_any_build() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn competing_appliers_do_not_exhaust_two_connection_pool() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -579,7 +580,7 @@ fn competing_appliers_do_not_exhaust_two_connection_pool() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_handoff_works_with_repeatable_read_default() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -605,7 +606,7 @@ fn concurrent_handoff_works_with_repeatable_read_default() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn interrupted_migration_with_flushed_index_is_not_replayed() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         ("V1__table.sql", "CREATE TABLE t(a int);"),
@@ -630,7 +631,7 @@ fn interrupted_migration_with_flushed_index_is_not_replayed() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn materialized_view_index_cannot_steal_unnamed_index_name() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__view.sql",
@@ -648,7 +649,7 @@ fn materialized_view_index_cannot_steal_unnamed_index_name() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn volatile_type_rewrite_cannot_bypass_foreign_key() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__type.sql",
@@ -666,7 +667,7 @@ fn volatile_type_rewrite_cannot_bypass_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_build_holds_both_pool_permits() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -712,7 +713,7 @@ fn concurrent_build_holds_both_pool_permits() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_index_lock_timeout_can_retry() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -753,7 +754,7 @@ fn concurrent_index_lock_timeout_can_retry() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn repaired_unchanged_nontransactional_migration_resumes() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         ("V1__table.sql", "CREATE TABLE t(a int);"),
@@ -779,7 +780,7 @@ fn repaired_unchanged_nontransactional_migration_resumes() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn active_migration_keeps_pool_permit_while_waiting_for_table_lock() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[("V1__table.sql", "ALTER TABLE t ADD COLUMN b int;")])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -814,7 +815,7 @@ fn active_migration_keeps_pool_permit_while_waiting_for_table_lock() -> TestResu
 #[test]
 #[ignore = "requires Docker daemon"]
 fn materialized_view_index_runs_without_deferral() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__view.sql",
@@ -839,7 +840,7 @@ fn materialized_view_index_runs_without_deferral() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn schema_rename_flushes_foreign_keys_referencing_it() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__schema.sql",
@@ -859,7 +860,7 @@ fn schema_rename_flushes_foreign_keys_referencing_it() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn volatile_column_default_cannot_bypass_foreign_key() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__default.sql",
@@ -877,7 +878,7 @@ fn volatile_column_default_cannot_bypass_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_index_rejects_old_postgres_without_changing_state() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -903,7 +904,7 @@ fn concurrent_index_rejects_old_postgres_without_changing_state() -> TestResult 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_index_recording_blocks_replacement() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -974,7 +975,7 @@ fn concurrent_index_recording_blocks_replacement() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn orphan_pending_entry_cannot_flush_during_later_migration() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         ("V1__table.sql", "CREATE TABLE t(a int);"),
@@ -1016,7 +1017,7 @@ fn orphan_pending_entry_cannot_flush_during_later_migration() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn table_rename_cannot_steal_deferred_index_name() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__rename.sql",
@@ -1034,7 +1035,7 @@ fn table_rename_cannot_steal_deferred_index_name() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn selecting_view_cannot_bypass_deferred_foreign_key() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__view.sql",
@@ -1052,7 +1053,7 @@ fn selecting_view_cannot_bypass_deferred_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn schema_qualified_creation_respects_earlier_search_path_table() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__tree.sql",
@@ -1073,7 +1074,7 @@ fn schema_qualified_creation_respects_earlier_search_path_table() -> TestResult 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn immediate_indexes_and_constraints_preserve_prior_deferred_names() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__names.sql",
@@ -1098,7 +1099,7 @@ fn immediate_indexes_and_constraints_preserve_prior_deferred_names() -> TestResu
 #[test]
 #[ignore = "requires Docker daemon"]
 fn partition_insert_cannot_bypass_pending_parent_foreign_key() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -1116,7 +1117,7 @@ fn partition_insert_cannot_bypass_pending_parent_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn verification_rejects_replaced_index_and_foreign_key() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__objects.sql",
@@ -1141,7 +1142,7 @@ fn verification_rejects_replaced_index_and_foreign_key() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn staged_foreign_key_validation_does_not_block_writes() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__fk.sql",
@@ -1181,7 +1182,7 @@ fn staged_foreign_key_validation_does_not_block_writes() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn self_reference_binds_to_new_table_not_fallback() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__tree.sql",
@@ -1202,7 +1203,7 @@ fn self_reference_binds_to_new_table_not_fallback() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn cascading_set_null_enforces_pending_unique_index() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__cascade.sql",
@@ -1223,7 +1224,7 @@ fn cascading_set_null_enforces_pending_unique_index() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unrelated_sidecar_name_is_detected_without_reading_or_changing_it() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[("V1__table.sql", "CREATE TABLE t(id int);")])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -1245,7 +1246,7 @@ fn unrelated_sidecar_name_is_detected_without_reading_or_changing_it() -> TestRe
 #[test]
 #[ignore = "requires Docker daemon"]
 fn index_names_are_allocated_in_original_order_before_ddl() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__indexes.sql",
@@ -1270,7 +1271,7 @@ fn index_names_are_allocated_in_original_order_before_ddl() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn staged_foreign_key_replacement_is_rejected() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__fk.sql",
@@ -1295,7 +1296,7 @@ fn staged_foreign_key_replacement_is_rejected() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn repaired_history_rejects_changed_deferred_statement() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         ("V1__table.sql", "CREATE TABLE t(a int,b int);"),
@@ -1358,7 +1359,7 @@ fn repaired_history_rejects_changed_deferred_statement() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn foreign_key_binding_survives_search_path_shadowing() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__shadow.sql",
@@ -1382,7 +1383,7 @@ fn foreign_key_binding_survives_search_path_shadowing() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_foreign_keys_preserve_transitive_cascades() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__cascade.sql",
@@ -1405,7 +1406,7 @@ fn deferred_foreign_keys_preserve_transitive_cascades() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn failed_nontransactional_migration_blocks_deferred_apply() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         ("V1__table.sql", "CREATE TABLE t (a int);"),
@@ -1442,7 +1443,7 @@ fn failed_nontransactional_migration_blocks_deferred_apply() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn long_history_table_has_distinct_sidecar_constraints() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__table.sql",
@@ -1494,7 +1495,7 @@ CREATE UNIQUE INDEX grandchild_label_uq ON grandchild (label);
 ";
 
 fn connection_string(
-    node: &testcontainers_modules::testcontainers::core::Container<Postgres>,
+    node: &testcontainers::Container<testcontainers::GenericImage>,
 ) -> Result<String, Box<dyn Error + 'static>> {
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
@@ -1624,7 +1625,7 @@ async fn copy_rows(
 #[ignore = "requires Docker daemon"]
 #[expect(clippy::format_collect, reason = "small generated COPY fixtures")]
 fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[("V1__base.sql", V1), ("V2__more.sql", V2)])?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1743,7 +1744,7 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn ordinary_trigger_preserves_or_flushes_pending_work() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 3)?;
@@ -1780,7 +1781,7 @@ fn ordinary_trigger_preserves_or_flushes_pending_work() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn enum_creation_keeps_prior_deferred_work_pending() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -1837,7 +1838,7 @@ fn enum_creation_keeps_prior_deferred_work_pending() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -1905,7 +1906,7 @@ fn ordinary_migrations_finalize_and_resume_like_plain_up() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn later_migrations_see_the_same_schema_as_a_plain_run() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         ("V1__base.sql", V1),
@@ -1973,7 +1974,7 @@ fn later_migrations_see_the_same_schema_as_a_plain_run() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn invalid_data_fails_validation_and_apply_resumes() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[("V1__base.sql", V1)])?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -2042,7 +2043,7 @@ fn invalid_data_fails_validation_and_apply_resumes() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_index_apply_rejects_without_touching_existing_index() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__indexes.sql",
@@ -2089,7 +2090,7 @@ fn concurrent_index_apply_rejects_without_touching_existing_index() -> TestResul
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unnamed_index_is_flushed_before_an_immediate_name_collision() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2116,7 +2117,7 @@ fn unnamed_index_is_flushed_before_an_immediate_name_collision() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_unnamed_index_is_tracked_by_oid() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2145,7 +2146,7 @@ fn concurrent_unnamed_index_is_tracked_by_oid() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn explicitly_unvalidated_foreign_key_matches_plain_run() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__not_valid.sql",
@@ -2178,7 +2179,7 @@ fn explicitly_unvalidated_foreign_key_matches_plain_run() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn replay_uses_the_migration_search_path() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__search_path.sql",
@@ -2210,7 +2211,7 @@ fn replay_uses_the_migration_search_path() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn dropping_apply_waiter_keeps_the_migration_lock_until_workers_finish() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__indexes.sql",
@@ -2276,7 +2277,7 @@ fn dropping_apply_waiter_keeps_the_migration_lock_until_workers_finish() -> Test
 #[test]
 #[ignore = "requires Docker daemon"]
 fn concurrent_index_build_and_fresh_deferred() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let named_v2 = V2.replace(
         "CREATE INDEX ON grandchild",
@@ -2317,7 +2318,7 @@ fn concurrent_index_build_and_fresh_deferred() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn quoted_role_and_inherited_metadata() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__safe.sql",
@@ -2341,7 +2342,7 @@ fn quoted_role_and_inherited_metadata() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn flush_preserves_local_settings_after_commit() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -2380,7 +2381,7 @@ fn flush_preserves_local_settings_after_commit() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn validate_check_flushes_unrelated_foreign_keys() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__check.sql",
@@ -2398,7 +2399,7 @@ fn validate_check_flushes_unrelated_foreign_keys() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unsupported_lexical_settings_are_rejected() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         for (index, setting) in ["SET standard_conforming_strings = off", "SET LOCAL standard_conforming_strings = off", "SET backslash_quote = off", "SET backslash_quote = on", "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false)", "DO $$ BEGIN PERFORM pg_catalog.set_config('backslash_quote', 'off', false); END $$"].iter().enumerate() {
@@ -2439,7 +2440,7 @@ fn unsupported_lexical_settings_are_rejected() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn initial_lexical_rejection_preserves_schema_and_history() -> TestResult {
     for version in ["11", "18"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         tokio::runtime::Runtime::new()?.block_on(async move {
         for (i, mode) in ["fresh", "fresh_deferred", "up", "up_deferred"].iter().enumerate() {
@@ -2472,7 +2473,7 @@ fn initial_lexical_rejection_preserves_schema_and_history() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn non_utf8_encoding_is_rejected_at_migration_and_replay() -> TestResult {
     for version in ["11", "18"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         tokio::runtime::Runtime::new()?.block_on(async move {
         let (_temp, dir) = migrations(&[("V1__index.sql", "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);")])?;
@@ -2512,7 +2513,7 @@ fn non_utf8_encoding_is_rejected_at_migration_and_replay() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn descendant_foreign_keys_follow_parent_cascade() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         for (i, action) in ["DROP TABLE p CASCADE", "ALTER TABLE p DROP COLUMN x CASCADE"].iter().enumerate() {
@@ -2534,7 +2535,7 @@ fn descendant_foreign_keys_follow_parent_cascade() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn sidecar_sequence_grants_are_rejected() -> TestResult {
-    let node = Postgres::default().with_tag("11").start()?;
+    let node = postgres("11").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2556,7 +2557,7 @@ fn sidecar_sequence_grants_are_rejected() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn default_sequence_acl_rejects_sidecar_creation_atomically() -> TestResult {
     for version in ["11", "18"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         let (_temp, dir) = migrations(&[("V1__plain.sql", "CREATE TABLE marker(id int);")])?;
         tokio::runtime::Runtime::new()?.block_on(async move {
@@ -2591,7 +2592,7 @@ fn default_sequence_acl_rejects_sidecar_creation_atomically() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn unnamed_foreign_key_referencing_partitioned_table() -> TestResult {
     for version in ["12", "18"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         tokio::runtime::Runtime::new()?.block_on(async move {
         for (i, suffix) in ["", "ALTER TABLE child DROP COLUMN extra;"].iter().enumerate() {
@@ -2623,7 +2624,7 @@ fn unnamed_foreign_key_referencing_partitioned_table() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_search_path_rejects_untrusted_schema() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -2673,7 +2674,7 @@ fn deferred_search_path_rejects_untrusted_schema() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn postgres_11_writable_default_path_is_rejected() -> TestResult {
-    let node = Postgres::default().with_tag("11").start()?;
+    let node = postgres("11").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2697,7 +2698,7 @@ fn postgres_11_writable_default_path_is_rejected() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn inherited_schema_create_privilege_is_rejected() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2718,7 +2719,7 @@ fn inherited_schema_create_privilege_is_rejected() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn inherited_schema_grant_option_is_rejected() -> TestResult {
     for version in ["11", "18"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         let (_temp, dir) = migrations(&[(
             "V1__index.sql",
@@ -2747,7 +2748,7 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -2812,7 +2813,7 @@ fn attached_comments_follow_concurrent_indexes_and_staged_foreign_keys() -> Test
 #[test]
 #[ignore = "requires Docker daemon"]
 fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
         (
@@ -2870,7 +2871,7 @@ fn later_comments_supersede_attached_comments_before_or_after_apply() -> TestRes
 #[test]
 #[ignore = "requires Docker daemon"]
 fn migration_insert_defaults_observe_deferred_index_comments() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__observed_comment.sql",
@@ -2910,7 +2911,7 @@ fn migration_insert_defaults_observe_deferred_index_comments() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_constraint_trigger_observes_comment_at_migration_commit() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__queued_trigger.sql",
@@ -2941,7 +2942,7 @@ fn deferred_constraint_trigger_observes_comment_at_migration_commit() -> TestRes
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2970,7 +2971,7 @@ fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult
 #[test]
 #[ignore = "requires Docker daemon"]
 fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -2992,7 +2993,7 @@ fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestRe
 #[test]
 #[ignore = "requires Docker daemon"]
 fn potentially_executable_sql_flushes_pending_comments_before_commit() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__index.sql",
@@ -3020,7 +3021,7 @@ fn potentially_executable_sql_flushes_pending_comments_before_commit() -> TestRe
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unrelated_deferred_trigger_does_not_flush_new_declarative_ddl() -> TestResult {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__declarative.sql",

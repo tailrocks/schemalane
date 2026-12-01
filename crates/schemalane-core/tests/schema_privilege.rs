@@ -12,12 +12,13 @@ use schemalane_core::{
     SchemalaneConfig, SchemalaneError, SchemalaneMigrator,
 };
 use tempfile::TempDir;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner},
-};
+use testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner};
+
 use tokio_postgres::NoTls;
 use tokio_postgres::error::SqlState;
+
+mod support;
+use support::postgres;
 
 const SLOW_CATALOG: &str = "\
 CREATE OR REPLACE FUNCTION slow_catalog_race_fn() RETURNS event_trigger
@@ -70,23 +71,13 @@ fn exact_history_contract_postgres_19() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn history_validation_gaps_postgres_18() -> Result<(), Box<dyn Error>> {
-    with_container(
-        "schemalane-schema-owner4",
-        "18",
-        "validation-gaps",
-        &history_validation_gaps,
-    )
+    with_postgres("18", "validation-gaps", &history_validation_gaps)
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn history_validation_gaps_postgres_19() -> Result<(), Box<dyn Error>> {
-    with_container(
-        "schemalane-schema-owner4",
-        "19",
-        "validation-gaps",
-        &history_validation_gaps,
-    )
+    with_postgres("19", "validation-gaps", &history_validation_gaps)
 }
 
 const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
@@ -997,18 +988,8 @@ fn with_postgres(
     case: &str,
     scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
-    with_container("schemalane-schema-owner3", version, case, scenario)
-}
-
-fn with_container(
-    container: &str,
-    version: &str,
-    case: &str,
-    scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default()
-        .with_tag(version)
-        .with_container_name(format!("{container}-{case}-{version}"))
+    let node = postgres(version)
+        .with_container_name(format!("schemalane-schema-owner5-{case}-{version}"))
         .start()?;
     if case == "tablespace" {
         let mut created = node.exec(ExecCommand::new([
