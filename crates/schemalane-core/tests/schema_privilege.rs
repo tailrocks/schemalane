@@ -64,14 +64,14 @@ fn long_identifiers_postgres_19() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn truncated_names_share_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
-    with_postgres("18", "spellings", &truncated_names_share_success_index)
+fn truncated_spelling_keeps_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "spellings", &truncated_spelling_keeps_success_index)
 }
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn truncated_names_share_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
-    with_postgres("19", "spellings", &truncated_names_share_success_index)
+fn truncated_spelling_keeps_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "spellings", &truncated_spelling_keeps_success_index)
 }
 
 #[test]
@@ -251,7 +251,7 @@ async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn truncated_names_share_success_index(admin_url: &str) -> Result<(), Box<dyn Error>> {
+async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 2)?;
     let runner = create_runner(&admin, admin_url).await?;
     // The next three-byte character starts past the stored identifier.
@@ -278,10 +278,12 @@ async fn truncated_names_share_success_index(admin_url: &str) -> Result<(), Box<
         .await?;
     let index_one = success_index_name(&admin, "spell_one", &stored).await?;
     let index_two = success_index_name(&admin, "spell_two", &stored).await?;
-    assert_eq!(
+    assert_ne!(
         index_one, index_two,
-        "spellings that store one table name need one success index name"
+        "each history spelling keeps the success index name stored for that spelling"
     );
+    assert_eq!(success_index_count(&admin, "spell_one", &stored).await?, 1);
+    assert_eq!(success_index_count(&admin, "spell_two", &stored).await?, 1);
 
     let shared = TempDir::new()?;
     fs::write(
@@ -299,6 +301,10 @@ async fn truncated_names_share_success_index(admin_url: &str) -> Result<(), Box<
     assert_eq!(
         success_index_count(&admin, "spell_shared", &stored).await?,
         1
+    );
+    assert_eq!(
+        success_index_name(&admin, "spell_shared", &stored).await?,
+        index_one
     );
     admin
         .get()
@@ -324,6 +330,10 @@ async fn truncated_names_share_success_index(admin_url: &str) -> Result<(), Box<
     assert_eq!(
         success_index_count(&admin, "spell_shared", &stored).await?,
         1
+    );
+    assert_eq!(
+        success_index_name(&admin, "spell_shared", &stored).await?,
+        index_one
     );
     Ok(())
 }
@@ -377,7 +387,7 @@ async fn tablespace_denial_is_not_schema_create(admin_url: &str) -> Result<(), B
 }
 
 /// Signed CRC-32 of `CREATE TABLE items (id int);`, excluding the line terminator.
-const ITEMS_MIGRATION_CHECKSUM: i32 = 249159437;
+const ITEMS_MIGRATION_CHECKSUM: i32 = 249_159_437;
 
 async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 2)?;

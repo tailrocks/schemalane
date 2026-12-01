@@ -86,11 +86,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        // Spellings PostgreSQL stores as one table share one success index.
-        let stored_table = crate::ident::postgres_name(&self.history_table);
-        let index = crate::ident::bounded_name(stored_table, "_s_idx");
-        let qualified_index = qualified_table(&self.schema, &index);
-        let index_present = intended_present(
+        // 0.4.0 stores bounded_name(the configured name). A truncated name was
+        // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
+        // the 0.4.0 name, and only when this table has no success index yet.
+        let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
+        let stored_index =
+            crate::ident::bounded_name(crate::ident::postgres_name(&self.history_table), "_s_idx");
+        let mut index_present = intended_present(
             client,
             CatalogObject::Index {
                 schema: &self.schema,
@@ -99,7 +101,23 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             },
         )
         .await?;
+        if !index_present && stored_index != index {
+            index_present = intended_present(
+                client,
+                CatalogObject::Index {
+                    schema: &self.schema,
+                    name: &stored_index,
+                    table: &self.history_table,
+                },
+            )
+            .await?;
+        }
         if !index_present {
+            index_present =
+                success_column_indexed(client, &self.schema, &self.history_table).await?;
+        }
+        if !index_present {
+            let qualified_index = qualified_table(&self.schema, &index);
             let ddl = format!(
                 "CREATE INDEX {} ON {} (\"success\")",
                 quote_ident(&index),
@@ -497,6 +515,29 @@ pub(crate) async fn intended_present(
         }
     };
     Ok(row.get("present"))
+}
+
+async fn success_column_indexed(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+) -> Result<bool, SchemalaneError> {
+    let present: bool = client
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class t
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+                WHERE n.nspname = $1::text::name
+                  AND t.relname = $2::text::name
+                  AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'
+            )",
+            &[&schema, &table],
+        )
+        .await?
+        .get(0);
+    Ok(present)
 }
 
 fn already_present(error: &tokio_postgres::Error) -> bool {
