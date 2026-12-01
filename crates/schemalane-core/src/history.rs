@@ -169,10 +169,7 @@ impl HistoryRepository {
         )))
     }
 
-    async fn lock_and_validate(
-        &self,
-        transaction: &Transaction<'_>,
-    ) -> Result<(), SchemalaneError> {
+    pub(crate) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
         // This also blocks CREATE INDEX CONCURRENTLY on delegated history.
         // ONLY avoids locking inheritance children.
         let sql = format!(
@@ -190,6 +187,14 @@ impl HistoryRepository {
             }
             return Err(error.into());
         }
+        Ok(())
+    }
+
+    async fn lock_and_validate(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<(), SchemalaneError> {
+        self.lock(transaction).await?;
         self.require_valid_locked_relation(transaction, "ShareUpdateExclusiveLock")
             .await
     }
