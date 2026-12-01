@@ -17,17 +17,12 @@
 //!
 //! A difference this pinned build shows is asserted in place. The assertion
 //! text starts with `known-difference`. Checksum change, a missing older
-//! migration, pending `info`, a repeat migrate, and mixed transactional
-//! statements agree. Pending `validate`, a failed transactional migration,
-//! out-of-order versions, `baseline`, repeatable migrations, and
-//! `CREATE INDEX CONCURRENTLY` under Flyway's default lock do not.
-//!
-//! Newer than local is not executed. Flyway treats an applied version above
-//! the highest local version as future. `validate` and `migrate` exit 0,
-//! and `info` reports state `Future`. This branch rejects that row as
-//! missing. `newer_than_local_matches_flyway` sits behind `#[cfg(any())]`,
-//! so this branch neither compiles nor runs it. Delete that attribute after
-//! `feat/flyway-future` is merged into this branch.
+//! migration, pending `info`, a repeat migrate, mixed transactional
+//! statements, and a successful version newer than the local set agree.
+//! A Flyway `BASELINE` row is not drift. Pending `validate`, a failed
+//! transactional migration, out-of-order versions, baseline `installed_rank`,
+//! repeatable migrations, and `CREATE INDEX CONCURRENTLY` under Flyway's
+//! default lock do not agree.
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
@@ -231,8 +226,6 @@ fn repeatable_and_nontransactional() -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// Delete `cfg(any())` after `feat/flyway-future` is merged into this branch.
-#[cfg(any())]
 #[test]
 #[ignore = "requires Docker daemon"]
 fn newer_than_local_matches_flyway() -> Result<(), Box<dyn Error>> {
@@ -720,10 +713,14 @@ async fn compare_baseline(admin: &str, flyway: &Flyway, root: &Path) -> Result<(
     );
 
     let before = flyway_history;
-    assert!(
-        matches!(migrator.validate(&fw).await, Err(SchemalaneError::Drift(_))),
-        "known-difference baseline: Schemalane rejects script '<< Flyway Baseline >>' as missing"
-    );
+    let report = migrator.validate(&fw).await?;
+    let baseline = report
+        .migrations
+        .iter()
+        .find(|entry| entry.script == "<< Flyway Baseline >>")
+        .expect("baseline row");
+    assert_eq!(baseline.state, MigrationState::Baseline);
+    assert_eq!(report.summary.missing, 0);
     assert_eq!(history(&fw).await?, before);
     require_success(
         &flyway.exec("base_sl", "baseline", &["validate"])?,
