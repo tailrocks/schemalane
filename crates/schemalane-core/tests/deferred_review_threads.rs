@@ -220,6 +220,98 @@ fn sql_standard_function_body_sees_deferred_index() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn sql_string_regclass_spellings_see_deferred_index() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let sql = "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); \
+                   CREATE FUNCTION cast_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT CAST('t_idx' AS regclass) $$; \
+                   CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 't_idx'::pg_catalog.regclass $$; \
+                   CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass 't_idx' $$; \
+                   CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 't_idx' :: regclass $$;";
+        same_catalog_on(&pool, "sql_spellings", sql).await?;
+        let client = pool.get().await?;
+        for schema in ["sql_spellings_plain", "sql_spellings_bulk"] {
+            client
+                .batch_execute(&format!("SET search_path TO \"{schema}\""))
+                .await?;
+            for function in ["cast_idx()", "qualified_idx()", "typed_idx()", "spaced_idx()"] {
+                let name: String = client
+                    .query_one(
+                        &format!("SELECT c.relname::text FROM pg_catalog.pg_class c WHERE c.oid = {function}"),
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                assert_eq!(name, "t_idx", "{schema} {function}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn plpgsql_regclass_body_leaves_index_deferred() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let sql = "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); \
+                   CREATE FUNCTION cast_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN CAST('t_idx' AS regclass); END $$; \
+                   CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::pg_catalog.regclass; END $$; \
+                   CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass 't_idx'; END $$; \
+                   CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx' :: regclass; END $$;";
+        let (_temp, dir) = migrations(&[("V1__plpgsql.sql", sql)])?;
+        let deferred = migrator(&dir, "plpgsql_reg");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(deferred.deferred_status(&pool).await?.pending, 1);
+        let client = pool.get().await?;
+        let missing: bool = client
+            .query_one(
+                "SELECT pg_catalog.to_regclass('plpgsql_reg.t_idx') IS NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(missing);
+        let defined: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = 'plpgsql_reg' AND p.proname IN ('cast_idx', 'qualified_idx', 'typed_idx', 'spaced_idx')",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(defined, 4);
+        drop(client);
+        deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute("SET search_path TO plpgsql_reg")
+            .await?;
+        for function in ["cast_idx()", "qualified_idx()", "typed_idx()", "spaced_idx()"] {
+            let name: String = client
+                .query_one(
+                    &format!(
+                        "SELECT c.relname::text FROM pg_catalog.pg_class c WHERE c.oid = {function}"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            assert_eq!(name, "t_idx", "{function}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",

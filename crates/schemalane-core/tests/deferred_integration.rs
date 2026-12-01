@@ -3066,6 +3066,19 @@ CREATE TABLE child (
 CREATE INDEX child_parent ON child (parent_id);
 ";
 
+const KEEP_THREE: &str = "
+CREATE TABLE parent (id bigint PRIMARY KEY);
+CREATE TABLE child (
+    id bigint PRIMARY KEY,
+    parent_id bigint NOT NULL,
+    extra bigint,
+    FOREIGN KEY (parent_id) REFERENCES parent (id)
+);
+CREATE INDEX child_parent ON child (parent_id);
+CREATE INDEX child_extra ON child (extra);
+CREATE INDEX parent_extra ON parent (id);
+";
+
 async fn pending_kinds(
     pool: &Pool,
     schema: &str,
@@ -3189,6 +3202,69 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
         assert_eq!(history_rows(&pool, "keep_only").await?, history_rows(&pool, "keep_plain").await?);
         drop(plain_dir);
         drop(dirs);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        ("V1__objects.sql", KEEP_THREE),
+        (
+            "V2__plpgsql.sql",
+            "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$;",
+        ),
+        (
+            "V3__sql_string.sql",
+            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
+        ),
+        (
+            "V4__partial.sql",
+            "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0;",
+        ),
+        (
+            "V5__brin.sql",
+            "CREATE INDEX child_parent_brin ON child USING brin (parent_id);",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let kinds = pending_kinds(&pool, "keep_later", &dir).await?;
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == DeferredKind::Index)
+                .count(),
+            3,
+            "{kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == DeferredKind::ForeignKey)
+                .count(),
+            1,
+            "{kinds:?}"
+        );
+        let present: bool = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT pg_catalog.to_regclass('keep_later.child_parent') IS NULL \
+             AND pg_catalog.to_regclass('keep_later.child_extra') IS NULL \
+             AND pg_catalog.to_regclass('keep_later.parent_extra') IS NULL \
+             AND pg_catalog.to_regclass('keep_later.child_parent_open') IS NOT NULL \
+             AND pg_catalog.to_regclass('keep_later.child_parent_brin') IS NOT NULL \
+             AND pg_catalog.to_regprocedure('keep_later.child_noop()') IS NOT NULL \
+             AND pg_catalog.to_regprocedure('keep_later.child_const()') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(present);
         Ok(())
     })
 }

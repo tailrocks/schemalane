@@ -5,7 +5,7 @@ use pg_query::protobuf::ConstrType;
 use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
-use super::classify::{Classified, NewEntry, classify, comment_target, defers_index};
+use super::classify::{Classified, NewEntry, classify, defers_index};
 use super::comments::{
     Work, attached_comments, classify_comment, commented_parents, finish_work,
     is_existing_unrelated_constraint,
@@ -269,27 +269,6 @@ impl Deferral<'_> {
             .filter(|entry| !entry.kind.is_comment())
             .cloned()
             .collect();
-        // A comment on a generated name has nothing to match until that object exists.
-        if !harmless_comment
-            && let Some(node) = node
-            && let Some(target) = comment_target(node)
-            && !self.pending.iter().any(|entry| {
-                entry.object_name.as_deref() == Some(target.name)
-                    || entry.resolved_name.as_deref() == Some(target.name)
-            })
-            && comment_target_absent(client, &target).await?
-        {
-            due.extend(
-                self.pending
-                    .iter()
-                    .filter(|entry| {
-                        entry.object_name.is_none()
-                            && entry.resolved_name.is_none()
-                            && (entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
-                    })
-                    .cloned(),
-            );
-        }
         // Partitioned indexes allocate child names that are absent from their SQL.
         // An index-targeting statement may refer to one of those names.
         if matches!(
@@ -1064,36 +1043,6 @@ fn interrupted(migration: &crate::observer::MigrationInfo) -> SchemalaneError {
         "interrupted deferred reference changed for {}",
         migration.script
     ))
-}
-
-async fn comment_target_absent(
-    client: &impl GenericClient,
-    target: &super::classify::CommentTarget<'_>,
-) -> Result<bool, SchemalaneError> {
-    if let Some(table) = target.table {
-        let relation = target.schema.map_or_else(
-            || quote_ident(table),
-            |schema| crate::ident::qualified_table(schema, table),
-        );
-        let exists: bool = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-                 WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2)",
-                &[&relation, &target.name],
-            )
-            .await?
-            .get(0);
-        return Ok(!exists);
-    }
-    let index = target.schema.map_or_else(
-        || quote_ident(target.name),
-        |schema| crate::ident::qualified_table(schema, target.name),
-    );
-    let exists: bool = client
-        .query_one("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&index])
-        .await?
-        .get(0);
-    Ok(!exists)
 }
 
 async fn utf8_server(client: &impl GenericClient) -> Result<bool, SchemalaneError> {

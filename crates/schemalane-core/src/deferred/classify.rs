@@ -514,17 +514,18 @@ pub(crate) fn entries_to_flush<'a>(
                 entry.kind.is_index() && entry.created_name() == Some(index.idxname.as_str())
             })
             .collect(),
-        // SQL-standard bodies are parsed at creation. A string body is not, unless it
-        // contains a regclass or regproc literal that PostgreSQL would bind early.
-        NodeEnum::CreateFunctionStmt(function)
-            if function.sql_body.is_some() || contains_reg_literal(node) =>
-        {
+        // SQL-standard bodies and LANGUAGE sql string bodies are parsed at creation.
+        // plpgsql is not, so a reg* literal there does not force a flush.
+        NodeEnum::CreateFunctionStmt(function) if function_needs_pending(function, pending) => {
             pending.iter().collect()
         }
+        // DO runs its body immediately. Flush unless that body provably names nothing pending.
+        NodeEnum::DoStmt(stmt) if do_needs_pending(stmt, pending) => pending.iter().collect(),
         // These utility statements do not depend on deferred indexes or foreign keys.
         // In particular, locking a table does not require its indexes or constraints.
         NodeEnum::CreateEnumStmt(_)
         | NodeEnum::CreateFunctionStmt(_)
+        | NodeEnum::DoStmt(_)
         | NodeEnum::IndexStmt(_)
         | NodeEnum::VariableSetStmt(_)
         | NodeEnum::VariableShowStmt(_)
@@ -585,13 +586,7 @@ pub(crate) fn entries_to_flush<'a>(
     due
 }
 
-pub(crate) struct CommentTarget<'a> {
-    pub(crate) schema: Option<&'a str>,
-    pub(crate) table: Option<&'a str>,
-    pub(crate) name: &'a str,
-}
-
-pub(crate) fn comment_target(node: &NodeEnum) -> Option<CommentTarget<'_>> {
+fn comment_object_name(node: &NodeEnum) -> Option<&str> {
     let NodeEnum::CommentStmt(comment) = node else {
         return None;
     };
@@ -606,27 +601,14 @@ pub(crate) fn comment_target(node: &NodeEnum) -> Option<CommentTarget<'_>> {
             _ => None,
         })
         .collect::<Option<_>>()?;
-    let (schema, table, name) = match (
+    match (
         ObjectType::try_from(comment.objtype).ok()?,
         parts.as_slice(),
     ) {
-        (ObjectType::ObjectIndex, [name]) => (None, None, *name),
-        (ObjectType::ObjectIndex, [schema, name]) => (Some(*schema), None, *name),
-        (ObjectType::ObjectTabconstraint, [table, name]) => (None, Some(*table), *name),
-        (ObjectType::ObjectTabconstraint, [schema, table, name]) => {
-            (Some(*schema), Some(*table), *name)
-        }
-        _ => return None,
-    };
-    Some(CommentTarget {
-        schema,
-        table,
-        name,
-    })
-}
-
-fn comment_object_name(node: &NodeEnum) -> Option<&str> {
-    comment_target(node).map(|target| target.name)
+        (ObjectType::ObjectIndex, [name] | [_, name])
+        | (ObjectType::ObjectTabconstraint, [_, name] | [_, _, name]) => Some(*name),
+        _ => None,
+    }
 }
 
 /// True when the statement binds a regclass, regproc, or regprocedure value.
@@ -662,6 +644,174 @@ fn reg_literal_value(value: &serde_json::Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// SQL-standard bodies are planned at creation. A `LANGUAGE sql` string body is too,
+/// unless its parse tree names no `reg*` literal and no pending index.
+fn function_needs_pending(
+    function: &pg_query::protobuf::CreateFunctionStmt,
+    pending: &[DeferredEntry],
+) -> bool {
+    if function.sql_body.is_some() {
+        return true;
+    }
+    match option_text(&function.options, "language").as_deref() {
+        Some(language) if language.eq_ignore_ascii_case("sql") => !as_body(&function.options)
+            .is_some_and(|body| body_provably_independent(&body, pending)),
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// A `DO` block executes now. Flush when its body cannot be shown to avoid pending indexes.
+fn do_needs_pending(stmt: &pg_query::protobuf::DoStmt, pending: &[DeferredEntry]) -> bool {
+    !as_body(&stmt.args).is_some_and(|body| body_provably_independent(&body, pending))
+}
+
+fn option_text(options: &[Node], name: &str) -> Option<String> {
+    let arg = option_arg(options, name)?;
+    node_text(arg).map(str::to_owned)
+}
+
+fn as_body(options: &[Node]) -> Option<String> {
+    let arg = option_arg(options, "as")?;
+    match arg.node.as_ref()? {
+        NodeEnum::List(list) => {
+            let mut parts = Vec::new();
+            for item in &list.items {
+                parts.push(node_text(item)?);
+            }
+            (parts.len() == 1).then(|| parts[0].to_owned())
+        }
+        NodeEnum::String(value) => Some(value.sval.clone()),
+        _ => None,
+    }
+}
+
+fn option_arg<'a>(options: &'a [Node], name: &str) -> Option<&'a Node> {
+    options.iter().find_map(|option| {
+        let NodeEnum::DefElem(elem) = option.node.as_ref()? else {
+            return None;
+        };
+        elem.defname
+            .eq_ignore_ascii_case(name)
+            .then_some(elem.arg.as_deref())
+            .flatten()
+    })
+}
+
+fn node_text(node: &Node) -> Option<&str> {
+    match node.node.as_ref()? {
+        NodeEnum::String(value) => Some(value.sval.as_str()),
+        _ => None,
+    }
+}
+
+fn body_provably_independent(body: &str, pending: &[DeferredEntry]) -> bool {
+    let Ok(parsed) = pg_query::parse(body, 0) else {
+        return false;
+    };
+    let Ok(value) = serde_json::to_value(&parsed.protobuf) else {
+        return false;
+    };
+    let names: Vec<&str> = pending
+        .iter()
+        .filter(|entry| entry.kind.is_index())
+        .filter_map(DeferredEntry::created_name)
+        .collect();
+    !value_binds_pending(&value, &names)
+}
+
+fn value_binds_pending(value: &serde_json::Value, index_names: &[&str]) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            cast_is_reg(map)
+                || call_is_reg(map)
+                || map
+                    .values()
+                    .any(|child| value_binds_pending(child, index_names))
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|child| value_binds_pending(child, index_names)),
+        serde_json::Value::String(text) => index_names.iter().any(|name| text == *name),
+        _ => false,
+    }
+}
+
+fn cast_is_reg(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let Some(cast) = json_field(map, &["typeCast", "TypeCast", "type_cast"])
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    let Some(type_name) = json_field(cast, &["typeName", "type_name", "TypeName"]) else {
+        return true;
+    };
+    let names = json_strings(type_name);
+    names.is_empty() || names.iter().any(|name| is_reg_type(name))
+}
+
+fn call_is_reg(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let Some(call) = json_field(map, &["funcCall", "FuncCall", "func_call"])
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    let Some(func_name) = json_field(call, &["funcname", "funcName", "func_name"]) else {
+        return true;
+    };
+    let names = json_strings(func_name);
+    names.is_empty() || names.last().is_some_and(|name| is_reg_type(name))
+}
+
+fn json_field<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    names: &[&str],
+) -> Option<&'a serde_json::Value> {
+    map.iter()
+        .find(|(key, _)| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        .map(|(_, value)| value)
+}
+
+fn json_strings(value: &serde_json::Value) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_strings(value, &mut names);
+    names
+}
+
+fn collect_strings(value: &serde_json::Value, names: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => names.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_strings(item, names);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values() {
+                collect_strings(child, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_reg_type(name: &str) -> bool {
+    const REG_TYPES: &[&str] = &[
+        "regclass",
+        "regcollation",
+        "regconfig",
+        "regdictionary",
+        "regnamespace",
+        "regoper",
+        "regoperator",
+        "regproc",
+        "regprocedure",
+        "regrole",
+        "regtype",
+    ];
+    REG_TYPES.iter().any(|reg| name.eq_ignore_ascii_case(reg))
 }
 
 /// Flushes the deferred object a comment names, not every object on its table.
@@ -1214,22 +1364,30 @@ mod tests {
             ),
             1
         );
-        assert_eq!(
-            flush(
-                "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::regclass; END $$"
-            ),
-            1
-        );
-        assert_eq!(
-            flush(
-                "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$"
-            ),
-            0
-        );
-        assert_eq!(
-            flush("CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'"),
-            0
-        );
+        for sql in [
+            "CREATE FUNCTION cast_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT CAST('other' AS regclass) $$",
+            "CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'other'::pg_catalog.regclass $$",
+            "CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass 'other' $$",
+            "CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'other' :: regclass $$",
+            "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass('t_idx') $$",
+            "CREATE FUNCTION named_idx() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t_idx $$",
+        ] {
+            assert_eq!(flush(sql), 1, "{sql}");
+        }
+        for sql in [
+            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::regclass; END $$",
+            "CREATE FUNCTION cast_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN CAST('t_idx' AS regclass); END $$",
+            "CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::pg_catalog.regclass; END $$",
+            "CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass 't_idx'; END $$",
+            "CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx' :: regclass; END $$",
+            "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'",
+            "CREATE FUNCTION plain_idx() RETURNS int LANGUAGE sql AS $$ SELECT CAST(1 AS int) $$",
+            "CREATE FUNCTION from_table() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t $$",
+        ] {
+            assert_eq!(flush(sql), 0, "{sql}");
+        }
+        assert_eq!(flush("DO $$ BEGIN PERFORM 't_idx'::regclass; END $$"), 1);
         assert_eq!(
             flush(
                 "CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL AND 't_idx'::regclass IS NOT NULL"
@@ -1240,6 +1398,31 @@ mod tests {
             flush("CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL"),
             0
         );
+    }
+
+    #[test]
+    fn later_function_partial_and_brin_keep_three_indexes_and_foreign_key() {
+        let mut second = pending_entry(DeferredKind::Index, "child", Some("child_extra"));
+        second.seq = 2;
+        let mut third = pending_entry(DeferredKind::Index, "parent", Some("parent_extra"));
+        third.seq = 3;
+        let mut foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("child_fk"));
+        foreign_key.seq = 4;
+        let pending = vec![
+            pending_entry(DeferredKind::Index, "child", Some("child_parent")),
+            second,
+            third,
+            foreign_key,
+        ];
+        let flush = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
+        for sql in [
+            "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$",
+            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0",
+            "CREATE INDEX child_parent_brin ON child USING brin (parent_id)",
+        ] {
+            assert_eq!(flush(sql), 0, "{sql}");
+        }
     }
 
     #[test]
