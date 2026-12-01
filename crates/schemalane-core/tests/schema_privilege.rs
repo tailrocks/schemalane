@@ -80,6 +80,30 @@ fn history_validation_gaps_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "validation-gaps", &history_validation_gaps)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn runner_owned_public_history_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres("14", "public-history", &runner_owned_public_history)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn runner_owned_public_history_postgres_16() -> Result<(), Box<dyn Error>> {
+    with_postgres("16", "public-history", &runner_owned_public_history)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn runner_owned_public_history_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "public-history", &runner_owned_public_history)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn runner_owned_public_history_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "public-history", &runner_owned_public_history)
+}
+
 const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
     (
         "default",
@@ -270,7 +294,7 @@ async fn history_validation_gaps(admin_url: &str) -> Result<(), Box<dyn Error>> 
     owner_check_does_not_run(&admin, &runner).await?;
     substituted_table_check_does_not_run(&admin).await?;
     inbound_foreign_key_does_not_run_on_repair(&admin).await?;
-    create_grant_blocks_up_and_fresh(&admin).await?;
+    create_grant_blocks_delegated_up_and_fresh(&admin).await?;
     Ok(())
 }
 
@@ -471,21 +495,24 @@ async fn inbound_foreign_key_does_not_run_on_repair(admin: &Pool) -> Result<(), 
     Ok(())
 }
 
-async fn create_grant_blocks_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Error>> {
+async fn create_grant_blocks_delegated_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let schema = "create_grant";
+    let dir = TempDir::new()?;
+    configured(schema, dir.path()).up(admin).await?;
     let ddl = admin.get().await?;
     ddl.batch_execute(
         "CREATE ROLE create_other NOLOGIN;
-         CREATE SCHEMA create_grant;
+         CREATE ROLE delegated_owner NOLOGIN;
          CREATE TABLE create_grant.kept (id int);
+         ALTER TABLE create_grant.flyway_schema_history OWNER TO delegated_owner;
          GRANT CREATE ON SCHEMA create_grant TO create_other;",
     )
     .await?;
-    let dir = TempDir::new()?;
     fs::write(
         dir.path().join("V1__marker.sql"),
         "CREATE TABLE applied_marker (id int);\n",
     )?;
-    let migrator = configured("create_grant", dir.path());
+    let migrator = with_delegated_history(schema, dir.path());
     let up_error = migrator
         .up(admin)
         .await
@@ -508,6 +535,55 @@ async fn create_grant_blocks_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Er
     );
     assert!(relation_present(admin, "create_grant.kept").await?);
     assert!(!relation_present(admin, "create_grant.applied_marker").await?);
+    ddl.batch_execute("ALTER TABLE create_grant.flyway_schema_history OWNER TO postgres")
+        .await?;
+    assert_eq!(migrator.fresh(admin, true).await?.applied.len(), 1);
+    assert!(!relation_present(admin, "create_grant.kept").await?);
+    assert!(relation_present(admin, "create_grant.applied_marker").await?);
+    Ok(())
+}
+
+async fn runner_owned_public_history(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    create_runner(&admin, admin_url).await?;
+    let mut config = runner_config(admin_url)?;
+    config.options("-c search_path=public,pg_catalog");
+    let runner = configured_pool(config, 1)?;
+    let ddl = admin.get().await?;
+    ddl.batch_execute(
+        "CREATE ROLE public_creator NOLOGIN;
+         CREATE ROLE public_database_owner NOLOGIN;
+         ALTER DATABASE postgres OWNER TO public_database_owner;
+         ALTER SCHEMA public OWNER TO pg_database_owner;
+         GRANT USAGE, CREATE ON SCHEMA public TO PUBLIC;
+         SET ROLE public_creator;
+         CREATE TABLE public.creator_table (id integer);
+         RESET ROLE;",
+    )
+    .await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id integer); INSERT INTO items VALUES (1);",
+    )?;
+    let migrator = configured("public", dir.path());
+    assert_eq!(migrator.up(&runner).await?.applied.len(), 1);
+    assert_eq!(migrator.status(&runner).await?.summary.pending, 0);
+    assert_eq!(migrator.validate(&runner).await?.summary.pending, 0);
+    assert!(migrator.plan_up(&runner).await?.migrations.is_empty());
+    assert!(
+        migrator
+            .repair(&runner)
+            .await?
+            .failed_rows_removed
+            .is_empty()
+    );
+    assert!(relation_present(&admin, "public.items").await?);
+    assert!(relation_present(&admin, "public.creator_table").await?);
+    assert_eq!(history_rows(&admin, "public").await?, 1);
+    ddl.batch_execute("ALTER SCHEMA public OWNER TO public_database_owner")
+        .await?;
+    assert_eq!(migrator.up(&runner).await?.skipped, 1);
     Ok(())
 }
 

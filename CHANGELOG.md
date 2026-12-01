@@ -6,26 +6,27 @@ All notable changes to Schemalane are documented here.
 
 ### Breaking changes
 
-- The history schema is trusted only when its owner is the effective role or a
-  superuser. A schema owned by `pg_database_owner` uses the database owner for
-  that check. No other role may have `CREATE`, including through membership.
-  `up` and `fresh` change `search_path` only after that check. `fresh` refuses
-  an untrusted schema instead of dropping it. Every mode, including the table
-  owner, requires the canonical history table: no extra constraints, no foreign
-  keys to or from the table, and no triggers. On PostgreSQL 14 and earlier,
-  revoke `CREATE` on `public` from `PUBLIC` before using that schema.
+- The history schema must be owned by the effective role, a superuser, or the
+  database owner, including through `pg_database_owner`. Every mode checks the
+  canonical history table structure. `fresh` checks the existing schema and
+  history before dropping the schema. Ordinary migrations with runner-owned
+  history support schema `CREATE` grants, including the `PUBLIC` grant on
+  `public` in PostgreSQL 14 and earlier and on upgraded databases.
 - All history reads and writes, including `status`, `info`, and `validate`, check
   the history table against the effective PostgreSQL role. Inherited ownership
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
   history owner on every connection and keep their history rows. Deferred
   commands require that ownership.
-- Outside deferred mode, anyone running as a different role, including when
-  history is superuser-owned, must explicitly opt in with
+- Outside deferred mode, opt out of direct ownership with
   `--allow-delegated-history-owner` or
-  `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Delegated
-  history must match the Schemalane table structure. Delegated reads and
-  writes now require an `ACCESS EXCLUSIVE` lock. Revoke table and column grants to
-  roles other than the owner and effective role.
+  `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Revoke schema
+  `CREATE` from `PUBLIC` and from roles other than the schema owner and runner,
+  including inherited grants. Delegated reads and writes need an `ACCESS
+  EXCLUSIVE` lock. A runner with `SELECT` can add `MAINTAIN` on PostgreSQL 17
+  and newer. PostgreSQL 16 and earlier require `UPDATE`, `DELETE`, or `TRUNCATE`
+  for the lock, so `SELECT` alone cannot support delegated reads. For all history
+  modes, revoke table and column grants to roles other than the history owner
+  and runner.
 
 ### Fixed
 
