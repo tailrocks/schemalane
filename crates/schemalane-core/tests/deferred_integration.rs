@@ -1645,7 +1645,12 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
             &[],
         )
         .await?;
-        assert!(fks.is_empty(), "foreign keys exist before apply: {fks:?}");
+        // The partial index is not allowlisted, so it applies the earlier index and
+        // both foreign keys before control returns. The unique index stays immediate.
+        assert!(
+            fks.contains("child_parent_id_fkey") && fks.contains("grandchild_child_fk"),
+            "partial index flushes foreign keys: {fks:?}"
+        );
         let indexes = strings(
             &pool,
             "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'bulk' AND tablename NOT LIKE 'flyway_schema_history%'",
@@ -1665,15 +1670,15 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
         );
 
         let status = deferred.deferred_status(&pool).await?;
+        assert_eq!(status.pending, 0);
         assert!(status.applied >= 1);
         assert_eq!(status.pending + status.applied, status.entries.len());
         assert!(status.entries.iter().any(|e| e.kind == DeferredKind::ForeignKey));
         assert!(status.entries.iter().any(|e| e.kind == DeferredKind::Index));
-        assert!(!deferred.verify_deferred(&pool).await?.ok);
+        assert!(deferred.verify_deferred(&pool).await?.ok);
 
-        // A plain run refuses to continue while objects are deferred.
-        let refused = migrator(&dir, "bulk").up(&pool).await;
-        assert!(matches!(refused, Err(SchemalaneError::DeferredPending(_))));
+        let continued = migrator(&dir, "bulk").up(&pool).await?;
+        assert!(continued.applied.is_empty());
 
         // Bulk load with COPY while the remaining objects are deferred.
         copy_rows(&pool, "bulk", "parent", "id, name", (1..=1000).map(|i| format!("{i}\tp{i}\n")).collect()).await?;
@@ -1699,7 +1704,7 @@ fn bulk_load_then_apply_deferred_matches_plain_up() -> TestResult {
             .with_parallelism(3)
             .with_session_setting("maintenance_work_mem", "64MB");
         let applied = deferred.apply_deferred(&pool, &options).await?;
-        assert_eq!(applied.applied.len(), status.pending);
+        assert!(applied.applied.is_empty());
         assert_eq!(applied.already_applied, status.applied);
         assert!(applied.applied.iter().all(|e| e.status == DeferredStatus::Applied));
 
@@ -3110,16 +3115,6 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
         let cases = [
             ("keep_only", &[("V1__objects.sql", KEEP_PENDING)][..]),
             (
-                "keep_partial",
-                &[
-                    ("V1__objects.sql", KEEP_PENDING),
-                    (
-                        "V2__partial.sql",
-                        "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0;",
-                    ),
-                ][..],
-            ),
-            (
                 "keep_brin",
                 &[
                     ("V1__objects.sql", KEEP_PENDING),
@@ -3218,15 +3213,7 @@ fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult
             "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$;",
         ),
         (
-            "V3__sql_string.sql",
-            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
-        ),
-        (
-            "V4__partial.sql",
-            "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0;",
-        ),
-        (
-            "V5__brin.sql",
+            "V3__brin.sql",
             "CREATE INDEX child_parent_brin ON child USING brin (parent_id);",
         ),
     ])?;
@@ -3256,10 +3243,106 @@ fn three_indexes_and_foreign_key_stay_deferred_after_later_files() -> TestResult
                 "SELECT pg_catalog.to_regclass('keep_later.child_parent') IS NULL \
              AND pg_catalog.to_regclass('keep_later.child_extra') IS NULL \
              AND pg_catalog.to_regclass('keep_later.parent_extra') IS NULL \
-             AND pg_catalog.to_regclass('keep_later.child_parent_open') IS NOT NULL \
              AND pg_catalog.to_regclass('keep_later.child_parent_brin') IS NOT NULL \
-             AND pg_catalog.to_regprocedure('keep_later.child_noop()') IS NOT NULL \
-             AND pg_catalog.to_regprocedure('keep_later.child_const()') IS NOT NULL",
+             AND pg_catalog.to_regprocedure('keep_later.child_noop()') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(present);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn sql_body_and_partial_index_flush_pending_work() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        for (schema, later) in [
+            (
+                "flush_sql",
+                "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
+            ),
+            (
+                "flush_partial",
+                "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0;",
+            ),
+        ] {
+            let (_temp, dir) = migrations(&[
+                ("V1__objects.sql", KEEP_THREE),
+                ("V2__later.sql", later),
+            ])?;
+            let kinds = pending_kinds(&pool, schema, &dir).await?;
+            assert!(
+                !kinds.iter().any(|kind| {
+                    *kind == DeferredKind::Index || *kind == DeferredKind::ForeignKey
+                }),
+                "{schema}: {kinds:?}"
+            );
+            let installed: bool = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT pg_catalog.to_regclass(format('%I.child_parent', $1::text)) IS NOT NULL \
+                     AND pg_catalog.to_regclass(format('%I.child_extra', $1::text)) IS NOT NULL \
+                     AND pg_catalog.to_regclass(format('%I.parent_extra', $1::text)) IS NOT NULL",
+                    &[&schema],
+                )
+                .await?
+                .get(0);
+            assert!(installed, "{schema}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn real_migration_shapes_keep_earlier_indexes_pending() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        ("V1__objects.sql", KEEP_THREE),
+        (
+            "V2__shapes.sql",
+            "COMMENT ON TABLE child IS 'child rows'; \
+             COMMENT ON COLUMN child.parent_id IS 'parent'; \
+             CREATE TABLE notes (id bigint PRIMARY KEY, body bigint NOT NULL); \
+             CREATE INDEX notes_body ON notes (body); \
+             CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+             CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION notes_touch();",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let kinds = pending_kinds(&pool, "keep_shapes", &dir).await?;
+        assert!(kinds.contains(&DeferredKind::ForeignKey), "{kinds:?}");
+        assert!(
+            kinds
+                .iter()
+                .filter(|kind| **kind == DeferredKind::Index)
+                .count()
+                >= 3,
+            "{kinds:?}"
+        );
+        let present: bool = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT pg_catalog.to_regclass('keep_shapes.child_parent') IS NULL \
+                 AND pg_catalog.to_regclass('keep_shapes.child_extra') IS NULL \
+                 AND pg_catalog.to_regclass('keep_shapes.parent_extra') IS NULL \
+                 AND pg_catalog.to_regclass('keep_shapes.notes') IS NOT NULL \
+                 AND pg_catalog.to_regclass('keep_shapes.notes_body') IS NULL \
+                 AND EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_trigger t \
+                   JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                   WHERE n.nspname = 'keep_shapes' AND t.tgname = 'notes_touch' \
+                   AND NOT t.tgisinternal)",
                 &[],
             )
             .await?
@@ -3413,7 +3496,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             name: "partial_steal",
             sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX ON t (a) WHERE a > 0;",
             expect: Expect::Match {
-                indexes: 1,
+                indexes: 0,
                 foreign_keys: 0,
             },
         },
@@ -3429,7 +3512,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             name: "two_then_partial",
             sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX ON t (b); CREATE INDEX ON t (a) WHERE a > 0;",
             expect: Expect::Match {
-                indexes: 2,
+                indexes: 0,
                 foreign_keys: 0,
             },
         },
@@ -3437,7 +3520,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             name: "named_partial",
             sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX named_b ON t (b) WHERE b > 0;",
             expect: Expect::Match {
-                indexes: 1,
+                indexes: 0,
                 foreign_keys: 0,
             },
         },
@@ -3453,7 +3536,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             name: "multi_column",
             sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a, b); CREATE INDEX ON t (a, b) WHERE a > 0;",
             expect: Expect::Match {
-                indexes: 1,
+                indexes: 0,
                 foreign_keys: 0,
             },
         },
@@ -3469,7 +3552,7 @@ fn unnamed_object_cases() -> [Case<'static>; 15] {
             name: "quoted_names",
             sql: "CREATE TABLE \"T\" (\"A\" int); CREATE INDEX ON \"T\" (\"A\"); CREATE INDEX ON \"T\" (\"A\") WHERE \"A\" > 0;",
             expect: Expect::Match {
-                indexes: 1,
+                indexes: 0,
                 foreign_keys: 0,
             },
         },
@@ -3538,7 +3621,7 @@ fn unnamed_objects_match_plain_execution() -> TestResult {
                     name: "long_ascii",
                     sql: &long_sql,
                     expect: Expect::Match {
-                        indexes: 1,
+                        indexes: 0,
                         foreign_keys: 0,
                     },
                 },
@@ -3553,7 +3636,7 @@ fn unnamed_objects_match_plain_execution() -> TestResult {
                     name: "unicode_boundary",
                     sql: &unicode_sql,
                     expect: Expect::Match {
-                        indexes: 1,
+                        indexes: 0,
                         foreign_keys: 0,
                     },
                 },
@@ -3735,16 +3818,17 @@ fn later_migration_index_dependencies_pg19() -> TestResult {
 }
 
 fn later_migration_index_dependencies(tag: &str) -> TestResult {
+    let container = format!("schemalane-deferred-classes-pg{tag}");
     let node = Postgres::default()
         .with_tag(tag)
-        .with_container_name(format!("schemalane-deferred-classes-pg{tag}"))
+        .with_container_name(container.clone())
         .start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let pool = create_pool(&db_url, 2)?;
         let mut failures = Vec::new();
         for case in LATER_INDEX_CASES {
-            if let Err(error) = compare_later_index_case(&pool, case).await {
+            if let Err(error) = compare_later_index_case(&pool, case, &container).await {
                 failures.push(format!("{}: {error}", case.name));
             }
         }
@@ -3757,7 +3841,12 @@ fn later_migration_index_dependencies(tag: &str) -> TestResult {
     })
 }
 
-async fn compare_later_index_case(pool: &Pool, case: &LaterIndexCase) -> TestResult {
+async fn compare_later_index_case(
+    pool: &Pool,
+    case: &LaterIndexCase,
+    container: &str,
+) -> TestResult {
+    let mut dumps = Vec::new();
     for (mode, defer) in [("plain", false), ("bulk", true)] {
         let schema = format!("{}_{mode}", case.name);
         let first = format!(
@@ -3805,8 +3894,76 @@ async fn compare_later_index_case(pool: &Pool, case: &LaterIndexCase) -> TestRes
         {
             return Err(format!("{mode} replay failed: {}", later_index_error(&error)).into());
         }
+        dumps.push(schema_dump(container, &schema)?);
     }
-    Ok(())
+    match dumps.as_slice() {
+        [plain, deferred] => same_dump(plain, deferred),
+        _ => Ok(()),
+    }
+}
+
+fn schema_dump(container: &str, schema: &str) -> Result<String, Box<dyn Error + 'static>> {
+    let history = format!("{schema}.flyway_schema_history");
+    let sidecar = format!("{schema}.flyway_schema_history_deferred");
+    let output = std::process::Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "pg_dump",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-n",
+            schema,
+            "--schema-only",
+            "--no-owner",
+            "--no-privileges",
+            "--exclude-table",
+            &history,
+            "--exclude-table",
+            &sidecar,
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "pg_dump {schema}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(normalize_dump(&String::from_utf8(output.stdout)?, schema))
+}
+
+fn normalize_dump(dump: &str, schema: &str) -> String {
+    dump.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("\\restrict ") && !trimmed.starts_with("\\unrestrict ")
+        })
+        .map(|line| line.replace(schema, "SCHEMA"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn same_dump(plain: &str, deferred: &str) -> TestResult {
+    if plain == deferred {
+        return Ok(());
+    }
+    let mismatch = plain
+        .lines()
+        .zip(deferred.lines())
+        .enumerate()
+        .find(|(_, (left, right))| left != right);
+    let detail = match mismatch {
+        Some((index, (left, right))) => format!("line {}: {left} != {right}", index + 1),
+        None => format!(
+            "length {} != {}",
+            plain.lines().count(),
+            deferred.lines().count()
+        ),
+    };
+    Err(format!("pg_dump differs: {detail}").into())
 }
 
 fn later_index_error(error: &SchemalaneError) -> String {

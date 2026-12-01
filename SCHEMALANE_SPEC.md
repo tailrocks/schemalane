@@ -153,8 +153,14 @@ expected default operator class in `pg_catalog`. Expressions, predicates, explic
 collations or operator classes, storage options, tablespaces, and other access
 methods run in migration order. Indexes on partitioned tables, materialized views,
 or unsupported column types also run in migration order. `IF NOT EXISTS`,
-`NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. Schemalane may apply earlier pending
-indexes before an index that runs in migration order.
+`NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. A later
+statement flushes every pending index and foreign key unless it matches an
+allowlist of shapes that cannot observe them: a plain index build with no
+expression or predicate, a plain `CREATE TABLE` with no default, check, or
+`LIKE`, a comment on a different object, a `plpgsql` function with no `%TYPE`,
+an enum type, and utilities such as `SET`, `SHOW`, `LISTEN`, `NOTIFY`, and
+`CHECKPOINT`. A predicate, an index expression, a SQL function body, `%TYPE`,
+`LOCK`, and a comment on the pending object flush first.
 Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
 When any event trigger exists, Schemalane runs new statements in migration order
 instead of deferring them. If an event trigger appears while deferred work is
@@ -162,7 +168,7 @@ pending, Schemalane refuses to flush or apply that work. Remove the trigger befo
 continuing. A regular BEFORE UPDATE trigger on an ordinary non-inherited table can
 be created without flushing pending work when it has no column list, WHEN clause,
 transition relations, or constraint attributes. Other trigger forms flush pending
-work. Unrelated utility statements can still run without a flush.
+work. Other statements flush pending work unless they are on that allowlist.
 When a transactional migration executes SQL that may queue deferred triggers,
 pending comments and their objects are flushed before commit, even if no trigger
 was queued. This preserves what a trigger can observe at commit. For example, a

@@ -291,9 +291,9 @@ impl Deferral<'_> {
                     .cloned(),
             );
         }
-        // A later partial or BRIN index is built in place. It does not need an
-        // earlier eligible index, or that index's foreign key, to exist yet.
-        // Its generated name still has to avoid names reserved by pending indexes.
+        // An ineligible plain index build can still reserve a name a pending index
+        // needs. Predicates and expressions are not exempt: the classifier already
+        // requires their flush, and this pass only adds indexes it left pending.
         if let Some(NodeEnum::IndexStmt(index)) = node
             && index.where_clause.is_none()
             && !index.access_method.eq_ignore_ascii_case("brin")
@@ -359,8 +359,7 @@ impl Deferral<'_> {
             || matches!(
                 node,
                 Some(
-                    NodeEnum::CreateStmt(_)
-                        | NodeEnum::AlterTableStmt(_)
+                    NodeEnum::AlterTableStmt(_)
                         | NodeEnum::RenameStmt(_)
                         | NodeEnum::AlterObjectSchemaStmt(_)
                 )

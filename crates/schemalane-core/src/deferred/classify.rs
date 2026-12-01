@@ -456,6 +456,10 @@ fn dml_target(node: &NodeEnum) -> Option<&str> {
 
 /// Returns the pending entries that must be applied before `node` executes so that it sees
 /// the same schema it would see after a plain migration.
+///
+/// Every pending object is flushed unless `node` matches an allowlisted shape. Each shape is
+/// one PostgreSQL statement form that cannot observe a pending index or foreign key, except
+/// for the objects the shape resolves by name.
 pub(crate) fn entries_to_flush<'a>(
     node: &NodeEnum,
     pending: &'a [DeferredEntry],
@@ -463,119 +467,9 @@ pub(crate) fn entries_to_flush<'a>(
     if pending.is_empty() {
         return Vec::new();
     }
-    // ALL DEFERRED sets transaction-wide trigger state, including for constraints
-    // installed later. IMMEDIATE and named constraints must see installed FKs.
-    if matches!(node, NodeEnum::ConstraintsSetStmt(stmt) if stmt.constraints.is_empty() && stmt.deferred)
-    {
-        return Vec::new();
-    }
-    let depends = depends_on_pending(node, pending);
-    let mut due = match node {
-        _ if let Some(target) = dml_target(node) => flush_for_dml(node, target, pending),
-        NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
-            let mut due = flush_for_alter_table(alter, pending);
-            if depends {
-                due.extend(catalog_dependencies(pending));
-            }
-            due
-        }
-        // Inherited constraints can have names absent from the parent FK's SQL.
-        NodeEnum::ConstraintsSetStmt(_) => pending
-            .iter()
-            .filter(|entry| entry.kind == DeferredKind::ForeignKey)
-            .collect(),
-        NodeEnum::CreateStmt(create)
-            if create.inh_relations.is_empty()
-                && !create
-                    .table_elts
-                    .iter()
-                    .any(|elt| matches!(elt.node.as_ref(), Some(NodeEnum::TableLikeClause(_)))) =>
-        {
-            let constraint_names = stated_constraint_names(create);
-            let mut due: Vec<&DeferredEntry> = pending
-                .iter()
-                .filter(|entry| {
-                    create.relation.as_ref().is_some_and(|rel| {
-                        entry.kind.is_index()
-                            && entry.created_name().is_none_or(|name| name == rel.relname)
-                    }) || create
-                        .table_elts
-                        .iter()
-                        .any(|elt| references_unique_index(elt, entry))
-                        || constraint_names
-                            .iter()
-                            .any(|name| entry.created_name() == Some(name.as_str()))
-                })
-                .collect();
-            if depends {
-                due.extend(catalog_dependencies(pending));
-            }
-            due
-        }
-        // A reg* cast, including regclass('name'), is bound while the statement runs.
-        // A predicate that names a pending index or foreign key is not independent either.
-        NodeEnum::IndexStmt(_) if depends => catalog_dependencies(pending),
-        NodeEnum::IndexStmt(index) if !index.idxname.is_empty() => pending
-            .iter()
-            .filter(|entry| {
-                entry.kind.is_index() && entry.created_name() == Some(index.idxname.as_str())
-            })
-            .collect(),
-        // SQL-standard bodies and LANGUAGE sql string bodies are parsed at creation.
-        // plpgsql is not, so a reg* literal there does not force a flush.
-        NodeEnum::CreateFunctionStmt(function) if function_needs_pending(function, pending) => {
-            pending.iter().collect()
-        }
-        // DO runs its body immediately. Flush unless that body provably names nothing pending.
-        NodeEnum::DoStmt(stmt) if do_needs_pending(stmt, pending) => pending.iter().collect(),
-        // These utility statements do not depend on deferred indexes or foreign keys.
-        // In particular, locking a table does not require its indexes or constraints.
-        NodeEnum::CreateEnumStmt(_)
-        | NodeEnum::CreateFunctionStmt(_)
-        | NodeEnum::DoStmt(_)
-        | NodeEnum::IndexStmt(_)
-        | NodeEnum::VariableSetStmt(_)
-        | NodeEnum::VariableShowStmt(_)
-        | NodeEnum::LockStmt(_)
-        | NodeEnum::ListenStmt(_)
-        | NodeEnum::NotifyStmt(_)
-        | NodeEnum::UnlistenStmt(_)
-        | NodeEnum::CheckPointStmt(_) => Vec::new(),
-        NodeEnum::CommentStmt(comment)
-            if comment.objtype != ObjectType::ObjectIndex as i32
-                && comment.objtype != ObjectType::ObjectTabconstraint as i32 =>
-        {
-            Vec::new()
-        }
-        NodeEnum::RenameStmt(rename) if rename.rename_type == ObjectType::ObjectSchema as i32 => {
-            pending.iter().collect()
-        }
-        NodeEnum::RenameStmt(rename) if rename.rename_type == ObjectType::ObjectColumn as i32 => {
-            // PostgreSQL propagates a parent column rename to descendants. The
-            // parsed name alone cannot identify every affected deferred object.
-            pending.iter().collect()
-        }
-        // A comment names its object. The table in `COMMENT ON CONSTRAINT ... ON child`
-        // is not a request to build every deferred index and foreign key on that table.
-        NodeEnum::CommentStmt(_) => flush_for_comment(node, pending),
-        NodeEnum::AlterTableStmt(_)
-        | NodeEnum::RenameStmt(_)
-        | NodeEnum::AlterObjectSchemaStmt(_) => flush_for_named_objects(node, pending),
-        NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectTable as i32 => {
-            // Dropping a parent can affect descendants absent from the parsed names.
-            pending.iter().collect()
-        }
-        NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectIndex as i32 => {
-            let mut due = flush_for_named_objects(node, pending);
-            due.extend(
-                pending
-                    .iter()
-                    .filter(|entry| entry.kind == DeferredKind::ForeignKey),
-            );
-            due
-        }
-        // Unknown or opaque statements can execute SQL that the parser cannot see.
-        _ => pending.iter().collect(),
+    let mut due = match observed(node, pending) {
+        Observed::All => pending.iter().collect(),
+        Observed::Only(due) => due,
     };
     for foreign_key in due
         .clone()
@@ -593,29 +487,279 @@ pub(crate) fn entries_to_flush<'a>(
     due
 }
 
-fn comment_object_name(node: &NodeEnum) -> Option<&str> {
-    let NodeEnum::CommentStmt(comment) = node else {
-        return None;
-    };
-    let NodeEnum::List(object) = comment.object.as_ref()?.node.as_ref()? else {
-        return None;
-    };
-    let parts: Vec<&str> = object
-        .items
-        .iter()
-        .map(|item| match item.node.as_ref() {
-            Some(NodeEnum::String(value)) => Some(value.sval.as_str()),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    match (
-        ObjectType::try_from(comment.objtype).ok()?,
-        parts.as_slice(),
-    ) {
-        (ObjectType::ObjectIndex, [name] | [_, name])
-        | (ObjectType::ObjectTabconstraint, [_, name] | [_, _, name]) => Some(*name),
-        _ => None,
+enum Observed<'a> {
+    All,
+    Only(Vec<&'a DeferredEntry>),
+}
+
+fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
+    match node {
+        // ALL DEFERRED sets a transaction flag. It does not look up constraints, and the flag
+        // applies to foreign keys installed later in the same transaction.
+        NodeEnum::ConstraintsSetStmt(stmt) if stmt.constraints.is_empty() && stmt.deferred => {
+            Observed::Only(Vec::new())
+        }
+        // Any other SET CONSTRAINTS resolves constraint names, including generated names that
+        // are not written in the statement. It reads pg_constraint, not non-constraint indexes.
+        NodeEnum::ConstraintsSetStmt(_) => Observed::Only(
+            pending
+                .iter()
+                .filter(|entry| entry.kind == DeferredKind::ForeignKey)
+                .collect(),
+        ),
+        // INSERT, UPDATE, DELETE, MERGE, and COPY check the foreign keys and unique indexes of
+        // the tables they write. A non-unique index is not consulted. Triggers, rules, and
+        // policies are a separate catalog check in the migration runner.
+        _ if let Some(target) = dml_target(node) => {
+            Observed::Only(flush_for_dml(node, target, pending))
+        }
+        // ALTER TABLE is allowlisted per command. A reg* cast or a mentioned pending name can
+        // see every deferred index and foreign key, which the plain command would also see.
+        NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
+            let mut due = flush_for_alter_table(alter, pending);
+            if depends_on_pending(node, pending) {
+                due.extend(catalog_dependencies(pending));
+            }
+            Observed::Only(due)
+        }
+        // A plain CREATE TABLE resolves type names, the new relation name, constraint names,
+        // and the unique index a foreign key references. It has no default, check, LIKE, or
+        // inheritance expression that could call a function.
+        NodeEnum::CreateStmt(create) if plain_create_table(create) => {
+            Observed::Only(plain_table_observations(create, pending))
+        }
+        // A plain index build scans the named table's heap. With no expression and no
+        // predicate, PostgreSQL does not call user code that could read another index. It does
+        // resolve the new index name and the target table in pg_class.
+        NodeEnum::IndexStmt(index) if plain_index_build(index) => {
+            Observed::Only(index_name_hits(index, pending))
+        }
+        // These shapes do not resolve a pending index or foreign key. See `observes_nothing`.
+        node if observes_nothing(node) => Observed::Only(Vec::new()),
+        // A comment resolves one named object. PostgreSQL does not read a different pending
+        // index. The named object is flushed so "missing" and "wrong relation kind" stay distinct.
+        NodeEnum::CommentStmt(_) => Observed::Only(flush_for_comment(node, pending)),
+        // A schema rename can move every pending object. A column rename propagates to
+        // descendants whose names are absent from this statement.
+        NodeEnum::RenameStmt(rename)
+            if matches!(
+                ObjectType::try_from(rename.rename_type),
+                Ok(ObjectType::ObjectSchema | ObjectType::ObjectColumn)
+            ) =>
+        {
+            Observed::All
+        }
+        NodeEnum::AlterTableStmt(_)
+        | NodeEnum::RenameStmt(_)
+        | NodeEnum::AlterObjectSchemaStmt(_) => {
+            Observed::Only(flush_for_named_objects(node, pending))
+        }
+        // Dropping a parent can affect descendants absent from the parsed names.
+        NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectTable as i32 => {
+            Observed::All
+        }
+        NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectIndex as i32 => {
+            let mut due = flush_for_named_objects(node, pending);
+            due.extend(
+                pending
+                    .iter()
+                    .filter(|entry| entry.kind == DeferredKind::ForeignKey),
+            );
+            Observed::Only(due)
+        }
+        // Not allowlisted: expressions, predicates, SQL bodies, %TYPE, LOCK, DO, views used as
+        // the comment target of a pending index are handled above only when the name matches.
+        // Every other statement can observe a pending object, so all of them are flushed.
+        _ => Observed::All,
     }
+}
+
+/// Shapes whose execution cannot read a pending index or foreign key.
+///
+/// A plain plpgsql function stores its body as text. The built-in validator parses
+/// that text and resolves `%TYPE`, which this shape excludes, and it does not execute
+/// the body or call another validator. `CREATE TYPE ... AS ENUM` writes `pg_type` and
+/// `pg_enum`. `SET`, `SHOW`, `LISTEN`, `NOTIFY`, `UNLISTEN`, and `CHECKPOINT` do not
+/// resolve relations.
+fn observes_nothing(node: &NodeEnum) -> bool {
+    match node {
+        NodeEnum::CreateFunctionStmt(function) => plain_plpgsql(function),
+        NodeEnum::CreateEnumStmt(_)
+        | NodeEnum::VariableSetStmt(_)
+        | NodeEnum::VariableShowStmt(_)
+        | NodeEnum::ListenStmt(_)
+        | NodeEnum::NotifyStmt(_)
+        | NodeEnum::UnlistenStmt(_)
+        | NodeEnum::CheckPointStmt(_) => true,
+        _ => false,
+    }
+}
+
+fn plain_index_build(index: &IndexStmt) -> bool {
+    index.where_clause.is_none()
+        && index.exclude_op_names.is_empty()
+        && !index.index_params.is_empty()
+        && index
+            .index_params
+            .iter()
+            .chain(&index.index_including_params)
+            .all(plain_index_column)
+}
+
+fn index_name_hits<'a>(index: &IndexStmt, pending: &'a [DeferredEntry]) -> Vec<&'a DeferredEntry> {
+    let mut names = Vec::new();
+    if !index.idxname.is_empty() {
+        names.push(index.idxname.as_str());
+    }
+    if let Some(relation) = &index.relation {
+        names.push(relation.relname.as_str());
+    }
+    pending
+        .iter()
+        .filter(|entry| {
+            entry.kind.is_index()
+                && entry
+                    .created_name()
+                    .is_some_and(|name| names.contains(&name))
+        })
+        .collect()
+}
+
+fn plain_create_table(create: &CreateStmt) -> bool {
+    create.inh_relations.is_empty()
+        && create.partbound.is_none()
+        && create.partspec.is_none()
+        && create.of_typename.is_none()
+        && create.options.is_empty()
+        && create.tablespacename.is_empty()
+        && create.access_method.is_empty()
+        && !create.if_not_exists
+        // The parser stores ONCOMMIT_NOOP for a table with no ON COMMIT clause.
+        // PRESERVE, DELETE, and DROP belong to temporary tables.
+        && create.oncommit == pg_query::protobuf::OnCommitAction::OncommitNoop as i32
+        && create.relation.as_ref().is_some_and(|relation| {
+            matches!(relation.relpersistence.as_str(), "" | "p")
+        })
+        && create.table_elts.iter().all(plain_table_element)
+        && create.constraints.iter().all(plain_key_constraint)
+        && create.nnconstraints.iter().all(plain_key_constraint)
+}
+
+fn plain_table_element(node: &Node) -> bool {
+    match node.node.as_ref() {
+        Some(NodeEnum::ColumnDef(column)) => plain_column(column),
+        Some(NodeEnum::Constraint(_)) => plain_key_constraint(node),
+        _ => false,
+    }
+}
+
+fn plain_column(column: &ColumnDef) -> bool {
+    let Some(ty) = &column.type_name else {
+        return false;
+    };
+    !ty.pct_type
+        && !ty.names.is_empty()
+        && column.raw_default.is_none()
+        && column.cooked_default.is_none()
+        && column.identity.is_empty()
+        && column.generated.is_empty()
+        && column.coll_clause.is_none()
+        && column.fdwoptions.is_empty()
+        && column.constraints.iter().all(plain_key_constraint)
+}
+
+fn plain_key_constraint(node: &Node) -> bool {
+    let Some(NodeEnum::Constraint(constraint)) = node.node.as_ref() else {
+        return false;
+    };
+    let Ok(kind) = ConstrType::try_from(constraint.contype) else {
+        return false;
+    };
+    matches!(
+        kind,
+        ConstrType::ConstrNull
+            | ConstrType::ConstrNotnull
+            | ConstrType::ConstrPrimary
+            | ConstrType::ConstrUnique
+            | ConstrType::ConstrForeign
+            | ConstrType::ConstrAttrDeferrable
+            | ConstrType::ConstrAttrNotDeferrable
+            | ConstrType::ConstrAttrDeferred
+            | ConstrType::ConstrAttrImmediate
+            | ConstrType::ConstrAttrEnforced
+            | ConstrType::ConstrAttrNotEnforced
+    ) && constraint.raw_expr.is_none()
+        && constraint.where_clause.is_none()
+        && constraint.exclusions.is_empty()
+        && constraint.options.is_empty()
+        && constraint.indexname.is_empty()
+        && constraint.indexspace.is_empty()
+        && constraint.access_method.is_empty()
+        && constraint.cooked_expr.is_empty()
+        && constraint.generated_when.is_empty()
+        && constraint.generated_kind.is_empty()
+}
+
+fn plain_table_observations<'a>(
+    create: &CreateStmt,
+    pending: &'a [DeferredEntry],
+) -> Vec<&'a DeferredEntry> {
+    let constraint_names = stated_constraint_names(create);
+    let table_name = create.relation.as_ref().map(|rel| rel.relname.as_str());
+    pending
+        .iter()
+        .filter(|entry| {
+            table_name
+                .is_some_and(|name| entry.kind.is_index() && entry.created_name() == Some(name))
+                || create
+                    .table_elts
+                    .iter()
+                    .chain(&create.constraints)
+                    .any(|elt| references_unique_index(elt, entry))
+                || constraint_names
+                    .iter()
+                    .any(|name| entry.created_name() == Some(name.as_str()))
+        })
+        .collect()
+}
+
+fn plain_plpgsql(function: &pg_query::protobuf::CreateFunctionStmt) -> bool {
+    if function.is_procedure || function.sql_body.is_some() {
+        return false;
+    }
+    let Some(language) = option_text(&function.options, "language") else {
+        return false;
+    };
+    if !language.eq_ignore_ascii_case("plpgsql") {
+        return false;
+    }
+    if !function.options.iter().all(|option| {
+        let Some(NodeEnum::DefElem(elem)) = option.node.as_ref() else {
+            return false;
+        };
+        matches!(
+            elem.defname.to_ascii_lowercase().as_str(),
+            "language" | "as"
+        )
+    }) {
+        return false;
+    }
+    let Some(body) = as_body(&function.options) else {
+        return false;
+    };
+    let body = body.to_ascii_lowercase();
+    if body.contains("%type") || body.contains("%rowtype") {
+        return false;
+    }
+    if function.return_type.as_ref().is_some_and(|ty| ty.pct_type) {
+        return false;
+    }
+    function.parameters.iter().all(|param| {
+        let Some(NodeEnum::FunctionParameter(param)) = param.node.as_ref() else {
+            return false;
+        };
+        param.defexpr.is_none() && param.arg_type.as_ref().is_none_or(|ty| !ty.pct_type)
+    })
 }
 
 fn catalog_dependencies(pending: &[DeferredEntry]) -> Vec<&DeferredEntry> {
@@ -687,28 +831,6 @@ fn text_has_reg_cast(text: &str) -> bool {
     })
 }
 
-/// SQL-standard bodies are planned at creation. A `LANGUAGE sql` string body is too,
-/// unless its parse tree names no `reg*` literal and no pending index.
-fn function_needs_pending(
-    function: &pg_query::protobuf::CreateFunctionStmt,
-    pending: &[DeferredEntry],
-) -> bool {
-    if function.sql_body.is_some() {
-        return true;
-    }
-    match option_text(&function.options, "language").as_deref() {
-        Some(language) if language.eq_ignore_ascii_case("sql") => !as_body(&function.options)
-            .is_some_and(|body| body_provably_independent(&body, pending)),
-        Some(_) => false,
-        None => true,
-    }
-}
-
-/// A `DO` block executes now. Flush when its body cannot be shown to avoid pending indexes.
-fn do_needs_pending(stmt: &pg_query::protobuf::DoStmt, pending: &[DeferredEntry]) -> bool {
-    !as_body(&stmt.args).is_some_and(|body| body_provably_independent(&body, pending))
-}
-
 fn option_text(options: &[Node], name: &str) -> Option<String> {
     let arg = option_arg(options, name)?;
     node_text(arg).map(str::to_owned)
@@ -745,38 +867,6 @@ fn node_text(node: &Node) -> Option<&str> {
     match node.node.as_ref()? {
         NodeEnum::String(value) => Some(value.sval.as_str()),
         _ => None,
-    }
-}
-
-fn body_provably_independent(body: &str, pending: &[DeferredEntry]) -> bool {
-    let Ok(parsed) = pg_query::parse(body, 0) else {
-        return false;
-    };
-    let Ok(value) = serde_json::to_value(&parsed.protobuf) else {
-        return false;
-    };
-    let names: Vec<&str> = pending
-        .iter()
-        .filter(|entry| entry.kind.is_index())
-        .filter_map(DeferredEntry::created_name)
-        .collect();
-    !value_binds_pending(&value, &names)
-}
-
-fn value_binds_pending(value: &serde_json::Value, index_names: &[&str]) -> bool {
-    match value {
-        serde_json::Value::Object(map) => {
-            cast_is_reg(map)
-                || call_is_reg(map)
-                || map
-                    .values()
-                    .any(|child| value_binds_pending(child, index_names))
-        }
-        serde_json::Value::Array(items) => items
-            .iter()
-            .any(|child| value_binds_pending(child, index_names)),
-        serde_json::Value::String(text) => index_names.iter().any(|name| text == *name),
-        _ => false,
     }
 }
 
@@ -855,18 +945,54 @@ fn is_reg_type(name: &str) -> bool {
     REG_TYPES.iter().any(|reg| name.eq_ignore_ascii_case(reg))
 }
 
-/// Flushes the deferred object a comment names, not every object on its table.
+/// Flushes the deferred object a comment resolves, not every object on its table.
+///
+/// A relation comment looks the name up in `pg_class`. A constraint comment looks the
+/// constraint name up in `pg_constraint`. Either lookup can see only that name.
 fn flush_for_comment<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&'a DeferredEntry> {
-    let Some(name) = comment_object_name(node) else {
+    let Some((kind, parts)) = comment_target(node) else {
         return pending.iter().collect();
     };
-    pending
+    match (kind, parts.as_slice()) {
+        (ObjectType::ObjectIndex, [name] | [_, name])
+        | (ObjectType::ObjectTabconstraint, [_, name] | [_, _, name]) => pending
+            .iter()
+            .filter(|entry| {
+                entry.object_name.as_deref() == Some(*name)
+                    || entry.resolved_name.as_deref() == Some(*name)
+            })
+            .collect(),
+        (
+            ObjectType::ObjectTable
+            | ObjectType::ObjectView
+            | ObjectType::ObjectMatview
+            | ObjectType::ObjectSequence,
+            [name] | [_, name],
+        )
+        | (ObjectType::ObjectColumn, [name, _] | [_, name, _]) => pending
+            .iter()
+            .filter(|entry| entry.kind.is_index() && entry.created_name() == Some(*name))
+            .collect(),
+        _ => pending.iter().collect(),
+    }
+}
+
+fn comment_target(node: &NodeEnum) -> Option<(ObjectType, Vec<&str>)> {
+    let NodeEnum::CommentStmt(comment) = node else {
+        return None;
+    };
+    let NodeEnum::List(object) = comment.object.as_ref()?.node.as_ref()? else {
+        return None;
+    };
+    let parts = object
+        .items
         .iter()
-        .filter(|entry| {
-            entry.object_name.as_deref() == Some(name)
-                || entry.resolved_name.as_deref() == Some(name)
+        .map(|item| match item.node.as_ref() {
+            Some(NodeEnum::String(value)) => Some(value.sval.as_str()),
+            _ => None,
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some((ObjectType::try_from(comment.objtype).ok()?, parts))
 }
 
 fn flush_for_named_objects<'a>(
@@ -1391,27 +1517,33 @@ mod tests {
     fn sql_standard_bodies_and_reg_literals_flush_pending_objects() {
         let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
         let flush = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
-        assert_eq!(
-            flush("CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'"),
-            0
-        );
-        assert_eq!(
-            flush("CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql RETURN 1"),
-            1
-        );
-        assert_eq!(
-            flush(
-                "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql RETURN 't_idx'::regclass"
-            ),
-            1
-        );
         for sql in [
+            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql RETURN 1",
+            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql RETURN 't_idx'::regclass",
             "CREATE FUNCTION cast_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT CAST('other' AS regclass) $$",
             "CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'other'::pg_catalog.regclass $$",
             "CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass 'other' $$",
             "CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'other' :: regclass $$",
             "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass('t_idx') $$",
             "CREATE FUNCTION named_idx() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t_idx $$",
+            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'",
+            "CREATE FUNCTION plain_idx() RETURNS int LANGUAGE sql AS $$ SELECT CAST(1 AS int) $$",
+            "CREATE FUNCTION from_table() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t $$",
+            "DO $$ BEGIN PERFORM 't_idx'::regclass; END $$",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL AND 't_idx'::regclass IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE regclass('t_idx') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE pg_catalog.regclass('t_idx') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE regclass('other') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE to_regclass('t_idx') IS NOT NULL",
+            "CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL",
+            "CREATE INDEX call_idx ON t ((regclass('t_idx')))",
+            "ALTER TABLE t ADD CONSTRAINT t_idx_seen CHECK (regclass('t_idx') IS NOT NULL)",
+            "ALTER TABLE t ALTER COLUMN a SET DEFAULT (regclass('t_idx'))::int",
+            "CREATE TABLE u (a int DEFAULT (regclass('t_idx'))::int)",
+            "CREATE VIEW v AS SELECT 1 FROM t_idx",
+            "LOCK TABLE t_idx IN ACCESS SHARE MODE",
         ] {
             assert_eq!(flush(sql), 1, "{sql}");
         }
@@ -1422,46 +1554,14 @@ mod tests {
             "CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass 't_idx'; END $$",
             "CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx' :: regclass; END $$",
             "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
-            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'",
-            "CREATE FUNCTION plain_idx() RETURNS int LANGUAGE sql AS $$ SELECT CAST(1 AS int) $$",
-            "CREATE FUNCTION from_table() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t $$",
+            "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass('t_idx'); END $$",
         ] {
             assert_eq!(flush(sql), 0, "{sql}");
         }
-        assert_eq!(flush("DO $$ BEGIN PERFORM 't_idx'::regclass; END $$"), 1);
-        assert_eq!(
-            flush(
-                "CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL AND 't_idx'::regclass IS NOT NULL"
-            ),
-            1
-        );
-        for sql in [
-            "CREATE INDEX partial_idx ON t (a) WHERE regclass('t_idx') IS NOT NULL",
-            "CREATE INDEX partial_idx ON t (a) WHERE pg_catalog.regclass('t_idx') IS NOT NULL",
-            "CREATE INDEX partial_idx ON t (a) WHERE regclass('other') IS NOT NULL",
-            "CREATE INDEX partial_idx ON t (a) WHERE to_regclass('t_idx') IS NOT NULL",
-            "CREATE INDEX call_idx ON t ((regclass('t_idx')))",
-            "ALTER TABLE t ADD CONSTRAINT t_idx_seen CHECK (regclass('t_idx') IS NOT NULL)",
-            "ALTER TABLE t ALTER COLUMN a SET DEFAULT (regclass('t_idx'))::int",
-            "CREATE TABLE u (a int DEFAULT (regclass('t_idx'))::int)",
-            "CREATE VIEW v AS SELECT 1 FROM t_idx",
-        ] {
-            assert_eq!(flush(sql), 1, "{sql}");
-        }
-        assert_eq!(
-            flush("CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL"),
-            0
-        );
-        assert_eq!(
-            flush(
-                "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass('t_idx'); END $$"
-            ),
-            0
-        );
     }
 
     #[test]
-    fn later_function_partial_and_brin_keep_three_indexes_and_foreign_key() {
+    fn allowlisted_shapes_keep_three_indexes_and_foreign_key() {
         let mut second = pending_entry(DeferredKind::Index, "child", Some("child_extra"));
         second.seq = 2;
         let mut third = pending_entry(DeferredKind::Index, "parent", Some("parent_extra"));
@@ -1477,11 +1577,27 @@ mod tests {
         let flush = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
         for sql in [
             "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$",
-            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
-            "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0",
             "CREATE INDEX child_parent_brin ON child USING brin (parent_id)",
+            "COMMENT ON TABLE child IS 'child rows'",
+            "COMMENT ON COLUMN child.parent_id IS 'parent'",
+            "CREATE TABLE notes (id bigint PRIMARY KEY, body bigint NOT NULL)",
+            "CREATE INDEX notes_body ON notes (body)",
+            "CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TYPE mood AS ENUM ('calm', 'busy')",
         ] {
             assert_eq!(flush(sql), 0, "{sql}");
+        }
+        // SQL bodies and predicates are planned or executed at creation. A trigger is
+        // flushed here; the migration runner separately keeps a catalog-checked
+        // BEFORE UPDATE trigger on an ordinary table.
+        for sql in [
+            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0",
+            "CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION notes_touch()",
+            "LOCK TABLE child IN ACCESS SHARE MODE",
+            "CREATE FUNCTION input_type(child_parent.a%TYPE) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN $1; END $$",
+        ] {
+            assert_eq!(flush(sql), 4, "{sql}");
         }
     }
 
@@ -1492,7 +1608,6 @@ mod tests {
             "ALTER TABLE t ADD COLUMN b int",
             "CREATE INDEX idx_b ON t (b)",
             "CREATE TYPE mood AS ENUM ('calm', 'busy')",
-            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
             "COMMENT ON TABLE t IS 'x'",
             "LISTEN migration_events",
             "NOTIFY migration_events",
