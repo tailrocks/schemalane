@@ -18,11 +18,11 @@
 //! A difference this pinned build shows is asserted in place. The assertion
 //! text starts with `known-difference`. Checksum change, a missing older
 //! migration, pending `info`, a repeat migrate, mixed transactional
-//! statements, and a successful version newer than the local set agree.
-//! A Flyway `BASELINE` row is not drift. Pending `validate`, a failed
-//! transactional migration, out-of-order versions, baseline `installed_rank`,
-//! repeatable migrations, and `CREATE INDEX CONCURRENTLY` under Flyway's
-//! default lock do not agree.
+//! statements, a successful version newer than the local set, and a version
+//! below the highest applied version agree. A Flyway `BASELINE` row is not
+//! drift. Pending `validate`, a failed transactional migration, baseline
+//! `installed_rank`, repeatable migrations, and `CREATE INDEX CONCURRENTLY`
+//! under Flyway's default lock do not agree.
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
@@ -629,43 +629,47 @@ async fn compare_out_of_order(
     let refused_up = flyway.exec("ooo_fw", "order", &["migrate"])?;
     assert!(!refused_up.status.success(), "{}", flyway_text(&refused_up));
     let fw = pool(&with_database(admin, "ooo_fw")?)?;
-    assert_eq!(history(&fw).await?.len(), 2);
+    let sl = pool(&with_database(admin, "ooo_sl")?)?;
+    let before_fw = history(&fw).await?;
+    let before_sl = history(&sl).await?;
+    assert_eq!(before_fw.len(), 2);
+    assert_eq!(before_fw, before_sl);
     assert!(!regclass(&fw, "late_table").await?);
 
     let info = flyway.exec("ooo_fw", "order", &["info", "-outputType=json"])?;
     require_success(&info, "flyway order info")?;
-    let flyway_state = flyway_notes(&info)?;
+    let mut flyway_state = flyway_notes(&info)?;
+    let status = migrator.status(&sl).await?;
+    let mut lane_state = lane_notes(&status);
+    flyway_state.sort();
+    lane_state.sort();
+    assert_eq!(flyway_state, lane_state);
     assert_eq!(note_state(&flyway_state, "2"), "Ignored");
-    let status = migrator
-        .status(&pool(&with_database(admin, "ooo_sl")?)?)
-        .await?;
-    let lane_state = lane_notes(&status);
-    assert_eq!(note_state(&lane_state, "2"), "Pending");
 
-    let applied = migrator
-        .up(&pool(&with_database(admin, "ooo_sl")?)?)
-        .await?;
-    assert_eq!(
-        applied.applied.len(),
-        1,
-        "known-difference out-of-order: Schemalane applies a version below the highest applied version. Flyway refuses it."
+    let lane_validate = migrator.validate(&sl).await.expect_err("ignored version");
+    assert_eq!(lane_validate.exit_code(), 2);
+    assert!(lane_validate.to_string().contains("V2__late.sql"));
+    let lane_up = migrator
+        .up(&sl)
+        .await
+        .expect_err("up refuses ignored version");
+    assert_eq!(lane_up.exit_code(), 2);
+    let crossed = migrator
+        .up(&fw)
+        .await
+        .expect_err("schemalane refuses the flyway database");
+    assert_eq!(crossed.exit_code(), 2);
+    let flyway_on_lane = flyway.exec("ooo_sl", "order", &["validate"])?;
+    assert!(
+        !flyway_on_lane.status.success(),
+        "{}",
+        flyway_text(&flyway_on_lane)
     );
-    let lane_history = history(&pool(&with_database(admin, "ooo_sl")?)?).await?;
-    assert_eq!(lane_history.len(), 3);
-    assert_eq!(lane_history[2].script, "V2__late.sql");
-    assert!(regclass(&pool(&with_database(admin, "ooo_sl")?)?, "late_table").await?);
-    require_success(
-        &flyway.exec("ooo_sl", "order", &["validate"])?,
-        "flyway accepts schemalane out-of-order history",
-    )?;
 
-    let crossed = migrator.up(&fw).await?;
-    assert_eq!(
-        crossed.applied.len(),
-        1,
-        "known-difference out-of-order: Schemalane applies the version Flyway left unapplied"
-    );
-    assert!(regclass(&fw, "late_table").await?);
+    assert_eq!(history(&fw).await?, before_fw);
+    assert_eq!(history(&sl).await?, before_sl);
+    assert!(!regclass(&fw, "late_table").await?);
+    assert!(!regclass(&sl, "late_table").await?);
     Ok(())
 }
 
@@ -1002,6 +1006,7 @@ fn lane_notes(report: &StatusReport) -> Vec<Noted> {
                 MigrationState::Failed => "Failed",
                 MigrationState::Missing => "Missing",
                 MigrationState::ChecksumMismatch => "ChecksumMismatch",
+                MigrationState::Ignored => "Ignored",
                 _ => "Other",
             };
             Noted {

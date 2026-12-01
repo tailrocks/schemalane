@@ -12,6 +12,8 @@ All notable changes to Schemalane are documented here.
 
 ### Changed
 
+- A local version below the highest successfully applied version is ignored.
+  `validate` and `migrate` fail with exit code 2 and do not apply it.
 - A successful versioned migration newer than every local migration is future.
   `validate` and `migrate` allow it, and warn, only when nothing local is pending.
   `BASELINE`, `SCHEMA`, and `DELETED` rows are never future. Versions at or below

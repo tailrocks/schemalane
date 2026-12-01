@@ -112,7 +112,11 @@ applied. If any applied row is future and any local migration is pending,
 `validate`, `plan`, `up`, and `up --defer` fail with exit code 2 and
 `resolved migration not applied`. With no local versioned migration, every
 successful versioned migration row that has a parseable version is future.
-`up --dry-run` and `RunReport.future` name those scripts. Other pending migrations
+`up --dry-run` and `RunReport.future` name those scripts. A local version below
+the highest successfully applied version is `Ignored`. `validate`, `plan`,
+`up`, and `up --defer` fail with exit code 2 and `resolved migration not applied`,
+and do not apply it. Versions an applied baseline already covers stay
+`BelowBaseline` and are not this case. Other pending migrations
 are valid unless `--fail-on-pending` is set, which exits 5. Table output is the
 status report; JSON output is `{ "report": <status>, "validation": { "valid": <bool> } }`.
 
@@ -419,6 +423,7 @@ This produces byte-identical `checksum` values to Flyway for SQL files that don'
 - `Pending`:
   - Local migration not present in successful history rows
   - Its version is above any applied baseline
+  - Its version is not below the highest successfully applied version
 - `Failed`:
   - History row exists with `success = false`
 - `Missing`:
@@ -436,6 +441,12 @@ This produces byte-identical `checksum` values to Flyway for SQL files that don'
   - Local version is less than or equal to the highest successful numeric `BASELINE` version
   - No successful history row exists for that script
   - The file is not applied
+- `Ignored`:
+  - Local version is below the highest successfully applied versioned migration
+  - No successful history row exists for that script
+  - A baseline does not already cover the version
+  - The file is not applied
+  - `validate` and `up` fail with exit code 2
 - `Baseline`:
   - Successful history row of type `BASELINE`
   - Not drift, and not a migration to apply
@@ -447,7 +458,8 @@ Drift is any migration in:
 - `Missing`
 - `ChecksumMismatch`
 
-`Future`, `BelowBaseline`, and `Baseline` are not drift. A failed history row is still invalid
+`Future`, `BelowBaseline`, `Baseline`, and `Ignored` are not drift. `Ignored` still
+fails `validate` and `up` with exit code 2. A failed history row is still invalid
 when its version is newer than the local set, with exit code 4. Flyway OSS 13.13.0
 exits 0 and warns for that failed future row. Schemalane refuses it because the
 failed row means the migration did not succeed.
