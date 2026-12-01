@@ -418,7 +418,7 @@ mod tests {
                 Some(12),
                 MigrationState::Success,
             )],
-            StatusSummary::new(1, 0, 0, 0, 0),
+            StatusSummary::new(1, 0, 0, 0, 0, 0),
         );
         let value = serde_json::to_value(&report).expect("serialize");
         let entry = &value["migrations"][0];
@@ -456,6 +456,10 @@ mod tests {
             (MigrationState::Failed, "\"Failed\""),
             (MigrationState::Missing, "\"Missing\""),
             (MigrationState::ChecksumMismatch, "\"ChecksumMismatch\""),
+            (MigrationState::Future, "\"Future\""),
+            (MigrationState::BelowBaseline, "\"BelowBaseline\""),
+            (MigrationState::Baseline, "\"Baseline\""),
+            (MigrationState::Ignored, "\"Ignored\""),
         ] {
             assert_eq!(serde_json::to_string(&state).expect("serialize"), expected);
         }

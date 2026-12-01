@@ -7,17 +7,18 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::runners::SyncRunner;
+
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn transactional_rust_migration_can_set_isolation_after_deferred_flush()
 -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let dir = TempDir::new()?;
     write_migration(
@@ -72,7 +73,7 @@ fn transactional_rust_migration_can_set_isolation_after_deferred_flush()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let dir = TempDir::new()?;
     write_migration(
@@ -133,7 +134,7 @@ fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Bo
 #[test]
 #[ignore = "requires Docker daemon"]
 fn up_and_status_with_sql_migrations() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -212,8 +213,9 @@ CREATE TABLE price_histories (
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+fn characterize_late_migration_below_the_applied_version_is_ignored()
+-> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -248,12 +250,12 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
                 .iter()
                 .find(|entry| entry.script == "V2__late.sql")
                 .map(|entry| entry.state),
-            Some(MigrationState::Pending)
+            Some(MigrationState::Ignored)
         );
 
-        let report = migrator.up(&pool).await?;
-        assert_eq!(report.applied.len(), 1);
-        assert_eq!(report.applied[0].script, "V2__late.sql");
+        let refused = migrator.up(&pool).await.expect_err("version below applied");
+        assert_eq!(refused.exit_code(), 2);
+        assert!(refused.to_string().contains("V2__late.sql"));
         let after = migrator.status(&pool).await?;
         assert_eq!(
             after
@@ -261,7 +263,7 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
                 .iter()
                 .find(|entry| entry.script == "V2__late.sql")
                 .map(|entry| entry.state),
-            Some(MigrationState::Success)
+            Some(MigrationState::Ignored)
         );
 
         let client = pool.get().await?;
@@ -280,9 +282,16 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
             vec![
                 (1, "V1__first.sql".to_owned()),
                 (2, "V3__third.sql".to_owned()),
-                (3, "V2__late.sql".to_owned()),
             ]
         );
+        let late_exists: bool = client
+            .query_one(
+                "SELECT to_regclass('public.late_table') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(!late_exists);
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
     Ok(())
@@ -291,7 +300,7 @@ fn characterize_late_migration_is_applied_out_of_order() -> Result<(), Box<dyn E
 #[test]
 #[ignore = "requires Docker daemon"]
 fn status_sees_history_in_mixed_case_schema() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -325,7 +334,7 @@ fn status_sees_history_in_mixed_case_schema() -> Result<(), Box<dyn Error + 'sta
 #[test]
 #[ignore = "requires Docker daemon"]
 fn advisory_locks_do_not_contend_across_schemas() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -366,7 +375,7 @@ fn advisory_locks_do_not_contend_across_schemas() -> Result<(), Box<dyn Error + 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn fresh_recreates_schema() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -424,7 +433,7 @@ CREATE TABLE cake (
 #[test]
 #[ignore = "requires Docker daemon"]
 fn fresh_drops_only_target_schema() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -479,7 +488,7 @@ fn fresh_drops_only_target_schema() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn status_detects_checksum_mismatch() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -546,7 +555,7 @@ CREATE TABLE cake (
 #[test]
 #[ignore = "requires Docker daemon"]
 fn rust_migration_success_and_history_type() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -604,7 +613,7 @@ fn rust_migration_success_and_history_type() -> Result<(), Box<dyn Error + 'stat
 #[test]
 #[ignore = "requires Docker daemon"]
 fn rust_migration_transaction_mode_rolls_back_on_failure() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -638,14 +647,23 @@ fn rust_migration_transaction_mode_rolls_back_on_failure() -> Result<(), Box<dyn
         );
 
         let status = migrator.status(&pool).await?;
-        assert_eq!(status.summary.failed, 1);
+        assert_eq!(status.summary.failed, 0);
+        assert_eq!(status.summary.pending, 1);
 
         let failed_entry = status
             .migrations
             .iter()
             .find(|entry| entry.script == "V2__rust_tx_failure.rs")
-            .ok_or_else(|| "expected failed rust migration entry".to_string())?;
-        assert_eq!(failed_entry.state, MigrationState::Failed);
+            .ok_or_else(|| "expected pending rust migration entry".to_string())?;
+        assert_eq!(failed_entry.state, MigrationState::Pending);
+        let retry = migrator
+            .up(&pool)
+            .await
+            .expect_err("rolled-back rust migration must be retried");
+        assert!(
+            matches!(retry, SchemalaneError::MigrationExecution { .. }),
+            "expected retry, got: {retry}"
+        );
 
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
@@ -657,7 +675,7 @@ fn rust_migration_transaction_mode_rolls_back_on_failure() -> Result<(), Box<dyn
 #[ignore = "requires Docker daemon"]
 fn rust_migration_no_transaction_mode_persists_partial_work_on_failure()
 -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -716,7 +734,7 @@ fn rust_migration_no_transaction_mode_persists_partial_work_on_failure()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn rust_migration_requires_registered_executor() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -743,7 +761,7 @@ fn rust_migration_requires_registered_executor() -> Result<(), Box<dyn Error + '
 }
 
 fn connection_string(
-    node: &testcontainers_modules::testcontainers::core::Container<Postgres>,
+    node: &testcontainers::Container<testcontainers::GenericImage>,
 ) -> Result<String, Box<dyn Error + 'static>> {
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
@@ -754,9 +772,8 @@ fn connection_string(
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn sql_migration_failure_rolls_back_and_records_failed_row() -> Result<(), Box<dyn Error + 'static>>
-{
-    let node = Postgres::default().start()?;
+fn sql_migration_failure_rolls_back_without_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -768,13 +785,21 @@ fn sql_migration_failure_rolls_back_and_records_failed_row() -> Result<(), Box<d
     )?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url)?;
-        let migrator = SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(migrations_dir));
-        assert!(matches!(migrator.up(&pool).await, Err(SchemalaneError::MigrationExecution { .. })));
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        assert!(matches!(
+            migrator.up(&pool).await,
+            Err(SchemalaneError::MigrationExecution { .. })
+        ));
         assert!(!table_exists(&pool, "roll_a").await?);
-        let client = pool.get().await?;
-        let row = client.query_one("SELECT COUNT(*) AS count, bool_and(NOT \"success\") AS failed FROM public.flyway_schema_history", &[]).await?;
-        assert_eq!(row.get::<_, i64>("count"), 1);
-        assert!(row.get::<_, bool>("failed"));
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
+        fs::write(
+            migrations_dir.join("V1__fail.sql"),
+            "CREATE TABLE roll_a (id int);",
+        )?;
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 1);
+        assert!(table_exists(&pool, "roll_a").await?);
+        assert_eq!(history_count(&pool, "\"success\"").await?, 1);
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
     Ok(())
@@ -783,7 +808,7 @@ fn sql_migration_failure_rolls_back_and_records_failed_row() -> Result<(), Box<d
 #[test]
 #[ignore = "requires Docker daemon"]
 fn transactional_migration_and_history_commit_atomically() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -817,8 +842,8 @@ fn transactional_migration_and_history_commit_atomically() -> Result<(), Box<dyn
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn failed_transactional_migration_leaves_only_failed_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+fn failed_transactional_migration_leaves_no_history_row() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -836,23 +861,13 @@ fn failed_transactional_migration_leaves_only_failed_row() -> Result<(), Box<dyn
             migrator.up(&pool).await,
             Err(SchemalaneError::MigrationExecution { .. })
         ));
+        let retry = migrator
+            .up(&pool)
+            .await
+            .expect_err("the same migration is retried");
+        assert!(matches!(retry, SchemalaneError::MigrationExecution { .. }));
         assert!(!table_exists(&pool, "atomic_fail").await?);
-        assert_eq!(
-            scalar_i64(
-                &pool,
-                "SELECT COUNT(*) AS count FROM public.flyway_schema_history WHERE NOT \"success\""
-            )
-            .await?,
-            1
-        );
-        assert_eq!(
-            scalar_i64(
-                &pool,
-                "SELECT COUNT(*) AS count FROM public.flyway_schema_history"
-            )
-            .await?,
-            1
-        );
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
     Ok(())
@@ -860,31 +875,337 @@ fn failed_transactional_migration_leaves_only_failed_row() -> Result<(), Box<dyn
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn failed_history_blocks_next_up_until_fixed() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+fn syntax_error_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    for version in ["18", "19"] {
+        let node = postgres(version).start()?;
+        let db_url = connection_string(&node)?;
+        let temp = TempDir::new()?;
+        let migrations_dir = temp.path().join("migrations");
+        fs::create_dir_all(&migrations_dir)?;
+        let script = migrations_dir.join("V1__syntax.sql");
+        fs::write(&script, "CREATE TABLE syntax_kept (id int);\nSELEC 1;\n")?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let pool = create_pool(&db_url)?;
+            let migrator = SchemalaneMigrator::new(
+                SchemalaneConfig::new().with_migrations_dir(&migrations_dir),
+            );
+            let err = migrator
+                .up(&pool)
+                .await
+                .expect_err("syntax error fails the migration");
+            assert!(
+                matches!(err, SchemalaneError::Validation(ref message) if message.contains("failed to parse") || message.contains("failed to split")),
+                "{version}: {err}"
+            );
+            assert_eq!(history_count(&pool, "TRUE").await?, 0, "{version}");
+            assert!(!table_exists(&pool, "syntax_kept").await?, "{version}");
+            let retry = migrator
+                .up(&pool)
+                .await
+                .expect_err("syntax error is retried");
+            assert!(
+                matches!(retry, SchemalaneError::Validation(_)),
+                "{version}: {retry}"
+            );
+            fs::write(&script, "CREATE TABLE syntax_kept (id int);\n")?;
+            assert_eq!(migrator.up(&pool).await?.applied.len(), 1, "{version}");
+            assert!(table_exists(&pool, "syntax_kept").await?, "{version}");
+            assert_eq!(history_count(&pool, "\"success\"").await?, 1, "{version}");
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn failure_before_begin_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    for version in ["18", "19"] {
+        let node = postgres(version).start()?;
+        let db_url = connection_string(&node)?;
+        let temp = TempDir::new()?;
+        let migrations_dir = temp.path().join("migrations");
+        fs::create_dir_all(&migrations_dir)?;
+        write_rust_migration(&migrations_dir, "V1__session.rs")?;
+        write_migration(
+            &migrations_dir,
+            "V2__before_begin.sql",
+            "CREATE TABLE before_begin (id int);",
+        )?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let pool = create_pool(&db_url)?;
+            let mut migrator = SchemalaneMigrator::new(
+                SchemalaneConfig::new().with_migrations_dir(&migrations_dir),
+            );
+            migrator.register_rust_migration(
+                "V1__session.rs",
+                RustMigrationExecutor::new(|client| {
+                    Box::pin(async move {
+                        client
+                            .batch_execute("SET backslash_quote = on")
+                            .await
+                    })
+                }),
+            );
+            let err = migrator
+                .up(&pool)
+                .await
+                .expect_err("lexical settings fail before BEGIN");
+            assert!(
+                matches!(err, SchemalaneError::Validation(ref message) if message.contains("backslash_quote=on")),
+                "{version}: {err}"
+            );
+            assert_eq!(history_count(&pool, "NOT \"success\"").await?, 0, "{version}");
+            assert_eq!(history_count(&pool, "\"success\"").await?, 1, "{version}");
+            assert!(!table_exists(&pool, "before_begin").await?, "{version}");
+            let retry_pool = create_pool(&db_url)?;
+            assert_eq!(
+                migrator.up(&retry_pool).await?.applied.len(),
+                1,
+                "{version}"
+            );
+            assert!(table_exists(&retry_pool, "before_begin").await?, "{version}");
+            assert_eq!(
+                history_count(&retry_pool, "\"success\"").await?,
+                2,
+                "{version}"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn committed_script_failure_keeps_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
     fs::create_dir_all(&migrations_dir)?;
     write_migration(
         &migrations_dir,
-        "V1__fail.sql",
-        "SELECT * FROM missing_table_xyz;",
+        "V1__commit.sql",
+        "CREATE TABLE committed_kept (id int);\nCOMMIT;\nSELECT 1/0;\n",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url)?;
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        let err = migrator
+            .up(&pool)
+            .await
+            .expect_err("statement after COMMIT fails");
+        assert!(
+            matches!(err, SchemalaneError::MigrationExecution { .. }),
+            "{err}"
+        );
+        assert!(table_exists(&pool, "committed_kept").await?);
+        assert_eq!(history_count(&pool, "NOT \"success\"").await?, 1);
+        let blocked = migrator
+            .up(&pool)
+            .await
+            .expect_err("failed row blocks retry");
+        assert!(
+            matches!(blocked, SchemalaneError::FailedHistory(_)),
+            "{blocked}"
+        );
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+/// `IGNORE NULLS` is valid PostgreSQL and rejected by the pinned `pg_query`.
+/// Re-parsing that rejection used to look like a non-transactional failure.
+const UNPARSEABLE_VALID_SQL: &str = "SELECT lag(1) IGNORE NULLS OVER ()";
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unparseable_valid_sql_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    // PostgreSQL 19 accepts IGNORE NULLS. The pinned parser is PostgreSQL 18.
+    let node = postgres("19").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    write_migration(&migrations_dir, "V1__unparsed.sql", UNPARSEABLE_VALID_SQL)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url)?;
+        pool.get()
+            .await?
+            .batch_execute(UNPARSEABLE_VALID_SQL)
+            .await
+            .expect("PostgreSQL accepts the statement");
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        let err = migrator
+            .up(&pool)
+            .await
+            .expect_err("client parse fails before execution");
+        assert!(
+            matches!(err, SchemalaneError::Validation(ref message) if message.contains("failed to parse") || message.contains("failed to split")),
+            "{err}"
+        );
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
+        let retry = migrator
+            .up(&pool)
+            .await
+            .expect_err("parse error is retried");
+        assert!(matches!(retry, SchemalaneError::Validation(_)), "{retry}");
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn existing_failed_history_row_still_blocks_until_repair() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    write_migration(&migrations_dir, "V1__ok.sql", "CREATE TABLE kept (id int);")?;
+    write_migration(
+        &migrations_dir,
+        "V2__next.sql",
+        "CREATE TABLE next_t (id int);",
     )?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url)?;
         let migrator =
-            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(migrations_dir));
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        fs::remove_file(migrations_dir.join("V2__next.sql"))?;
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 1);
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "INSERT INTO public.flyway_schema_history (\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"execution_time\", \"success\") VALUES (2, '2', 'next', 'SQL', 'V2__next.sql', NULL, 'older', 0, false)",
+            )
+            .await?;
+        drop(client);
+        write_migration(
+            &migrations_dir,
+            "V2__next.sql",
+            "CREATE TABLE next_t (id int);",
+        )?;
+        let err = migrator
+            .up(&pool)
+            .await
+            .expect_err("an existing failed row still blocks");
+        assert!(matches!(err, SchemalaneError::FailedHistory(_)));
+        assert_eq!(err.exit_code(), 4);
+        let removed = migrator.repair(&pool).await?;
+        assert_eq!(removed.failed_rows_removed.len(), 1);
+        assert_eq!(removed.failed_rows_removed[0].installed_rank, 2);
+        assert_eq!(removed.failed_rows_removed[0].script, "V2__next.sql");
+        assert_eq!(history_count(&pool, "\"success\"").await?, 1);
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 1);
+        assert!(table_exists(&pool, "kept").await?);
+        assert!(table_exists(&pool, "next_t").await?);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn lock_timeout_rolls_back_without_failed_row_and_retries() -> Result<(), Box<dyn Error + 'static>>
+{
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    write_migration(
+        &migrations_dir,
+        "V1__held.sql",
+        "CREATE TABLE held (id int);",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url)?;
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 1);
+        write_migration(
+            &migrations_dir,
+            "V2__alter.sql",
+            "SET lock_timeout = '500ms'; ALTER TABLE held ADD COLUMN extra int;",
+        )?;
+        let holder = pool.get().await?;
+        holder
+            .batch_execute("BEGIN; LOCK TABLE held IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        let err = migrator.up(&pool).await.expect_err("lock timeout");
+        assert!(matches!(err, SchemalaneError::MigrationExecution { .. }));
+        assert_eq!(history_count(&pool, "TRUE").await?, 1);
+        assert_eq!(history_count(&pool, "\"success\"").await?, 1);
+        let retry = migrator
+            .up(&pool)
+            .await
+            .expect_err("lock timeout is retried");
+        assert!(
+            matches!(retry, SchemalaneError::MigrationExecution { .. }),
+            "expected retry, got: {retry}"
+        );
+        holder.batch_execute("ROLLBACK").await?;
+        drop(holder);
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 1);
+        assert_eq!(history_count(&pool, "\"success\"").await?, 2);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn nontransactional_failure_keeps_failed_row_until_repair() -> Result<(), Box<dyn Error + 'static>>
+{
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    write_migration(&migrations_dir, "V1__t.sql", "CREATE TABLE t (id int);")?;
+    write_migration(
+        &migrations_dir,
+        "V2__idx.sql",
+        "CREATE INDEX CONCURRENTLY idx_t ON t (id); CREATE INDEX CONCURRENTLY missing_idx ON no_such (id);",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url)?;
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
         assert!(matches!(
             migrator.up(&pool).await,
             Err(SchemalaneError::MigrationExecution { .. })
         ));
-        let err = migrator
+        assert!(table_exists(&pool, "t").await?);
+        assert!(table_exists(&pool, "idx_t").await?);
+        assert!(!table_exists(&pool, "missing_idx").await?);
+        assert_eq!(history_count(&pool, "NOT \"success\"").await?, 1);
+        assert_eq!(history_count(&pool, "\"success\"").await?, 1);
+        let blocked = migrator
             .up(&pool)
             .await
-            .expect_err("failed history must block");
-        assert!(matches!(err, SchemalaneError::FailedHistory(_)));
-        assert_eq!(err.exit_code(), 4);
+            .expect_err("failed non-transactional history blocks");
+        assert!(matches!(blocked, SchemalaneError::FailedHistory(_)));
+        assert_eq!(blocked.exit_code(), 4);
+        let removed = migrator.repair(&pool).await?;
+        assert_eq!(removed.failed_rows_removed.len(), 1);
+        assert_eq!(removed.failed_rows_removed[0].script, "V2__idx.sql");
+        assert!(table_exists(&pool, "idx_t").await?);
+        assert_eq!(history_count(&pool, "\"success\"").await?, 1);
+        assert_eq!(history_count(&pool, "NOT \"success\"").await?, 0);
+        write_migration(
+            &migrations_dir,
+            "V2__idx.sql",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_t ON t (id);",
+        )?;
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 1);
+        assert_eq!(history_count(&pool, "\"success\"").await?, 2);
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
     Ok(())
@@ -893,7 +1214,7 @@ fn failed_history_blocks_next_up_until_fixed() -> Result<(), Box<dyn Error + 'st
 #[test]
 #[ignore = "requires Docker daemon"]
 fn mixed_statements_records_no_history_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -927,7 +1248,7 @@ fn mixed_statements_records_no_history_row() -> Result<(), Box<dyn Error + 'stat
 #[test]
 #[ignore = "requires Docker daemon"]
 fn non_transactional_sql_executes_outside_txn() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -960,7 +1281,7 @@ fn non_transactional_sql_executes_outside_txn() -> Result<(), Box<dyn Error + 's
 #[test]
 #[ignore = "requires Docker daemon"]
 fn up_blocks_while_lock_held() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -992,7 +1313,7 @@ fn up_blocks_while_lock_held() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn lock_released_after_successful_up() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1019,9 +1340,8 @@ fn lock_released_after_successful_up() -> Result<(), Box<dyn Error + 'static>> {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn failed_sql_migration_records_failed_row_on_session_connection()
--> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+fn failed_transactional_sql_records_no_history_row() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1039,14 +1359,8 @@ fn failed_sql_migration_records_failed_row_on_session_connection()
             migrator.up(&pool).await,
             Err(SchemalaneError::MigrationExecution { .. })
         ));
-        assert_eq!(
-            scalar_i64(
-                &pool,
-                "SELECT COUNT(*) AS count FROM public.flyway_schema_history WHERE NOT \"success\""
-            )
-            .await?,
-            1
-        );
+        assert!(!table_exists(&pool, "session_fail").await?);
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
     Ok(())
@@ -1055,7 +1369,7 @@ fn failed_sql_migration_records_failed_row_on_session_connection()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn up_works_with_pool_max_size_one() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1081,7 +1395,7 @@ fn up_works_with_pool_max_size_one() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn cancelled_up_releases_detached_session_lock() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1130,6 +1444,307 @@ fn cancelled_up_releases_detached_session_lock() -> Result<(), Box<dyn Error + '
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn baseline_marker_does_not_apply_older_versions() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[
+        ("V1__one.sql", "CREATE TABLE below_one (id int);"),
+        ("V2__two.sql", "CREATE TABLE below_two (id int);"),
+        ("V3__three.sql", "CREATE TABLE below_three (id int);"),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        insert_history_row(&pool, 1, Some("5"), "BASELINE", "<< Baseline >>", true).await?;
+        let migrator = migrator_for(&migrations_dir);
+        let report = migrator.up(&pool).await?;
+        assert!(report.applied.is_empty());
+        assert!(!table_exists(&pool, "below_one").await?);
+        assert!(!table_exists(&pool, "below_two").await?);
+        assert!(!table_exists(&pool, "below_three").await?);
+        assert_eq!(history_count(&pool, "TRUE").await?, 1);
+        let status = migrator.validate(&pool).await?;
+        assert_eq!(status.summary.future, 0);
+        assert_eq!(status.summary.pending, 0);
+        assert!(status.migrations.iter().all(|entry| {
+            entry.state != MigrationState::Future && entry.state != MigrationState::Pending
+        }));
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn baseline_applies_only_versions_above_it() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[
+        ("V1__old.sql", "CREATE TABLE under_baseline (id int);"),
+        ("V6__new.sql", "CREATE TABLE above_baseline (id int);"),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        insert_history_row(&pool, 1, Some("5"), "BASELINE", "<< Baseline >>", true).await?;
+        let migrator = migrator_for(&migrations_dir);
+        let report = migrator.up(&pool).await?;
+        assert_eq!(
+            report
+                .applied
+                .iter()
+                .map(|applied| applied.script.as_str())
+                .collect::<Vec<_>>(),
+            vec!["V6__new.sql"]
+        );
+        assert!(!table_exists(&pool, "under_baseline").await?);
+        assert!(table_exists(&pool, "above_baseline").await?);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn future_version_with_no_pending_is_reported() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[
+        ("V1__kept.sql", "CREATE TABLE kept_plain (id int);"),
+        ("V4__ahead.sql", "CREATE TABLE ahead_plain (id int);"),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        let migrator = migrator_for(&migrations_dir);
+        assert_eq!(migrator.up(&pool).await?.applied.len(), 2);
+        fs::remove_file(migrations_dir.join("V4__ahead.sql"))?;
+        let again = migrator.up(&pool).await?;
+        assert!(again.applied.is_empty());
+        assert_eq!(again.future, vec!["V4__ahead.sql".to_owned()]);
+        let status = migrator.validate(&pool).await?;
+        assert_eq!(status.summary.future, 1);
+        assert_eq!(status.summary.pending, 0);
+        let plan = migrator.plan_up(&pool).await?;
+        assert!(plan.migrations.is_empty());
+        assert_eq!(plan.future, vec!["V4__ahead.sql".to_owned()]);
+        assert!(table_exists(&pool, "ahead_plain").await?);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn future_applied_row_rejects_pending_migrations() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[
+        ("V1__kept.sql", "CREATE TABLE kept_gap (id int);"),
+        ("V5__ahead.sql", "CREATE TABLE ahead_gap (id int);"),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        pool.get()
+            .await?
+            .batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            .await?;
+        let migrator = migrator_for(&migrations_dir);
+        migrator.up(&pool).await?;
+        fs::remove_file(migrations_dir.join("V5__ahead.sql"))?;
+        write_migration(
+            &migrations_dir,
+            "V2__gap.sql",
+            "CREATE TABLE gap_two (id int);",
+        )?;
+        write_migration(
+            &migrations_dir,
+            "V3__gap.sql",
+            "CREATE TABLE gap_three (id int);",
+        )?;
+        for result in [
+            migrator.validate(&pool).await.map(|_| ()),
+            migrator.plan_up(&pool).await.map(|_| ()),
+            migrator.up(&pool).await.map(|_| ()),
+            migrator
+                .up_deferred(&pool, &DeferPolicy::default())
+                .await
+                .map(|_| ()),
+        ] {
+            let err = result.expect_err("pending work must fail while a future row exists");
+            assert!(matches!(err, SchemalaneError::Validation(_)));
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("resolved migration not applied"));
+        }
+        assert!(!table_exists(&pool, "gap_two").await?);
+        assert!(!table_exists(&pool, "gap_three").await?);
+        assert_eq!(history_count(&pool, "TRUE").await?, 2);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn repeatable_history_row_is_missing_not_future() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[("V1__kept.sql", "CREATE TABLE kept_repeatable (id int);")])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        let migrator = migrator_for(&migrations_dir);
+        migrator.up(&pool).await?;
+        insert_history_row(&pool, 2, None, "SQL", "R__seed.sql", true).await?;
+        let status = migrator.status(&pool).await?;
+        let repeatable = status
+            .migrations
+            .iter()
+            .find(|entry| entry.script == "R__seed.sql")
+            .expect("repeatable row");
+        assert_eq!(repeatable.state, MigrationState::Missing);
+        assert_eq!(status.summary.future, 0);
+        let err = migrator
+            .validate(&pool)
+            .await
+            .expect_err("missing repeatable");
+        assert!(matches!(err, SchemalaneError::Drift(_)));
+        assert_eq!(err.exit_code(), 3);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn future_row_rejects_deferred_pending_migration() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[("V5__ahead.sql", "CREATE TABLE ahead_deferred (id int);")])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        pool.get()
+            .await?
+            .batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            .await?;
+        let migrator = migrator_for(&migrations_dir);
+        migrator.up(&pool).await?;
+        fs::remove_file(migrations_dir.join("V5__ahead.sql"))?;
+        write_migration(
+            &migrations_dir,
+            "V2__defer.sql",
+            "CREATE TABLE deferred_items (id int); CREATE INDEX deferred_items_idx ON deferred_items (id);",
+        )?;
+        let err = migrator
+            .up_deferred(&pool, &DeferPolicy::default())
+            .await
+            .expect_err("deferred up must fail");
+        assert!(matches!(err, SchemalaneError::Validation(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("resolved migration not applied"));
+        assert!(!table_exists(&pool, "deferred_items").await?);
+        assert!(!table_exists(&pool, "deferred_items_idx").await?);
+        let client = pool.get().await?;
+        let sidecar_exists: bool = client
+            .query_one(
+                "SELECT to_regclass('public.flyway_schema_history_deferred') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(!sidecar_exists);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn failed_future_row_blocks_with_exit_four() -> Result<(), Box<dyn Error + 'static>> {
+    let node = postgres("11-alpine").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = temp_migrations(&[(
+        "V1__local.sql",
+        "CREATE TABLE after_failed_future (id int);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let migrations_dir = temp.path().join("migrations");
+        let pool = create_pool(&db_url)?;
+        insert_history_row(&pool, 1, Some("9"), "SQL", "V9__failed.sql", false).await?;
+        let migrator = migrator_for(&migrations_dir);
+        let err = migrator.up(&pool).await.expect_err("failed future row");
+        assert!(matches!(err, SchemalaneError::FailedHistory(_)));
+        assert_eq!(err.exit_code(), 4);
+        assert!(!table_exists(&pool, "after_failed_future").await?);
+        let status = migrator.status(&pool).await?;
+        assert_eq!(
+            status
+                .migrations
+                .iter()
+                .find(|entry| entry.script == "V9__failed.sql")
+                .map(|entry| entry.state),
+            Some(MigrationState::Failed)
+        );
+        assert_eq!(status.summary.future, 0);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+fn migrator_for(migrations_dir: &Path) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(migrations_dir))
+}
+
+fn temp_migrations(files: &[(&str, &str)]) -> Result<TempDir, Box<dyn Error + 'static>> {
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    for (name, sql) in files {
+        write_migration(&migrations_dir, name, sql)?;
+    }
+    Ok(temp)
+}
+
+async fn insert_history_row(
+    pool: &Pool,
+    rank: i32,
+    version: Option<&str>,
+    migration_type: &str,
+    script: &str,
+    success: bool,
+) -> Result<(), Box<dyn Error + 'static>> {
+    let client = pool.get().await?;
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS public.flyway_schema_history (\
+\"installed_rank\" INTEGER PRIMARY KEY,\
+\"version\" VARCHAR(50),\
+\"description\" VARCHAR(200) NOT NULL,\
+\"type\" VARCHAR(20) NOT NULL,\
+\"script\" VARCHAR(1000) NOT NULL,\
+\"checksum\" INTEGER,\
+\"installed_by\" VARCHAR(100) NOT NULL,\
+\"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),\
+\"execution_time\" INTEGER NOT NULL,\
+\"success\" BOOLEAN NOT NULL)",
+        )
+        .await?;
+    let version = version.map(str::to_owned);
+    client
+        .execute(
+            "INSERT INTO public.flyway_schema_history \
+(\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"execution_time\", \"success\") \
+VALUES ($1, $2, $3, $4, $5, NULL, 'test', 0, $6)",
+            &[&rank, &version, &script, &migration_type, &script, &success],
+        )
+        .await?;
+    Ok(())
+}
+
 fn create_pool(db_url: &str) -> Result<Pool, Box<dyn Error + 'static>> {
     create_pool_with_size(db_url, 5)
 }
@@ -1168,6 +1783,14 @@ pub async fn migration(client: &Client) -> Result<(), tokio_postgres::Error> {
 }
 ",
     )
+}
+
+async fn history_count(pool: &Pool, predicate: &str) -> Result<i64, Box<dyn Error + 'static>> {
+    scalar_i64(
+        pool,
+        &format!("SELECT COUNT(*) AS count FROM public.flyway_schema_history WHERE {predicate}"),
+    )
+    .await
 }
 
 async fn scalar_i64(pool: &Pool, sql: &str) -> Result<i64, Box<dyn Error + 'static>> {

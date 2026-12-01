@@ -11,11 +11,11 @@ use std::path::Path;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::{ImageExt, runners::SyncRunner};
 use tokio_postgres::{Client, NoTls};
+
+mod support;
+use support::postgres;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 7, 11, 19, 42, 100];
 
@@ -165,8 +165,7 @@ fn flyway_rules_hold_on_postgresql_19() -> Result<(), Box<dyn Error>> {
 }
 
 fn flyway_rules_on(version: &str) -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default()
-        .with_tag(version)
+    let node = postgres(version)
         .with_container_name(format!("schemalane-prop-migrations-pg{version}"))
         .start()?;
     let url = format!(

@@ -24,6 +24,7 @@ pub(crate) struct HistoryRow {
 /// Owns every SQL statement touching the Flyway-compatible history table.
 /// Its DDL and column set are the compatibility contract from spec section 6.
 pub(crate) struct HistoryRepository {
+    schema: String,
     qualified: String,
     history_table: String,
 }
@@ -39,16 +40,26 @@ impl HistoryRepository {
 
     pub(crate) fn new(schema: &str, history_table: &str) -> Self {
         Self {
+            schema: schema.to_owned(),
             qualified: qualified_table(schema, history_table),
             history_table: history_table.to_owned(),
         }
     }
 
     pub(crate) async fn ensure_table(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let success_idx = quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx"));
-        let ddl = format!(
-            "\
-CREATE TABLE IF NOT EXISTS {table} (\
+        self.require_schema_usage(client).await?;
+        let table_present = intended_present(
+            client,
+            CatalogObject::Table {
+                schema: &self.schema,
+                name: &self.history_table,
+            },
+        )
+        .await?;
+        if !table_present {
+            let ddl = format!(
+                "\
+CREATE TABLE {table} (\
 \"installed_rank\" INTEGER NOT NULL,\
 \"version\" VARCHAR(50),\
 \"description\" VARCHAR(200) NOT NULL,\
@@ -60,23 +71,137 @@ CREATE TABLE IF NOT EXISTS {table} (\
 \"execution_time\" INTEGER NOT NULL,\
 \"success\" BOOLEAN NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
-);\
-CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
-            table = self.qualified,
-            pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
-        );
-        client.batch_execute(&ddl).await?;
+)",
+                table = self.qualified,
+                pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
+            );
+            create_object(
+                client,
+                &ddl,
+                &format!("history table {}", self.qualified),
+                CatalogObject::Table {
+                    schema: &self.schema,
+                    name: &self.history_table,
+                },
+            )
+            .await?;
+        }
+        // 0.4.0 stores bounded_name(the configured name). A truncated name was
+        // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
+        // the 0.4.0 name, and only when this table has no success index yet.
+        if self.success_index_present(client).await? {
+            return Ok(());
+        }
+        // Spellings that PostgreSQL stores as one table do not share the
+        // migration advisory lock. Hold one lock for the stored name across
+        // the recheck and the create, then release it before returning.
+        let lock_id = success_index_lock_id(&self.schema, &self.history_table);
+        client
+            .query_one("SELECT pg_catalog.pg_advisory_lock($1)", &[&lock_id])
+            .await?;
+        let created = async {
+            if self.success_index_present(client).await? {
+                return Ok(());
+            }
+            let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
+            let qualified_index = qualified_table(&self.schema, &index);
+            let ddl = format!(
+                "CREATE INDEX {} ON {} (\"success\")",
+                quote_ident(&index),
+                self.qualified
+            );
+            create_object(
+                client,
+                &ddl,
+                &format!("index {qualified_index}"),
+                CatalogObject::Index {
+                    schema: &self.schema,
+                    name: &index,
+                    table: &self.history_table,
+                },
+            )
+            .await
+        }
+        .await;
+        let unlocked = client
+            .query_one("SELECT pg_catalog.pg_advisory_unlock($1)", &[&lock_id])
+            .await;
+        created?;
+        unlocked?;
         Ok(())
     }
 
-    pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
-        let row = client
-            .query_one(
-                "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists",
-                &[&self.qualified],
+    async fn success_index_present(&self, client: &Client) -> Result<bool, SchemalaneError> {
+        let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
+        let stored_index =
+            crate::ident::bounded_name(crate::ident::postgres_name(&self.history_table), "_s_idx");
+        if intended_present(
+            client,
+            CatalogObject::Index {
+                schema: &self.schema,
+                name: &index,
+                table: &self.history_table,
+            },
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+        if stored_index != index
+            && intended_present(
+                client,
+                CatalogObject::Index {
+                    schema: &self.schema,
+                    name: &stored_index,
+                    table: &self.history_table,
+                },
             )
-            .await?;
-        Ok(row.get("exists"))
+            .await?
+        {
+            return Ok(true);
+        }
+        success_column_indexed(client, &self.schema, &self.history_table).await
+    }
+
+    /// `to_regclass` hides every relation when the role cannot see the schema.
+    /// Report that before `CREATE`, which would otherwise blame a different privilege.
+    async fn require_schema_usage(&self, client: &Client) -> Result<(), SchemalaneError> {
+        let allowed: bool = client
+            .query_one(
+                "SELECT pg_catalog.has_schema_privilege(current_user, $1::text::name, 'USAGE')",
+                &[&self.schema],
+            )
+            .await?
+            .get(0);
+        if allowed {
+            return Ok(());
+        }
+        let probe = format!("SELECT 1 FROM {} LIMIT 0", self.qualified);
+        match client.batch_execute(&probe).await {
+            Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+                let detail = error
+                    .as_db_error()
+                    .map_or_else(|| error.to_string(), |db| db.message().to_owned());
+                Err(SchemalaneError::InsufficientPrivilege {
+                    privilege: "USAGE",
+                    object: format!("schema {}", quote_ident(&self.schema)),
+                    message: format!(
+                        "schema {} exists but the role lacks USAGE: {detail}",
+                        self.schema
+                    ),
+                    source: error,
+                })
+            }
+            Err(error) => Err(error.into()),
+            Ok(()) => Err(SchemalaneError::Internal(format!(
+                "schema {} denies USAGE but a catalog probe succeeded",
+                self.schema
+            ))),
+        }
+    }
+
+    pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
+        relation_exists(client, &self.qualified).await
     }
 
     pub(crate) async fn load(&self, client: &Client) -> Result<Vec<HistoryRow>, SchemalaneError> {
@@ -157,12 +282,336 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
         transaction.execute(&sql, &params).await?;
         Ok(())
     }
+
+    /// Deletes every failed history row. Rank gaps are left in place, and no
+    /// application object is touched. Callers hold the migration advisory lock.
+    pub(crate) async fn delete_failed(
+        &self,
+        client: &mut Client,
+    ) -> Result<Vec<(i32, String)>, SchemalaneError> {
+        let transaction = client.transaction().await?;
+        let sql = format!(
+            "DELETE FROM {} WHERE NOT \"success\" RETURNING \"installed_rank\", \"script\"",
+            self.qualified
+        );
+        let rows = transaction.query(&sql, &[]).await?;
+        let mut removed = rows
+            .into_iter()
+            .map(|row| (row.get("installed_rank"), row.get("script")))
+            .collect::<Vec<(i32, String)>>();
+        transaction.commit().await?;
+        removed.sort_by_key(|row| row.0);
+        Ok(removed)
+    }
 }
 use crate::SchemalaneError;
 use crate::ident::{qualified_table, quote_ident};
 use std::collections::HashMap;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, GenericClient, Transaction};
+
+/// Object `create_object` must find after a catalog name conflict.
+///
+/// A duplicate name is success only when this object is visible and has this
+/// kind. An index also has to belong to `table`.
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogObject<'a> {
+    /// A row in `pg_namespace`.
+    Schema(&'a str),
+    /// An ordinary table (`relkind = 'r'`).
+    Table {
+        /// Schema that owns the table.
+        schema: &'a str,
+        /// Table name.
+        name: &'a str,
+    },
+    /// An index (`relkind = 'i'`) on `table` in `schema`.
+    Index {
+        /// Schema that owns the index and the table.
+        schema: &'a str,
+        /// Index name.
+        name: &'a str,
+        /// Table the index must index.
+        table: &'a str,
+    },
+}
+
+/// Create `object` with `sql` when the caller has already found it missing.
+///
+/// PostgreSQL checks `CREATE` before `IF NOT EXISTS`, so startup must not send
+/// the statement when the object is present. A concurrent session can commit
+/// in the gap after that catalog read. A duplicate-object error or a catalog
+/// `unique_violation` is success only when `intended` then exists with the
+/// right kind. A primary-key or index name owned by another relation is
+/// returned unchanged.
+///
+/// An index requires ownership of its table and `CREATE` on its schema.
+/// A table requires `CREATE` on its schema. When that privilege is present, a
+/// denial is `CREATE` on another tablespace only if that privilege is missing.
+/// Anything else keeps PostgreSQL's own error. A schema requires `CREATE` on the database.
+pub(crate) async fn create_object(
+    client: &impl GenericClient,
+    sql: &str,
+    object: &str,
+    intended: CatalogObject<'_>,
+) -> Result<(), SchemalaneError> {
+    if let Err(error) = client.batch_execute(sql).await {
+        if already_present(&error) {
+            if intended_present(client, intended).await? {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+            let postgres_message = error
+                .as_db_error()
+                .map_or_else(|| error.to_string(), |db| db.message().to_owned());
+            let (privilege, message) = match intended {
+                CatalogObject::Schema(_) => ("CREATE", postgres_message),
+                CatalogObject::Table { schema, .. } => {
+                    let Some(denial) =
+                        table_privilege_denial(client, schema, &postgres_message).await
+                    else {
+                        return Err(error.into());
+                    };
+                    denial
+                }
+                CatalogObject::Index { schema, table, .. } => {
+                    let Some(denial) =
+                        index_privilege_denial(client, schema, table, &postgres_message).await
+                    else {
+                        return Err(error.into());
+                    };
+                    denial
+                }
+            };
+            return Err(SchemalaneError::InsufficientPrivilege {
+                privilege,
+                object: object.to_owned(),
+                message,
+                source: error,
+            });
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+async fn table_privilege_denial(
+    client: &impl GenericClient,
+    schema: &str,
+    postgres_message: &str,
+) -> Option<(&'static str, String)> {
+    let schema_create: bool = client
+        .query_one(
+            "SELECT pg_catalog.has_schema_privilege(current_user, $1::text::name, 'CREATE')",
+            &[&schema],
+        )
+        .await
+        .ok()?
+        .get(0);
+    if !schema_create {
+        return Some((
+            "CREATE",
+            format!("CREATE on the schema {schema} is required: {postgres_message}"),
+        ));
+    }
+    // PostgreSQL skips the tablespace check when the target is the database
+    // default. An empty or unknown default_tablespace means that tablespace.
+    let row = client
+        .query_opt(
+            "SELECT ts.spcname,
+                    ts.oid <> d.dattablespace AS other_tablespace,
+                    pg_catalog.has_tablespace_privilege(current_user, ts.oid, 'CREATE')
+             FROM pg_catalog.pg_database d
+             JOIN pg_catalog.pg_tablespace ts ON ts.spcname = CASE
+                 WHEN EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_tablespace
+                     WHERE spcname = pg_catalog.current_setting('default_tablespace')
+                 )
+                 THEN pg_catalog.current_setting('default_tablespace')
+                 ELSE (
+                     SELECT t.spcname FROM pg_catalog.pg_tablespace t
+                     WHERE t.oid = d.dattablespace
+                 )
+             END
+             WHERE d.datname = pg_catalog.current_database()",
+            &[],
+        )
+        .await
+        .ok()??;
+    let tablespace: String = row.get(0);
+    let other_tablespace: bool = row.get(1);
+    let can_create: bool = row.get(2);
+    if other_tablespace && !can_create {
+        return Some((
+            "CREATE",
+            format!("CREATE on the tablespace {tablespace} is required: {postgres_message}"),
+        ));
+    }
+    None
+}
+
+async fn index_privilege_denial(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+    postgres_message: &str,
+) -> Option<(&'static str, String)> {
+    // PostgreSQL checks ownership before schema CREATE. Inspect effective
+    // privileges so the classification also works with localized errors.
+    let qualified = qualified_table(schema, table);
+    let row = client
+        .query_opt(
+            "SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE'),
+                    pg_catalog.has_schema_privilege(c.relnamespace, 'CREATE')
+             FROM pg_catalog.pg_class c
+             WHERE c.oid = pg_catalog.to_regclass($1::text)",
+            &[&qualified],
+        )
+        .await
+        .ok()??;
+    match (row.get::<_, bool>(0), row.get::<_, bool>(1)) {
+        (false, _) => Some((
+            "table ownership",
+            format!("table ownership is required to create the index: {postgres_message}"),
+        )),
+        (true, false) => Some((
+            "CREATE",
+            format!("CREATE on the schema {schema} is required: {postgres_message}"),
+        )),
+        (true, true) => None,
+    }
+}
+
+// Bind identifiers as text, then let PostgreSQL cast them to name with the
+// same multibyte-safe truncation as quoted identifiers in DDL.
+pub(crate) async fn intended_present(
+    client: &impl GenericClient,
+    intended: CatalogObject<'_>,
+) -> Result<bool, SchemalaneError> {
+    let row = match intended {
+        CatalogObject::Schema(name) => {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text::name
+                    ) AS present",
+                    &[&name],
+                )
+                .await?
+        }
+        CatalogObject::Table { schema, name } => {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class c
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = $1::text::name AND c.relname = $2::text::name
+                          AND c.relkind = 'r'
+                    ) AS present",
+                    &[&schema, &name],
+                )
+                .await?
+        }
+        CatalogObject::Index {
+            schema,
+            name,
+            table,
+        } => {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class c
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+                        JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                        JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+                        WHERE n.nspname = $1::text::name AND c.relname = $2::text::name
+                          AND c.relkind = 'i'
+                          AND tn.nspname = $1::text::name AND t.relname = $3::text::name
+                    ) AS present",
+                    &[&schema, &name, &table],
+                )
+                .await?
+        }
+    };
+    Ok(row.get("present"))
+}
+
+/// Advisory lock for the history table PostgreSQL stores.
+///
+/// Bit 62 keeps this key off the migration lock's namespace. The low bits are
+/// the stored schema and table, so spellings that truncate together share it.
+fn success_index_lock_id(schema: &str, history_table: &str) -> i64 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(crate::ident::postgres_name(schema).as_bytes());
+    hasher.update(&[0]);
+    hasher.update(crate::ident::postgres_name(history_table).as_bytes());
+    i64::from(hasher.finalize()) | (1 << 62)
+}
+
+async fn success_column_indexed(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+) -> Result<bool, SchemalaneError> {
+    let present: bool = client
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class t
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+                WHERE n.nspname = $1::text::name
+                  AND t.relname = $2::text::name
+                  AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'
+            )",
+            &[&schema, &table],
+        )
+        .await?
+        .get(0);
+    Ok(present)
+}
+
+fn already_present(error: &tokio_postgres::Error) -> bool {
+    let Some(db) = error.as_db_error() else {
+        return false;
+    };
+    if matches!(
+        db.code(),
+        &SqlState::DUPLICATE_SCHEMA | &SqlState::DUPLICATE_TABLE | &SqlState::DUPLICATE_OBJECT
+    ) {
+        return true;
+    }
+    db.code() == &SqlState::UNIQUE_VIOLATION && db.constraint().is_some_and(catalog_name_constraint)
+}
+
+fn catalog_name_constraint(name: &str) -> bool {
+    matches!(
+        name,
+        "pg_namespace_nspname_index"
+            | "pg_class_relname_nsp_index"
+            | "pg_type_typname_nsp_index"
+            | "pg_constraint_conrelid_contypid_conname_index"
+    )
+}
+
+async fn relation_exists(
+    client: &impl GenericClient,
+    qualified: &str,
+) -> Result<bool, SchemalaneError> {
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.to_regclass($1::text) IS NOT NULL AS exists",
+            &[&qualified],
+        )
+        .await?;
+    Ok(row.get("exists"))
+}
 
 pub(crate) fn latest_history_by_script(history: &[HistoryRow]) -> HashMap<&str, &HistoryRow> {
     let mut latest = HashMap::new();
@@ -170,4 +619,29 @@ pub(crate) fn latest_history_by_script(history: &[HistoryRow]) -> HashMap<&str, 
         latest.insert(row.script.as_str(), row);
     }
     latest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::success_index_lock_id;
+
+    #[test]
+    fn truncated_spellings_share_one_success_index_lock() {
+        let stored = format!("t{}", "雪".repeat(20));
+        let first = format!("{stored}雪_one");
+        let second = format!("{stored}雪_two");
+        assert_eq!(
+            success_index_lock_id("spell", &first),
+            success_index_lock_id("spell", &second)
+        );
+        assert_ne!(
+            success_index_lock_id("spell", &first),
+            success_index_lock_id("other", &first)
+        );
+        let schema = format!("s{}", "界".repeat(20));
+        assert_eq!(
+            success_index_lock_id(&format!("{schema}界_one"), &first),
+            success_index_lock_id(&format!("{schema}界_two"), &second)
+        );
+    }
 }

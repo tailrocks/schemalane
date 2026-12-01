@@ -20,6 +20,7 @@ Schemalane v1 is a PostgreSQL-only, forward-only migration toolkit with a Flyway
   - `status`
   - `validate`
   - `fresh`
+  - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - Driver stack:
   - tokio-postgres driver
@@ -39,13 +40,14 @@ Schemalane CLI namespace:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate repair`
 - `schemalane migrate apply-deferred`
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
 
 `init` lives at the CLI root. Database commands live under `migrate`.
 
-### 2.1 Common Flags (`up`, `status`, `validate`, `fresh`)
+### 2.1 Common Flags (`up`, `status`, `validate`, `fresh`, `repair`)
 
 - `-d, --migration-dir <path>` (env: `MIGRATION_DIR`, default: `./migration`)
 - `--database-url <postgres://...>`
@@ -83,6 +85,8 @@ certificate supports it.
 - `schemalane migrate fresh`
   - `--confirm yes` (required when non-interactive; interactive terminals prompt)
   - `--defer` and `--defer-unique-indexes` (as for `up`)
+- `schemalane migrate repair`
+  - `--format table|json` (default: `table`)
 - `schemalane migrate apply-deferred`
   - `--concurrently` (build indexes concurrently)
   - `--parallelism <n>` (number of index builds; default: 1)
@@ -98,10 +102,27 @@ When `--migration-dir` points to a migration crate with `Cargo.toml`, CLI execut
 ### 2.3 Read-only Validation and Planning
 
 `validate` compares discovered migrations with database history without applying
-migrations. Failed history is invalid with exit code 4. Missing or checksum-mismatched
-history is invalid with exit code 3. Pending migrations are valid unless
-`--fail-on-pending` is set, which exits 5. Table output is the status report; JSON
-output is `{ "report": <status>, "validation": { "valid": <bool> } }`.
+migrations. Failed history is invalid with exit code 4, including a failed row
+whose version is newer than the local set. Flyway OSS 13.13.0 exits 0 and warns
+for that future failed row. Schemalane does not: a failed row means that migration
+did not succeed, and continuing would hide it. A missing older migration or a
+checksum mismatch is invalid with exit code 3. A successful versioned migration
+(`SQL`, `RUST`, `JDBC`, `SPRING_JDBC`, `CUSTOM`, or an undo type) whose version is
+newer than every local migration is future. It is allowed, and output warns, only
+when no local migration is pending. `BASELINE`, `SCHEMA`, and `DELETED` rows are
+never future and are not drift. The highest successful numeric `BASELINE` version
+covers every local version at or below it; those files are not pending and are not
+applied. If any applied row is future and any local migration is pending,
+`validate`, `plan`, `up`, and `up --defer` fail with exit code 2 and
+`resolved migration not applied`. With no local versioned migration, every
+successful versioned migration row that has a parseable version is future.
+`up --dry-run` and `RunReport.future` name those scripts. A local version below
+the highest successfully applied version is `Ignored`. `validate`, `plan`,
+`up`, and `up --defer` fail with exit code 2 and `resolved migration not applied`,
+and do not apply it. Versions an applied baseline already covers stay
+`BelowBaseline` and are not this case. Other pending migrations
+are valid unless `--fail-on-pending` is set, which exits 5. Table output is the
+status report; JSON output is `{ "report": <status>, "validation": { "valid": <bool> } }`.
 
 `up --dry-run` runs the same discovery, executor-registration, history, drift,
 failed-history, SQL parsing, and transaction-mode gates as `up`, then outputs only
@@ -313,7 +334,7 @@ transaction.commit().await?;
 Requirements:
 
 - One SQL file may contain multiple SQL statements.
-- On failure, rollback when possible.
+- On failure, rollback when possible. A rolled-back transactional migration records no failed history row.
 
 Transaction handling: SQL files are parsed with PostgreSQL's parser. Statements
 that cannot run in a transaction block (`CREATE INDEX CONCURRENTLY`, `DROP INDEX
@@ -373,17 +394,22 @@ CREATE INDEX IF NOT EXISTS "flyway_schema_history_s_idx"
 
 ### 6.2 Write Semantics
 
-For every migration attempt:
+A successful migration inserts one row with:
 
-- Insert one row with:
-  - next `installed_rank`
-  - migration metadata (`version`, `description`, `type`, `script`)
-  - `checksum`
-  - `installed_by`
-  - `execution_time` in milliseconds
-  - `success = true|false`
+- next `installed_rank`
+- migration metadata (`version`, `description`, `type`, `script`)
+- `checksum`
+- `installed_by`
+- `execution_time` in milliseconds
+- `success = true`
 
-Failed attempts are recorded (`success = false`) and surfaced in `status`.
+Transactional SQL, and a Rust migration that runs in a transaction, commit that row with the migration. If PostgreSQL rolls the transaction back, including when `lock_timeout` or `statement_timeout` aborts it, Schemalane leaves no history row for the attempt and returns the error. The next `up` retries that migration.
+
+A non-transactional SQL migration, and a Rust migration that does not use a transaction, inserts `success = false` after the failure. Statements before the failure may already have committed. That failed row blocks a later `up`, `validate`, or `fresh` with exit code 4.
+
+`repair` deletes every history row with `success = false`, leaves `installed_rank` gaps, and does not change application objects or successful rows. It does not realign checksums or mark missing migrations deleted. After `repair`, the next `up` retries a removed migration. A failed row already stored in an older history table still blocks until `repair` removes it.
+
+Failed rows are surfaced in `status`.
 
 ### 6.3 Checksum Algorithm
 
@@ -405,12 +431,34 @@ This produces byte-identical `checksum` values to Flyway for SQL files that don'
   - Checksum matches current local migration
 - `Pending`:
   - Local migration not present in successful history rows
+  - Its version is above any applied baseline
+  - Its version is not below the highest successfully applied version
 - `Failed`:
   - History row exists with `success = false`
 - `Missing`:
-  - Successful history row has no corresponding local migration
+  - Successful versioned history row has no corresponding local migration
+  - Its version is absent, unparseable, or not newer than the highest local version
+  - `BASELINE`, `SCHEMA`, and `DELETED` rows are not missing
 - `ChecksumMismatch`:
   - Successful history row exists for same migration identity, checksum differs
+- `Future`:
+  - Successful versioned history row has no corresponding local migration
+  - Its type is a versioned migration, not `BASELINE`, `SCHEMA`, or `DELETED`
+  - Its version is newer than every local migration
+  - With no local versioned migration, every parseable applied version of a versioned migration is future
+- `BelowBaseline`:
+  - Local version is less than or equal to the highest successful numeric `BASELINE` version
+  - No successful history row exists for that script
+  - The file is not applied
+- `Ignored`:
+  - Local version is below the highest successfully applied versioned migration
+  - No successful history row exists for that script
+  - A baseline does not already cover the version
+  - The file is not applied
+  - `validate` and `up` fail with exit code 2
+- `Baseline`:
+  - Successful history row of type `BASELINE`
+  - Not drift, and not a migration to apply
 
 ### 7.1 Drift Definition
 
@@ -418,6 +466,12 @@ Drift is any migration in:
 
 - `Missing`
 - `ChecksumMismatch`
+
+`Future`, `BelowBaseline`, `Baseline`, and `Ignored` are not drift. `Ignored` still
+fails `validate` and `up` with exit code 2. A failed history row is still invalid
+when its version is newer than the local set, with exit code 4. Flyway OSS 13.13.0
+exits 0 and warns for that failed future row. Schemalane refuses it because the
+failed row means the migration did not succeed.
 
 ## 8. Exit Codes
 
@@ -477,9 +531,11 @@ For bulk loading, `up_deferred` and `fresh_deferred` accept a `DeferPolicy`;
 non-unique indexes and foreign keys.
 
 Transactional SQL migrations commit their successful history row atomically
-with their SQL. Non-transactional SQL and Rust migrations record history only
-after execution and therefore have at-least-once semantics; those migrations
-must be idempotent.
+with their SQL. A rolled-back transactional migration leaves no failed history
+row, so the next run retries it. Non-transactional SQL and Rust migrations
+record a failed history row after execution and therefore have at-least-once
+semantics; those migrations must be idempotent. `repair` removes failed history
+rows without changing application objects.
 
 All four usage modes (crate, embedded, CLI, and programmatic) share this core
 engine. Rustdoc owns exact signatures; this specification owns behavior.

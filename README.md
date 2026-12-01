@@ -34,6 +34,7 @@ Schemalane CLI supports:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate repair`
 - `schemalane migrate apply-deferred`
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
@@ -161,10 +162,57 @@ Validate local migrations against database history without applying anything:
 DATABASE_URL="$DATABASE_URL" cargo run -p schemalane-cli -- migrate validate
 ```
 
-`validate` rejects failed history with exit code 4 and missing or checksum-mismatched
-history with exit code 3. Pending migrations are valid unless
-`--fail-on-pending` is set. `--format table|json` controls output; JSON wraps the
-status report with `"validation": { "valid": ... }`.
+`validate` rejects failed history with exit code 4 and a missing older migration
+or checksum mismatch with exit code 3. A successful versioned migration newer than
+every local migration is future. `validate` and `migrate` allow it, and warn, only
+when nothing local is pending. `BASELINE`, `SCHEMA`, and `DELETED` rows are never
+future. A baseline version covers local versions at or below it, so those files are
+not applied. If any applied row is future, a pending local migration fails
+`validate`, `up`, and `up --dry-run` with exit code 2 (`resolved migration not applied`),
+including `up --defer`. `RunReport.future` and the dry-run plan list those future
+scripts. Pending migrations are otherwise valid unless `--fail-on-pending` is set.
+A local version below the highest successfully applied version is `Ignored`.
+`validate`, `up`, and `up --dry-run` fail with exit code 2
+(`resolved migration not applied`) and do not apply it. This matches Flyway's
+default `outOfOrder=false`. Schemalane has no switch that applies that version.
+
+A transactional migration that rolls back, including a lock timeout, leaves no
+failed history row. The next `up` retries it. A non-transactional failure records
+`success = false` and blocks until `migrate repair` deletes that row. Repair
+does not drop objects created before the failure, does not renumber history,
+and does not realign checksums or mark missing migrations deleted. A failed row
+already present from an older run still blocks `up` until repair removes it.
+
+`--format table|json` controls output; JSON wraps the status report with
+`"validation": { "valid": ... }`.
+
+These cases differ from Flyway OSS 13.13.0:
+
+- `validate` exits 0 while a resolved migration is still pending. Flyway exits 1
+  with `Detected resolved migration not applied to database`. Pending migrations
+  are otherwise valid unless `--fail-on-pending` is set, so a check before `up`
+  stays successful.
+- Schemalane has no `baseline` command. It accepts a `BASELINE` history row that
+  is already present: versions at or below that version are not applied, and the
+  row is not drift. Writing the marker is a separate operation. A database
+  baselined by Flyway therefore has one extra history row, and `installed_rank`
+  of the later rows is one higher.
+- A repeatable filename (`R__…`) is rejected. Flyway applies it and, when the
+  checksum changes, appends another successful history row with no version.
+  Schemalane's history is forward-only and versioned, so a script that runs
+  again has no place in it.
+- `CREATE INDEX CONCURRENTLY` runs outside a transaction, and the migration
+  holds one session advisory lock. Flyway's default
+  `postgresql.transactional.lock=true` holds a transactional lock that cancels
+  that statement. History and the index agree when Flyway runs with that lock
+  turned off. Matching the default lock would reject a statement this execution
+  model accepts.
+
+A failed history row whose version is newer than the local set still fails here
+with exit code 4. Flyway OSS 13.13.0 exits 0 and warns for that row: its default
+future ignore pattern treats the row as outside the local set. Schemalane keeps
+that failed row, so ignoring it would continue past a migration that did not
+succeed. A rolled-back transactional migration leaves no such row.
 
 Preview the exact pending `up` plan without applying it:
 
@@ -204,7 +252,7 @@ client certificates are also not supported yet. Channel binding accepts
   filename approach: underscores in versions are normalized to dots, and the
   raw description is everything after the first `__` separator. As in Flyway,
   the separator and description may be omitted when the description is empty.
-- SQL runs in a transaction by default.
+- SQL runs in a transaction by default. A rolled-back migration is retried on the next `up`.
 - Rust migration transaction mode is controlled by executor registration.
 - `src/lib.rs` uses `embed_migrations!("./migrations")` to auto-register Rust migration files by script name.
 - generated `src/main.rs` is minimal and uses shared CLI via `embedded::migrations::runner().run().await` (backed by `schemalane-cli`).

@@ -50,18 +50,24 @@ pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
 }
 
 use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
-use crate::execute::{Applied, execute_rust_migration, execute_sql_migration, millis_i32};
+use crate::execute::{
+    Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
+};
 use crate::history::latest_history_by_script;
+use crate::history::{CatalogObject, create_object, intended_present};
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
-use crate::report::build_status_report;
+use crate::report::{
+    baseline_version, build_status_report, future_scripts, highest_applied_version,
+    is_history_marker, is_out_of_order, row_is_future, version_is_covered_by_baseline,
+};
 use crate::sql_analysis::{SqlTransactionMode, parse_sql_migration, resolve_sql_transaction_mode};
 use crate::{SchemalaneConfig, SchemalaneError};
 
 use crate::{
     AppliedMigration, MigrationFailed, MigrationFinished, MigrationObserver, MigrationStarted,
-    NoopMigrationObserver, PlannedMigration, PlannedTransactionMode, RunReport, StatusReport,
-    UpPlan,
+    NoopMigrationObserver, PlannedMigration, PlannedTransactionMode, RemovedFailedMigration,
+    RepairReport, RunReport, StatusReport, UpPlan,
 };
 
 #[cfg(test)]
@@ -116,17 +122,20 @@ impl SchemalaneMigrator {
     }
 
     /// Transactional SQL migrations commit their history row atomically with the migration.
-    /// Non-transactional SQL and Rust migrations record history after execution and therefore
-    /// have at-least-once semantics; make those migrations idempotent. A pool size of one is
-    /// sufficient because one detached connection owns the complete migration session.
+    /// A rolled-back transactional migration, including a lock timeout, leaves no failed
+    /// history row, and the next call retries it. Non-transactional SQL and Rust migrations
+    /// record a failed history row after execution and therefore have at-least-once semantics;
+    /// make those migrations idempotent. A pool size of one is sufficient because one detached
+    /// connection owns the complete migration session.
     pub async fn up(&self, pool: &Pool) -> Result<RunReport, SchemalaneError> {
         self.up_with_observer(pool, &NoopMigrationObserver).await
     }
 
     /// Applies pending migrations while reporting lifecycle events.
     ///
-    /// Transactional SQL and its history row commit atomically. Non-transactional
-    /// SQL and Rust migrations have at-least-once semantics and should be idempotent.
+    /// Transactional SQL and its history row commit atomically. A rollback leaves no
+    /// failed history row. Non-transactional SQL and Rust migrations have at-least-once
+    /// semantics and should be idempotent.
     pub async fn up_with_observer<O>(
         &self,
         pool: &Pool,
@@ -214,6 +223,15 @@ impl SchemalaneMigrator {
                 .filter(|row| row.success)
                 .map(|row| row.script.clone())
                 .collect();
+            let baseline = baseline_version(&history);
+            let apply_set: Vec<DiscoveredMigration> = migrations
+                .iter()
+                .filter(|migration| {
+                    applied_success.contains(&migration.script)
+                        || !version_is_covered_by_baseline(&migration.version, baseline.as_ref())
+                })
+                .cloned()
+                .collect();
             let mut next_rank = history
                 .iter()
                 .map(|row| row.installed_rank)
@@ -221,18 +239,21 @@ impl SchemalaneMigrator {
                 .unwrap_or(0)
                 + 1;
 
-            self.apply_all(
-                client,
-                &migrations,
-                &applied_success,
-                &installed_by,
-                &mut next_rank,
-                &history_repository,
-                observer,
-                ApplyOptions { skip_applied: true },
-                deferral.as_mut(),
-            )
-            .await
+            let mut report = self
+                .apply_all(
+                    client,
+                    &apply_set,
+                    &applied_success,
+                    &installed_by,
+                    &mut next_rank,
+                    &history_repository,
+                    observer,
+                    ApplyOptions { skip_applied: true },
+                    deferral.as_mut(),
+                )
+                .await?;
+            report.future = future_scripts(&migrations, &history);
+            Ok(report)
         }
         .await;
         Self::finish_locked_session(&session, lock_id, result).await
@@ -260,8 +281,13 @@ impl SchemalaneMigrator {
 
     /// Validates local migrations against schema history without changing the database.
     ///
-    /// Failed history returns exit condition 4; missing or checksum-mismatched
-    /// migrations return exit condition 3. Pending migrations are valid.
+    /// Failed history returns exit condition 4. A missing older migration or a
+    /// checksum mismatch returns exit condition 3. A local version below the
+    /// highest successfully applied version is ignored and validation fails.
+    /// A successful versioned migration newer than every local version is future.
+    /// It is allowed only when no local migration is pending; otherwise validation
+    /// fails. `BASELINE`, `SCHEMA`, and `DELETED` rows are never future. Versions
+    /// at or below a baseline are not pending.
     pub async fn validate(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
         let migrations = self.discover_migrations()?;
         let client = pool.get().await?;
@@ -300,11 +326,13 @@ impl SchemalaneMigrator {
         Self::ensure_no_blocking_history(&migrations, &history)?;
         self.ensure_no_pending_deferred(&client).await?;
         let latest = latest_history_by_script(&history);
+        let baseline = baseline_version(&history);
         let mut planned = Vec::new();
-        for migration in migrations {
+        for migration in &migrations {
             if latest
                 .get(migration.script.as_str())
                 .is_some_and(|row| row.success)
+                || version_is_covered_by_baseline(&migration.version, baseline.as_ref())
             {
                 continue;
             }
@@ -329,8 +357,8 @@ impl SchemalaneMigrator {
                 MigrationSource::RustFile(_) => (PlannedTransactionMode::Rust, Vec::new()),
             };
             planned.push(PlannedMigration {
-                version: migration.version_text,
-                script: migration.script,
+                version: migration.version_text.clone(),
+                script: migration.script.clone(),
                 migration_type: migration.migration_type.as_history_type().to_owned(),
                 transaction_mode,
                 statements,
@@ -340,6 +368,7 @@ impl SchemalaneMigrator {
             schema: self.config.schema.clone(),
             history_table: self.config.history_table.clone(),
             migrations: planned,
+            future: future_scripts(&migrations, &history),
         })
     }
 
@@ -528,9 +557,12 @@ impl SchemalaneMigrator {
                         execution_time_ms,
                     });
                 }
-                Err(err) => {
-                    let mut error_message = err.to_string();
-                    if !matches!(err, SchemalaneError::MixedStatements { .. }) {
+                Err(failure) => {
+                    let mut error_message = failure.error.to_string();
+                    // Only a non-transactional run may have committed part of the migration.
+                    // A rollback, a failure before BEGIN, and a client-side parse error leave
+                    // no row, matching the retry Flyway performs for those failures.
+                    if failure.records_failed_row() {
                         match history_repository
                             .insert_client(client, &history_write, execution_time_ms, false)
                             .await
@@ -551,7 +583,7 @@ impl SchemalaneMigrator {
                         execution_time_ms,
                         error: error_message,
                     });
-                    return Err(match err {
+                    return Err(match failure.error {
                         SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
                             script: migration.script.clone(),
                             source,
@@ -653,7 +685,11 @@ impl SchemalaneMigrator {
             if !row.success {
                 failed.push(row.script.clone());
             }
-            if row.success && !local_by_script.contains_key(row.script.as_str()) {
+            if row.success
+                && !local_by_script.contains_key(row.script.as_str())
+                && !is_history_marker(&row.migration_type)
+                && !row_is_future(row, migrations)
+            {
                 missing.push(row.script.clone());
             }
         }
@@ -683,8 +719,61 @@ impl SchemalaneMigrator {
             drift_items.push(format!("{} checksum mismatch(es)", checksum_mismatch.len()));
         }
 
+        for row in history {
+            if row.success
+                && row.migration_type == "BASELINE"
+                && row
+                    .version
+                    .as_deref()
+                    .and_then(|version| crate::filename::ParsedVersion::parse(version).ok())
+                    .is_none()
+            {
+                drift_items.push(format!("baseline {} has no usable version", row.script));
+            }
+        }
+
         if !drift_items.is_empty() {
             return Err(SchemalaneError::Drift(drift_items.join(", ")));
+        }
+
+        let baseline = baseline_version(history);
+        let highest = highest_applied_version(history);
+        let mut ignored: Vec<&str> = migrations
+            .iter()
+            .filter(|migration| {
+                !latest
+                    .get(migration.script.as_str())
+                    .is_some_and(|row| row.success)
+                    && is_out_of_order(&migration.version, baseline.as_ref(), highest.as_ref())
+            })
+            .map(|migration| migration.script.as_str())
+            .collect();
+        if !ignored.is_empty() {
+            ignored.sort_unstable();
+            return Err(SchemalaneError::Validation(format!(
+                "resolved migration not applied: {}",
+                ignored.join(", ")
+            )));
+        }
+
+        let future = future_scripts(migrations, history);
+        if !future.is_empty() {
+            let pending: Vec<&str> = migrations
+                .iter()
+                .filter(|migration| {
+                    !latest
+                        .get(migration.script.as_str())
+                        .is_some_and(|row| row.success)
+                        && !version_is_covered_by_baseline(&migration.version, baseline.as_ref())
+                })
+                .map(|migration| migration.script.as_str())
+                .collect();
+            if !pending.is_empty() {
+                return Err(SchemalaneError::Validation(format!(
+                    "resolved migration not applied: {}",
+                    pending.join(", ")
+                )));
+            }
         }
 
         Ok(())
@@ -697,7 +786,7 @@ impl SchemalaneMigrator {
         observer: &O,
         history_write: &HistoryWrite<'_>,
         deferral: Option<&mut Deferral<'_>>,
-    ) -> Result<Applied, SchemalaneError>
+    ) -> Result<Applied, ExecutionFailure>
     where
         O: MigrationObserver + ?Sized,
     {
@@ -724,11 +813,11 @@ impl SchemalaneMigrator {
                     .rust_migrations
                     .get(migration.script.as_str())
                     .ok_or_else(|| {
-                        SchemalaneError::Validation(format!(
+                        ExecutionFailure::before_begin(SchemalaneError::Validation(format!(
                             "missing Rust migration executor for script {} ({})",
                             migration.script,
                             path.display()
-                        ))
+                        )))
                     })?;
                 execute_rust_migration(client, executor, deferral).await?;
                 Ok(Applied::NeedsHistoryRow)
@@ -758,6 +847,37 @@ impl SchemalaneMigrator {
         HistoryRepository::new(&self.config.schema, &self.config.history_table)
     }
 
+    /// Deletes failed history rows so a later `up` can retry them.
+    ///
+    /// This matches Flyway `repair` for a non-transactional failure: every
+    /// `success = false` row is removed, ranks are not renumbered, and
+    /// application objects are left as they are. A history table that does not
+    /// exist yet is unchanged. A failed row already stored by an older
+    /// Schemalane still blocks `up` until repair removes it. Successful rows
+    /// stay in place.
+    pub async fn repair(&self, pool: &Pool) -> Result<RepairReport, SchemalaneError> {
+        let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
+        let result = async {
+            let client: &mut Client = &mut session;
+            let repository = self.history_repository();
+            if !repository.exists(client).await? {
+                return Ok(RepairReport::default());
+            }
+            let removed = repository.delete_failed(client).await?;
+            Ok(RepairReport {
+                failed_rows_removed: removed
+                    .into_iter()
+                    .map(|(installed_rank, script)| RemovedFailedMigration {
+                        installed_rank,
+                        script,
+                    })
+                    .collect(),
+            })
+        }
+        .await;
+        Self::finish_locked_session(&session, lock_id, result).await
+    }
+
     async fn ensure_no_pending_deferred(&self, client: &Client) -> Result<(), SchemalaneError> {
         match self.deferred_repository().count_pending(client).await? {
             0 => Ok(()),
@@ -765,15 +885,25 @@ impl SchemalaneMigrator {
         }
     }
 
-    /// Create the configured schema if it does not already exist. Mirrors
-    /// Flyway's behavior with `-schemas=<name>`, which auto-creates the schema.
+    /// Create the configured schema when `pg_namespace` has no row for it.
+    ///
+    /// PostgreSQL requires `CREATE` on the database before `IF NOT EXISTS` can
+    /// notice that the schema is already there. Flyway reads `pg_namespace`
+    /// and issues `CREATE SCHEMA` only when the row is absent. `create_object`
+    /// treats a concurrent creator's catalog conflict as success.
     async fn ensure_target_schema(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "CREATE SCHEMA IF NOT EXISTS {}",
-            quote_ident(&self.config.schema)
-        );
-        client.batch_execute(&sql).await?;
-        Ok(())
+        let schema = &self.config.schema;
+        let intended = CatalogObject::Schema(schema);
+        if intended_present(client, intended).await? {
+            return Ok(());
+        }
+        create_object(
+            client,
+            &format!("CREATE SCHEMA {}", quote_ident(schema)),
+            &format!("schema {}", quote_ident(schema)),
+            intended,
+        )
+        .await
     }
 
     /// Prepend the configured schema to the connection's existing `search_path`
@@ -856,6 +986,19 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn client_parser_rejects_statement_postgres_accepts() {
+        let sql = "SELECT lag(1) IGNORE NULLS OVER ()";
+        let Err(error) = parse_sql_migration(sql) else {
+            panic!("pg_query accepted the statement");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to parse") || message.contains("failed to split"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn delegated_error_exit_code_is_forwarded_verbatim() {
@@ -983,10 +1126,46 @@ mod tests {
 
     #[test]
     fn status_classifies_missing() {
-        let report = state_report(&[], &[history_row("V1__gone.sql", 1, true, Some(1))]);
-        assert_eq!(report.migrations[0].state, MigrationState::Missing);
-        assert_eq!(report.migrations[0].script, "V1__gone.sql");
+        let report = state_report(
+            &[discovered("V3__local.sql", Some(3))],
+            &[history_row("V1__gone.sql", 1, true, Some(1))],
+        );
+        let missing = report
+            .migrations
+            .iter()
+            .find(|entry| entry.script == "V1__gone.sql")
+            .expect("missing row");
+        assert_eq!(missing.state, MigrationState::Missing);
         assert_eq!(report.summary.missing, 1);
+        assert_eq!(report.summary.future, 0);
+    }
+
+    #[test]
+    fn status_classifies_newer_applied_version_as_future() {
+        let report = state_report(
+            &[discovered("V2__local.sql", Some(2))],
+            &[
+                history_row("V2__local.sql", 1, true, Some(2)),
+                history_row("V4__ahead.sql", 2, true, Some(4)),
+            ],
+        );
+        let future = report
+            .migrations
+            .iter()
+            .find(|entry| entry.script == "V4__ahead.sql")
+            .expect("future row");
+        assert_eq!(future.state, MigrationState::Future);
+        assert_eq!(report.summary.future, 1);
+        assert_eq!(report.summary.missing, 0);
+        assert_eq!(report.summary.success, 1);
+    }
+
+    #[test]
+    fn status_classifies_versioned_history_as_future_when_local_is_empty() {
+        let report = state_report(&[], &[history_row("V3__ahead.sql", 1, true, Some(3))]);
+        assert_eq!(report.migrations[0].state, MigrationState::Future);
+        assert_eq!(report.summary.future, 1);
+        assert_eq!(report.summary.missing, 0);
     }
 
     #[test]
@@ -1017,8 +1196,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["V2__two.sql", "V5__missing.sql", "V10__ten.sql"]
         );
-        assert_eq!(report.summary.pending, 2);
+        assert_eq!(report.summary.pending, 1);
         assert_eq!(report.summary.missing, 1);
+        assert_eq!(
+            report
+                .migrations
+                .iter()
+                .find(|entry| entry.script == "V2__two.sql")
+                .map(|entry| entry.state),
+            Some(MigrationState::Ignored)
+        );
     }
 
     #[test]
@@ -1044,14 +1231,236 @@ mod tests {
     }
 
     #[test]
-    fn gating_rejects_missing_local_with_exit_three() {
+    fn gating_rejects_missing_older_with_exit_three() {
         let err = SchemalaneMigrator::ensure_no_blocking_history(
-            &[],
-            &[history_row("V1__a.sql", 1, true, Some(1))],
+            &[discovered("V3__local.sql", Some(3))],
+            &[history_row("V1__gone.sql", 1, true, Some(1))],
         )
         .expect_err("drift");
         assert!(matches!(err, SchemalaneError::Drift(_)));
         assert_eq!(err.exit_code(), 3);
+    }
+
+    #[test]
+    fn gating_allows_newer_than_highest_local_version() {
+        assert!(
+            SchemalaneMigrator::ensure_no_blocking_history(
+                &[discovered("V2__local.sql", Some(2))],
+                &[
+                    history_row("V2__local.sql", 1, true, Some(2)),
+                    history_row("V9__ahead.sql", 2, true, Some(9)),
+                ],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn gating_allows_versioned_history_when_local_is_empty() {
+        assert!(
+            SchemalaneMigrator::ensure_no_blocking_history(
+                &[],
+                &[history_row("V1__ahead.sql", 1, true, Some(1))],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn gating_ignores_baseline_marker_and_versions_at_or_below_it() {
+        let mut baseline = history_row("V5__marker.sql", 1, true, None);
+        baseline.migration_type = "BASELINE".to_owned();
+        baseline.version = Some("5".to_owned());
+        baseline.script = "<< Baseline >>".to_owned();
+        assert!(
+            SchemalaneMigrator::ensure_no_blocking_history(
+                &[
+                    discovered("V1__old.sql", Some(1)),
+                    discovered("V5__same.sql", Some(5)),
+                ],
+                &[baseline.clone()],
+            )
+            .is_ok()
+        );
+        let report = state_report(
+            &[
+                discovered("V1__old.sql", Some(1)),
+                discovered("V5__same.sql", Some(5)),
+            ],
+            &[baseline],
+        );
+        assert!(report.migrations.iter().any(|entry| {
+            entry.script == "<< Baseline >>" && entry.state == MigrationState::Baseline
+        }));
+        assert!(report.migrations.iter().all(|entry| {
+            matches!(
+                entry.state,
+                MigrationState::BelowBaseline | MigrationState::Baseline
+            )
+        }));
+        assert_eq!(report.summary.future, 0);
+        assert_eq!(report.summary.pending, 0);
+        assert_eq!(report.summary.missing, 0);
+    }
+
+    #[test]
+    fn gating_rejects_pending_when_any_applied_row_is_future() {
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[
+                discovered("V1__kept.sql", Some(1)),
+                discovered("V2__gap.sql", Some(2)),
+                discovered("V3__gap.sql", Some(3)),
+            ],
+            &[
+                history_row("V1__kept.sql", 1, true, Some(1)),
+                history_row("V5__ahead.sql", 2, true, Some(5)),
+            ],
+        )
+        .expect_err("future plus pending");
+        assert!(matches!(err, SchemalaneError::Validation(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("resolved migration not applied"));
+    }
+
+    #[test]
+    fn gating_rejects_version_below_highest_applied() {
+        let migrations = [
+            discovered("V1__first.sql", Some(1)),
+            discovered("V2__late.sql", Some(2)),
+            discovered("V3__third.sql", Some(3)),
+        ];
+        let history = [
+            history_row("V1__first.sql", 1, true, Some(1)),
+            history_row("V3__third.sql", 2, true, Some(3)),
+        ];
+        let err = SchemalaneMigrator::ensure_no_blocking_history(&migrations, &history)
+            .expect_err("out of order");
+        assert!(matches!(err, SchemalaneError::Validation(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("V2__late.sql"));
+        let report = state_report(&migrations, &history);
+        assert_eq!(
+            report
+                .migrations
+                .iter()
+                .find(|entry| entry.script == "V2__late.sql")
+                .map(|entry| entry.state),
+            Some(MigrationState::Ignored)
+        );
+        assert_eq!(report.summary.pending, 0);
+    }
+
+    #[test]
+    fn gating_allows_pending_version_above_highest_applied() {
+        assert!(
+            SchemalaneMigrator::ensure_no_blocking_history(
+                &[
+                    discovered("V1__first.sql", Some(1)),
+                    discovered("V2__next.sql", Some(2)),
+                    discovered("V3__after.sql", Some(3)),
+                ],
+                &[history_row("V1__first.sql", 1, true, Some(1))],
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn status_does_not_classify_marker_or_repeatable_rows_as_future() {
+        let mut schema = history_row("V1__schema.sql", 1, true, None);
+        schema.migration_type = "SCHEMA".to_owned();
+        schema.version = None;
+        schema.script = "public".to_owned();
+        let mut repeatable = history_row("V1__repeat.sql", 2, true, None);
+        repeatable.version = None;
+        repeatable.script = "R__seed.sql".to_owned();
+        let report = state_report(&[], &[schema, repeatable]);
+        assert_eq!(report.summary.future, 0);
+        assert_eq!(report.migrations.len(), 1);
+        assert_eq!(report.migrations[0].state, MigrationState::Missing);
+        assert_eq!(report.migrations[0].script, "R__seed.sql");
+    }
+
+    #[test]
+    fn gating_compares_dotted_versions_numerically() {
+        assert!(
+            SchemalaneMigrator::ensure_no_blocking_history(
+                &[discovered("V1_9__local.sql", Some(1))],
+                &[
+                    history_row("V1_9__local.sql", 1, true, Some(1)),
+                    history_row("V1_10__ahead.sql", 2, true, Some(10)),
+                ],
+            )
+            .is_ok()
+        );
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[discovered("V1_10__local.sql", Some(10))],
+            &[history_row("V1_9__gone.sql", 1, true, Some(9))],
+        )
+        .expect_err("older dotted version is missing");
+        assert!(matches!(err, SchemalaneError::Drift(_)));
+    }
+
+    #[test]
+    fn gating_rejects_failed_row_newer_than_local() {
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[discovered("V1__local.sql", Some(1))],
+            &[history_row("V4__ahead.sql", 1, false, Some(4))],
+        )
+        .expect_err("failed");
+        assert!(matches!(err, SchemalaneError::FailedHistory(_)));
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn gating_rejects_checksum_change_when_a_future_row_is_present() {
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[discovered("V1__local.sql", Some(9))],
+            &[
+                history_row("V1__local.sql", 1, true, Some(1)),
+                history_row("V4__ahead.sql", 2, true, Some(4)),
+            ],
+        )
+        .expect_err("checksum");
+        assert!(matches!(err, SchemalaneError::Drift(_)));
+        assert_eq!(err.exit_code(), 3);
+    }
+
+    #[test]
+    fn gating_rejects_missing_older_when_a_future_row_is_present() {
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[discovered("V5__local.sql", Some(5))],
+            &[
+                history_row("V2__gone.sql", 1, true, Some(2)),
+                history_row("V9__ahead.sql", 2, true, Some(9)),
+            ],
+        )
+        .expect_err("missing older");
+        assert!(matches!(err, SchemalaneError::Drift(_)));
+        assert_eq!(err.exit_code(), 3);
+    }
+
+    #[test]
+    fn gating_rejects_equal_version_with_a_different_script() {
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[discovered("V2__local.sql", Some(2))],
+            &[history_row("V2__other.sql", 1, true, Some(2))],
+        )
+        .expect_err("same version, different script");
+        assert!(matches!(err, SchemalaneError::Drift(_)));
+    }
+
+    #[test]
+    fn gating_rejects_unversioned_history_absent_locally() {
+        let mut row = history_row("V1__a.sql", 1, true, Some(1));
+        row.version = None;
+        row.script = "R__repeat.sql".to_owned();
+        let err = SchemalaneMigrator::ensure_no_blocking_history(
+            &[discovered("V1__local.sql", Some(1))],
+            &[row],
+        )
+        .expect_err("unversioned");
+        assert!(matches!(err, SchemalaneError::Drift(_)));
     }
 
     #[test]

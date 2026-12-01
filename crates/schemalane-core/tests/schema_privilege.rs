@@ -1,0 +1,1271 @@
+//! Startup must not require CREATE once the schema and history already exist.
+
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+
+use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
+use schemalane_core::{RunReport, SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
+use tempfile::TempDir;
+use testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner};
+
+use tokio_postgres::NoTls;
+use tokio_postgres::error::SqlState;
+
+mod support;
+use support::postgres;
+
+const SLOW_CATALOG: &str = "\
+CREATE OR REPLACE FUNCTION slow_catalog_race_fn() RETURNS event_trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM pg_catalog.pg_sleep(0.5);
+END;
+$fn$;
+CREATE EVENT TRIGGER slow_catalog_race ON ddl_command_start
+WHEN TAG IN ('CREATE SCHEMA', 'CREATE TABLE', 'CREATE INDEX')
+EXECUTE FUNCTION slow_catalog_race_fn();";
+
+const DROP_SLOW_CATALOG: &str = "\
+DROP EVENT TRIGGER IF EXISTS slow_catalog_race;
+DROP FUNCTION IF EXISTS slow_catalog_race_fn();";
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unprivileged_start_checks_catalogs_before_create() -> Result<(), Box<dyn Error>> {
+    for version in ["18", "19"] {
+        with_postgres(version, "startup", &scenario)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn index_schema_create_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "index-create", &index_requires_create_on_schema)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn index_schema_create_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "index-create", &index_requires_create_on_schema)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn long_identifiers_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "long-identifiers", &long_identifiers)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn long_identifiers_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "long-identifiers", &long_identifiers)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn truncated_spelling_keeps_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "spellings", &truncated_spelling_keeps_success_index)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn truncated_spelling_keeps_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "spellings", &truncated_spelling_keeps_success_index)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn tablespace_denial_is_not_schema_create_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "tablespace", &tablespace_denial_is_not_schema_create)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn tablespace_denial_is_not_schema_create_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "tablespace", &tablespace_denial_is_not_schema_create)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_spellings_keep_one_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "18",
+        "index-lock",
+        &concurrent_spellings_keep_one_success_index,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_spellings_keep_one_success_index_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "19",
+        "index-lock",
+        &concurrent_spellings_keep_one_success_index,
+    )
+}
+
+fn with_postgres(
+    version: &str,
+    case: &str,
+    scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let node = postgres(version)
+        .with_container_name(format!("schemalane-schema-exists6-{case}-{version}"))
+        .start()?;
+    if case == "tablespace" {
+        let mut created = node.exec(ExecCommand::new([
+            "sh",
+            "-c",
+            "mkdir -p /tmp/schemalane_ts && chown postgres:postgres /tmp/schemalane_ts && chmod 700 /tmp/schemalane_ts",
+        ]))?;
+        let stdout = String::from_utf8_lossy(&created.stdout_to_vec()?).into_owned();
+        let stderr = String::from_utf8_lossy(&created.stderr_to_vec()?).into_owned();
+        let code = created.exit_code()?;
+        if code != Some(0) {
+            return Err(std::io::Error::other(format!(
+                "tablespace directory setup exited {code:?}: {stdout} {stderr}"
+            ))
+            .into());
+        }
+    }
+    let host = node.get_host()?;
+    let port = node.get_host_port_ipv4(5432)?;
+    let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    tokio::runtime::Runtime::new()?
+        .block_on(scenario(&admin_url))
+        .map_err(|error| postgres_error(version, error.as_ref()))
+}
+
+async fn scenario(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 8)?;
+    let runner = create_runner(&admin, admin_url).await?;
+
+    nothing_to_apply(&admin, &runner).await?;
+    missing_schema_requires_create(&admin, &runner).await?;
+    pending_migration_leaves_no_partial_state(&admin, &runner).await?;
+    serialized_runners_create_once(&admin).await?;
+    catalog_race_creates_once(&admin).await?;
+    primary_key_name_collision(&admin).await?;
+    success_index_name_collision(&admin).await?;
+    missing_index_requires_table_ownership(&admin, &runner).await?;
+    table_requires_create_on_schema(&admin, &runner).await?;
+    existing_schema_without_usage(&admin, &runner).await?;
+    concurrent_creator_of_history_table(&admin).await?;
+    Ok(())
+}
+
+async fn create_runner(admin: &Pool, admin_url: &str) -> Result<Pool, Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute("CREATE ROLE app_runner LOGIN PASSWORD 'runner'")
+        .await?;
+    let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
+    pool(&runner_url, 2)
+}
+
+async fn index_requires_create_on_schema(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    let migrator = configured("index_create", dir.path());
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "DROP INDEX index_create.flyway_schema_history_s_idx;
+             GRANT USAGE ON SCHEMA index_create TO app_runner;
+             ALTER TABLE index_create.flyway_schema_history OWNER TO app_runner;",
+        )
+        .await?;
+
+    let error = migrator
+        .up(&runner)
+        .await
+        .expect_err("a table owner still needs CREATE on the schema to add the index");
+    let (object, message) = expect_privilege(error, "CREATE");
+    assert!(object.contains("flyway_schema_history_s_idx"), "{object}");
+    assert!(
+        message.contains("CREATE on the schema index_create"),
+        "{message}"
+    );
+    assert!(
+        message.contains("permission denied for schema"),
+        "{message}"
+    );
+    assert!(!relation_present(&admin, "index_create.flyway_schema_history_s_idx").await?);
+    assert_eq!(history_rows(&admin, "index_create").await?, 1);
+
+    admin
+        .get()
+        .await?
+        .batch_execute("GRANT CREATE ON SCHEMA index_create TO app_runner")
+        .await?;
+    assert_eq!(migrator.up(&runner).await?.skipped, 1);
+    assert!(relation_present(&admin, "index_create.flyway_schema_history_s_idx").await?);
+    Ok(())
+}
+
+async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    // The next three-byte character starts at byte 62 and must be left out.
+    let schema_prefix = format!("s{}", "界".repeat(20));
+    let table_prefix = format!("t{}", "雪".repeat(20));
+    let schema = format!("{schema_prefix}界_schema");
+    let table = format!("{table_prefix}雪_history");
+    let qualified = format!("\"{schema_prefix}\".\"{table_prefix}\"");
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_history_table(table)
+            .with_migrations_dir(dir.path()),
+    );
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    let client = admin.get().await?;
+    let success_index_count: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_index
+             WHERE indrelid = pg_catalog.to_regclass($1::text)
+               AND pg_catalog.pg_get_indexdef(indexrelid, 1, true) = 'success'",
+            &[&qualified],
+        )
+        .await?
+        .get(0);
+    assert_eq!(success_index_count, 1);
+    assert!(relation_present(&admin, &format!("\"{schema_prefix}\".items")).await?);
+    client
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA \"{schema_prefix}\" TO app_runner;
+             GRANT SELECT ON TABLE {qualified} TO app_runner;"
+        ))
+        .await?;
+    let report = migrator.up(&runner).await?;
+    assert!(report.applied.is_empty());
+    assert_eq!(report.skipped, 1);
+    Ok(())
+}
+
+async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    // The next three-byte character starts past the stored identifier.
+    let stored = format!("t{}", "雪".repeat(20));
+    assert!(stored.len() + "雪".len() > 63);
+    let first = format!("{stored}雪_one");
+    let second = format!("{stored}雪_two");
+
+    let dir_one = TempDir::new()?;
+    fs::write(
+        dir_one.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let dir_two = TempDir::new()?;
+    fs::write(
+        dir_two.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    history_migrator("spell_one", &first, dir_one.path())
+        .up(&admin)
+        .await?;
+    history_migrator("spell_two", &second, dir_two.path())
+        .up(&admin)
+        .await?;
+    let index_one = success_index_name(&admin, "spell_one", &stored).await?;
+    let index_two = success_index_name(&admin, "spell_two", &stored).await?;
+    assert_ne!(
+        index_one, index_two,
+        "each history spelling keeps the success index name stored for that spelling"
+    );
+    assert_eq!(success_index_count(&admin, "spell_one", &stored).await?, 1);
+    assert_eq!(success_index_count(&admin, "spell_two", &stored).await?, 1);
+
+    let shared = TempDir::new()?;
+    fs::write(
+        shared.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    assert_eq!(
+        history_migrator("spell_shared", &first, shared.path())
+            .up(&admin)
+            .await?
+            .applied
+            .len(),
+        1
+    );
+    assert_eq!(
+        success_index_count(&admin, "spell_shared", &stored).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "spell_shared", &stored).await?,
+        index_one
+    );
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA spell_shared TO app_runner;
+             GRANT SELECT ON TABLE spell_shared.\"{stored}\" TO app_runner;"
+        ))
+        .await?;
+    let report = history_migrator("spell_shared", &second, shared.path())
+        .up(&runner)
+        .await?;
+    assert!(report.applied.is_empty());
+    assert_eq!(report.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "spell_shared", &stored).await?,
+        1
+    );
+    let again = history_migrator("spell_shared", &second, shared.path())
+        .up(&admin)
+        .await?;
+    assert_eq!(again.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "spell_shared", &stored).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "spell_shared", &stored).await?,
+        index_one
+    );
+    Ok(())
+}
+
+async fn tablespace_denial_is_not_schema_create(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let client = admin.get().await?;
+    // CREATE TABLESPACE cannot share a multi-statement transaction.
+    client
+        .batch_execute("CREATE TABLESPACE schemalane_ts LOCATION '/tmp/schemalane_ts'")
+        .await?;
+    client
+        .batch_execute(
+            "CREATE ROLE app_runner LOGIN PASSWORD 'runner';
+             CREATE SCHEMA ts_hist;
+             GRANT USAGE, CREATE ON SCHEMA ts_hist TO app_runner;
+             ALTER ROLE app_runner SET default_tablespace = 'schemalane_ts';",
+        )
+        .await?;
+    drop(client);
+    let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
+    let runner = pool(&runner_url, 1)?;
+    let grants: (bool, bool, String) = {
+        let row = runner
+            .get()
+            .await?
+            .query_one(
+                "SELECT pg_catalog.has_schema_privilege(current_user, 'ts_hist', 'CREATE'),
+                        pg_catalog.has_tablespace_privilege(current_user, 'schemalane_ts', 'CREATE'),
+                        pg_catalog.current_setting('default_tablespace')",
+                &[],
+            )
+            .await?;
+        (row.get(0), row.get(1), row.get(2))
+    };
+    assert_eq!(grants, (true, false, "schemalane_ts".to_owned()));
+
+    let dir = TempDir::new()?;
+    let error = configured("ts_hist", dir.path())
+        .up(&runner)
+        .await
+        .expect_err("missing tablespace CREATE must stop history table creation");
+    let (_object, message) = expect_privilege(error, "CREATE");
+    assert!(
+        message.contains("permission denied for tablespace schemalane_ts"),
+        "{message}"
+    );
+    assert!(!message.contains("CREATE on the schema"), "{message}");
+    assert!(!relation_present(&admin, "ts_hist.flyway_schema_history").await?);
+    Ok(())
+}
+
+/// Signed CRC-32 of `CREATE TABLE items (id int);`, excluding the line terminator.
+const ITEMS_MIGRATION_CHECKSUM: i32 = 249_159_437;
+
+async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    // 64 bytes, so 0.4.0's index name and the stored-name hash differ.
+    let history = "a".repeat(64);
+    let stored_table = "a".repeat(63);
+    let legacy = format!("{}{}", "a".repeat(48), "_89b46555_s_idx");
+    let stored = format!("{}{}", "a".repeat(48), "_6824c5de_s_idx");
+    let pk = format!("{}{}", "a".repeat(51), "_89b46555_pk");
+    assert_eq!(legacy.len(), 63);
+    assert_eq!(stored.len(), 63);
+    assert_eq!(pk.len(), 63);
+    assert_ne!(legacy, stored);
+
+    install_history(&admin, "from_040", &history, &pk, &legacy).await?;
+    let report = migrate(&runner, "from_040", &history).await?;
+    assert!(report.applied.is_empty(), "{:?}", report.applied);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "from_040", &stored_table).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "from_040", &stored_table).await?,
+        legacy
+    );
+    let owner = migrate(&admin, "from_040", &history).await?;
+    assert_eq!(owner.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "from_040", &stored_table).await?,
+        1
+    );
+    assert!(!relation_present(&admin, &format!("from_040.\"{stored}\"")).await?);
+
+    install_history(&admin, "from_stored", &history, &pk, &stored).await?;
+    let kept = migrate(&admin, "from_stored", &history).await?;
+    assert_eq!(kept.skipped, 1);
+    assert_eq!(
+        success_index_count(&admin, "from_stored", &stored_table).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "from_stored", &stored_table).await?,
+        stored
+    );
+    assert!(!relation_present(&admin, &format!("from_stored.\"{legacy}\"")).await?);
+    let reader = migrate(&runner, "from_stored", &history).await?;
+    assert!(reader.applied.is_empty(), "{:?}", reader.applied);
+    assert_eq!(
+        success_index_count(&admin, "from_stored", &stored_table).await?,
+        1
+    );
+
+    assert_eq!(
+        migrate(&admin, "from_new", &history).await?.applied.len(),
+        1
+    );
+    assert_eq!(
+        success_index_count(&admin, "from_new", &stored_table).await?,
+        1
+    );
+    assert_eq!(
+        success_index_name(&admin, "from_new", &stored_table).await?,
+        legacy
+    );
+    assert!(!relation_present(&admin, &format!("from_new.\"{stored}\"")).await?);
+    Ok(())
+}
+
+async fn install_history(
+    admin: &Pool,
+    schema: &str,
+    history: &str,
+    pk: &str,
+    index: &str,
+) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.\"{history}\" (
+               \"installed_rank\" INTEGER NOT NULL,
+               \"version\" VARCHAR(50),
+               \"description\" VARCHAR(200) NOT NULL,
+               \"type\" VARCHAR(20) NOT NULL,
+               \"script\" VARCHAR(1000) NOT NULL,
+               \"checksum\" INTEGER,
+               \"installed_by\" VARCHAR(100) NOT NULL,
+               \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),
+               \"execution_time\" INTEGER NOT NULL,
+               \"success\" BOOLEAN NOT NULL,
+               CONSTRAINT \"{pk}\" PRIMARY KEY (\"installed_rank\")
+             );
+             CREATE INDEX \"{index}\" ON {schema}.\"{history}\" (\"success\");
+             INSERT INTO {schema}.\"{history}\" (
+               \"installed_rank\", \"version\", \"description\", \"type\", \"script\",
+               \"checksum\", \"installed_by\", \"execution_time\", \"success\"
+             ) VALUES (
+               1, '1', 'items', 'SQL', 'V1__items.sql', {ITEMS_MIGRATION_CHECKSUM}, 'postgres', 0, true
+             );
+             CREATE TABLE {schema}.items (id int);
+             GRANT USAGE ON SCHEMA {schema} TO app_runner;
+             GRANT SELECT ON TABLE {schema}.\"{history}\" TO app_runner;"
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn concurrent_spellings_keep_one_success_index(
+    admin_url: &str,
+) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 4)?;
+    let stored = format!("t{}", "雪".repeat(20));
+    let first = format!("{stored}雪_one");
+    let second = format!("{stored}雪_two");
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "CREATE SCHEMA index_lock;
+             CREATE TABLE index_lock.\"{stored}\" (
+               \"installed_rank\" INTEGER NOT NULL,
+               \"version\" VARCHAR(50),
+               \"description\" VARCHAR(200) NOT NULL,
+               \"type\" VARCHAR(20) NOT NULL,
+               \"script\" VARCHAR(1000) NOT NULL,
+               \"checksum\" INTEGER,
+               \"installed_by\" VARCHAR(100) NOT NULL,
+               \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),
+               \"execution_time\" INTEGER NOT NULL,
+               \"success\" BOOLEAN NOT NULL,
+               CONSTRAINT index_lock_hist_pk PRIMARY KEY (\"installed_rank\")
+             );
+             INSERT INTO index_lock.\"{stored}\" (
+               \"installed_rank\", \"version\", \"description\", \"type\", \"script\",
+               \"checksum\", \"installed_by\", \"execution_time\", \"success\"
+             ) VALUES (
+               1, '1', 'items', 'SQL', 'V1__items.sql', {ITEMS_MIGRATION_CHECKSUM}, 'postgres', 0, true
+             );
+             CREATE TABLE index_lock.items (id int);
+             CREATE OR REPLACE FUNCTION schemalane_index_lock_fn() RETURNS event_trigger
+             LANGUAGE plpgsql AS $fn$
+             BEGIN
+                 PERFORM pg_catalog.pg_sleep(2);
+             END;
+             $fn$;
+             CREATE EVENT TRIGGER schemalane_index_lock ON ddl_command_start
+             WHEN TAG IN ('CREATE INDEX')
+             EXECUTE FUNCTION schemalane_index_lock_fn();"
+        ))
+        .await?;
+
+    let left = admin.clone();
+    let right = admin.clone();
+    let watcher = admin.clone();
+    let left_name = first.clone();
+    let right_name = second.clone();
+    let left_task = tokio::spawn(async move {
+        migrate(&left, "index_lock", &left_name)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let right_task = tokio::spawn(async move {
+        migrate(&right, "index_lock", &right_name)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let saw_wait = wait_for_advisory_lock(&watcher).await?;
+    let left_report = left_task.await?.map_err(std::io::Error::other)?;
+    let right_report = right_task.await?.map_err(std::io::Error::other)?;
+    assert!(
+        saw_wait,
+        "one spelling did not wait for the other's success index"
+    );
+    assert!(left_report.applied.is_empty(), "{:?}", left_report.applied);
+    assert!(
+        right_report.applied.is_empty(),
+        "{:?}",
+        right_report.applied
+    );
+    assert_eq!(success_index_count(&admin, "index_lock", &stored).await?, 1);
+    Ok(())
+}
+
+async fn wait_for_advisory_lock(admin: &Pool) -> Result<bool, Box<dyn Error>> {
+    let started = std::time::Instant::now();
+    loop {
+        let seen: bool = admin
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_stat_activity
+                    WHERE pid <> pg_backend_pid()
+                      AND wait_event_type = 'Lock'
+                      AND wait_event = 'advisory'
+                )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if seen {
+            return Ok(true);
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            return Ok(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn migrate(pool: &Pool, schema: &str, history: &str) -> Result<RunReport, Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    Ok(history_migrator(schema, history, dir.path())
+        .up(pool)
+        .await?)
+}
+
+fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_history_table(table)
+            .with_migrations_dir(dir),
+    )
+}
+
+fn postgres_error(version: &str, error: &dyn Error) -> Box<dyn Error> {
+    let mut detail = String::new();
+    let mut current = Some(error);
+    while let Some(next) = current {
+        if !detail.is_empty() {
+            detail.push_str(": ");
+        }
+        detail.push_str(&next.to_string());
+        current = next.source();
+    }
+    std::io::Error::other(format!("postgres {version}: {detail}")).into()
+}
+
+async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("applied", dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "GRANT USAGE ON SCHEMA applied TO app_runner;
+             GRANT SELECT ON TABLE applied.flyway_schema_history TO app_runner;
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE applied.items TO app_runner;",
+        )
+        .await?;
+    let grants: (bool, bool, bool, bool, bool) = {
+        let client = runner.get().await?;
+        let row = client
+            .query_one(
+                "SELECT has_schema_privilege(current_user, 'applied', 'USAGE'),
+                        has_schema_privilege(current_user, 'applied', 'CREATE'),
+                        has_table_privilege(current_user, 'applied.flyway_schema_history', 'SELECT'),
+                        has_table_privilege(current_user, 'applied.flyway_schema_history', 'INSERT'),
+                        has_table_privilege(current_user, 'applied.items', 'INSERT')",
+                &[],
+            )
+            .await?;
+        (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))
+    };
+    assert_eq!(grants, (true, false, true, false, true));
+
+    let report = migrator.up(runner).await?;
+    assert!(
+        report.applied.is_empty(),
+        "nothing to apply, applied {:?}",
+        report.applied
+    );
+    assert_eq!(report.skipped, 1);
+    let status = migrator.validate(runner).await?;
+    assert_eq!(status.summary.pending, 0);
+    assert_eq!(status.summary.success, 1);
+    assert_eq!(status.summary.checksum_mismatch, 0);
+
+    let drift_dir = TempDir::new()?;
+    fs::write(
+        drift_dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int); -- changed\n",
+    )?;
+    let drift = configured("applied", drift_dir.path());
+    let error = drift
+        .up(runner)
+        .await
+        .expect_err("checksum must still be checked");
+    assert!(
+        matches!(error, SchemalaneError::Drift(ref message) if message.contains("checksum")),
+        "{error}"
+    );
+    assert_eq!(history_rows(admin, "applied").await?, 1);
+    Ok(())
+}
+
+async fn missing_schema_requires_create(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let privileged = configured("created", dir.path());
+    assert_eq!(privileged.up(admin).await?.applied.len(), 1);
+    assert!(schema_present(admin, "created").await?);
+    assert!(relation_present(admin, "created.flyway_schema_history").await?);
+    assert!(relation_present(admin, "created.flyway_schema_history_s_idx").await?);
+
+    let absent = configured("absent", dir.path());
+    let error = absent
+        .up(runner)
+        .await
+        .expect_err("missing schema without CREATE");
+    let text = error.to_string();
+    match error {
+        SchemalaneError::InsufficientPrivilege {
+            privilege,
+            ref object,
+            ref message,
+            ..
+        } => {
+            assert_eq!(privilege, "CREATE");
+            assert!(object.contains("absent"), "{object}");
+            assert!(message.contains("permission denied"), "{message}");
+        }
+        other => panic!("expected missing CREATE privilege, got {other}"),
+    }
+    assert!(text.contains("CREATE"), "{text}");
+    assert!(text.contains("permission denied"), "{text}");
+    assert!(!schema_present(admin, "absent").await?);
+    Ok(())
+}
+
+async fn pending_migration_leaves_no_partial_state(
+    admin: &Pool,
+    runner: &Pool,
+) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("pending", dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "GRANT USAGE ON SCHEMA pending TO app_runner;
+             GRANT SELECT ON TABLE pending.flyway_schema_history TO app_runner;
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE pending.items TO app_runner;",
+        )
+        .await?;
+    fs::write(
+        dir.path().join("V2__secret.sql"),
+        "CREATE TABLE secret (id int);\n",
+    )?;
+    let error = migrator
+        .up(runner)
+        .await
+        .expect_err("pending migration without CREATE");
+    match error {
+        SchemalaneError::MigrationExecution {
+            ref script,
+            ref source,
+        } => {
+            assert!(script.contains("V2__secret.sql"), "{script}");
+            let db = source.as_db_error().expect("postgres error");
+            assert_eq!(
+                *db.code(),
+                tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+            );
+            assert!(
+                db.message().contains("permission denied"),
+                "{}",
+                db.message()
+            );
+        }
+        other => panic!("pending migration should fail in the migration, got {other}"),
+    }
+    assert!(!relation_present(admin, "pending.secret").await?);
+    assert!(relation_present(admin, "pending.items").await?);
+    assert_eq!(history_rows(admin, "pending").await?, 1);
+    assert!(history_all_succeeded(admin, "pending").await?);
+    Ok(())
+}
+
+async fn serialized_runners_create_once(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__item.sql"),
+        "CREATE TABLE raced_item (id int);\n",
+    )?;
+    let left = configured("serialized", dir.path());
+    let right = configured("serialized", dir.path());
+    let (left, right) = tokio::join!(left.up(admin), right.up(admin));
+    let left = left?;
+    let right = right?;
+    assert_eq!(left.applied.len() + right.applied.len(), 1);
+    assert_eq!(left.skipped + right.skipped, 1);
+    assert_eq!(history_rows(admin, "serialized").await?, 1);
+    assert!(relation_present(admin, "serialized.raced_item").await?);
+    Ok(())
+}
+
+async fn catalog_race_creates_once(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    admin.get().await?.batch_execute(SLOW_CATALOG).await?;
+    let dir = TempDir::new()?;
+    let mut tasks = Vec::new();
+    for id in 0..8i64 {
+        let pool = admin.clone();
+        let migrations = dir.path().to_path_buf();
+        tasks.push(tokio::spawn(async move {
+            let migrator = SchemalaneMigrator::new(
+                SchemalaneConfig::new()
+                    .with_schema("race")
+                    .with_migrations_dir(migrations)
+                    .with_advisory_lock_id(Some(id)),
+            );
+            migrator.up(&pool).await
+        }));
+    }
+    let mut errors = Vec::new();
+    for task in tasks {
+        match task.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => errors.push(error.to_string()),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    admin.get().await?.batch_execute(DROP_SLOW_CATALOG).await?;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(schema_present(admin, "race").await?);
+    assert!(relation_present(admin, "race.flyway_schema_history").await?);
+    assert!(relation_present(admin, "race.flyway_schema_history_s_idx").await?);
+    assert_eq!(history_rows(admin, "race").await?, 0);
+    Ok(())
+}
+
+async fn primary_key_name_collision(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "CREATE SCHEMA pk_name;
+             CREATE TABLE pk_name.flyway_schema_history_pk (id int);",
+        )
+        .await?;
+    let dir = TempDir::new()?;
+    let error = configured("pk_name", dir.path())
+        .up(admin)
+        .await
+        .expect_err("a relation that owns the primary-key name is not the history table");
+    let message = expect_duplicate(error);
+    assert!(message.contains("flyway_schema_history_pk"), "{message}");
+    assert!(!relation_present(admin, "pk_name.flyway_schema_history").await?);
+    assert!(relation_present(admin, "pk_name.flyway_schema_history_pk").await?);
+    Ok(())
+}
+
+async fn success_index_name_collision(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "CREATE SCHEMA idx_name;
+             CREATE TABLE idx_name.flyway_schema_history_s_idx (id int);",
+        )
+        .await?;
+    let dir = TempDir::new()?;
+    let error = configured("idx_name", dir.path())
+        .up(admin)
+        .await
+        .expect_err("a relation that owns the success-index name is not that index");
+    let message = expect_duplicate(error);
+    assert!(message.contains("flyway_schema_history_s_idx"), "{message}");
+    assert!(relation_present(admin, "idx_name.flyway_schema_history").await?);
+    assert_eq!(
+        relation_kind(admin, "idx_name", "flyway_schema_history_s_idx").await?,
+        Some("r".to_owned())
+    );
+    Ok(())
+}
+
+async fn missing_index_requires_table_ownership(
+    admin: &Pool,
+    runner: &Pool,
+) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("owned_table", dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "DROP INDEX owned_table.flyway_schema_history_s_idx;
+             GRANT USAGE ON SCHEMA owned_table TO app_runner;
+             GRANT SELECT ON TABLE owned_table.flyway_schema_history TO app_runner;",
+        )
+        .await?;
+    let error = migrator
+        .up(runner)
+        .await
+        .expect_err("a non-owner cannot replace the missing success index");
+    let (object, message) = expect_privilege(error, "table ownership");
+    assert!(object.contains("flyway_schema_history_s_idx"), "{object}");
+    assert!(message.contains("table ownership"), "{message}");
+    assert!(!relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
+    assert_eq!(history_rows(admin, "owned_table").await?, 1);
+    Ok(())
+}
+
+async fn table_requires_create_on_schema(
+    admin: &Pool,
+    runner: &Pool,
+) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "CREATE SCHEMA schema_create;
+             GRANT USAGE ON SCHEMA schema_create TO app_runner;",
+        )
+        .await?;
+    let dir = TempDir::new()?;
+    let error = configured("schema_create", dir.path())
+        .up(runner)
+        .await
+        .expect_err("a table needs CREATE on the schema");
+    let (object, message) = expect_privilege(error, "CREATE");
+    assert!(object.contains("schema_create"), "{object}");
+    assert!(message.contains("CREATE on the schema"), "{message}");
+    assert!(message.contains("schema_create"), "{message}");
+    assert!(!relation_present(admin, "schema_create.flyway_schema_history").await?);
+    Ok(())
+}
+
+async fn existing_schema_without_usage(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute("CREATE SCHEMA no_usage")
+        .await?;
+    let usage: bool = runner
+        .get()
+        .await?
+        .query_one(
+            "SELECT has_schema_privilege(current_user, 'no_usage', 'USAGE')",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(!usage);
+    let dir = TempDir::new()?;
+    let error = configured("no_usage", dir.path())
+        .up(runner)
+        .await
+        .expect_err("an existing schema without USAGE must not look missing");
+    let (object, message) = expect_privilege(error, "USAGE");
+    assert!(object.contains("no_usage"), "{object}");
+    assert!(message.contains("USAGE"), "{message}");
+    assert!(schema_present(admin, "no_usage").await?);
+    assert!(!relation_present(admin, "no_usage.flyway_schema_history").await?);
+    Ok(())
+}
+
+const CONCURRENT_SLEEP: &str = "\
+CREATE OR REPLACE FUNCTION schemalane_concurrent_creator_fn() RETURNS event_trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF current_setting('schemalane.skip_ddl_sleep', true) IS DISTINCT FROM 'on' THEN
+        PERFORM pg_catalog.pg_sleep(8);
+    END IF;
+END;
+$fn$;
+CREATE EVENT TRIGGER schemalane_concurrent_creator ON ddl_command_start
+WHEN TAG IN ('CREATE TABLE')
+EXECUTE FUNCTION schemalane_concurrent_creator_fn();";
+
+const DROP_CONCURRENT_SLEEP: &str = "\
+DROP EVENT TRIGGER IF EXISTS schemalane_concurrent_creator;
+DROP FUNCTION IF EXISTS schemalane_concurrent_creator_fn();";
+
+const CONCURRENT_HISTORY: &str = "\
+CREATE TABLE concurrent_hist.flyway_schema_history (
+\"installed_rank\" INTEGER NOT NULL,
+\"version\" VARCHAR(50),
+\"description\" VARCHAR(200) NOT NULL,
+\"type\" VARCHAR(20) NOT NULL,
+\"script\" VARCHAR(1000) NOT NULL,
+\"checksum\" INTEGER,
+\"installed_by\" VARCHAR(100) NOT NULL,
+\"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),
+\"execution_time\" INTEGER NOT NULL,
+\"success\" BOOLEAN NOT NULL,
+CONSTRAINT flyway_schema_history_pk PRIMARY KEY (\"installed_rank\")
+);
+CREATE INDEX flyway_schema_history_s_idx
+ON concurrent_hist.flyway_schema_history (\"success\");";
+
+async fn concurrent_creator_of_history_table(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "CREATE SCHEMA concurrent_hist; {CONCURRENT_SLEEP}"
+        ))
+        .await?;
+    let dir = TempDir::new()?;
+    let migrator = configured("concurrent_hist", dir.path());
+    let pool = admin.clone();
+    let task = tokio::spawn(async move { migrator.up(&pool).await });
+    let seen = wait_for_history_create(admin).await?;
+    let creator = admin.get().await?;
+    creator
+        .batch_execute(
+            "SELECT set_config('lock_timeout', '2s', false);
+             SELECT set_config('schemalane.skip_ddl_sleep', 'on', false);",
+        )
+        .await?;
+    let created = creator.batch_execute(CONCURRENT_HISTORY).await;
+    let outcome = task.await;
+    admin
+        .get()
+        .await?
+        .batch_execute(DROP_CONCURRENT_SLEEP)
+        .await?;
+    assert!(
+        seen,
+        "migrator did not reach CREATE TABLE while the trigger slept"
+    );
+    created?;
+    let report = outcome??;
+    assert!(report.applied.is_empty());
+    assert_eq!(
+        relation_kind(admin, "concurrent_hist", "flyway_schema_history").await?,
+        Some("r".to_owned())
+    );
+    assert_eq!(
+        relation_kind(admin, "concurrent_hist", "flyway_schema_history_s_idx").await?,
+        Some("i".to_owned())
+    );
+    let on_history: bool = admin
+        .get()
+        .await?
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+                JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                WHERE n.nspname = 'concurrent_hist'
+                  AND c.relname = 'flyway_schema_history_s_idx'
+                  AND t.relname = 'flyway_schema_history'
+            )",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(on_history);
+    assert_eq!(history_rows(admin, "concurrent_hist").await?, 0);
+    Ok(())
+}
+
+async fn wait_for_history_create(admin: &Pool) -> Result<bool, Box<dyn Error>> {
+    let started = std::time::Instant::now();
+    loop {
+        let seen: bool = admin
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_stat_activity
+                    WHERE pid <> pg_backend_pid()
+                      AND state = 'active'
+                      AND query LIKE '%concurrent_hist%'
+                      AND query ILIKE '%CREATE TABLE%'
+                 )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if seen {
+            return Ok(true);
+        }
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            return Ok(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn expect_privilege(error: SchemalaneError, privilege: &str) -> (String, String) {
+    match error {
+        SchemalaneError::InsufficientPrivilege {
+            privilege: got,
+            object,
+            message,
+            source,
+        } => {
+            assert_eq!(source.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+            assert_eq!(got, privilege, "{object}: {message}");
+            (object, message)
+        }
+        other => panic!("expected insufficient privilege, got {other}"),
+    }
+}
+
+fn expect_duplicate(error: SchemalaneError) -> String {
+    match error {
+        SchemalaneError::Db(source) => {
+            let db = source.as_db_error().expect("postgres error");
+            assert!(
+                *db.code() == SqlState::DUPLICATE_TABLE || *db.code() == SqlState::UNIQUE_VIOLATION,
+                "{} {}",
+                db.code().code(),
+                db.message()
+            );
+            db.message().to_owned()
+        }
+        other => panic!("expected the original database error, got {other}"),
+    }
+}
+
+fn configured(schema: &str, dir: &Path) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_migrations_dir(dir),
+    )
+}
+
+fn pool(url: &str, max_size: usize) -> Result<Pool, Box<dyn Error>> {
+    let pg_config: tokio_postgres::Config = url.parse()?;
+    let manager = deadpool_postgres::Manager::from_config(
+        pg_config,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    Ok(Pool::builder(manager).max_size(max_size).build()?)
+}
+
+async fn schema_present(pool: &Pool, schema: &str) -> Result<bool, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+            &[&schema],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn relation_kind(
+    pool: &Pool,
+    schema: &str,
+    name: &str,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT c.relkind::text
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &name],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+async fn success_index_name(
+    pool: &Pool,
+    schema: &str,
+    table: &str,
+) -> Result<String, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT c.relname
+             FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+             WHERE n.nspname = $1
+               AND t.relname = $2
+               AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'",
+            &[&schema, &table],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn success_index_count(
+    pool: &Pool,
+    schema: &str,
+    table: &str,
+) -> Result<i64, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*)
+             FROM pg_catalog.pg_index i
+             JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+             WHERE n.nspname = $1
+               AND t.relname = $2
+               AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'",
+            &[&schema, &table],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn relation_present(pool: &Pool, qualified: &str) -> Result<bool, Box<dyn Error>> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT pg_catalog.to_regclass($1::text) IS NOT NULL",
+            &[&qualified],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn history_rows(pool: &Pool, schema: &str) -> Result<i64, Box<dyn Error>> {
+    let sql = format!("SELECT count(*) FROM {schema}.flyway_schema_history");
+    let row = pool.get().await?.query_one(&sql, &[]).await?;
+    Ok(row.get(0))
+}
+
+async fn history_all_succeeded(pool: &Pool, schema: &str) -> Result<bool, Box<dyn Error>> {
+    let sql = format!("SELECT bool_and(\"success\") FROM {schema}.flyway_schema_history");
+    let row = pool.get().await?.query_one(&sql, &[]).await?;
+    Ok(row.get::<_, Option<bool>>(0) == Some(true))
+}
