@@ -3315,12 +3315,8 @@ fn concurrent_partitioned_target_is_rejected_before_any_build() -> TestResult {
     })
 }
 
-#[test]
-#[ignore = "requires Docker daemon"]
-fn unnamed_objects_match_plain_execution() -> TestResult {
-    let long_table = "a".repeat(60);
-    let unicode_table = "界".repeat(20);
-    let cases = [
+fn unnamed_object_cases() -> [Case<'static>; 15] {
+    [
         Case {
             name: "comment_inline",
             sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int REFERENCES parent (id), b int); CREATE INDEX ON child (b); COMMENT ON CONSTRAINT child_parent_id_fkey ON child IS 'fk note'; COMMENT ON INDEX child_b_idx IS 'idx note';",
@@ -3435,7 +3431,15 @@ fn unnamed_objects_match_plain_execution() -> TestResult {
             sql: "CREATE TABLE t (a int); CREATE INDEX ON t (a); CREATE INDEX t_a_idx ON t (a) WHERE a > 0;",
             expect: Expect::SameError,
         },
-    ];
+    ]
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+#[allow(clippy::print_stderr)]
+fn unnamed_objects_match_plain_execution() -> TestResult {
+    let long_table = "a".repeat(60);
+    let unicode_table = "界".repeat(20);
     let long_sql = format!(
         "CREATE TABLE \"{long_table}\" (a int); CREATE INDEX ON \"{long_table}\" (a); CREATE INDEX ON \"{long_table}\" (a) WHERE a > 0;"
     );
@@ -3447,7 +3451,7 @@ fn unnamed_objects_match_plain_execution() -> TestResult {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 4)?;
         let mut residue = Vec::new();
-        for case in cases {
+        for case in unnamed_object_cases() {
             residue.push((case.name, compare_case(&pool, case).await?));
         }
         residue.push((

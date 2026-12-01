@@ -486,6 +486,7 @@ pub(crate) fn entries_to_flush<'a>(
                     .iter()
                     .any(|elt| matches!(elt.node.as_ref(), Some(NodeEnum::TableLikeClause(_)))) =>
         {
+            let constraint_names = stated_constraint_names(create);
             pending
                 .iter()
                 .filter(|entry| {
@@ -496,6 +497,9 @@ pub(crate) fn entries_to_flush<'a>(
                         .table_elts
                         .iter()
                         .any(|elt| references_unique_index(elt, entry))
+                        || constraint_names
+                            .iter()
+                            .any(|name| entry.created_name() == Some(name.as_str()))
                 })
                 .collect()
         }
@@ -639,6 +643,45 @@ fn references_unique_index(node: &Node, entry: &DeferredEntry) -> bool {
         .is_some_and(|relation| relation.relname == entry.relation_name)
 }
 
+fn stated_constraint_names(create: &CreateStmt) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_constraint_names(&create.table_elts, &mut names);
+    collect_constraint_names(&create.constraints, &mut names);
+    names
+}
+
+fn collect_constraint_names(nodes: &[Node], names: &mut Vec<String>) {
+    for node in nodes {
+        match node.node.as_ref() {
+            Some(NodeEnum::Constraint(constraint)) if !constraint.conname.is_empty() => {
+                names.push(constraint.conname.clone());
+            }
+            Some(NodeEnum::ColumnDef(column)) => {
+                collect_constraint_names(&column.constraints, names);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pending objects whose recorded name is an explicit constraint name in `node`.
+fn explicit_constraint_entries<'a>(
+    node: &Node,
+    pending: &'a [DeferredEntry],
+) -> Vec<&'a DeferredEntry> {
+    let mut names = Vec::new();
+    collect_constraint_names(std::slice::from_ref(node), &mut names);
+    pending
+        .iter()
+        .filter(|entry| {
+            names
+                .iter()
+                .any(|name| entry.created_name() == Some(name.as_str()))
+                && (entry.kind == DeferredKind::ForeignKey || entry.kind.is_index())
+        })
+        .collect()
+}
+
 /// `ALTER TABLE` commands that propagate to descendants flush all entries.
 fn flush_for_alter_table<'a>(
     alter: &AlterTableStmt,
@@ -675,6 +718,7 @@ fn flush_for_alter_table<'a>(
                                 && entry.relation_name == relation
                                 && entry.created_name().is_none_or(|name| name == constraint.indexname))
                 }));
+                due.extend(explicit_constraint_entries(def, pending));
             }
             continue;
         }

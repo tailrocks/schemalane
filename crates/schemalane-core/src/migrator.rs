@@ -197,6 +197,7 @@ impl SchemalaneMigrator {
                     checksum: None,
                     held_scripts,
                     held_entries,
+                    awaiting: None,
                 })
             } else {
                 self.ensure_no_pending_deferred(client).await?;
@@ -419,6 +420,7 @@ impl SchemalaneMigrator {
                     checksum: None,
                     held_scripts: HashSet::new(),
                     held_entries: Vec::new(),
+                    awaiting: None,
                 })
             } else {
                 None

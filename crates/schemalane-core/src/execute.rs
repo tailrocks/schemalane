@@ -241,7 +241,7 @@ async fn run_statement<E, O>(
     position: (usize, usize),
     migration: &MigrationInfo,
     observer: &O,
-    deferral: Option<&mut Deferral<'_>>,
+    mut deferral: Option<&mut Deferral<'_>>,
     local: bool,
 ) -> Result<bool, SchemalaneError>
 where
@@ -249,8 +249,8 @@ where
     O: MigrationObserver + ?Sized,
 {
     let (index, total_statements) = position;
-    let sql = match deferral {
-        Some(deferral) => match deferral
+    let sql = if let Some(deferral) = deferral.as_mut() {
+        match deferral
             .prepare(executor, migration, index, statement, local)
             .await?
         {
@@ -259,8 +259,9 @@ where
                 observe_deferred(observer, migration, statement, index, total_statements);
                 return Ok(false);
             }
-        },
-        None => statement.sql.clone(),
+        }
+    } else {
+        statement.sql.clone()
     };
     execute_statement(
         executor,
@@ -272,8 +273,11 @@ where
         observer,
     )
     .await
-    .map(|()| true)
-    .map_err(SchemalaneError::Db)
+    .map_err(SchemalaneError::Db)?;
+    if let Some(deferral) = deferral {
+        deferral.commit_awaiting(executor).await?;
+    }
+    Ok(true)
 }
 
 // Only statements that cannot invoke user SQL or queue triggers are exempt.

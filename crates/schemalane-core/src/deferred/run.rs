@@ -1,16 +1,18 @@
 //! Execution of deferred statements and the per-migration deferral state.
 
 use pg_query::NodeEnum;
+use pg_query::protobuf::ConstrType;
 use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
-use super::classify::{classify, defers_index};
+use super::classify::{Classified, NewEntry, classify, defers_index};
 use super::comments::{
     Work, attached_comments, classify_comment, commented_parents, finish_work,
     is_existing_unrelated_constraint,
 };
+use super::names::{IndexNameColumn, NameDecision, Namespace, index_column_names};
 use super::store::{DeferredRepository, Origin};
-use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
+use super::{DeferPolicy, DeferredEntry, DeferredKind, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
 use crate::ident::quote_ident;
 use crate::observer::MigrationInfo;
@@ -183,6 +185,33 @@ pub(crate) struct Deferral<'a> {
     pub(crate) checksum: Option<i32>,
     pub(crate) held_scripts: HashSet<String>,
     pub(crate) held_entries: Vec<DeferredEntry>,
+    /// Entries whose names can be chosen only after the statement's immediate SQL runs.
+    pub(crate) awaiting: Option<Awaiting>,
+}
+
+pub(crate) struct Awaiting {
+    version: String,
+    script: String,
+    statement_ordinal: i32,
+    installed_by: String,
+    search_path: String,
+    semantic_settings: Vec<String>,
+    target_schema: String,
+    checksum: Option<i32>,
+    creating_table: bool,
+    entries: Vec<NewEntry>,
+}
+
+struct RecordSite<'a> {
+    migration: &'a crate::observer::MigrationInfo,
+    statement_sql: &'a str,
+    local: bool,
+    held_here: bool,
+    statement_ordinal: i32,
+    creating_table: bool,
+    target_schema: String,
+    search_path: String,
+    settings: Vec<String>,
 }
 
 impl Deferral<'_> {
@@ -262,10 +291,25 @@ impl Deferral<'_> {
         }
         // A later partial or BRIN index is built in place. It does not need an
         // earlier eligible index, or that index's foreign key, to exist yet.
+        // Its generated name still has to avoid names reserved by pending indexes.
         if let Some(NodeEnum::IndexStmt(index)) = node
             && index.where_clause.is_none()
             && !index.access_method.eq_ignore_ascii_case("brin")
             && !eligible_index(client, index, self.policy).await?
+        {
+            due.extend(
+                self.pending
+                    .iter()
+                    .filter(|entry| entry.kind.is_index())
+                    .cloned(),
+            );
+        }
+        if let Some(NodeEnum::IndexStmt(index)) = node
+            && index.idxname.is_empty()
+            && (index.where_clause.is_some() || index.access_method.eq_ignore_ascii_case("brin"))
+            && generated_index_name(client, index, &self.pending)
+                .await?
+                .is_none()
         {
             due.extend(
                 self.pending
@@ -349,7 +393,7 @@ impl Deferral<'_> {
 
     async fn apply_due(
         &mut self,
-        client: &Transaction<'_>,
+        client: &impl GenericClient,
         due: Vec<DeferredEntry>,
         migration_ddl: bool,
     ) -> Result<(), SchemalaneError> {
@@ -535,8 +579,9 @@ impl Deferral<'_> {
         statement: &ParsedSqlStatement,
         local: bool,
     ) -> Result<Prepared, SchemalaneError> {
+        self.awaiting = None;
         let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
-        let mut classified = classify(statement, self.policy)?;
+        let classified = classify(statement, self.policy)?;
         let statement_ordinal = i32::try_from(statement_index + 1).unwrap_or(i32::MAX);
         let held_here = self.held_entries.iter().any(|entry| {
             entry.script == migration.script && entry.statement_ordinal == statement_ordinal
@@ -549,6 +594,13 @@ impl Deferral<'_> {
                     "interrupted deferred index target changed for {}",
                     migration.script
                 )));
+            }
+            if index.idxname.is_empty()
+                && (index.where_clause.is_some()
+                    || index.access_method.eq_ignore_ascii_case("brin"))
+                && let Some(name) = generated_index_name(client, index, &self.pending).await?
+            {
+                return Ok(Prepared::Run(stamp_index_name(&statement.sql, &name)?));
             }
             return Ok(Prepared::Run(statement.sql.clone()));
         }
@@ -619,34 +671,221 @@ impl Deferral<'_> {
         let search_path: String = context.get(1);
         validate_search_path(client, Some(&search_path), local).await?;
         let settings = semantic_settings(client).await?;
-        for entry in &mut classified.deferred {
-            if !bind_entry_relations(client, entry, &target_schema, is_create_table).await? {
-                if held_here {
-                    return Err(SchemalaneError::Validation(format!(
-                        "interrupted deferred reference changed for {}",
-                        migration.script
-                    )));
+        self.record_deferred(
+            client,
+            classified,
+            RecordSite {
+                migration,
+                statement_sql: &statement.sql,
+                local,
+                held_here,
+                statement_ordinal,
+                creating_table: is_create_table,
+                target_schema,
+                search_path,
+                settings,
+            },
+        )
+        .await
+    }
+
+    async fn record_deferred(
+        &mut self,
+        client: &impl GenericClient,
+        mut classified: Classified,
+        site: RecordSite<'_>,
+    ) -> Result<Prepared, SchemalaneError> {
+        let skip = (site.migration.script.as_str(), site.statement_ordinal);
+        if classified.run.is_some() {
+            if !site.local {
+                if site.held_here {
+                    return Err(interrupted(site.migration));
                 }
-                return Ok(Prepared::Run(statement.sql.clone()));
+                return Ok(Prepared::Run(site.statement_sql.to_owned()));
             }
+            let namespace =
+                load_namespace(client, &site.target_schema, &self.pending, Some(skip)).await?;
+            if explicit_name_taken(&classified.deferred, &namespace) {
+                return Ok(Prepared::Run(site.statement_sql.to_owned()));
+            }
+            let Some(sql) = classified.run else {
+                return Ok(Prepared::Run(site.statement_sql.to_owned()));
+            };
+            self.awaiting = Some(Awaiting {
+                version: site.migration.version.clone(),
+                script: site.migration.script.clone(),
+                statement_ordinal: site.statement_ordinal,
+                installed_by: self.installed_by.to_owned(),
+                search_path: site.search_path,
+                semantic_settings: site.settings,
+                target_schema: site.target_schema,
+                checksum: self.checksum,
+                creating_table: site.creating_table,
+                entries: classified.deferred,
+            });
+            return Ok(Prepared::Run(sql));
+        }
+        if !self
+            .name_and_bind(
+                client,
+                &mut classified.deferred,
+                &site.target_schema,
+                skip,
+                site.held_here,
+                site.migration,
+            )
+            .await?
+        {
+            return Ok(Prepared::Run(site.statement_sql.to_owned()));
         }
         for (item, entry) in classified.deferred.iter().enumerate() {
             let origin = Origin {
-                version: &migration.version,
-                script: &migration.script,
-                statement_ordinal,
+                version: &site.migration.version,
+                script: &site.migration.script,
+                statement_ordinal: site.statement_ordinal,
                 item_ordinal: i32::try_from(item).unwrap_or(i32::MAX),
                 installed_by: self.installed_by,
-                search_path: &search_path,
-                semantic_settings: &settings,
-                target_schema: &target_schema,
+                search_path: &site.search_path,
+                semantic_settings: &site.settings,
+                target_schema: &site.target_schema,
                 checksum: self.checksum,
             };
             self.repository.insert(client, &origin, entry).await?;
         }
-        self.refresh_pending(client, &migration.script, statement_ordinal)
+        self.refresh_pending(client, &site.migration.script, site.statement_ordinal)
             .await?;
-        Ok(classified.run.map_or(Prepared::Deferred, Prepared::Run))
+        Ok(Prepared::Deferred)
+    }
+
+    /// Names deferred entries, then binds relations and writes the name into SQL.
+    ///
+    /// Returns false when the statement must run unchanged.
+    async fn name_and_bind(
+        &mut self,
+        client: &impl GenericClient,
+        entries: &mut [NewEntry],
+        target_schema: &str,
+        skip: (&str, i32),
+        held_here: bool,
+        migration: &crate::observer::MigrationInfo,
+    ) -> Result<bool, SchemalaneError> {
+        if unnamed_pending(&self.pending, target_schema, skip) {
+            if held_here {
+                return Err(interrupted(migration));
+            }
+            self.flush_schema(client, target_schema).await?;
+            return Ok(false);
+        }
+        let mut namespace =
+            load_namespace(client, target_schema, &self.pending, Some(skip)).await?;
+        for entry in entries.iter_mut() {
+            match name_entry(client, &mut namespace, target_schema, entry).await? {
+                NameOutcome::Named => {}
+                NameOutcome::Collision => {
+                    if held_here {
+                        return Err(interrupted(migration));
+                    }
+                    return Ok(false);
+                }
+                NameOutcome::Unknown => {
+                    if held_here {
+                        return Err(interrupted(migration));
+                    }
+                    self.flush_schema(client, target_schema).await?;
+                    return Ok(false);
+                }
+            }
+        }
+        for entry in entries.iter_mut() {
+            if !bind_entry_relations(client, entry, target_schema, false).await? {
+                if held_here {
+                    return Err(interrupted(migration));
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn flush_schema(
+        &mut self,
+        client: &impl GenericClient,
+        schema: &str,
+    ) -> Result<(), SchemalaneError> {
+        let due = self
+            .pending
+            .iter()
+            .filter(|entry| {
+                entry.target_schema == schema
+                    && (entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+            })
+            .cloned()
+            .collect();
+        self.apply_due(client, due, true).await
+    }
+
+    pub(crate) async fn commit_awaiting(
+        &mut self,
+        client: &impl GenericClient,
+    ) -> Result<(), SchemalaneError> {
+        let Some(awaiting) = self.awaiting.take() else {
+            return Ok(());
+        };
+        let skip = (awaiting.script.as_str(), awaiting.statement_ordinal);
+        if unnamed_pending(&self.pending, &awaiting.target_schema, skip) {
+            self.flush_schema(client, &awaiting.target_schema).await?;
+        }
+        let mut namespace =
+            load_namespace(client, &awaiting.target_schema, &self.pending, Some(skip)).await?;
+        let mut recorded = Vec::new();
+        for (item, mut entry) in awaiting.entries.into_iter().enumerate() {
+            let outcome =
+                name_entry(client, &mut namespace, &awaiting.target_schema, &mut entry).await?;
+            if outcome != NameOutcome::Named {
+                let sql = entry.sql.clone();
+                client.batch_execute(&sql).await?;
+                if outcome == NameOutcome::Collision {
+                    return Err(SchemalaneError::Internal(
+                        "a deferred name collision was accepted by the database".into(),
+                    ));
+                }
+                namespace =
+                    load_namespace(client, &awaiting.target_schema, &self.pending, Some(skip))
+                        .await?;
+                for saved in &recorded {
+                    reserve_entry(&mut namespace, saved);
+                }
+                continue;
+            }
+            if !bind_entry_relations(
+                client,
+                &mut entry,
+                &awaiting.target_schema,
+                awaiting.creating_table,
+            )
+            .await?
+            {
+                client.batch_execute(&entry.sql).await?;
+                return Err(SchemalaneError::Internal(
+                    "an unresolved deferred reference was accepted by the database".into(),
+                ));
+            }
+            let origin = Origin {
+                version: &awaiting.version,
+                script: &awaiting.script,
+                statement_ordinal: awaiting.statement_ordinal,
+                item_ordinal: i32::try_from(item).unwrap_or(i32::MAX),
+                installed_by: &awaiting.installed_by,
+                search_path: &awaiting.search_path,
+                semantic_settings: &awaiting.semantic_settings,
+                target_schema: &awaiting.target_schema,
+                checksum: awaiting.checksum,
+            };
+            self.repository.insert(client, &origin, &entry).await?;
+            recorded.push(entry);
+        }
+        self.refresh_pending(client, &awaiting.script, awaiting.statement_ordinal)
+            .await
     }
 }
 
@@ -728,8 +967,312 @@ async fn bind_entry_relations(
             ));
         }
     }
+    apply_recorded_name(&mut node, entry.object_name.as_deref());
     entry.sql = deparse(&node)?;
     Ok(true)
+}
+
+fn apply_recorded_name(node: &mut NodeEnum, name: Option<&str>) {
+    let Some(name) = name else {
+        return;
+    };
+    match node {
+        NodeEnum::IndexStmt(index) if index.idxname.is_empty() => {
+            name.clone_into(&mut index.idxname);
+        }
+        NodeEnum::AlterTableStmt(alter) => {
+            for cmd in &mut alter.cmds {
+                if let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node.as_mut()
+                    && let Some(NodeEnum::Constraint(constraint)) =
+                        cmd.def.as_mut().and_then(|node| node.node.as_mut())
+                    && constraint.conname.is_empty()
+                {
+                    name.clone_into(&mut constraint.conname);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameOutcome {
+    Named,
+    Collision,
+    Unknown,
+}
+
+fn interrupted(migration: &crate::observer::MigrationInfo) -> SchemalaneError {
+    SchemalaneError::Validation(format!(
+        "interrupted deferred reference changed for {}",
+        migration.script
+    ))
+}
+
+fn unnamed_pending(pending: &[DeferredEntry], schema: &str, skip: (&str, i32)) -> bool {
+    pending.iter().any(|entry| {
+        entry.target_schema == schema
+            && entry.object_name.is_none()
+            && (entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+            && !(entry.script == skip.0 && entry.statement_ordinal == skip.1)
+    })
+}
+
+fn explicit_name_taken(entries: &[NewEntry], namespace: &Namespace) -> bool {
+    entries.iter().any(|entry| {
+        entry.object_name.as_deref().is_some_and(|name| {
+            if entry.kind.is_index() {
+                namespace.has_relation(name)
+            } else {
+                entry.kind == DeferredKind::ForeignKey && namespace.has_constraint(name)
+            }
+        })
+    })
+}
+
+fn reserve_entry(namespace: &mut Namespace, entry: &NewEntry) {
+    let Some(name) = entry.object_name.as_deref() else {
+        return;
+    };
+    if entry.kind.is_index() {
+        namespace.reserve_relation(name);
+    } else if entry.kind == DeferredKind::ForeignKey {
+        namespace.reserve_constraint(name);
+    }
+}
+
+async fn load_namespace(
+    client: &impl GenericClient,
+    schema: &str,
+    pending: &[DeferredEntry],
+    skip: Option<(&str, i32)>,
+) -> Result<Namespace, SchemalaneError> {
+    let mut namespace = Namespace::default();
+    for row in client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1",
+            &[&schema],
+        )
+        .await?
+    {
+        namespace.reserve_relation(&row.get::<_, String>(0));
+    }
+    for row in client
+        .query(
+            "SELECT k.conname::text FROM pg_catalog.pg_constraint k \
+             JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace \
+             WHERE n.nspname = $1",
+            &[&schema],
+        )
+        .await?
+    {
+        namespace.reserve_constraint(&row.get::<_, String>(0));
+    }
+    for entry in pending {
+        if entry.target_schema != schema {
+            continue;
+        }
+        if skip.is_some_and(|(script, ordinal)| {
+            entry.script == script && entry.statement_ordinal == ordinal
+        }) {
+            continue;
+        }
+        let Some(name) = entry.created_name() else {
+            continue;
+        };
+        if entry.kind.is_index() {
+            namespace.reserve_relation(name);
+        } else if entry.kind == DeferredKind::ForeignKey {
+            namespace.reserve_constraint(name);
+        }
+    }
+    Ok(namespace)
+}
+
+async fn generated_index_name(
+    client: &impl GenericClient,
+    index: &pg_query::protobuf::IndexStmt,
+    pending: &[DeferredEntry],
+) -> Result<Option<String>, SchemalaneError> {
+    if index.if_not_exists || index.primary || !index.exclude_op_names.is_empty() {
+        return Ok(None);
+    }
+    let Some(relation) = &index.relation else {
+        return Ok(None);
+    };
+    if relation.relpersistence == "t" {
+        return Ok(None);
+    }
+    let qualified = if relation.schemaname.is_empty() {
+        quote_ident(&relation.relname)
+    } else {
+        crate::ident::qualified_table(&relation.schemaname, &relation.relname)
+    };
+    let row = client
+        .query_opt(
+            "SELECT n.nspname::text, c.relkind::text \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.oid = pg_catalog.to_regclass($1)",
+            &[&qualified],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let schema: String = row.get(0);
+    let kind: String = row.get(1);
+    if schema.starts_with("pg_temp_") || !matches!(kind.as_str(), "r" | "m") {
+        return Ok(None);
+    }
+    if unnamed_pending(pending, &schema, ("", -1)) {
+        return Ok(None);
+    }
+    let Some(columns) = index_columns(index) else {
+        return Ok(None);
+    };
+    let mut namespace = load_namespace(client, &schema, pending, None).await?;
+    Ok(
+        match namespace.allocate_index(&relation.relname, &columns) {
+            NameDecision::Assigned(name) => Some(name),
+            NameDecision::Taken | NameDecision::Unknown => None,
+        },
+    )
+}
+
+fn stamp_index_name(sql: &str, name: &str) -> Result<String, SchemalaneError> {
+    let NodeEnum::IndexStmt(mut index) = parse_statement(sql)? else {
+        return Err(SchemalaneError::Internal(
+            "index statement does not parse".into(),
+        ));
+    };
+    if index.idxname.is_empty() {
+        name.clone_into(&mut index.idxname);
+    }
+    deparse(&NodeEnum::IndexStmt(index))
+}
+
+fn index_columns(index: &pg_query::protobuf::IndexStmt) -> Option<Vec<String>> {
+    let mut columns = Vec::new();
+    for node in index
+        .index_params
+        .iter()
+        .chain(&index.index_including_params)
+    {
+        let NodeEnum::IndexElem(column) = node.node.as_ref()? else {
+            return None;
+        };
+        columns.push(IndexNameColumn {
+            indexcolname: &column.indexcolname,
+            name: &column.name,
+        });
+    }
+    index_column_names(&columns)
+}
+
+fn index_columns_from_sql(sql: &str) -> Result<Option<Vec<String>>, SchemalaneError> {
+    let NodeEnum::IndexStmt(index) = parse_statement(sql)? else {
+        return Ok(None);
+    };
+    Ok(index_columns(&index))
+}
+
+fn fk_columns(sql: &str) -> Result<Option<Vec<String>>, SchemalaneError> {
+    let NodeEnum::AlterTableStmt(alter) = parse_statement(sql)? else {
+        return Ok(None);
+    };
+    for cmd in alter.cmds {
+        let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node else {
+            continue;
+        };
+        let Some(NodeEnum::Constraint(constraint)) = cmd.def.and_then(|node| node.node) else {
+            continue;
+        };
+        if constraint.contype != ConstrType::ConstrForeign as i32 {
+            continue;
+        }
+        let mut columns = Vec::new();
+        for attr in constraint.fk_attrs {
+            let Some(NodeEnum::String(value)) = attr.node else {
+                return Ok(None);
+            };
+            if value.sval.is_empty() {
+                return Ok(None);
+            }
+            columns.push(value.sval);
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(columns));
+    }
+    Ok(None)
+}
+
+async fn name_entry(
+    client: &impl GenericClient,
+    namespace: &mut Namespace,
+    schema: &str,
+    entry: &mut NewEntry,
+) -> Result<NameOutcome, SchemalaneError> {
+    if let Some(name) = entry.object_name.clone() {
+        let decision = if entry.kind.is_index() {
+            namespace.claim_relation(&name)
+        } else if entry.kind == DeferredKind::ForeignKey {
+            namespace.claim_constraint(&name)
+        } else {
+            NameDecision::Unknown
+        };
+        return Ok(match decision {
+            NameDecision::Assigned(_) => NameOutcome::Named,
+            NameDecision::Taken => NameOutcome::Collision,
+            NameDecision::Unknown => NameOutcome::Unknown,
+        });
+    }
+    if entry.kind.is_index() {
+        let Some(columns) = index_columns_from_sql(&entry.sql)? else {
+            return Ok(NameOutcome::Unknown);
+        };
+        return Ok(assign(
+            namespace.allocate_index(&entry.relation_name, &columns),
+            entry,
+        ));
+    }
+    if entry.kind != DeferredKind::ForeignKey {
+        return Ok(NameOutcome::Unknown);
+    }
+    let ordinary = client
+        .query_opt(
+            "SELECT c.relkind::text = 'r' AND NOT c.relispartition \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &entry.relation_name],
+        )
+        .await?;
+    if !ordinary.is_some_and(|row| row.get::<_, bool>(0)) {
+        return Ok(NameOutcome::Unknown);
+    }
+    let Some(columns) = fk_columns(&entry.sql)? else {
+        return Ok(NameOutcome::Unknown);
+    };
+    Ok(assign(
+        namespace.allocate_foreign_key(&entry.relation_name, &columns),
+        entry,
+    ))
+}
+
+fn assign(decision: NameDecision, entry: &mut NewEntry) -> NameOutcome {
+    match decision {
+        NameDecision::Assigned(name) => {
+            entry.object_name = Some(name);
+            NameOutcome::Named
+        }
+        NameDecision::Taken => NameOutcome::Collision,
+        NameDecision::Unknown => NameOutcome::Unknown,
+    }
 }
 
 fn relation_expression(entry: &DeferredEntry) -> String {
@@ -924,12 +1467,22 @@ pub(crate) fn matches_origin(
     let Some(expected) = classified.deferred.get(item_index) else {
         return Ok(false);
     };
+    // An omitted name is filled in at record time. An explicit name must still match.
+    let generated = if expected.object_name.is_none() {
+        match entry.object_name.as_deref() {
+            Some(name) if !name.is_empty() => Some(name.to_owned()),
+            _ => return Ok(false),
+        }
+    } else if entry.object_name != expected.object_name {
+        return Ok(false);
+    } else {
+        None
+    };
     if entry.version != migration.version_text
         || entry.kind != expected.kind
         || entry.relation_schema != expected.relation_schema
         || entry.relation_name != expected.relation_name
         || entry.referenced_relation != expected.referenced_relation
-        || entry.object_name != expected.object_name
         || entry.idents != expected.idents
     {
         return Ok(false);
@@ -990,6 +1543,7 @@ pub(crate) fn matches_origin(
         }
         _ => return Ok(false),
     }
+    apply_recorded_name(&mut expected_node, generated.as_deref());
     Ok(deparse(&expected_node)? == deparse(&actual_node)?)
 }
 

@@ -148,7 +148,11 @@ was queued. This preserves what a trigger can observe at commit. For example, a
 table with a primary key and a deferred commented index in the same migration
 causes that index and its comment to be applied before commit; placing the table
 creation in an earlier migration allows the index and comment to remain pending.
-Schemalane can defer a comment on a named index or foreign key when it can
+Schemalane chooses an omitted index or foreign-key name with PostgreSQL's
+naming rules when it records the statement, including names already in the
+schema and names reserved by earlier pending objects, and creates the object
+under that name. A statement whose name cannot be computed is not deferred.
+Schemalane can defer a comment on a deferred index or foreign key when it can
 identify the pending object in the same migration. A comment on an object from
 an earlier migration or on an ambiguous target runs in migration order.
 Schemalane applies attached comments in statement order in the transaction that

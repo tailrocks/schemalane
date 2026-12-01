@@ -390,7 +390,7 @@ fn value(entry: &DeferredEntry) -> Result<Option<String>, SchemalaneError> {
 
 /// The caller must keep finalizing the parent and its comments in one transaction.
 pub(super) async fn finish_work(
-    client: &Transaction<'_>,
+    client: &impl GenericClient,
     repository: &DeferredRepository,
     work: &Work,
     name: &str,
