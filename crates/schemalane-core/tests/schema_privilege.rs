@@ -318,17 +318,20 @@ async fn truncated_names_share_success_index(admin_url: &str) -> Result<(), Box<
 
 async fn tablespace_denial_is_not_schema_create(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 2)?;
-    admin
-        .get()
-        .await?
+    let client = admin.get().await?;
+    // CREATE TABLESPACE cannot share a multi-statement transaction.
+    client
+        .batch_execute("CREATE TABLESPACE schemalane_ts LOCATION '/tmp/schemalane_ts'")
+        .await?;
+    client
         .batch_execute(
-            "CREATE TABLESPACE schemalane_ts LOCATION '/tmp/schemalane_ts';
-             CREATE ROLE app_runner LOGIN PASSWORD 'runner';
+            "CREATE ROLE app_runner LOGIN PASSWORD 'runner';
              CREATE SCHEMA ts_hist;
              GRANT USAGE, CREATE ON SCHEMA ts_hist TO app_runner;
              ALTER ROLE app_runner SET default_tablespace = 'schemalane_ts';",
         )
         .await?;
+    drop(client);
     let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
     let runner = pool(&runner_url, 1)?;
     let grants: (bool, bool, String) = {
