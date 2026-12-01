@@ -2706,7 +2706,7 @@ fn inherited_schema_create_privilege_is_rejected() -> TestResult {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 1)?;
         let client = pool.get().await?;
-        client.batch_execute("CREATE ROLE path_owner NOLOGIN; CREATE ROLE path_member NOLOGIN; GRANT path_owner TO path_member; GRANT CREATE ON DATABASE postgres TO path_owner; CREATE SCHEMA inherited_path AUTHORIZATION path_owner; CREATE SCHEMA inherited_target AUTHORIZATION path_owner; SET SESSION AUTHORIZATION path_owner").await?;
+        client.batch_execute("CREATE ROLE path_owner NOLOGIN; CREATE ROLE path_member NOLOGIN; GRANT path_owner TO path_member; GRANT CREATE ON DATABASE postgres TO path_owner; CREATE SCHEMA inherited_path AUTHORIZATION path_owner; CREATE SCHEMA inherited_target").await?;
         drop(client);
         let error = migrator(&dir, "inherited_target").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("inherited CREATE must be rejected");
         assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("not trusted for deferred search path")), "{error}");
@@ -2727,7 +2727,7 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
         tokio::runtime::Runtime::new()?.block_on(async move {
             let pool = create_pool(&db_url, 1)?;
             let client = pool.get().await?;
-            client.batch_execute("CREATE ROLE grant_owner NOLOGIN; CREATE ROLE grant_member NOLOGIN; GRANT CREATE ON DATABASE postgres TO grant_owner; CREATE SCHEMA grant_path; GRANT USAGE, CREATE ON SCHEMA grant_path TO grant_owner WITH GRANT OPTION; CREATE SCHEMA grant_target AUTHORIZATION grant_owner").await?;
+            client.batch_execute("CREATE ROLE grant_owner NOLOGIN; CREATE ROLE grant_member NOLOGIN; GRANT CREATE ON DATABASE postgres TO grant_owner; CREATE SCHEMA grant_path; GRANT USAGE, CREATE ON SCHEMA grant_path TO grant_owner WITH GRANT OPTION; CREATE SCHEMA grant_target").await?;
             let membership = if version == "18" {
                 "GRANT grant_owner TO grant_member WITH INHERIT TRUE, SET FALSE"
             } else {
@@ -2735,7 +2735,6 @@ fn inherited_schema_grant_option_is_rejected() -> TestResult {
             };
             client.batch_execute(membership).await?;
             assert!(client.query_one("SELECT pg_catalog.has_schema_privilege('grant_member', 'grant_path', 'CREATE WITH GRANT OPTION')", &[]).await?.get::<_, bool>(0));
-            client.batch_execute("SET SESSION AUTHORIZATION grant_owner").await?;
             drop(client);
             let error = migrator(&dir, "grant_target").up_deferred(&pool, &DeferPolicy::default()).await.expect_err("inherited grant option must be rejected");
             assert!(matches!(error, SchemalaneError::Validation(ref msg) if msg.contains("schema grant_path is not trusted for deferred search path")), "{error}");
