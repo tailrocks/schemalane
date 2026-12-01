@@ -3,7 +3,7 @@ use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Tab
 use owo_colors::{OwoColorize, Stream, Style};
 use schemalane_core::{
     DeferredEntry, DeferredKind, DeferredStatus, MigrationState, SchemalaneError, StatusEntry,
-    StatusReport, VerifiedEntry,
+    StatusReport, StatusSummary, VerifiedEntry,
 };
 use std::collections::BTreeSet;
 
@@ -129,6 +129,9 @@ pub(crate) fn print_status_overview(report: &StatusReport) {
     if s.checksum_mismatch > 0 {
         parts.push(format!("checksum_mismatch={}", s.checksum_mismatch));
     }
+    if s.future > 0 {
+        parts.push(format!("future={}", s.future));
+    }
     if !parts.is_empty() {
         eprintln!(
             "{} {}",
@@ -136,14 +139,29 @@ pub(crate) fn print_status_overview(report: &StatusReport) {
             parts.join(" ")
         );
     }
+    if warns_that_future_rows_were_ignored(s) {
+        eprintln!(
+            "{}",
+            "Warning: applied migrations newer than the local set were ignored."
+                .if_supports_color(Stream::Stderr, |text| text.bright_yellow())
+        );
+    }
     eprintln!();
+}
+
+/// The ignore warning is only true when a future row is present and nothing local
+/// is still pending. `status` does not refuse that pair; `validate` and `up` do.
+fn warns_that_future_rows_were_ignored(summary: &StatusSummary) -> bool {
+    summary.future > 0 && summary.pending == 0
 }
 
 fn state_cell(state: MigrationState) -> Cell {
     let label = format!("{state:?}").to_ascii_uppercase();
     let color = match state {
-        MigrationState::Success => Color::Green,
-        MigrationState::Pending => Color::Yellow,
+        MigrationState::Success | MigrationState::Baseline => Color::Green,
+        MigrationState::Pending | MigrationState::Future | MigrationState::BelowBaseline => {
+            Color::Yellow
+        }
         MigrationState::Failed | MigrationState::Missing | MigrationState::ChecksumMismatch => {
             Color::Red
         }
@@ -329,7 +347,9 @@ pub(crate) fn print_pending_migrations(report: &StatusReport) {
 pub(crate) fn print_error_diagnostics(report: &StatusReport, err: &SchemalaneError) {
     if matches!(
         err,
-        SchemalaneError::Drift(_) | SchemalaneError::FailedHistory(_)
+        SchemalaneError::Drift(_)
+            | SchemalaneError::FailedHistory(_)
+            | SchemalaneError::Validation(_)
     ) {
         print_drift_details(report);
     }
@@ -347,6 +367,39 @@ fn sort_scripts_by_version(scripts: &mut [String]) {
         }
         .then_with(|| a.cmp(b))
     });
+}
+
+fn reconciled_scripts(report: &StatusReport) -> (BTreeSet<String>, BTreeSet<String>) {
+    // Baseline markers and versions they cover are not drift. Future and missing
+    // rows stay on the database side so diagnostics still name them.
+    let not_a_local_file = |state| {
+        matches!(
+            state,
+            MigrationState::Missing
+                | MigrationState::Future
+                | MigrationState::Baseline
+                | MigrationState::BelowBaseline
+        )
+    };
+    let local_scripts = report
+        .migrations
+        .iter()
+        .filter(|entry| !not_a_local_file(entry.state))
+        .map(|entry| entry.script.clone())
+        .collect();
+    let applied_scripts = report
+        .migrations
+        .iter()
+        .filter(|entry| {
+            entry.installed_rank.is_some()
+                && !matches!(
+                    entry.state,
+                    MigrationState::Baseline | MigrationState::BelowBaseline
+                )
+        })
+        .map(|entry| entry.script.clone())
+        .collect();
+    (local_scripts, applied_scripts)
 }
 
 fn script_version_key(script: &str) -> Option<schemalane_version::ParsedVersion> {
@@ -369,19 +422,7 @@ fn print_drift_details(report: &StatusReport) {
             .if_supports_color(Stream::Stderr, |text| text.bright_green())
     );
 
-    let local_scripts: BTreeSet<String> = report
-        .migrations
-        .iter()
-        .filter(|entry| entry.state != MigrationState::Missing)
-        .map(|entry| entry.script.clone())
-        .collect();
-    let applied_scripts: BTreeSet<String> = report
-        .migrations
-        .iter()
-        .filter(|entry| entry.installed_rank.is_some())
-        .map(|entry| entry.script.clone())
-        .collect();
-
+    let (local_scripts, applied_scripts) = reconciled_scripts(report);
     let mut only_in_database: Vec<String> = applied_scripts
         .difference(&local_scripts)
         .cloned()
@@ -519,4 +560,63 @@ fn database_version_label(version: Option<&str>) -> String {
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::{reconciled_scripts, sort_scripts_by_version, warns_that_future_rows_were_ignored};
+    use schemalane_core::{MigrationState, StatusEntry, StatusReport, StatusSummary};
+
+    fn entry(script: &str, state: MigrationState, rank: Option<i32>) -> StatusEntry {
+        StatusEntry::new(
+            Some("1".into()),
+            "d".into(),
+            "SQL".into(),
+            script.into(),
+            None,
+            rank,
+            None,
+            None,
+            state,
+        )
+    }
+
+    #[test]
+    fn future_rows_are_listed_as_database_only() {
+        let report = StatusReport::new(
+            "public".into(),
+            "flyway_schema_history".into(),
+            vec![
+                entry("V1__local.sql", MigrationState::Success, Some(1)),
+                entry("V4__ahead.sql", MigrationState::Future, Some(2)),
+                entry("V2__gone.sql", MigrationState::Missing, Some(3)),
+                entry("<< Baseline >>", MigrationState::Baseline, Some(4)),
+                entry("V0__covered.sql", MigrationState::BelowBaseline, None),
+                entry("V6__pending.sql", MigrationState::Pending, None),
+            ],
+            StatusSummary::default(),
+        );
+        let (local_scripts, applied_scripts) = reconciled_scripts(&report);
+        let mut only_in_database: Vec<String> = applied_scripts
+            .difference(&local_scripts)
+            .cloned()
+            .collect();
+        sort_scripts_by_version(&mut only_in_database);
+        let mut only_in_crate: Vec<String> = local_scripts
+            .difference(&applied_scripts)
+            .cloned()
+            .collect();
+        sort_scripts_by_version(&mut only_in_crate);
+        assert_eq!(
+            only_in_database,
+            vec!["V2__gone.sql".to_owned(), "V4__ahead.sql".to_owned()]
+        );
+        assert_eq!(only_in_crate, vec!["V6__pending.sql".to_owned()]);
+    }
+
+    #[test]
+    fn future_ignore_warning_requires_nothing_pending() {
+        let pending = StatusSummary::new(0, 1, 0, 0, 0, 1);
+        let clear = StatusSummary::new(0, 0, 0, 0, 0, 1);
+        assert!(!warns_that_future_rows_were_ignored(&pending));
+        assert!(warns_that_future_rows_were_ignored(&clear));
+    }
+}

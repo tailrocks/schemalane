@@ -156,6 +156,16 @@
               "requires_features": false
             },
             {
+              "name": "flyway_comparison",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/flyway_comparison.rs",
+              "requires_features": false
+            },
+            {
               "name": "postgres_integration",
               "kinds": [
                 "test"
@@ -432,5 +442,5 @@
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "8341b89273dd287eb9038126f38d25b0e9db553f7d83e33b6cb29d544317b4f4"
+  "layout": "4192613dcc9030ec83cca453ba457af6af52c6e0d2e95a3e36b5dca32215e44c"
 }
