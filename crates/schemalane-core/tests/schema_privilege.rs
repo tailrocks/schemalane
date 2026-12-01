@@ -9,7 +9,7 @@ use schemalane_core::{SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
 use tempfile::TempDir;
 use testcontainers_modules::{
     postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
+    testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner},
 };
 use tokio_postgres::NoTls;
 use tokio_postgres::error::SqlState;
@@ -95,6 +95,20 @@ fn with_postgres(
         .with_tag(version)
         .with_container_name(format!("schemalane-schema-exists5-{case}-{version}"))
         .start()?;
+    if case == "tablespace" {
+        let created = node.exec(ExecCommand::new([
+            "sh",
+            "-c",
+            "mkdir -p /tmp/schemalane_ts && chown postgres:postgres /tmp/schemalane_ts && chmod 700 /tmp/schemalane_ts",
+        ]))?;
+        let code = created.exit_code()?;
+        if code != Some(0) {
+            return Err(std::io::Error::other(format!(
+                "tablespace directory setup exited {code:?}"
+            ))
+            .into());
+        }
+    }
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
     let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
@@ -306,8 +320,7 @@ async fn tablespace_denial_is_not_schema_create(admin_url: &str) -> Result<(), B
         .get()
         .await?
         .batch_execute(
-            "COPY (SELECT '') TO PROGRAM 'mkdir -p /tmp/schemalane_ts && chmod 700 /tmp/schemalane_ts';
-             CREATE TABLESPACE schemalane_ts LOCATION '/tmp/schemalane_ts';
+            "CREATE TABLESPACE schemalane_ts LOCATION '/tmp/schemalane_ts';
              CREATE ROLE app_runner LOGIN PASSWORD 'runner';
              CREATE SCHEMA ts_hist;
              GRANT USAGE, CREATE ON SCHEMA ts_hist TO app_runner;
