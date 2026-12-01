@@ -37,6 +37,7 @@ struct LockedHistory {
 
 struct RelationProbe {
     is_owner: bool,
+    ordinary: bool,
     owner: String,
 }
 
@@ -80,7 +81,11 @@ impl HistoryRepository {
         let row = client
             .query_opt(
                 "SELECT owner.rolname::text AS owner,
-                        owner.oid = actor.oid AS is_owner
+                        owner.oid = actor.oid AS is_owner,
+                        c.relkind = 'r' AND NOT c.relispartition AND NOT EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_inherits i
+                            WHERE i.inhparent = c.oid OR i.inhrelid = c.oid
+                        ) AS ordinary
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid = c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname = current_user
@@ -90,13 +95,14 @@ impl HistoryRepository {
             .await?;
         Ok(row.map(|row| RelationProbe {
             is_owner: row.get("is_owner"),
+            ordinary: row.get("ordinary"),
             owner: row.get("owner"),
         }))
     }
 
     /// One gate for every history read and write. The caller holds `lock_mode`
     /// on the table. The result's relation is that locked OID, and later
-    /// statements in the transaction use it while the schema row stays locked.
+    /// statements in the transaction use it while the schema object stays locked.
     async fn validate_locked(
         &self,
         transaction: &Transaction<'_>,
@@ -218,6 +224,18 @@ impl HistoryRepository {
         Ok(LockedHistory {
             relation: pinned.get("relation"),
         })
+    }
+
+    fn reject_irregular(&self, probe: &RelationProbe) -> Result<(), SchemalaneError> {
+        if probe.ordinary {
+            Ok(())
+        } else {
+            Err(self.irregular())
+        }
+    }
+
+    fn irregular(&self) -> SchemalaneError {
+        self.untrusted("use a regular table without inheritance or partitions")
     }
 
     fn owner_mismatch(&self, owner: &str) -> SchemalaneError {
@@ -397,14 +415,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        if self
-            .probe(&transaction)
-            .await?
-            .is_some_and(|probe| !probe.is_owner)
-        {
-            self.lock_and_validate(&transaction).await?;
-            transaction.commit().await?;
-            return Ok(());
+        if let Some(probe) = self.probe(&transaction).await? {
+            self.reject_irregular(&probe)?;
+            if !probe.is_owner {
+                self.lock_and_validate(&transaction).await?;
+                transaction.commit().await?;
+                return Ok(());
+            }
         }
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
         // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
@@ -526,6 +543,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         let transaction = self.transaction(client, None).await?;
         let rows = match self.probe(&transaction).await? {
             None => Vec::new(),
+            Some(probe) if !probe.ordinary => return Err(self.irregular()),
             Some(probe) if !probe.is_owner && (self.deferred || !self.allow_delegated_owner) => {
                 return Err(self.owner_mismatch(&probe.owner));
             }
@@ -591,6 +609,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
+        if let Some(probe) = self.probe(transaction).await? {
+            self.reject_irregular(&probe)?;
+        }
         self.lock(transaction).await?;
         let migration_path: String = transaction
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
@@ -638,6 +659,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             transaction.commit().await?;
             return Ok(Vec::new());
         };
+        self.reject_irregular(&probe)?;
         if !probe.is_owner && (self.deferred || !self.allow_delegated_owner) {
             return Err(self.owner_mismatch(&probe.owner));
         }
