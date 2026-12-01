@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers::{runners::SyncRunner, ImageExt};
+use testcontainers::{ImageExt, runners::SyncRunner};
 use tokio_postgres::NoTls;
 
 mod support;
@@ -1044,47 +1044,78 @@ mod review_thread_repros {
             ))
             .start()?;
         let db_url = connection_string(&node)?;
-        let pool = create_pool(&db_url, 8)?;
-        tokio::runtime::Runtime::new()?.block_on(run_all(&pool, version, &db_url))
+        tokio::runtime::Runtime::new()?.block_on(run_all(version, &db_url))
     }
 
-    async fn run_all(pool: &Pool, version: &str, db_url: &str) -> TestResult {
+    fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut parts = vec![error.to_string()];
+        let mut source = error.source();
+        while let Some(next) = source {
+            parts.push(next.to_string());
+            source = next.source();
+        }
+        parts.join(": ")
+    }
+
+    async fn scenario_database(
+        db_url: &str,
+        version: &str,
+        name: &str,
+    ) -> Result<(Pool, String), Box<dyn std::error::Error>> {
+        let database = format!("r_{name}_{version}");
+        let admin = create_pool(db_url, 1)?;
+        admin
+            .get()
+            .await?
+            .batch_execute(&format!("CREATE DATABASE {database}"))
+            .await?;
+        let mut config: tokio_postgres::Config = db_url.parse()?;
+        config.dbname(&database);
+        config.options("-c search_path=pg_catalog");
+        let url = db_url
+            .strip_suffix("/postgres")
+            .map(|prefix| format!("{prefix}/{database}"))
+            .ok_or("connection string does not end in /postgres")?;
+        Ok((pool_from_config(config, 8)?, url))
+    }
+
+    async fn run_all(version: &str, db_url: &str) -> TestResult {
         let mut failures = Vec::new();
         macro_rules! check {
             ($name:literal, $fut:expr) => {
                 if let Err(error) = $fut.await {
-                    failures.push(format!("{}: {error}", $name));
+                    failures.push(format!("{}: {}", $name, error_chain(error.as_ref())));
                 }
             };
         }
-        check!("functional_cast", functional_cast(pool, version));
-        check!("queued_trigger", queued_trigger(pool, version));
-        check!(
-            "untrusted_qualified_schema",
-            untrusted_qualified_schema(pool, version)
-        );
-        check!("parameter_default", parameter_default(pool, version));
+        // A deferrable trigger anywhere in a database makes commit flush every
+        // pending index. Each scenario gets a fresh database so that behavior
+        // cannot hide or cause another scenario's result.
+        macro_rules! isolated {
+            ($name:literal, $run:ident) => {
+                check!($name, async {
+                    let (scenario, scenario_url) =
+                        scenario_database(db_url, version, $name).await?;
+                    $run(&scenario, version, &scenario_url).await
+                });
+            };
+        }
+        isolated!("functional_cast", functional_cast);
+        isolated!("queued_trigger", queued_trigger);
+        isolated!("untrusted_qualified_schema", untrusted_qualified_schema);
+        isolated!("parameter_default", parameter_default);
         check!(
             "latin1_fallback_flush",
             latin1_fallback_flush(db_url, version)
         );
-        check!(
-            "untrusted_replay_order",
-            untrusted_replay_order(pool, version, db_url)
-        );
-        check!(
+        isolated!("untrusted_replay_order", untrusted_replay_order);
+        isolated!(
             "generated_name_matches_schema",
-            generated_name_matches_schema(pool, version)
+            generated_name_matches_schema
         );
-        check!("insert_user_function", insert_user_function(pool, version));
-        check!(
-            "separated_percent_type",
-            separated_percent_type(pool, version)
-        );
-        check!(
-            "implicit_constraint_index",
-            implicit_constraint_index(pool, version)
-        );
+        isolated!("insert_user_function", insert_user_function);
+        isolated!("separated_percent_type", separated_percent_type);
+        isolated!("implicit_constraint_index", implicit_constraint_index);
         if failures.is_empty() {
             Ok(())
         } else {
@@ -1092,7 +1123,7 @@ mod review_thread_repros {
         }
     }
 
-    async fn functional_cast(pool: &Pool, version: &str) -> TestResult {
+    async fn functional_cast(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         same_catalog_on(
             pool,
             &format!("fn_cast_{version}"),
@@ -1105,7 +1136,7 @@ mod review_thread_repros {
         .await
     }
 
-    async fn queued_trigger(pool: &Pool, version: &str) -> TestResult {
+    async fn queued_trigger(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         same_catalog_on(
             pool,
             &format!("queue_{version}"),
@@ -1122,7 +1153,7 @@ mod review_thread_repros {
         .await
     }
 
-    async fn untrusted_qualified_schema(pool: &Pool, version: &str) -> TestResult {
+    async fn untrusted_qualified_schema(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         let role = format!("squatter_q_{version}");
         let shared = format!("shared_q_{version}");
         let history = format!("app_q_{version}");
@@ -1183,7 +1214,7 @@ mod review_thread_repros {
         Ok(())
     }
 
-    async fn parameter_default(pool: &Pool, version: &str) -> TestResult {
+    async fn parameter_default(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         let schema = format!("def_{version}");
         same_catalog_on(
             pool,
@@ -1266,7 +1297,11 @@ mod review_thread_repros {
                 let object_name: String = row.get(0);
                 let search_path: String = row.get(1);
                 ensure_eq!(object_name, "i");
-                ensure_eq!(search_path, schema_a, "recorded search path");
+                ensure_eq!(
+                    search_path.as_str(),
+                    schema_a.as_str(),
+                    "recorded search path"
+                );
                 ensure!(
                     !regclass(&pool1, &format!("{schema_a}.i")).await?,
                     "named index {schema_a}.i was installed before the fallback"
@@ -1379,7 +1414,7 @@ mod review_thread_repros {
                 "GRANT USAGE, CREATE ON SCHEMA {bulk_schema} TO {role}"
             ))
             .await?;
-        let (mut locker, connection) = tokio_postgres::connect(db_url, NoTls).await?;
+        let (locker, connection) = tokio_postgres::connect(db_url, NoTls).await?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
@@ -1424,7 +1459,11 @@ mod review_thread_repros {
         Ok(())
     }
 
-    async fn generated_name_matches_schema(pool: &Pool, version: &str) -> TestResult {
+    async fn generated_name_matches_schema(
+        pool: &Pool,
+        version: &str,
+        _db_url: &str,
+    ) -> TestResult {
         let role = format!("squatter_n_{version}");
         let history = format!("name_hist_{version}");
         pool.get()
@@ -1475,7 +1514,7 @@ mod review_thread_repros {
         Ok(())
     }
 
-    async fn insert_user_function(pool: &Pool, version: &str) -> TestResult {
+    async fn insert_user_function(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         let schema = format!("ins_{version}");
         let sql = "CREATE TABLE t(a int); CREATE TABLE seen(flag bool); \
                    CREATE INDEX target_idx ON t(a); \
@@ -1495,23 +1534,55 @@ mod review_thread_repros {
         Ok(())
     }
 
-    async fn separated_percent_type(pool: &Pool, version: &str) -> TestResult {
+    async fn separated_percent_type(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         for (mark, separator) in [("space", " % "), ("comment", "%/* gap */")] {
-            same_catalog_on(
-                pool,
-                &format!("pct_{mark}_{version}"),
-                &format!(
-                    "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); \
-                     CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ \
-                     DECLARE x t_idx.a{separator}TYPE; BEGIN END $$;"
-                ),
-            )
-            .await?;
+            let schema = format!("pct_{mark}_{version}");
+            let sql = format!(
+                "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); \
+                 CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ \
+                 DECLARE x t_idx.a{separator}TYPE; BEGIN END $$;"
+            );
+            let (_temp, dir) = migrations(&[("V1__review.sql", &sql)])?;
+            let plain_schema = format!("{schema}_plain");
+            let bulk_schema = format!("{schema}_bulk");
+            let plain = migrator(&dir, &plain_schema)
+                .up(pool)
+                .await
+                .map(|_| ());
+            let deferred_migrator = migrator(&dir, &bulk_schema);
+            let deferred = async {
+                deferred_migrator
+                    .up_deferred(pool, &DeferPolicy::default())
+                    .await?;
+                deferred_migrator
+                    .apply_deferred(pool, &ApplyDeferredOptions::new())
+                    .await?;
+                Ok(())
+            }
+            .await;
+            match (plain, deferred) {
+                (Ok(()), Ok(())) => {
+                    compare_catalogs(pool, &schema, &plain_schema, &bulk_schema).await?;
+                }
+                (Err(left), Err(right)) => {
+                    ensure_eq!(
+                        error_chain(&left),
+                        error_chain(&right),
+                        "{schema} plain and deferred errors differ"
+                    );
+                }
+                (Ok(()), Err(error)) => {
+                    return Err(format!("{schema} deferred failed: {}", error_chain(&error)).into());
+                }
+                (Err(error), Ok(())) => {
+                    return Err(format!("{schema} plain failed: {}", error_chain(&error)).into());
+                }
+            }
         }
         Ok(())
     }
 
-    async fn implicit_constraint_index(pool: &Pool, version: &str) -> TestResult {
+    async fn implicit_constraint_index(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
         same_catalog_on(
             pool,
             &format!("pkey_{version}"),

@@ -272,14 +272,20 @@ impl SchemalaneMigrator {
             return apply_index_group(session, repository, indexes, options.concurrently).await;
         }
         // Named indexes on different tables can build in parallel. PostgreSQL chooses
-        // unnamed indexes' names from the entire schema's namespace, so any schema
-        // with unnamed indexes must preserve origin order across its tables.
-        let ordered_schemas = indexes
-            .iter()
-            .map(|work| &work.entry)
-            .filter(|entry| entry.object_name.is_none())
-            .map(|entry| entry.target_schema.clone())
-            .collect::<BTreeSet<_>>();
+        // a name from the whole schema when replay drops a generated pin, so that
+        // schema keeps origin order across its tables.
+        let mut ordered_schemas = BTreeSet::new();
+        for work in &indexes {
+            let entry = &work.entry;
+            if entry.object_name.is_none()
+                || prepare_index_replay(session, entry, false)
+                    .await?
+                    .recorded_name
+                    .is_none()
+            {
+                ordered_schemas.insert(entry.target_schema.clone());
+            }
+        }
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for work in indexes {
             let entry = &work.entry;

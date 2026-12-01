@@ -925,7 +925,35 @@ impl Deferral<'_> {
             })
             .cloned()
             .collect();
-        self.apply_due(client, due, true).await
+        // `apply_due` restores each entry with transaction-local settings. A
+        // nontransactional statement has no transaction, so open one for the flush.
+        self.apply_due_with_transaction(client, due, true).await
+    }
+
+    async fn apply_due_with_transaction(
+        &mut self,
+        client: &impl GenericClient,
+        due: Vec<DeferredEntry>,
+        migration_ddl: bool,
+    ) -> Result<(), SchemalaneError> {
+        let open: bool = client
+            .query_one(
+                "SELECT pg_catalog.txid_current_if_assigned() IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        if open {
+            return self.apply_due(client, due, migration_ddl).await;
+        }
+        client.batch_execute("BEGIN").await?;
+        let result = self.apply_due(client, due, migration_ddl).await;
+        if result.is_ok() {
+            client.batch_execute("COMMIT").await?;
+        } else {
+            client.batch_execute("ROLLBACK").await?;
+        }
+        result
     }
 
     pub(crate) async fn commit_awaiting(
@@ -960,7 +988,7 @@ impl Deferral<'_> {
                         })
                         .cloned()
                         .collect();
-                    self.apply_due(client, due, true).await?;
+                    self.apply_due_with_transaction(client, due, true).await?;
                     recorded.clear();
                 }
                 let sql = entry.sql.clone();
@@ -1088,7 +1116,12 @@ async fn bind_entry_relations(
             ));
         }
     }
-    apply_recorded_name(&mut node, entry.object_name.as_deref());
+    // A generated index name stays in `object_name` only. Writing it into the
+    // stored statement makes that name look explicit when it equals another
+    // identifier from the statement, such as the schema.
+    if !matches!(node, NodeEnum::IndexStmt(_)) {
+        apply_recorded_name(&mut node, entry.object_name.as_deref());
+    }
     entry.sql = deparse(&node)?;
     Ok(true)
 }
@@ -1682,8 +1715,12 @@ pub(crate) fn matches_origin(
         }
         _ => return Ok(false),
     }
+    let actual_sql = deparse(&actual_node)?;
+    let unnamed = deparse(&expected_node)?;
     apply_recorded_name(&mut expected_node, generated.as_deref());
-    Ok(deparse(&expected_node)? == deparse(&actual_node)?)
+    let named = deparse(&expected_node)?;
+    // New rows leave a generated index unnamed. Older rows stored that name in SQL.
+    Ok(actual_sql == named || actual_sql == unnamed)
 }
 
 pub(crate) fn foreign_key_reference(sql: &str) -> Result<String, SchemalaneError> {
@@ -1716,23 +1753,49 @@ fn pins_generated_name(entry: &DeferredEntry) -> bool {
         .is_some_and(|name| !entry.idents.iter().any(|ident| ident == name))
 }
 
+/// Whether replay must treat `entry`'s index name as generated.
+///
+/// A stored statement with an empty index name was generated. The name lives in
+/// `object_name`. Older rows copied that name into SQL, and those still use the
+/// identifier list because the original spelling was not kept.
+fn generated_index_pin(entry: &DeferredEntry) -> Result<bool, SchemalaneError> {
+    if entry.kind.is_index() {
+        let NodeEnum::IndexStmt(index) = parse_statement(&entry.sql)? else {
+            return Err(SchemalaneError::Internal(format!(
+                "deferred index entry {} is not CREATE INDEX",
+                entry.seq
+            )));
+        };
+        if index.idxname.is_empty() {
+            return Ok(entry.object_name.is_some());
+        }
+    }
+    Ok(pins_generated_name(entry))
+}
+
 pub(crate) struct IndexReplay {
     pub(crate) sql: String,
-    recorded_name: Option<String>,
+    pub(crate) recorded_name: Option<String>,
 }
 
 /// Keeps a recorded generated name only when the target schema is still trusted.
 ///
 /// `index_sql` runs first so `CONCURRENTLY` survives clearing the name.
+/// A generated name that was not stored in SQL is written here when it is kept.
 pub(crate) async fn prepare_index_replay(
     client: &impl GenericClient,
     entry: &DeferredEntry,
     concurrently: bool,
 ) -> Result<IndexReplay, SchemalaneError> {
-    let keep_recorded = !pins_generated_name(entry)
-        || schema_trusted_for_pinning(client, &entry.target_schema).await?;
+    let generated = generated_index_pin(entry)?;
+    let keep_recorded =
+        !generated || schema_trusted_for_pinning(client, &entry.target_schema).await?;
     let mut sql = index_sql(&entry.sql, concurrently)?;
-    if !keep_recorded {
+    if generated && keep_recorded {
+        let mut node = parse_statement(&sql)?;
+        apply_recorded_name(&mut node, entry.object_name.as_deref());
+        sql = deparse(&node)?;
+    } else if !keep_recorded {
         sql = clear_index_name(&sql)?;
     }
     let recorded_name = keep_recorded.then(|| entry.object_name.clone()).flatten();
