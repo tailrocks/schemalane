@@ -227,8 +227,30 @@ where
     O: MigrationObserver + ?Sized,
 {
     let mut may_have_queued_triggers = false;
+    let mut history_locked = false;
     for (index, statement) in statements.iter().enumerate() {
         ensure_lexical_settings(transaction).await?;
+        // A migration may choose REPEATABLE READ or SERIALIZABLE. Lock before
+        // the first snapshot so the final catalog check cannot see older DDL.
+        // Leave leading utilities free to set the transaction characteristics.
+        if !history_locked
+            && !matches!(
+                statement.node.as_ref().and_then(|node| node.node.as_ref()),
+                Some(
+                    pg_query::NodeEnum::ConstraintsSetStmt(_)
+                        | pg_query::NodeEnum::VariableSetStmt(_)
+                        | pg_query::NodeEnum::VariableShowStmt(_)
+                        | pg_query::NodeEnum::LockStmt(_)
+                        | pg_query::NodeEnum::ListenStmt(_)
+                        | pg_query::NodeEnum::NotifyStmt(_)
+                        | pg_query::NodeEnum::UnlistenStmt(_)
+                        | pg_query::NodeEnum::CheckPointStmt(_)
+                )
+            )
+        {
+            history_write.repository.lock(transaction).await?;
+            history_locked = true;
+        }
         if let Some(deferral) = deferral.as_deref_mut()
             && deferral
                 .prepare_comment(transaction, migration, index, statement)
@@ -274,13 +296,10 @@ where
         supersede_comment(transaction, deferred_repository, statement).await?;
         ensure_lexical_settings(transaction).await?;
     }
-    if let Some(deferral) = deferral {
-        deferred_repository
-            .validate_history(transaction, history_write.repository.table_name())
-            .await?;
-        if may_have_queued_triggers {
-            deferral.flush_before_commit(transaction).await?;
-        }
+    if let Some(deferral) = deferral
+        && may_have_queued_triggers
+    {
+        deferral.flush_before_commit(transaction).await?;
     }
     history_write
         .repository
@@ -288,6 +307,7 @@ where
             transaction,
             history_write,
             millis_i32(started.elapsed().as_millis()),
+            true,
         )
         .await?;
     Ok(())

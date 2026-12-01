@@ -177,11 +177,8 @@ impl SchemalaneMigrator {
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             self.set_search_path(client).await?;
             repository.validate_namespace(client).await?;
-            repository
-                .validate_history(client, &self.config.history_table)
-                .await?;
-            let history = self.history_repository();
-            if history.exists(client).await? {
+            let history = self.history_repository().for_deferred(true);
+            if history.validate_if_present(client).await? {
                 let migrations = self.discover_migrations()?;
                 Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
             }

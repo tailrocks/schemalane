@@ -163,13 +163,12 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            let history_repository = self.history_repository();
+            let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
             self.ensure_target_schema(client).await?;
             self.set_search_path(client).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
-                deferred_repository.validate_history(client, &self.config.history_table).await?;
             }
             history_repository.ensure_table(client).await?;
             let installed_by = self.resolve_installed_by(client).await?;
@@ -419,15 +418,12 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            let history_repository = self.history_repository();
+            let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
             self.reset_target_schema(client).await?;
             self.set_search_path(client).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
-                deferred_repository
-                    .validate_history(client, &self.config.history_table)
-                    .await?;
             }
             history_repository.ensure_table(client).await?;
             observer.on_run_planned(&build_status_report(
@@ -844,7 +840,11 @@ impl SchemalaneMigrator {
     }
 
     pub(crate) fn history_repository(&self) -> HistoryRepository {
-        HistoryRepository::new(&self.config.schema, &self.config.history_table)
+        HistoryRepository::new(
+            &self.config.schema,
+            &self.config.history_table,
+            self.config.allow_superuser_history_owner,
+        )
     }
 
     /// Deletes failed history rows so a later `up` can retry them.
@@ -860,9 +860,6 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             let repository = self.history_repository();
-            if !repository.exists(client).await? {
-                return Ok(RepairReport::default());
-            }
             let removed = repository.delete_failed(client).await?;
             Ok(RepairReport {
                 failed_rows_removed: removed
