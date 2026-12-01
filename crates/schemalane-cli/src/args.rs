@@ -59,6 +59,9 @@ pub(crate) struct CommonDbArgs {
     pub(crate) schema: String,
     #[arg(long, default_value = "flyway_schema_history")]
     pub(crate) history_table: String,
+    /// Allow history to be owned by a different PostgreSQL superuser.
+    #[arg(long)]
+    pub(crate) allow_superuser_history_owner: bool,
     #[arg(long)]
     pub(crate) installed_by: Option<String>,
     /// Override the advisory lock key (default: derived from schema and history table).

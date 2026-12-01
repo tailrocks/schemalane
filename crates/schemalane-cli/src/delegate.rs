@@ -12,6 +12,7 @@ pub(crate) struct DelegationOptions<'a> {
     pub(crate) database_url: Option<&'a str>,
     pub(crate) schema: &'a str,
     pub(crate) history_table: &'a str,
+    pub(crate) allow_superuser_history_owner: bool,
     pub(crate) installed_by: Option<&'a str>,
     pub(crate) advisory_lock_id: Option<i64>,
     pub(crate) command: &'a MigrateCommand,
@@ -71,6 +72,9 @@ pub(crate) fn delegation_command_parts(
         OsString::from("--history-table"),
         OsString::from(options.history_table),
     ]);
+    if options.allow_superuser_history_owner {
+        args.push(OsString::from("--allow-superuser-history-owner"));
+    }
 
     if let Some(installed_by) = options.installed_by {
         args.extend([
