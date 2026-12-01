@@ -42,3 +42,23 @@ All notable changes to Schemalane are documented here.
 
 - A database that already applied `V3` refuses a late `V2`. Renumber the file so
   its version is higher than every version already applied.
+- Upgrading from before 0.3.1 crosses the advisory-lock key change. Old and new
+  runners do not exclude each other. See the 0.3.1 notes.
+
+## [0.3.1] - 2026-11-29
+
+### Added
+
+- Deferred secondary index and foreign-key creation for bulk loads, with CLI
+  and library operations to apply, inspect, and verify the deferred set. Unique
+  indexes can be deferred explicitly.
+
+### Changed
+
+- Advisory-lock defaults are now derived from `(schema, history table)` instead of the
+  legacy fixed key `7333654209921337`. This removes guaranteed global contention
+  between different migration targets in one database; because the target suffix is a
+  32-bit CRC, distinct targets can still collide. During a mixed-version rollout, old
+  and new runners targeting the same schema do **not** exclude each other because they
+  acquire different keys. Keep runners single-version during rollout, or pass
+  `--advisory-lock-id 7333654209921337` to new runners until every runner is upgraded.
