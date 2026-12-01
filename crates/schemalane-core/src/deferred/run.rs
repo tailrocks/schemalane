@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{classify, defers_index};
-use super::comments::{Work, attached_comments, classify_comment, commented_parents, finish_work};
+use super::comments::{
+    Work, attached_comments, classify_comment, commented_parents, finish_work,
+    is_existing_unrelated_constraint,
+};
 use super::store::{DeferredRepository, Origin};
 use super::{DeferPolicy, DeferredEntry, DeferredStatus, entries_to_flush};
 use crate::SchemalaneError;
@@ -215,11 +218,16 @@ impl Deferral<'_> {
             }
             _ => false,
         };
+        let harmless_comment = if let Some(node @ NodeEnum::CommentStmt(_)) = node {
+            is_existing_unrelated_constraint(client, node, &self.pending).await?
+        } else {
+            false
+        };
         let mut due: Vec<DeferredEntry> = node
             .map_or_else(
                 || self.pending.iter().collect(),
                 |node| {
-                    if harmless_trigger {
+                    if harmless_trigger || harmless_comment {
                         Vec::new()
                     } else {
                         entries_to_flush(node, &self.pending)
@@ -252,7 +260,11 @@ impl Deferral<'_> {
                     .cloned(),
             );
         }
+        // A later partial or BRIN index is built in place. It does not need an
+        // earlier eligible index, or that index's foreign key, to exist yet.
         if let Some(NodeEnum::IndexStmt(index)) = node
+            && index.where_clause.is_none()
+            && !index.access_method.eq_ignore_ascii_case("brin")
             && !eligible_index(client, index, self.policy).await?
         {
             due.extend(
@@ -332,6 +344,15 @@ impl Deferral<'_> {
                     | NodeEnum::DropStmt(_)
             )
         );
+        self.apply_due(client, due, migration_ddl).await
+    }
+
+    async fn apply_due(
+        &mut self,
+        client: &Transaction<'_>,
+        due: Vec<DeferredEntry>,
+        migration_ddl: bool,
+    ) -> Result<(), SchemalaneError> {
         if !self.pending.is_empty()
             && (!due.is_empty() || migration_ddl)
             && has_event_triggers(client).await?
@@ -405,11 +426,28 @@ impl Deferral<'_> {
         &mut self,
         client: &Transaction<'_>,
     ) -> Result<(), SchemalaneError> {
-        if self.pending.iter().any(|entry| entry.kind.is_comment()) {
-            // Earlier SQL may have queued a trigger that observes these objects at commit.
-            self.flush_for(client, None).await?;
+        if !self.pending.iter().any(|entry| entry.kind.is_comment()) {
+            return Ok(());
         }
-        Ok(())
+        // Ordinary DDL records a deferred comment and must leave its index and
+        // foreign key pending. A user deferrable constraint trigger fires at
+        // commit and can read that comment, so only then is the commented
+        // object installed. Uncommented partners stay pending.
+        let observes_comments: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
+                 WHERE tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !observes_comments {
+            return Ok(());
+        }
+        let mut due: Vec<_> = commented_parents(&self.pending).cloned().collect();
+        due.sort_unstable_by_key(|entry| entry.seq);
+        due.dedup_by_key(|entry| entry.seq);
+        self.apply_due(client, due, false).await
     }
 
     pub(crate) async fn prepare_comment(

@@ -163,6 +163,40 @@ impl<'a> Target<'a> {
     }
 }
 
+/// Existing primary, unique and check constraints are not pending foreign keys.
+pub(super) async fn is_existing_unrelated_constraint(
+    client: &impl GenericClient,
+    node: &NodeEnum,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let Some(target) = Target::parse(node) else {
+        return Ok(false);
+    };
+    let Some(table) = target.table else {
+        return Ok(false);
+    };
+    if pending.iter().any(|entry| {
+        target.matches_parent_kind(entry)
+            && entry.relation_name == table
+            && entry.object_name.as_deref() == Some(target.name)
+    }) {
+        return Ok(false);
+    }
+    let relation = target.schema.map_or_else(
+        || quote_ident(table),
+        |schema| qualified_table(schema, table),
+    );
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+         WHERE k.conrelid = pg_catalog.to_regclass($1) AND k.conname = $2 \
+         AND k.contype IN ('p', 'u', 'c'))",
+            &[&relation, &target.name],
+        )
+        .await?
+        .get(0))
+}
+
 /// Classifies comments only after their exact target is known.
 pub(super) async fn classify_comment<'a>(
     client: &impl GenericClient,

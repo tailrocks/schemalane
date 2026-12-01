@@ -507,7 +507,9 @@ pub(crate) fn entries_to_flush<'a>(
             .collect(),
         // These utility statements do not depend on deferred indexes or foreign keys.
         // In particular, locking a table does not require its indexes or constraints.
+        // Creating a function parses its body and does not build indexes or foreign keys.
         NodeEnum::CreateEnumStmt(_)
+        | NodeEnum::CreateFunctionStmt(_)
         | NodeEnum::IndexStmt(_)
         | NodeEnum::VariableSetStmt(_)
         | NodeEnum::VariableShowStmt(_)
@@ -530,8 +532,10 @@ pub(crate) fn entries_to_flush<'a>(
             // parsed name alone cannot identify every affected deferred object.
             pending.iter().collect()
         }
+        // A comment names its object. The table in `COMMENT ON CONSTRAINT ... ON child`
+        // is not a request to build every deferred index and foreign key on that table.
+        NodeEnum::CommentStmt(_) => flush_for_comment(node, pending),
         NodeEnum::AlterTableStmt(_)
-        | NodeEnum::CommentStmt(_)
         | NodeEnum::RenameStmt(_)
         | NodeEnum::AlterObjectSchemaStmt(_) => flush_for_named_objects(node, pending),
         NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectTable as i32 => {
@@ -564,6 +568,45 @@ pub(crate) fn entries_to_flush<'a>(
     due.sort_unstable_by_key(|entry| entry.seq);
     due.dedup_by_key(|entry| entry.seq);
     due
+}
+
+fn comment_object_name(node: &NodeEnum) -> Option<&str> {
+    let NodeEnum::CommentStmt(comment) = node else {
+        return None;
+    };
+    let NodeEnum::List(object) = comment.object.as_ref()?.node.as_ref()? else {
+        return None;
+    };
+    let parts: Vec<&str> = object
+        .items
+        .iter()
+        .map(|item| match item.node.as_ref() {
+            Some(NodeEnum::String(value)) => Some(value.sval.as_str()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    match (
+        ObjectType::try_from(comment.objtype).ok()?,
+        parts.as_slice(),
+    ) {
+        (ObjectType::ObjectIndex, [name] | [_, name])
+        | (ObjectType::ObjectTabconstraint, [_, name] | [_, _, name]) => Some(*name),
+        _ => None,
+    }
+}
+
+/// Flushes the deferred object a comment names, not every object on its table.
+fn flush_for_comment<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&'a DeferredEntry> {
+    let Some(name) = comment_object_name(node) else {
+        return pending.iter().collect();
+    };
+    pending
+        .iter()
+        .filter(|entry| {
+            entry.object_name.as_deref() == Some(name)
+                || entry.resolved_name.as_deref() == Some(name)
+        })
+        .collect()
 }
 
 fn flush_for_named_objects<'a>(
@@ -1051,6 +1094,7 @@ mod tests {
             "ALTER TABLE t ADD COLUMN b int",
             "CREATE INDEX idx_b ON t (b)",
             "CREATE TYPE mood AS ENUM ('calm', 'busy')",
+            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
             "COMMENT ON TABLE t IS 'x'",
             "LISTEN migration_events",
             "NOTIFY migration_events",
@@ -1100,6 +1144,22 @@ mod tests {
             count("WITH written AS (INSERT INTO t VALUES (1)) SELECT 1"),
             2
         );
+    }
+
+    #[test]
+    fn primary_key_comment_does_not_flush_index_or_foreign_key() {
+        let mut foreign_key = pending_entry(DeferredKind::ForeignKey, "child", None);
+        foreign_key.seq = 2;
+        foreign_key.referenced_relation = Some("parent".into());
+        let pending = vec![
+            pending_entry(DeferredKind::Index, "child", Some("child_parent")),
+            foreign_key,
+        ];
+        let due = entries_to_flush(
+            &node_of("COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key'"),
+            &pending,
+        );
+        assert!(due.is_empty(), "{due:?}");
     }
 
     #[test]

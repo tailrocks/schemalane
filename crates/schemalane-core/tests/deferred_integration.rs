@@ -2970,7 +2970,7 @@ fn unrelated_deferred_trigger_does_not_flush_comments_after_show() -> TestResult
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestResult {
+fn primary_key_table_creation_keeps_commented_index_pending() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
@@ -2983,8 +2983,11 @@ fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestRe
         let runner = migrator(&dir, "bulk_primary_key_barrier");
         runner.up_deferred(&pool, &DeferPolicy::default()).await?;
         let status = runner.deferred_status(&pool).await?;
-        assert_eq!((status.pending, status.applied), (0, 2));
-        assert!(status.entries.iter().all(|entry| entry.flushed));
+        assert_eq!((status.pending, status.applied), (2, 0));
+        assert!(status.entries.iter().all(|entry| !entry.flushed));
+        runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
         assert!(runner.verify_deferred(&pool).await?.ok);
         Ok(())
     })
@@ -2992,7 +2995,7 @@ fn primary_key_table_creation_flushes_same_migration_commented_index() -> TestRe
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn potentially_executable_sql_flushes_pending_comments_before_commit() -> TestResult {
+fn set_keeps_deferred_comments_pending_until_apply() -> TestResult {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
@@ -3012,8 +3015,12 @@ fn potentially_executable_sql_flushes_pending_comments_before_commit() -> TestRe
         )?;
         runner.up_deferred(&pool, &policy).await?;
         let status = runner.deferred_status(&pool).await?;
-        assert_eq!((status.pending, status.applied), (0, 2));
-        assert!(status.entries.iter().all(|entry| entry.flushed));
+        assert_eq!((status.pending, status.applied), (2, 0));
+        assert!(status.entries.iter().all(|entry| !entry.flushed));
+        runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        assert!(runner.verify_deferred(&pool).await?.ok);
         Ok(())
     })
 }
@@ -3045,6 +3052,176 @@ fn unrelated_deferred_trigger_does_not_flush_new_declarative_ddl() -> TestResult
         fs::write(dir.join("V2__history_trigger.sql"), "CREATE CONSTRAINT TRIGGER history_observer AFTER INSERT ON flyway_schema_history DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.unrelated_trigger();")?;
         let error = runner.up_deferred(&pool, &DeferPolicy::default()).await.expect_err("history triggers must fail validation before the history insert");
         assert!(error.to_string().contains("trusted migration history"), "{error}");
+        Ok(())
+    })
+}
+
+const KEEP_PENDING: &str = "
+CREATE TABLE parent (id bigint PRIMARY KEY);
+CREATE TABLE child (
+    id bigint PRIMARY KEY,
+    parent_id bigint NOT NULL,
+    FOREIGN KEY (parent_id) REFERENCES parent (id)
+);
+CREATE INDEX child_parent ON child (parent_id);
+";
+
+async fn pending_kinds(
+    pool: &Pool,
+    schema: &str,
+    dir: &Path,
+) -> Result<Vec<DeferredKind>, Box<dyn Error + 'static>> {
+    let migrator = migrator(dir, schema);
+    migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+    let status = migrator.deferred_status(pool).await?;
+    Ok(status
+        .entries
+        .iter()
+        .filter(|entry| entry.status == DeferredStatus::Pending)
+        .map(|entry| entry.kind)
+        .collect())
+}
+
+fn assert_index_and_foreign_key_pending(kinds: &[DeferredKind]) {
+    assert!(kinds.contains(&DeferredKind::Index), "{kinds:?}");
+    assert!(kinds.contains(&DeferredKind::ForeignKey), "{kinds:?}");
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        let cases = [
+            ("keep_only", &[("V1__objects.sql", KEEP_PENDING)][..]),
+            (
+                "keep_partial",
+                &[
+                    ("V1__objects.sql", KEEP_PENDING),
+                    (
+                        "V2__partial.sql",
+                        "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0;",
+                    ),
+                ][..],
+            ),
+            (
+                "keep_brin",
+                &[
+                    ("V1__objects.sql", KEEP_PENDING),
+                    (
+                        "V2__brin.sql",
+                        "CREATE INDEX child_parent_brin ON child USING brin (parent_id);",
+                    ),
+                ][..],
+            ),
+            (
+                "keep_pk_comment",
+                &[
+                    ("V1__objects.sql", KEEP_PENDING),
+                    (
+                        "V2__pk_comment.sql",
+                        "COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key';",
+                    ),
+                ][..],
+            ),
+            (
+                "keep_function",
+                &[
+                    ("V1__objects.sql", KEEP_PENDING),
+                    (
+                        "V2__function.sql",
+                        "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
+                    ),
+                ][..],
+            ),
+            (
+                "keep_comment",
+                &[(
+                    "V1__objects.sql",
+                    "CREATE TABLE parent (id bigint PRIMARY KEY);
+                     CREATE TABLE child (
+                         id bigint PRIMARY KEY,
+                         parent_id bigint NOT NULL,
+                         FOREIGN KEY (parent_id) REFERENCES parent (id)
+                     );
+                     CREATE INDEX child_parent ON child (parent_id);
+                     COMMENT ON INDEX child_parent IS 'parent lookup';",
+                )][..],
+            ),
+        ];
+        let mut dirs = Vec::new();
+        for (schema, files) in cases {
+            let (temp, dir) = migrations(files)?;
+            let kinds = pending_kinds(&pool, schema, &dir).await?;
+            assert_index_and_foreign_key_pending(&kinds);
+            if schema == "keep_comment" {
+                assert!(kinds.contains(&DeferredKind::IndexComment), "{kinds:?}");
+            } else {
+                assert!(!kinds.contains(&DeferredKind::IndexComment), "{kinds:?}");
+                assert!(!kinds.contains(&DeferredKind::ForeignKeyComment), "{kinds:?}");
+            }
+            if schema == "keep_pk_comment" {
+                let comments: i64 = pool.get().await?.query_one(
+                    "SELECT count(*) FROM pg_catalog.pg_description d \
+                     JOIN pg_catalog.pg_constraint k ON k.oid = d.objoid \
+                     WHERE k.conrelid = 'keep_pk_comment.child'::regclass \
+                     AND k.conname = 'child_pkey' AND d.description = 'primary key'",
+                    &[],
+                ).await?.get(0);
+                assert_eq!(comments, 1);
+            }
+            dirs.push((schema, temp, dir));
+        }
+
+        let plain_dir = {
+            let (temp, dir) = migrations(&[("V1__objects.sql", KEEP_PENDING)])?;
+            migrator(&dir, "keep_plain").up(&pool).await?;
+            (temp, dir)
+        };
+        let deferred = migrator(&plain_dir.1, "keep_only");
+        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert!(deferred.verify_deferred(&pool).await?.ok);
+        assert_eq!(deferred.deferred_status(&pool).await?.pending, 0);
+        assert_eq!(index_definitions(&pool, "keep_only").await?, index_definitions(&pool, "keep_plain").await?);
+        assert_eq!(constraint_definitions(&pool, "keep_only").await?, constraint_definitions(&pool, "keep_plain").await?);
+        assert_eq!(history_rows(&pool, "keep_only").await?, history_rows(&pool, "keep_plain").await?);
+        drop(plain_dir);
+        drop(dirs);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn existing_constraint_comments_keep_unrelated_foreign_key_pending() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__tables.sql",
+            "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, parent_id int, CONSTRAINT child_unique UNIQUE (parent_id), CONSTRAINT child_check CHECK (id > 0));",
+        ),
+        (
+            "V2__constraint.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent(id); COMMENT ON CONSTRAINT child_pkey ON child IS 'primary key'; COMMENT ON CONSTRAINT child_unique ON child IS 'unique'; COMMENT ON CONSTRAINT child_check ON child IS 'check';",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let runner = migrator(&dir, "comment_primary_key");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = runner.deferred_status(&pool).await?;
+        assert_eq!((status.pending, status.applied), (1, 0));
+        assert!(status.entries.iter().all(|entry| entry.kind == DeferredKind::ForeignKey && entry.status == DeferredStatus::Pending));
+        let client = pool.get().await?;
+        let comments: i64 = client.query_one("SELECT count(*) FROM pg_catalog.pg_constraint WHERE conrelid = 'comment_primary_key.child'::regclass AND (conname, obj_description(oid, 'pg_constraint')) IN (('child_pkey', 'primary key'), ('child_unique', 'unique'), ('child_check', 'check'))", &[]).await?.get(0);
+        assert_eq!(comments, 3);
+        drop(client);
+        runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+        assert!(runner.verify_deferred(&pool).await?.ok);
         Ok(())
     })
 }
