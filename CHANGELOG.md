@@ -4,8 +4,35 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- The history schema must be owned by the effective role, a superuser, or the
+  database owner, including through `pg_database_owner`. Every mode checks the
+  canonical history table structure. `fresh` checks the existing schema and
+  history before dropping the schema. Ordinary migrations with runner-owned
+  history support schema `CREATE` grants, including the `PUBLIC` grant on
+  `public` in PostgreSQL 14 and earlier and on upgraded databases. Initialize
+  runner-owned history with `up` before using `fresh` on those schemas.
+- All history reads and writes, including `status`, `info`, and `validate`, check
+  the history table against the effective PostgreSQL role. Inherited ownership
+  alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
+  history owner on every connection and keep their history rows. Deferred
+  commands require that ownership.
+- Outside deferred mode, opt out of direct ownership with
+  `--allow-delegated-history-owner` or
+  `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Revoke schema
+  `CREATE` from `PUBLIC` and from roles other than the schema owner and runner,
+  including inherited grants. Delegated reads and writes need an `ACCESS
+  EXCLUSIVE` lock. A runner with `SELECT` can add `MAINTAIN` on PostgreSQL 17
+  and newer. PostgreSQL 16 and earlier require `UPDATE`, `DELETE`, or `TRUNCATE`
+  for the lock, so `SELECT` alone cannot support delegated reads. For all history
+  modes, revoke table and column grants to roles other than the history owner
+  and runner.
+
 ### Fixed
 
+- Check history relation kind and ownership under a PostgreSQL lock held
+  through each history read or write.
 - A runner that can use the target schema and read history no longer needs
   `CREATE` when the schema, history table, and history index already exist.
   PostgreSQL checks that privilege before `IF NOT EXISTS`. Startup reads the

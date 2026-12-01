@@ -50,6 +50,15 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
+    /// A nontransactional migration failed and its failure could not be recorded.
+    #[error("{migration} (failed to record failed history row: {history})")]
+    FailedHistoryWrite {
+        /// The error from executing the migration.
+        #[source]
+        migration: Box<SchemalaneError>,
+        /// The error from attempting to record that failure.
+        history: Box<SchemalaneError>,
+    },
     /// One SQL file mixes statements that require incompatible transaction modes.
     #[error(
         "Detected both transactional and non-transactional statements within the same migration {script} (line {line})"

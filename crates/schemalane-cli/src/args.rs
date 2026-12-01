@@ -59,6 +59,9 @@ pub(crate) struct CommonDbArgs {
     pub(crate) schema: String,
     #[arg(long, default_value = "flyway_schema_history")]
     pub(crate) history_table: String,
+    /// Allow a different PostgreSQL role to own an exact Schemalane history table.
+    #[arg(long)]
+    pub(crate) allow_delegated_history_owner: bool,
     #[arg(long)]
     pub(crate) installed_by: Option<String>,
     /// Override the advisory lock key (default: derived from schema and history table).
@@ -82,6 +85,7 @@ pub(crate) enum MigrateCommand {
         deferral: DeferArgs,
     },
     /// Show migration status.
+    #[command(visible_alias = "info")]
     Status {
         #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
         format: StatusFormat,

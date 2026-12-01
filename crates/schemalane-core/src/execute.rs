@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use pg_query::protobuf::TransactionStmtKind;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::deferred::{
@@ -9,7 +10,7 @@ use crate::deferred::{
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
-    resolve_sql_transaction_mode,
+    resolve_sql_transaction_mode, transaction_is_open,
 };
 use crate::{
     MigrationInfo, MigrationObserver, RustMigrationExecutor, RustTransactionMode, SchemalaneError,
@@ -140,13 +141,7 @@ where
                         .await
                         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
                 }
-                pg_query::NodeEnum::VariableSetStmt(_)
-                | pg_query::NodeEnum::VariableShowStmt(_)
-                | pg_query::NodeEnum::LockStmt(_)
-                | pg_query::NodeEnum::ListenStmt(_)
-                | pg_query::NodeEnum::NotifyStmt(_)
-                | pg_query::NodeEnum::UnlistenStmt(_)
-                | pg_query::NodeEnum::CheckPointStmt(_) => {}
+                node if is_snapshot_free(node) => {}
                 _ => break,
             }
         }
@@ -155,6 +150,7 @@ where
         .transaction()
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
+    let mut may_have_committed = false;
     let executed = run_open_transaction(
         &transaction,
         statements,
@@ -165,18 +161,24 @@ where
         deferred_repository,
         deferral,
         started,
+        &mut may_have_committed,
     )
     .await;
     match executed {
-        Ok(()) => match transaction.commit().await {
-            Ok(()) => Ok(Applied::HistoryRecorded),
+        Ok(applied) => match transaction.commit().await {
+            Ok(()) => Ok(applied),
             Err(error) => {
                 let _ = client.batch_execute("ROLLBACK").await;
-                Err(execution_failed(FailureKind::RolledBack, error))
+                let kind = if may_have_committed {
+                    FailureKind::NonTransactional
+                } else {
+                    FailureKind::RolledBack
+                };
+                Err(execution_failed(kind, error))
             }
         },
         Err(error) => {
-            let kind = if owns_migration_transaction(&transaction).await {
+            let kind = if !may_have_committed && transaction_is_open(&transaction).await {
                 FailureKind::RolledBack
             } else {
                 FailureKind::NonTransactional
@@ -222,13 +224,35 @@ async fn run_open_transaction<O>(
     deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
     started: Instant,
-) -> Result<(), SchemalaneError>
+    may_have_committed: &mut bool,
+) -> Result<Applied, SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
 {
     let mut may_have_queued_triggers = false;
+    let mut history_locked = false;
+    let mut in_transaction = true;
+    let history_segment = statements
+        .iter()
+        .rposition(|statement| {
+            matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(pg_query::NodeEnum::TransactionStmt(control)) if ends_transaction(control.kind()))
+        })
+        .map_or(0, |index| index + 1);
     for (index, statement) in statements.iter().enumerate() {
         ensure_lexical_settings(transaction).await?;
+        let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
+        // Only the final transaction can contain the history write. Take its
+        // lock before the first snapshot or SAVEPOINT, while allowing leading
+        // SET TRANSACTION statements.
+        if index >= history_segment
+            && in_transaction
+            && !history_locked
+            && !node.is_some_and(is_snapshot_free)
+        {
+            history_write.repository.lock(transaction).await?;
+            history_locked = true;
+        }
         if let Some(deferral) = deferral.as_deref_mut()
             && deferral
                 .prepare_comment(transaction, migration, index, statement)
@@ -238,7 +262,7 @@ where
             continue;
         }
         if let Some(deferral) = deferral.as_deref_mut()
-            && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+            && let Some(node) = node
         {
             deferral.flush_for(transaction, Some(node)).await?;
         }
@@ -266,21 +290,42 @@ where
             migration,
             observer,
             deferral.as_deref_mut(),
-            true,
+            in_transaction,
         )
         .await?;
+        if let Some(pg_query::NodeEnum::TransactionStmt(control)) = node {
+            let kind = control.kind();
+            if ends_transaction(kind) {
+                *may_have_committed |=
+                    in_transaction && kind != TransactionStmtKind::TransStmtRollback;
+                in_transaction = control.chain;
+                may_have_queued_triggers = false;
+            } else if matches!(
+                kind,
+                TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart
+            ) {
+                in_transaction = true;
+            }
+        } else if ran && !in_transaction {
+            *may_have_committed = true;
+        }
         may_have_queued_triggers |=
             ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
         supersede_comment(transaction, deferred_repository, statement).await?;
         ensure_lexical_settings(transaction).await?;
     }
-    if let Some(deferral) = deferral {
-        deferred_repository
-            .validate_history(transaction, history_write.repository.table_name())
-            .await?;
-        if may_have_queued_triggers {
-            deferral.flush_before_commit(transaction).await?;
-        }
+    if !in_transaction {
+        return Ok(Applied::NeedsHistoryRow);
+    }
+    if !history_locked {
+        // A migration containing only utility statements can reach the history
+        // write without taking a snapshot or locking the history relation.
+        history_write.repository.lock(transaction).await?;
+    }
+    if let Some(deferral) = deferral
+        && may_have_queued_triggers
+    {
+        deferral.flush_before_commit(transaction).await?;
     }
     history_write
         .repository
@@ -288,9 +333,33 @@ where
             transaction,
             history_write,
             millis_i32(started.elapsed().as_millis()),
+            true,
         )
         .await?;
-    Ok(())
+    Ok(Applied::HistoryRecorded)
+}
+
+fn ends_transaction(kind: TransactionStmtKind) -> bool {
+    matches!(
+        kind,
+        TransactionStmtKind::TransStmtCommit
+            | TransactionStmtKind::TransStmtRollback
+            | TransactionStmtKind::TransStmtPrepare
+    )
+}
+
+fn is_snapshot_free(node: &pg_query::NodeEnum) -> bool {
+    matches!(
+        node,
+        pg_query::NodeEnum::ConstraintsSetStmt(_)
+            | pg_query::NodeEnum::VariableSetStmt(_)
+            | pg_query::NodeEnum::VariableShowStmt(_)
+            | pg_query::NodeEnum::LockStmt(_)
+            | pg_query::NodeEnum::ListenStmt(_)
+            | pg_query::NodeEnum::NotifyStmt(_)
+            | pg_query::NodeEnum::UnlistenStmt(_)
+            | pg_query::NodeEnum::CheckPointStmt(_)
+    )
 }
 
 async fn run_without_transaction<O>(
@@ -563,7 +632,7 @@ pub(crate) async fn execute_rust_migration(
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if let Err(error) = migration.up(client).await {
-        let kind = if owns_migration_transaction(&*client).await {
+        let kind = if transaction_is_open(&*client).await {
             FailureKind::RolledBack
         } else {
             FailureKind::NonTransactional
@@ -576,30 +645,6 @@ pub(crate) async fn execute_rust_migration(
         return Err(execution_failed(FailureKind::RolledBack, error));
     }
     Ok(())
-}
-
-/// True when the transaction opened for this migration is still current.
-///
-/// Called only after a failure. A query before the migration body would take a
-/// snapshot, and `SET TRANSACTION` must be that transaction's first command.
-/// An aborted transaction answers `25P02`. This uses the simple protocol: one
-/// extended-protocol statement is several messages, so its timestamps differ
-/// even when that statement started the transaction.
-async fn owns_migration_transaction(client: &impl GenericClient) -> bool {
-    match client
-        .simple_query("SELECT transaction_timestamp() IS DISTINCT FROM statement_timestamp()")
-        .await
-    {
-        Ok(messages) => messages.iter().any(|message| {
-            matches!(
-                message,
-                tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")
-            )
-        }),
-        Err(error) => {
-            error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
-        }
-    }
 }
 
 async fn flush_pending_in_transaction(
