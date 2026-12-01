@@ -57,6 +57,17 @@ the target schema on `search_path` for migration SQL. `fresh` checks the
 existing schema and history before dropping the schema. If other roles have
 `CREATE`, initialize runner-owned history with `up` before using `fresh`.
 
+### Upgrading from 0.4.0
+
+Schemalane 0.4.1 can reuse canonical 0.4.0 migration history in place. Upgrade
+tests cover PostgreSQL 14 through 19 with a 0.4.0 history fixture and check that
+the applied migration and its success index are preserved.
+
+Startup needs no `CREATE` privilege for a schema, history table, and success
+index that already exist. Creating any missing object still requires the
+appropriate privilege. The runner also needs privileges for its history
+operations and for any pending migration SQL.
+
 Run as the history table owner. If your 0.4.0 deployment uses a separate login,
 grant it permission to `SET ROLE` to the history owner and select that role on
 every connection before running Schemalane. For the CLI, a connection URL can
@@ -75,6 +86,11 @@ and newer to hold the `ACCESS EXCLUSIVE` lock through validation and use. On
 PostgreSQL 16 and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE`
 for that lock, so a role with only read privileges cannot read delegated
 history through Schemalane on those versions.
+
+See the [0.4.1 release notes](CHANGELOG.md#041---2026-12-02) for the complete
+list of breaking changes.
+
+### Deferred objects
 
 For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and
 foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,

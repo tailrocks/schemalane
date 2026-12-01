@@ -5,7 +5,7 @@
       "members": [
         {
           "name": "schemalane-core",
-          "version": "0.4.0",
+          "version": "0.4.1",
           "manifest": "crates/schemalane-core/Cargo.toml",
           "dependencies": [
             {
@@ -273,7 +273,7 @@
         },
         {
           "name": "schemalane-cli",
-          "version": "0.4.0",
+          "version": "0.4.1",
           "manifest": "crates/schemalane-cli/Cargo.toml",
           "dependencies": [
             {
@@ -453,10 +453,10 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "bc159093f198dc7fa3b2936c57e129f5ac7608671a134f7fb5253fe97fd51b1d",
+    "Cargo.toml": "2ed924aabac1481b6b6386dcd7a0b665225c7b35944dac97ac1d9ad8f55b712f",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "e4a23b6abf0492c1b3602194c41b6f7033664fd9e47df3130fe4ba8276669aba",
-    "crates/schemalane-core/Cargo.toml": "46e17efe34e344d61008a0370aad36fd6c44ccdde17178012d77e00eede2c112",
+    "crates/schemalane-cli/Cargo.toml": "ed1e93366d2de26b9ca88b11bc85d7a1bef89836d7fe566f7683ad75014f91fe",
+    "crates/schemalane-core/Cargo.toml": "cb24ed7f9e9251d38869edeb5893576d68abeb2eda539f1118caaf5938191ea8",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
