@@ -33,61 +33,163 @@ DROP FUNCTION IF EXISTS slow_catalog_race_fn();";
 #[ignore = "requires Docker daemon"]
 fn unprivileged_start_checks_catalogs_before_create() -> Result<(), Box<dyn Error>> {
     for version in ["18", "19"] {
-        let node = Postgres::default()
-            .with_tag(version)
-            .with_container_name(format!("schemalane-schema-exists-{version}"))
-            .start()?;
-        let host = node.get_host()?;
-        let port = node.get_host_port_ipv4(5432)?;
-        let admin_url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-        tokio::runtime::Runtime::new()?.block_on(scenario(&admin_url, version))?;
+        with_postgres(version, "startup", scenario)?;
     }
     Ok(())
 }
 
-async fn scenario(admin_url: &str, version: &str) -> Result<(), Box<dyn Error>> {
+#[test]
+#[ignore = "requires Docker daemon"]
+fn index_schema_create_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "index-create", index_requires_create_on_schema)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn index_schema_create_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "index-create", index_requires_create_on_schema)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn long_identifiers_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_postgres("18", "long-identifiers", long_identifiers)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn long_identifiers_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "long-identifiers", long_identifiers)
+}
+
+fn with_postgres(
+    version: &str,
+    case: &str,
+    scenario: impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let node = Postgres::default()
+        .with_tag(version)
+        .with_container_name(format!("schemalane-schema-exists4-{case}-{version}"))
+        .start()?;
+    let port = node.get_host_port_ipv4(5432)?;
+    let admin_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    tokio::runtime::Runtime::new()?
+        .block_on(scenario(&admin_url))
+        .map_err(|error| postgres_error(version, error))
+}
+
+async fn scenario(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 8)?;
+    let runner = create_runner(&admin, admin_url).await?;
+
+    nothing_to_apply(&admin, &runner).await?;
+    missing_schema_requires_create(&admin, &runner).await?;
+    pending_migration_leaves_no_partial_state(&admin, &runner).await?;
+    serialized_runners_create_once(&admin).await?;
+    catalog_race_creates_once(&admin).await?;
+    primary_key_name_collision(&admin).await?;
+    success_index_name_collision(&admin).await?;
+    missing_index_requires_table_ownership(&admin, &runner).await?;
+    table_requires_create_on_schema(&admin, &runner).await?;
+    existing_schema_without_usage(&admin, &runner).await?;
+    concurrent_creator_of_history_table(&admin).await?;
+    Ok(())
+}
+
+async fn create_runner(admin: &Pool, admin_url: &str) -> Result<Pool, Box<dyn Error>> {
     admin
         .get()
         .await?
         .batch_execute("CREATE ROLE app_runner LOGIN PASSWORD 'runner'")
         .await?;
     let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
-    let runner = pool(&runner_url, 2)?;
+    pool(&runner_url, 2)
+}
 
-    nothing_to_apply(&admin, &runner)
+async fn index_requires_create_on_schema(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    let migrator = configured("index_create", dir.path());
+    migrator.up(&admin).await?;
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "DROP INDEX index_create.flyway_schema_history_s_idx;
+             GRANT USAGE ON SCHEMA index_create TO app_runner;
+             ALTER TABLE index_create.flyway_schema_history OWNER TO app_runner;",
+        )
+        .await?;
+
+    let error = migrator
+        .up(&runner)
         .await
-        .map_err(|error| postgres_error(version, error))?;
-    missing_schema_requires_create(&admin, &runner)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    pending_migration_leaves_no_partial_state(&admin, &runner)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    serialized_runners_create_once(&admin)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    catalog_race_creates_once(&admin)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    primary_key_name_collision(&admin)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    success_index_name_collision(&admin)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    missing_index_requires_table_ownership(&admin, &runner)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    table_requires_create_on_schema(&admin, &runner)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    existing_schema_without_usage(&admin, &runner)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
-    concurrent_creator_of_history_table(&admin)
-        .await
-        .map_err(|error| postgres_error(version, error))?;
+        .expect_err("a table owner still needs CREATE on the schema to add the index");
+    let (object, message) = expect_privilege(error, "CREATE");
+    assert!(object.contains("flyway_schema_history_s_idx"), "{object}");
+    assert!(
+        message.contains("CREATE on the schema index_create"),
+        "{message}"
+    );
+    assert!(
+        message.contains("permission denied for schema"),
+        "{message}"
+    );
+    assert!(!relation_present(&admin, "index_create.flyway_schema_history_s_idx").await?);
+
+    admin
+        .get()
+        .await?
+        .batch_execute("GRANT CREATE ON SCHEMA index_create TO app_runner")
+        .await?;
+    migrator.up(&runner).await?;
+    assert!(relation_present(&admin, "index_create.flyway_schema_history_s_idx").await?);
+    Ok(())
+}
+
+async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    // The next three-byte character starts at byte 62 and must be left out.
+    let schema_prefix = format!("s{}", "界".repeat(20));
+    let table_prefix = format!("t{}", "雪".repeat(20));
+    let schema = format!("{schema_prefix}界_schema");
+    let table = format!("{table_prefix}雪_history");
+    let qualified = format!("\"{schema_prefix}\".\"{table_prefix}\"");
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_history_table(table)
+            .with_migrations_dir(dir.path()),
+    );
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    let client = admin.get().await?;
+    let success_index_count: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_index
+             WHERE indrelid = pg_catalog.to_regclass($1::text)
+               AND pg_catalog.pg_get_indexdef(indexrelid, 1, true) = 'success'",
+            &[&qualified],
+        )
+        .await?
+        .get(0);
+    assert_eq!(success_index_count, 1);
+    assert!(relation_present(&admin, &format!("\"{schema_prefix}\".items")).await?);
+    client
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA \"{schema_prefix}\" TO app_runner;
+             GRANT SELECT ON TABLE {qualified} TO app_runner;"
+        ))
+        .await?;
+    let report = migrator.up(&runner).await?;
+    assert!(report.applied.is_empty());
+    assert_eq!(report.skipped, 1);
     Ok(())
 }
 
@@ -565,8 +667,9 @@ fn expect_privilege(error: SchemalaneError, privilege: &str) -> (String, String)
             privilege: got,
             object,
             message,
-            ..
+            source,
         } => {
+            assert_eq!(source.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
             assert_eq!(got, privilege, "{object}: {message}");
             (object, message)
         }
