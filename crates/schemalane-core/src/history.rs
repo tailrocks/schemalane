@@ -148,7 +148,7 @@ impl HistoryRepository {
         } else {
             match lock_mode {
                 None => return Ok(Some(HistoryAccess::Delegated)),
-                Some("ShareUpdateExclusiveLock") => {
+                Some("AccessExclusiveLock") => {
                     let oid = row.get::<_, u32>("oid");
                     let server_version = row.get("server_version");
                     let canonical = transaction
@@ -170,13 +170,19 @@ impl HistoryRepository {
         )))
     }
 
+    fn write_lock_mode(&self) -> (&'static str, &'static str) {
+        if self.allow_delegated_owner && !self.deferred {
+            // GRANT takes AccessShareLock, so only AccessExclusiveLock also
+            // keeps the checked ACL stable. Choose before taking a snapshot.
+            ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
+        } else {
+            ("SHARE UPDATE EXCLUSIVE", "ShareUpdateExclusiveLock")
+        }
+    }
+
     pub(crate) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
-        // This also blocks CREATE INDEX CONCURRENTLY on delegated history.
-        // ONLY avoids locking inheritance children.
-        let sql = format!(
-            "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
-            self.qualified
-        );
+        let (mode, _) = self.write_lock_mode();
+        let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
                 return Err(SchemalaneError::InsufficientPrivilege {
@@ -196,7 +202,7 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
     ) -> Result<(), SchemalaneError> {
         self.lock(transaction).await?;
-        self.require_valid_locked_relation(transaction, "ShareUpdateExclusiveLock")
+        self.require_valid_locked_relation(transaction, self.write_lock_mode().1)
             .await
     }
 
@@ -220,7 +226,7 @@ impl HistoryRepository {
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
-        let mut transaction = history_transaction(client).await?;
+        let mut transaction = self.transaction(client, None).await?;
         if self
             .validate_if_present(&transaction, None)
             .await?
@@ -270,7 +276,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         }
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
-        let mut transaction = history_transaction(client).await?;
+        let mut transaction = self.transaction(client, None).await?;
         self.lock_and_validate(&transaction).await?;
         if !self.success_index_present(&transaction).await? {
             let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
@@ -372,7 +378,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<HistoryRow>, SchemalaneError> {
-        let transaction = history_transaction(client).await?;
+        let transaction = self.transaction(client, None).await?;
         let rows = match self.validate_if_present(&transaction, None).await? {
             None => Vec::new(),
             Some(access) => {
@@ -429,15 +435,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        // A raw migration callback can leave a transaction open. PostgreSQL
-        // ignores a nested BEGIN, which could keep its old catalog snapshot.
-        if crate::sql_analysis::transaction_is_open(&*client).await {
-            return Err(SchemalaneError::Validation(format!(
-                "cannot write {} after {} left a transaction open. Finish the transaction in the migration before returning",
-                self.qualified, history.script
-            )));
-        }
-        let transaction = history_transaction(client).await?;
+        let transaction = self.transaction(client, Some(history.script)).await?;
         self.insert_transaction(&transaction, history, execution_time, success)
             .await?;
         transaction.commit().await?;
@@ -451,11 +449,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
+        self.lock(transaction).await?;
         let migration_path: String = transaction
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
             .get(0);
-        self.lock_and_validate(transaction).await?;
+        self.require_valid_locked_relation(transaction, self.write_lock_mode().1)
+            .await?;
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
             self.qualified,
@@ -490,7 +490,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<(i32, String)>, SchemalaneError> {
-        let transaction = history_transaction(client).await?;
+        let transaction = self.transaction(client, None).await?;
         if self
             .validate_if_present(&transaction, None)
             .await?
@@ -512,6 +512,31 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         transaction.commit().await?;
         removed.sort_by_key(|row| row.0);
         Ok(removed)
+    }
+
+    async fn transaction<'a>(
+        &self,
+        client: &'a mut Client,
+        migration: Option<&str>,
+    ) -> Result<Transaction<'a>, SchemalaneError> {
+        // PostgreSQL ignores a nested BEGIN, which could keep an old catalog
+        // snapshot. Every standalone history operation needs a fresh one.
+        if crate::sql_analysis::transaction_is_open(&*client).await {
+            let reason = if let Some(script) = migration {
+                format!("after {script} left a transaction open")
+            } else {
+                "while the connection already has an open transaction".to_owned()
+            };
+            return Err(SchemalaneError::Validation(format!(
+                "cannot use {} {reason}. Finish the transaction before using history",
+                self.qualified
+            )));
+        }
+        Ok(client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?)
     }
 }
 use crate::SchemalaneError;
@@ -537,16 +562,6 @@ fn history_shape_query(server_version: i32) -> Cow<'static, str> {
         query = query.replace("a.attgenerated = ''", "true");
     }
     Cow::Owned(query)
-}
-
-async fn history_transaction(
-    client: &mut Client,
-) -> Result<Transaction<'_>, tokio_postgres::Error> {
-    client
-        .build_transaction()
-        .isolation_level(IsolationLevel::ReadCommitted)
-        .start()
-        .await
 }
 
 /// Object `create_object` must find after a catalog name conflict.

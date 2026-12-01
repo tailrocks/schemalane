@@ -129,6 +129,11 @@ const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
         "DROP INDEX contract.other_idx",
     ),
     (
+        "extended statistics",
+        "CREATE STATISTICS contract.history_stats ON version, description FROM contract.flyway_schema_history",
+        "DROP STATISTICS contract.history_stats",
+    ),
+    (
         "view",
         "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT ON contract.flyway_schema_history TO app_runner",
         "DROP VIEW contract.flyway_schema_history; ALTER TABLE contract.history_saved RENAME TO flyway_schema_history",
@@ -180,7 +185,14 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
             "validate",
             migrator.validate(&runner).await,
         );
+        record_history_rejection(&mut failures, case, "plan", migrator.plan_up(&runner).await);
         record_history_rejection(&mut failures, case, "up", migrator.up(&runner).await);
+        record_history_rejection(
+            &mut failures,
+            case,
+            "repair",
+            migrator.repair(&runner).await,
+        );
         ddl.batch_execute(remove).await?;
         migrator.status(&runner).await?;
     }
@@ -227,6 +239,8 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
             "explicit delegation to a non-superuser owner: {error}"
         ));
     }
+    ddl.batch_execute("ALTER SCHEMA contract OWNER TO app_runner")
+        .await?;
     record_history_rejection(
         &mut failures,
         "delegated owner",
@@ -1222,7 +1236,7 @@ async fn wait_for_history_index_lock(admin: &Pool, table: &str) -> Result<bool, 
                 "SELECT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_locks
                     WHERE relation = pg_catalog.to_regclass($1::text)
-                      AND mode = 'ShareUpdateExclusiveLock' AND NOT granted
+                      AND mode = 'AccessExclusiveLock' AND NOT granted
                 )",
                 &[&table],
             )

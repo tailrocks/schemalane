@@ -51,7 +51,7 @@ WITH expected_columns (num, name, type, modifier, required, has_default) AS (
     FROM pg_attrdef d WHERE d.adrelid = $1
 )
 SELECT
-    (SELECT c.relpersistence = 'p' AND c.relreplident = 'd' AND c.reloptions IS NULL
+    (SELECT c.relpersistence = 'p' AND c.relreplident = 'd' AND c.reloptions IS NULL AND c.reloftype = 0
             AND (am.amname = 'heap' OR (
                 c.relam = 0 AND current_setting('server_version_num')::integer < 120000
             ))
@@ -62,7 +62,7 @@ SELECT
             AND a.attnotnull = e.required AND a.atthasdef = e.has_default
             AND a.attcollation = a.typcollation AND a.attidentity = ''
             AND a.attgenerated = ''
-            AND a.attislocal AND a.attinhcount = 0) IS NOT TRUE
+            AND a.attislocal AND a.attinhcount = 0 AND NOT a.atthasmissing) IS NOT TRUE
     )
     AND (SELECT count(*) = 1 AND bool_and(canonical) FROM default_matches)
     AND (SELECT count(*) = 2 AND bool_and(canonical IS TRUE) FROM indexes)
