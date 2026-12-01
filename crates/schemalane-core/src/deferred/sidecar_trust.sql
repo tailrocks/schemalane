@@ -40,6 +40,12 @@ SELECT c.oid, pg_catalog.obj_description(c.oid, 'pg_class') AS marker,
                  AND s.relkind OPERATOR(pg_catalog.=) 'S' AND s.relowner OPERATOR(pg_catalog.=) c.relowner
                  AND s.relnamespace OPERATOR(pg_catalog.=) c.relnamespace
                  AND sequence.seqtypid OPERATOR(pg_catalog.=) 'pg_catalog.int8'::pg_catalog.regtype
+                 AND sequence.seqstart OPERATOR(pg_catalog.=) 1
+                 AND sequence.seqincrement OPERATOR(pg_catalog.=) 1
+                 AND sequence.seqmin OPERATOR(pg_catalog.=) 1
+                 AND sequence.seqmax OPERATOR(pg_catalog.=) 9223372036854775807
+                 AND sequence.seqcache OPERATOR(pg_catalog.=) 1
+                 AND NOT sequence.seqcycle
                  AND NOT EXISTS (
                      SELECT 1 FROM pg_catalog.aclexplode(COALESCE(s.relacl, pg_catalog.acldefault('S', s.relowner))) x
                      WHERE x.grantee OPERATOR(pg_catalog.<>) s.relowner

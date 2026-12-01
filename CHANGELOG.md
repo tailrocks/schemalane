@@ -11,7 +11,8 @@ All notable changes to Schemalane are documented here.
   canonical history table structure. `fresh` checks the existing schema and
   history before dropping the schema. Ordinary migrations with runner-owned
   history support schema `CREATE` grants, including the `PUBLIC` grant on
-  `public` in PostgreSQL 14 and earlier and on upgraded databases.
+  `public` in PostgreSQL 14 and earlier and on upgraded databases. Initialize
+  runner-owned history with `up` before using `fresh` on those schemas.
 - All history reads and writes, including `status`, `info`, and `validate`, check
   the history table against the effective PostgreSQL role. Inherited ownership
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the

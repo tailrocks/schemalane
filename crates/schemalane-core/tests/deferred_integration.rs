@@ -2598,6 +2598,22 @@ fn altered_sidecar_structure_is_rejected_before_loading() -> TestResult {
                 client.batch_execute(&restore).await?;
             }
             assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+            let sequence = "sidecar_shape.flyway_schema_history_deferred_seq_seq";
+            client
+                .batch_execute(&format!("ALTER SEQUENCE {sequence} CACHE 2"))
+                .await?;
+            let error = runner
+                .deferred_status(&pool)
+                .await
+                .expect_err("altered sidecar identity sequence must be rejected");
+            assert!(
+                matches!(error, SchemalaneError::Validation(ref reason) if reason.contains("sequence")),
+                "{version}: {error}"
+            );
+            client
+                .batch_execute(&format!("ALTER SEQUENCE {sequence} CACHE 1"))
+                .await?;
+            assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
             Ok::<(), Box<dyn Error>>(())
         })?;
     }

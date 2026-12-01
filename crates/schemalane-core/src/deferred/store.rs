@@ -267,7 +267,9 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         checksum: Option<i32>,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM {} WHERE \"script\" = $1 AND \"migration_checksum\" IS DISTINCT FROM $2)",
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE \"script\" OPERATOR(pg_catalog.=) $1
+             AND (\"migration_checksum\" OPERATOR(pg_catalog.=) $2
+                  OR (\"migration_checksum\" IS NULL AND $2 IS NULL)) IS NOT TRUE)",
             self.qualified
         );
         let differs: bool = client.query_one(&sql, &[&script, &checksum]).await?.get(0);
@@ -287,7 +289,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         oid: u32,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "UPDATE {} SET \"resolved_name\" = $2, \"staged_oid\" = $3 WHERE \"seq\" = $1",
+            "UPDATE {} SET \"resolved_name\" = $2, \"staged_oid\" = $3 WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
             self.qualified
         );
         client.execute(&sql, &[&seq, &name, &oid]).await?;
@@ -300,7 +302,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         seq: i64,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "UPDATE {} SET \"index_started\" = TRUE WHERE \"seq\" = $1",
+            "UPDATE {} SET \"index_started\" = TRUE WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
             self.qualified
         );
         client.execute(&sql, &[&seq]).await?;
@@ -314,7 +316,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         oid: u32,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "UPDATE {} SET \"index_oid\" = $2 WHERE \"seq\" = $1",
+            "UPDATE {} SET \"index_oid\" = $2 WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
             self.qualified
         );
         client.execute(&sql, &[&seq, &oid]).await?;
@@ -327,7 +329,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         seq: i64,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "UPDATE {} SET \"index_started\" = FALSE WHERE \"seq\" = $1 AND \"index_oid\" IS NULL",
+            "UPDATE {} SET \"index_started\" = FALSE WHERE \"seq\" OPERATOR(pg_catalog.=) $1 AND \"index_oid\" IS NULL",
             self.qualified
         );
         client.execute(&sql, &[&seq]).await?;
@@ -344,7 +346,17 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         expected_oid: Option<u32>,
     ) -> Result<DeferredEntry, SchemalaneError> {
         let lookup = format!(
-            "SELECT CASE WHEN d.\"kind\" = 'FOREIGN_KEY' THEN (SELECT k.oid FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = 'f' AND k.conparentid = 0) ELSE (SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND c.relname = $2) END FROM {} d WHERE d.\"seq\" = $1",
+            "SELECT CASE WHEN d.\"kind\" OPERATOR(pg_catalog.=) 'FOREIGN_KEY' THEN (
+                 SELECT k.oid FROM pg_catalog.pg_constraint k
+                 WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\"))
+                   AND k.conname OPERATOR(pg_catalog.=) $2 AND k.contype OPERATOR(pg_catalog.=) 'f'
+                   AND k.conparentid OPERATOR(pg_catalog.=) 0
+             ) ELSE (
+                 SELECT i.indexrelid FROM pg_catalog.pg_index i
+                 JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
+                 WHERE i.indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\"))
+                   AND c.relname OPERATOR(pg_catalog.=) $2
+             ) END FROM {} d WHERE d.\"seq\" OPERATOR(pg_catalog.=) $1",
             self.qualified
         );
         let oid: Option<u32> = client
@@ -362,7 +374,9 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             )));
         }
         let sql = format!(
-            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = now(), \"resolved_name\" = $2, \"execution_time\" = $3, \"flushed\" = $4, \"created_oid\" = $5 WHERE \"seq\" = $1 RETURNING {}",
+            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = pg_catalog.now(), \"resolved_name\" = $2,
+                 \"execution_time\" = $3, \"flushed\" = $4, \"created_oid\" = $5
+             WHERE \"seq\" OPERATOR(pg_catalog.=) $1 RETURNING {}",
             self.qualified,
             Self::COLUMNS,
         );
@@ -383,7 +397,9 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         elapsed: i32,
     ) -> Result<DeferredEntry, SchemalaneError> {
         let sql = format!(
-            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = now(), \"resolved_name\" = $2, \"execution_time\" = $3, \"flushed\" = $4, \"created_oid\" = $5 WHERE \"seq\" = $1 AND \"status\" = 'pending' RETURNING {}",
+            "UPDATE {} SET \"status\" = 'applied', \"applied_on\" = pg_catalog.now(), \"resolved_name\" = $2,
+                 \"execution_time\" = $3, \"flushed\" = $4, \"created_oid\" = $5
+             WHERE \"seq\" OPERATOR(pg_catalog.=) $1 AND \"status\" OPERATOR(pg_catalog.=) 'pending' RETURNING {}",
             self.qualified,
             Self::COLUMNS,
         );
