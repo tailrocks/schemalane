@@ -76,8 +76,8 @@ All notable changes to Schemalane are documented here.
 ### Tests
 
 - Add generated migration sets on PostgreSQL 18 and 19 to check Flyway-compatible
-  migration behavior, including checksum drift, missing older migrations, and
-  successful applied migrations newer than the local set (#63).
+  migration behavior, including no-op reruns, rejection of checksum drift and
+  missing older migrations, and application of a newer local migration (#63).
 - Pull PostgreSQL images for integration tests through a public registry mirror
   (#64), with Docker Hub as a fallback if the mirror pull fails.
 
