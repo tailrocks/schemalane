@@ -10,10 +10,11 @@ use schemalane_core::{
 };
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers::runners::SyncRunner;
+use testcontainers::{ImageExt, runners::SyncRunner};
 use tokio_postgres::NoTls;
 
 mod support;
@@ -254,7 +255,7 @@ fn sql_string_regclass_spellings_see_deferred_index() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn plpgsql_regclass_body_leaves_index_deferred() -> TestResult {
+fn plpgsql_regclass_body_flushes_pending_index() -> TestResult {
     let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -267,16 +268,16 @@ fn plpgsql_regclass_body_leaves_index_deferred() -> TestResult {
         let (_temp, dir) = migrations(&[("V1__plpgsql.sql", sql)])?;
         let deferred = migrator(&dir, "plpgsql_reg");
         deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
-        assert_eq!(deferred.deferred_status(&pool).await?.pending, 1);
+        assert_eq!(deferred.deferred_status(&pool).await?.pending, 0);
         let client = pool.get().await?;
-        let missing: bool = client
+        let present: bool = client
             .query_one(
-                "SELECT pg_catalog.to_regclass('plpgsql_reg.t_idx') IS NULL",
+                "SELECT pg_catalog.to_regclass('plpgsql_reg.t_idx') IS NOT NULL",
                 &[],
             )
             .await?
             .get(0);
-        assert!(missing);
+        assert!(present);
         let defined: i64 = client
             .query_one(
                 "SELECT count(*) FROM pg_catalog.pg_proc p \
@@ -565,6 +566,173 @@ fn volatile_default_binds_foreign_key_before_search_path_change() -> TestResult 
     })
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn randomized_migrations_match_plain_catalog_and_observations() -> TestResult {
+    let runtime = tokio::runtime::Runtime::new()?;
+    for version in ["14", "15", "16", "17", "18", "19"] {
+        let node = postgres(version)
+            .with_container_name(format!("schemalane-sch56b-pg{version}"))
+            .start()?;
+        let pool = create_pool(&connection_string(&node)?, 2)?;
+        runtime.block_on(async {
+            let server: i32 = pool
+                .get()
+                .await?
+                .query_one("SELECT current_setting('server_version_num')::int", &[])
+                .await?
+                .get(0);
+            assert_eq!((server / 10_000).to_string(), version);
+            for seed in [1, 2, 3, 7, 11, 19, 42, 100] {
+                compare_generated_migrations(&pool, &format!("pg{version}_{seed}"), seed)
+                    .await
+                    .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error}"))?;
+            }
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+fn generated_migrations(seed: u64) -> Result<Vec<String>, std::fmt::Error> {
+    let mut state = seed;
+    let mut random = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        state >> 32
+    };
+    let mut statements = Vec::new();
+    let mut kinds: Vec<_> = (0..6).chain(0..6).collect();
+    kinds.sort_by_cached_key(|_| random());
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let table = format!("target_{i}");
+        let source = format!("source_{i}");
+        let index = match kind {
+            0 => format!("{table}_pkey"),
+            1 => format!("{table}_id_key"),
+            _ => format!("{source}_id_idx"),
+        };
+        statements.push(format!("CREATE TABLE {source}(id int);"));
+        if random().is_multiple_of(2) || kind <= 1 {
+            statements.push(format!("CREATE INDEX {index} ON {source}(id);"));
+        } else {
+            statements.push(format!("CREATE INDEX ON {source}(id);"));
+        }
+        let next = match kind {
+            0 => format!("CREATE TABLE {table}(id int PRIMARY KEY);"),
+            1 => {
+                statements.push(format!("CREATE TABLE {table}(id int);"));
+                format!("ALTER TABLE {table} ADD UNIQUE(id);")
+            }
+            2 => format!(
+                "INSERT INTO observations SELECT {i}, pg_catalog.to_regclass('{index}')::text;"
+            ),
+            3 => {
+                let separator = if random().is_multiple_of(2) {
+                    " % "
+                } else {
+                    "%/* gap */"
+                };
+                format!(
+                    "CREATE FUNCTION read_{i}() RETURNS int LANGUAGE plpgsql AS $$ \
+                     DECLARE value {index}.id{separator}TYPE; BEGIN RETURN value; END $$;"
+                )
+            }
+            4 => format!(
+                "CREATE INDEX ON {source}(id); \
+                 CREATE INDEX ON {source}(id) WHERE id > {i}; \
+                 COMMENT ON INDEX {index} IS 'lookup';"
+            ),
+            _ => format!(
+                "CREATE TABLE {table}(id int PRIMARY KEY); \
+                 ALTER TABLE {source} ADD FOREIGN KEY(id) REFERENCES {table}(id);"
+            ),
+        };
+        statements.push(next);
+    }
+    let mut migrations = Vec::new();
+    let mut sql = String::from("CREATE TABLE observations(id int, index_name text);\n");
+    for statement in statements {
+        writeln!(sql, "{statement}")?;
+        if random().is_multiple_of(3) {
+            migrations.push(std::mem::take(&mut sql));
+        }
+    }
+    if !sql.is_empty() {
+        migrations.push(sql);
+    }
+    // Exercise apply_deferred even if the generated statements flush all earlier work.
+    migrations.push("CREATE INDEX observation_lookup ON observations(id);".to_owned());
+    Ok(migrations)
+}
+
+async fn compare_generated_migrations(pool: &Pool, schema: &str, seed: u64) -> TestResult {
+    let generated = generated_migrations(seed)?;
+    let files: Vec<_> = generated
+        .iter()
+        .enumerate()
+        .map(|(i, sql)| (format!("V{}__generated.sql", i + 1), sql))
+        .collect();
+    let file_refs: Vec<_> = files
+        .iter()
+        .map(|(name, sql)| (name.as_str(), sql.as_str()))
+        .collect();
+    let (_temp, dir) = migrations(&file_refs)?;
+    let plain = format!("{schema}_plain");
+    let bulk = format!("{schema}_bulk");
+    migrator(&dir, &plain).up(pool).await?;
+    let deferred = migrator(&dir, &bulk);
+    deferred.up_deferred(pool, &DeferPolicy::default()).await?;
+    assert!(
+        deferred.deferred_status(pool).await?.pending > 0,
+        "{schema}"
+    );
+    deferred
+        .apply_deferred(pool, &ApplyDeferredOptions::new())
+        .await?;
+    assert_eq!(deferred.deferred_status(pool).await?.pending, 0, "{schema}");
+    compare_catalogs(pool, schema, &plain, &bulk).await?;
+    assert_eq!(
+        generated_catalog(pool, &bulk).await?,
+        generated_catalog(pool, &plain).await?,
+        "{schema} tables and functions"
+    );
+    let observations = |name: &str| {
+        format!(
+            "SELECT id::text || ':' || coalesce(index_name, '<missing>') FROM {name}.observations"
+        )
+    };
+    let expected = strings(pool, &observations(&plain), &[]).await?;
+    assert_eq!(expected.len(), 2, "{schema} observations");
+    assert!(
+        expected.iter().all(|line| !line.ends_with(":<missing>")),
+        "{schema} plain lookup results: {expected:?}"
+    );
+    assert_eq!(
+        strings(pool, &observations(&bulk), &[]).await?,
+        expected,
+        "{schema} lookup results"
+    );
+    Ok(())
+}
+
+async fn generated_catalog(pool: &Pool, schema: &str) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    strings(
+        pool,
+        "SELECT 'column ' || c.relname || '.' || a.attname || ' ' || \
+           pg_catalog.format_type(a.atttypid, a.atttypmod) \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) AND c.relkind = 'r' \
+           AND c.relname NOT LIKE 'flyway_schema_history%' AND a.attnum > 0 AND NOT a.attisdropped \
+         UNION ALL \
+         SELECT replace(pg_catalog.pg_get_functiondef(p.oid), $1 || '.', '') \
+         FROM pg_catalog.pg_proc p WHERE p.pronamespace = pg_catalog.to_regnamespace($1)",
+        &[&schema],
+    )
+    .await
+}
+
 fn same_catalog(schema: &str, sql: &str) -> TestResult {
     let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
@@ -584,19 +752,23 @@ async fn same_catalog_on(pool: &Pool, schema: &str, sql: &str) -> TestResult {
     deferred
         .apply_deferred(pool, &ApplyDeferredOptions::new())
         .await?;
+    compare_catalogs(pool, schema, &plain, &bulk).await
+}
+
+async fn compare_catalogs(pool: &Pool, schema: &str, plain: &str, bulk: &str) -> TestResult {
     assert_eq!(
-        index_definitions(pool, &bulk).await?,
-        index_definitions(pool, &plain).await?,
+        index_definitions(pool, bulk).await?,
+        index_definitions(pool, plain).await?,
         "{schema} indexes"
     );
     assert_eq!(
-        constraint_definitions(pool, &bulk).await?,
-        constraint_definitions(pool, &plain).await?,
+        constraint_definitions(pool, bulk).await?,
+        constraint_definitions(pool, plain).await?,
         "{schema} constraints"
     );
     assert_eq!(
-        comment_texts(pool, &bulk).await?,
-        comment_texts(pool, &plain).await?,
+        comment_texts(pool, bulk).await?,
+        comment_texts(pool, plain).await?,
         "{schema} comments"
     );
     Ok(())
