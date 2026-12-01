@@ -994,3 +994,637 @@ async fn comment_texts(
     )
     .await
 }
+
+mod review_thread_repros {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    macro_rules! ensure {
+        ($cond:expr, $($msg:tt)*) => {{
+            if !$cond {
+                return Err(format!($($msg)*).into());
+            }
+        }};
+    }
+
+    macro_rules! ensure_eq {
+        ($left:expr, $right:expr, $($msg:tt)*) => {{
+            let left = $left;
+            let right = $right;
+            if left != right {
+                return Err(format!("{}: left {left:?} right {right:?}", format!($($msg)*)).into());
+            }
+        }};
+        ($left:expr, $right:expr) => {{
+            let left = $left;
+            let right = $right;
+            if left != right {
+                return Err(format!("left {left:?} right {right:?}").into());
+            }
+        }};
+    }
+
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn postgres_14() -> TestResult {
+        run_version("14")
+    }
+
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn postgres_18() -> TestResult {
+        run_version("18")
+    }
+
+    fn run_version(version: &str) -> TestResult {
+        let node = postgres(version)
+            .with_container_name(format!(
+                "schemalane-review-pg{version}-{}",
+                std::process::id()
+            ))
+            .start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(run_all(version, &db_url))
+    }
+
+    fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut parts = vec![error.to_string()];
+        let mut source = error.source();
+        while let Some(next) = source {
+            parts.push(next.to_string());
+            source = next.source();
+        }
+        parts.join(": ")
+    }
+
+    async fn scenario_database(
+        db_url: &str,
+        version: &str,
+        name: &str,
+    ) -> Result<(Pool, String), Box<dyn std::error::Error>> {
+        let database = format!("r_{name}_{version}");
+        let admin = create_pool(db_url, 1)?;
+        admin
+            .get()
+            .await?
+            .batch_execute(&format!("CREATE DATABASE {database}"))
+            .await?;
+        let mut config: tokio_postgres::Config = db_url.parse()?;
+        config.dbname(&database);
+        config.options("-c search_path=pg_catalog");
+        let url = db_url
+            .strip_suffix("/postgres")
+            .map(|prefix| format!("{prefix}/{database}"))
+            .ok_or("connection string does not end in /postgres")?;
+        Ok((pool_from_config(config, 8)?, url))
+    }
+
+    async fn run_all(version: &str, db_url: &str) -> TestResult {
+        let mut failures = Vec::new();
+        macro_rules! check {
+            ($name:literal, $fut:expr) => {
+                if let Err(error) = $fut.await {
+                    failures.push(format!("{}: {}", $name, error_chain(error.as_ref())));
+                }
+            };
+        }
+        // A deferrable trigger anywhere in a database makes commit flush every
+        // pending index. Each scenario gets a fresh database so that behavior
+        // cannot hide or cause another scenario's result.
+        macro_rules! isolated {
+            ($name:literal, $run:ident) => {
+                check!($name, async {
+                    let (scenario, scenario_url) =
+                        scenario_database(db_url, version, $name).await?;
+                    $run(&scenario, version, &scenario_url).await
+                });
+            };
+        }
+        isolated!("functional_cast", functional_cast);
+        isolated!("queued_trigger", queued_trigger);
+        isolated!("untrusted_qualified_schema", untrusted_qualified_schema);
+        isolated!("parameter_default", parameter_default);
+        check!(
+            "latin1_fallback_flush",
+            latin1_fallback_flush(db_url, version)
+        );
+        isolated!("untrusted_replay_order", untrusted_replay_order);
+        isolated!(
+            "generated_name_matches_schema",
+            generated_name_matches_schema
+        );
+        isolated!("insert_user_function", insert_user_function);
+        isolated!("separated_percent_type", separated_percent_type);
+        isolated!("implicit_constraint_index", implicit_constraint_index);
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n").into())
+        }
+    }
+
+    async fn functional_cast(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        same_catalog_on(
+            pool,
+            &format!("fn_cast_{version}"),
+            "CREATE TABLE t(a int); \
+             CREATE INDEX t_idx ON t(a); \
+             CREATE INDEX partial_idx ON t(a) WHERE regclass('t_idx') IS NOT NULL; \
+             CREATE INDEX qual_idx ON t(a) WHERE pg_catalog.regclass('t_idx') IS NOT NULL; \
+             ALTER TABLE t ADD CONSTRAINT t_idx_seen CHECK (regclass('t_idx') IS NOT NULL);",
+        )
+        .await
+    }
+
+    async fn queued_trigger(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        same_catalog_on(
+            pool,
+            &format!("queue_{version}"),
+            "CREATE TABLE t(a int); CREATE TABLE queue(id int); \
+             CREATE FUNCTION touch_idx() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM 'target_idx'::regclass; RETURN NEW; END $$; \
+             CREATE CONSTRAINT TRIGGER touch_idx_trg AFTER INSERT ON queue \
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION touch_idx(); \
+             INSERT INTO queue VALUES (1); \
+             CREATE INDEX target_idx ON t(a); \
+             CREATE INDEX other_idx ON t(a); \
+             COMMENT ON INDEX other_idx IS 'lookup';",
+        )
+        .await
+    }
+
+    async fn untrusted_qualified_schema(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        let role = format!("squatter_q_{version}");
+        let shared = format!("shared_q_{version}");
+        let history = format!("app_q_{version}");
+        pool.get()
+            .await?
+            .batch_execute(&format!("CREATE ROLE {role} NOLOGIN"))
+            .await?;
+        let sql = format!(
+            "CREATE SCHEMA {shared}; \
+             GRANT USAGE, CREATE ON SCHEMA {shared} TO {role}; \
+             CREATE TABLE {shared}.t(a int); \
+             CREATE TABLE path_probe(path text); \
+             INSERT INTO path_probe VALUES (pg_catalog.current_setting('search_path')); \
+             CREATE INDEX ON {shared}.t(a);"
+        );
+        let (_dir, path) = migrations(&[("V1__pin.sql", &sql)])?;
+        let deferred = migrator(&path, &history);
+        deferred.up_deferred(pool, &DeferPolicy::default()).await?;
+        let recorded: String = pool
+            .get()
+            .await?
+            .query_one(&format!("SELECT path FROM {history}.path_probe"), &[])
+            .await?
+            .get(0);
+        ensure!(
+            !recorded
+                .split(',')
+                .any(|part| part.trim().trim_matches('"') == shared),
+            "qualified target must sit outside the recorded search path, got {recorded}"
+        );
+        let index = format!("{shared}.t_a_idx");
+        let exists = regclass(pool, &index).await?;
+        if !exists {
+            pool.get()
+                .await?
+                .batch_execute(&format!(
+                    "SET ROLE {role}; CREATE TABLE {shared}.t_a_idx(id int); RESET ROLE;"
+                ))
+                .await?;
+        }
+        deferred
+            .apply_deferred(pool, &ApplyDeferredOptions::new())
+            .await?;
+        let name = index_on(pool, &shared, "t").await?;
+        if exists {
+            // The index was installed during up, so the predicted name was not pinned.
+            ensure!(
+                name == "t_a_idx",
+                "qualified index was created during up under a different name {name}"
+            );
+        } else {
+            ensure!(
+                name != "t_a_idx",
+                "replay kept a pin in an untrusted schema, index {name}"
+            );
+        }
+        ensure!(!name.is_empty(), "missing index on {shared}.t");
+        Ok(())
+    }
+
+    async fn parameter_default(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        let schema = format!("def_{version}");
+        same_catalog_on(
+            pool,
+            &schema,
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); \
+             CREATE FUNCTION f(x regclass DEFAULT 't_idx'::regclass) RETURNS int \
+             LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;",
+        )
+        .await?;
+        for suffix in ["plain", "bulk"] {
+            let value: i32 = pool
+                .get()
+                .await?
+                .query_one(&format!("SELECT {schema}_{suffix}.f()"), &[])
+                .await?
+                .get(0);
+            ensure_eq!(value, 1, "{schema}_{suffix}");
+        }
+        Ok(())
+    }
+
+    async fn latin1_fallback_flush(db_url: &str, version: &str) -> TestResult {
+        let admin = create_pool(db_url, 1)?;
+        let database = format!("review_latin1_{version}");
+        admin
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "CREATE DATABASE {database} WITH ENCODING 'LATIN1' TEMPLATE template0 \
+                 LC_COLLATE 'C' LC_CTYPE 'C'"
+            ))
+            .await?;
+        for mode in ["plain", "bulk"] {
+            let prefix = format!("p{version}_{mode}");
+            let schema_a = format!("{prefix}_a");
+            let schema_b = format!("{prefix}_b");
+            let history = format!("{prefix}_hist");
+            let mut setup: tokio_postgres::Config = db_url.parse()?;
+            setup.dbname(&database);
+            let setup_pool = pool_from_config(setup, 1)?;
+            setup_pool
+                .get()
+                .await?
+                .batch_execute(&format!(
+                    "CREATE SCHEMA {schema_a}; CREATE SCHEMA {schema_b}; \
+                     CREATE TABLE {schema_a}.t(x int, y int);"
+                ))
+                .await?;
+            let v1 = format!("SET search_path TO {schema_a}; CREATE INDEX i ON t(x);");
+            let v2 = format!("CREATE INDEX CONCURRENTLY ON {schema_a}.t(y);");
+            let (_keep_v1, dir_v1) = migrations(&[("V1__named.sql", &v1)])?;
+            let (_keep_v2, dir_v2) =
+                migrations(&[("V1__named.sql", &v1), ("V2__unnamed.sql", &v2)])?;
+            let mut first: tokio_postgres::Config = db_url.parse()?;
+            first.dbname(&database);
+            let pool1 = pool_from_config(first, 2)?;
+            let mut second: tokio_postgres::Config = db_url.parse()?;
+            second.dbname(&database);
+            second.options(format!("-c search_path={schema_a},{schema_b}"));
+            let pool2 = pool_from_config(second, 2)?;
+            if mode == "bulk" {
+                migrator(&dir_v1, &history)
+                    .up_deferred(&pool1, &DeferPolicy::default())
+                    .await?;
+                let recorded = migrator(&dir_v1, &history);
+                let status = recorded.deferred_status(&pool1).await?;
+                ensure_eq!(status.pending, 1, "{mode} named index was not deferred");
+                let row = pool1
+                    .get()
+                    .await?
+                    .query_one(
+                        &format!(
+                            "SELECT \"object_name\"::text, \"search_path\"::text \
+                             FROM {history}.flyway_schema_history_deferred \
+                             WHERE \"status\" = 'pending'"
+                        ),
+                        &[],
+                    )
+                    .await?;
+                let object_name: String = row.get(0);
+                let search_path: String = row.get(1);
+                ensure_eq!(object_name, "i");
+                ensure_eq!(
+                    search_path.as_str(),
+                    schema_a.as_str(),
+                    "recorded search path"
+                );
+                ensure!(
+                    !regclass(&pool1, &format!("{schema_a}.i")).await?,
+                    "named index {schema_a}.i was installed before the fallback"
+                );
+                migrator(&dir_v2, &history)
+                    .up_deferred(&pool2, &DeferPolicy::default())
+                    .await?;
+                ensure!(
+                    regclass(&pool2, &format!("{schema_a}.i")).await?,
+                    "fallback flush did not install the named index"
+                );
+                migrator(&dir_v2, &history)
+                    .apply_deferred(&pool2, &ApplyDeferredOptions::new())
+                    .await?;
+            } else {
+                migrator(&dir_v1, &history).up(&pool1).await?;
+                migrator(&dir_v2, &history).up(&pool2).await?;
+            }
+        }
+        let plain =
+            index_definitions_for(&database, db_url, &format!("p{version}_plain_a")).await?;
+        let bulk = index_definitions_for(&database, db_url, &format!("p{version}_bulk_a")).await?;
+        ensure_eq!(bulk, plain, "latin1 index catalog");
+        Ok(())
+    }
+
+    async fn index_definitions_for(
+        database: &str,
+        db_url: &str,
+        schema: &str,
+    ) -> Result<BTreeSet<String>, Box<dyn Error + 'static>> {
+        let mut config: tokio_postgres::Config = db_url.parse()?;
+        config.dbname(database);
+        let pool = pool_from_config(config, 1)?;
+        index_definitions(&pool, schema).await
+    }
+
+    async fn untrusted_replay_order(pool: &Pool, version: &str, db_url: &str) -> TestResult {
+        let role = format!("builder_o_{version}");
+        pool.get()
+            .await?
+            .batch_execute(&format!("CREATE ROLE {role} NOLOGIN"))
+            .await?;
+        let plain_schema = format!("ord_plain_{version}");
+        let bulk_schema = format!("ord_bulk_{version}");
+        let sql_for = |schema: &str| {
+            format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE TABLE {schema}.bar(a int); \
+                 CREATE TABLE {schema}.foo(a int); \
+                 CREATE INDEX foo_a_idx ON {schema}.bar(a); \
+                 CREATE INDEX ON {schema}.foo(a);"
+            )
+        };
+        let (_plain_dir, plain_path) = migrations(&[("V1__order.sql", &sql_for(&plain_schema))])?;
+        migrator(&plain_path, &format!("hist_plain_{version}"))
+            .up(pool)
+            .await?;
+        let (_bulk_dir, bulk_path) = migrations(&[("V1__order.sql", &sql_for(&bulk_schema))])?;
+        let history = format!("hist_bulk_{version}");
+        let deferred = migrator(&bulk_path, &history);
+        deferred.up_deferred(pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(pool).await?;
+        let pending: Vec<_> = status
+            .entries
+            .iter()
+            .filter(|entry| entry.status == DeferredStatus::Pending)
+            .collect();
+        if pending.len() != 2 || pending.iter().any(|entry| entry.object_name.is_none()) {
+            let rows = pool
+                .get()
+                .await?
+                .query(
+                    "SELECT c.relname::text, t.relname::text \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+                     JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1",
+                    &[&bulk_schema],
+                )
+                .await?;
+            let live: Vec<(String, String)> =
+                rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+            let recorded: Vec<String> = status
+                .entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{:?} {}.{} name={:?} status={:?} flushed={}",
+                        entry.kind,
+                        entry.relation_schema.as_deref().unwrap_or(""),
+                        entry.relation_name,
+                        entry.object_name,
+                        entry.status,
+                        entry.flushed
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "pending {} of {} live {live:?} recorded {recorded:?}",
+                pending.len(),
+                status.entries.len(),
+            )
+            .into());
+        }
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "GRANT USAGE, CREATE ON SCHEMA {bulk_schema} TO {role}"
+            ))
+            .await?;
+        let (locker, connection) = tokio_postgres::connect(db_url, NoTls).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        locker
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {bulk_schema}.bar IN SHARE ROW EXCLUSIVE MODE"
+            ))
+            .await?;
+        let options = ApplyDeferredOptions::new().with_parallelism(4);
+        let apply = deferred.apply_deferred(pool, &options);
+        tokio::pin!(apply);
+        let started = Instant::now();
+        let mut released = false;
+        let mut saw_foo = false;
+        let apply_result = loop {
+            tokio::select! {
+                biased;
+                result = &mut apply => break result,
+                () = tokio::time::sleep(Duration::from_millis(200)) => {
+                    saw_foo |= index_on(pool, &bulk_schema, "foo").await.is_ok();
+                    if !released && started.elapsed() > Duration::from_secs(5) {
+                        locker.batch_execute("COMMIT").await?;
+                        released = true;
+                    }
+                }
+            }
+        };
+        if !released {
+            locker.batch_execute("COMMIT").await?;
+        }
+        apply_result.map_err(|error| format!("apply: {error}"))?;
+        if saw_foo {
+            return Err(
+                "unnamed index was built while the earlier explicit index was locked".into(),
+            );
+        }
+        ensure_eq!(
+            index_definitions(pool, &bulk_schema).await?,
+            index_definitions(pool, &plain_schema).await?,
+            "replay order catalog"
+        );
+        Ok(())
+    }
+
+    async fn generated_name_matches_schema(
+        pool: &Pool,
+        version: &str,
+        _db_url: &str,
+    ) -> TestResult {
+        let role = format!("squatter_n_{version}");
+        let history = format!("name_hist_{version}");
+        pool.get()
+            .await?
+            .batch_execute(&format!("CREATE ROLE {role} NOLOGIN"))
+            .await?;
+        // The schema name is the generated index name.
+        let sql = "CREATE SCHEMA t_a_idx; \
+                   CREATE TABLE t_a_idx.t(a int); \
+                   CREATE INDEX ON t_a_idx.t(a);";
+        let (_dir, path) = migrations(&[("V1__name.sql", sql)])?;
+        let deferred = migrator(&path, &history);
+        deferred.up_deferred(pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(pool).await?;
+        ensure!(
+            status.entries.iter().any(|entry| {
+                entry.status == DeferredStatus::Pending
+                    && entry.object_name.as_deref() == Some("t_a_idx")
+            }),
+            "expected a pinned generated name t_a_idx, pending={} entries={:?}",
+            status.pending,
+            status
+                .entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{:?} {:?} {:?}",
+                        entry.kind, entry.status, entry.object_name
+                    )
+                })
+                .collect::<Vec<_>>()
+        );
+        ensure!(
+            !regclass(pool, "t_a_idx.t_a_idx").await?,
+            "generated relation already existed before the squatter"
+        );
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "GRANT USAGE, CREATE ON SCHEMA t_a_idx TO {role}; \
+                 SET ROLE {role}; CREATE TABLE t_a_idx.t_a_idx(id int); RESET ROLE;"
+            ))
+            .await?;
+        deferred
+            .apply_deferred(pool, &ApplyDeferredOptions::new())
+            .await?;
+        ensure_eq!(index_on(pool, "t_a_idx", "t").await?, "t_a_idx1");
+        Ok(())
+    }
+
+    async fn insert_user_function(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        let schema = format!("ins_{version}");
+        let sql = "CREATE TABLE t(a int); CREATE TABLE seen(flag bool); \
+                   CREATE INDEX target_idx ON t(a); \
+                   CREATE FUNCTION helper() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN \
+                     RETURN pg_catalog.to_regclass('target_idx') IS NOT NULL; END $$; \
+                   INSERT INTO seen VALUES (helper());";
+        same_catalog_on(pool, &schema, sql).await?;
+        for suffix in ["plain", "bulk"] {
+            let flag: bool = pool
+                .get()
+                .await?
+                .query_one(&format!("SELECT flag FROM {schema}_{suffix}.seen"), &[])
+                .await?
+                .get(0);
+            ensure!(flag, "{schema}_{suffix} stored the index as absent");
+        }
+        Ok(())
+    }
+
+    async fn separated_percent_type(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        for (mark, separator) in [("space", " % "), ("comment", "%/* gap */")] {
+            let schema = format!("pct_{mark}_{version}");
+            let sql = format!(
+                "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); \
+                 CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ \
+                 DECLARE x t_idx.a{separator}TYPE; BEGIN END $$;"
+            );
+            let (_temp, dir) = migrations(&[("V1__review.sql", &sql)])?;
+            let plain_schema = format!("{schema}_plain");
+            let bulk_schema = format!("{schema}_bulk");
+            let plain = migrator(&dir, &plain_schema)
+                .up(pool)
+                .await
+                .map(|_| ());
+            let deferred_migrator = migrator(&dir, &bulk_schema);
+            let deferred: Result<(), SchemalaneError> = async {
+                deferred_migrator
+                    .up_deferred(pool, &DeferPolicy::default())
+                    .await?;
+                deferred_migrator
+                    .apply_deferred(pool, &ApplyDeferredOptions::new())
+                    .await?;
+                Ok(())
+            }
+            .await;
+            match (plain, deferred) {
+                (Ok(()), Ok(())) => {
+                    compare_catalogs(pool, &schema, &plain_schema, &bulk_schema).await?;
+                }
+                (Err(left), Err(right)) => {
+                    ensure_eq!(
+                        error_chain(&left),
+                        error_chain(&right),
+                        "{schema} plain and deferred errors differ"
+                    );
+                }
+                (Ok(()), Err(error)) => {
+                    return Err(format!("{schema} deferred failed: {}", error_chain(&error)).into());
+                }
+                (Err(error), Ok(())) => {
+                    return Err(format!("{schema} plain failed: {}", error_chain(&error)).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn implicit_constraint_index(pool: &Pool, version: &str, _db_url: &str) -> TestResult {
+        same_catalog_on(
+            pool,
+            &format!("pkey_{version}"),
+            "CREATE TABLE t(a int); \
+             CREATE INDEX u_pkey ON t(a); \
+             CREATE TABLE u(id int PRIMARY KEY); \
+             CREATE TABLE v(a int); \
+             CREATE INDEX w_a_key ON v(a); \
+             CREATE TABLE w(a int UNIQUE);",
+        )
+        .await
+    }
+
+    async fn regclass(pool: &Pool, name: &str) -> Result<bool, Box<dyn Error + 'static>> {
+        let present: bool = pool
+            .get()
+            .await?
+            .query_one("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&name])
+            .await?
+            .get(0);
+        Ok(present)
+    }
+
+    async fn index_on(
+        pool: &Pool,
+        schema: &str,
+        table: &str,
+    ) -> Result<String, Box<dyn Error + 'static>> {
+        let name: String = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT c.relname::text FROM pg_catalog.pg_index i \
+                 JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+                 JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE n.nspname = $1 AND t.relname = $2 \
+                 ORDER BY c.relname LIMIT 1",
+                &[&schema, &table],
+            )
+            .await?
+            .get(0);
+        Ok(name)
+    }
+}
