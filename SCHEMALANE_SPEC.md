@@ -359,9 +359,20 @@ Before running migrations, schemalane:
 
 - Checks the PostgreSQL catalog and runs `CREATE SCHEMA "<schema>"` only when the
   configured schema is missing.
-- Sets the session `search_path` to the configured schema (`SET search_path TO "<schema>"`) on every connection used to execute a migration.
+- Prepends the configured schema to the existing session `search_path` on every
+  connection used to execute a migration.
 
 Both behaviors mirror Flyway's handling of `-schemas=<name>`. They ensure unqualified DDL in user migrations (e.g. `CREATE TABLE foo (...)`) lands in the target schema rather than `public`.
+
+**Warning:** With the target schema first on `search_path`, a role with
+`CREATE` on that schema can shadow functions called by unqualified name in
+migration SQL and have its code run with the migration role's privileges.
+Revoke `CREATE` from untrusted roles, including `PUBLIC` where applicable, or
+schema-qualify names in migration SQL. Schemalane trusts the database owner as
+a target schema owner, including through `pg_database_owner` (see §6.2). Run
+migrations only in databases whose owner you trust, since that owner can create
+functions in schemas it owns that unqualified migration SQL can resolve and
+execute.
 
 ## 5. PostgreSQL Locking
 

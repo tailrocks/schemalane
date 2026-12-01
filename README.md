@@ -52,10 +52,19 @@ effective role.
 When the effective role owns the canonical history table, ordinary migrations
 allow other roles to have `CREATE` on the schema. This includes the `PUBLIC`
 grant on `public` in PostgreSQL 14 and earlier and on upgraded databases.
-Schemalane resolves its bookkeeping against PostgreSQL's catalogs and uses
-the target schema on `search_path` for migration SQL. `fresh` checks the
-existing schema and history before dropping the schema. If other roles have
-`CREATE`, initialize runner-owned history with `up` before using `fresh`.
+Schemalane resolves its bookkeeping against PostgreSQL's catalogs. `fresh`
+checks the existing schema and history before dropping the schema. If other
+roles have `CREATE`, initialize runner-owned history with `up` before using
+`fresh`.
+
+**Warning:** Schemalane puts the target schema first on `search_path` for user
+migration SQL. A role with `CREATE` on that schema can shadow functions called
+by unqualified name and have its code run with the migration role's privileges.
+Revoke `CREATE` from untrusted roles, including `PUBLIC` where applicable, or
+schema-qualify names in migration SQL. Schemalane trusts the database owner as
+a target schema owner, including through `pg_database_owner`. Run migrations
+only in databases whose owner you trust, since that owner can create functions
+in schemas it owns that unqualified migration SQL can resolve and execute.
 
 ### Upgrading from 0.4.0
 
