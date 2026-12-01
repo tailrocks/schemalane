@@ -76,7 +76,22 @@ impl Namespace {
         let Some(addition) = name_addition(columns) else {
             return NameDecision::Unknown;
         };
-        self.allocate_relation(table, &addition, "idx", false)
+        self.allocate_relation(table, Some(&addition), "idx", false)
+    }
+
+    pub(crate) fn allocate_key(
+        &mut self,
+        table: &str,
+        primary: bool,
+        columns: &[String],
+    ) -> NameDecision {
+        if primary {
+            self.allocate_relation(table, None, "pkey", true)
+        } else if let Some(addition) = name_addition(columns) {
+            self.allocate_relation(table, Some(&addition), "key", true)
+        } else {
+            NameDecision::Unknown
+        }
     }
 
     /// Reserves the next `table_columns_fkey` name.
@@ -97,14 +112,14 @@ impl Namespace {
     fn allocate_relation(
         &mut self,
         table: &str,
-        addition: &str,
+        addition: Option<&str>,
         label: &str,
         isconstraint: bool,
     ) -> NameDecision {
         let blocked = |name: &str| {
             self.relations.contains(name) || (isconstraint && self.constraints.contains(name))
         };
-        let Some(name) = choose_with(table, Some(addition), label, blocked) else {
+        let Some(name) = choose_with(table, addition, label, blocked) else {
             return NameDecision::Unknown;
         };
         self.relations.insert(name.clone());

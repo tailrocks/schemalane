@@ -115,12 +115,14 @@ pub(crate) fn defers_index(index: &IndexStmt, policy: DeferPolicy) -> bool {
     // Restrict the syntax eligible for deferral. Expressions, predicates, explicit operator
     // classes and similar forms run at their original position. This syntax check cannot establish
     // the trustworthiness of a column's implicit type, operator class or collation dependencies.
-    wanted
-        && !index.primary
+    wanted && matches!(index.access_method.as_str(), "" | "btree") && simple_index_syntax(index)
+}
+
+pub(super) fn simple_index_syntax(index: &IndexStmt) -> bool {
+    !index.primary
         && !index.isconstraint
         && !index.if_not_exists
         && !index.nulls_not_distinct
-        && matches!(index.access_method.as_str(), "" | "btree")
         && index.table_space.is_empty()
         && index.options.is_empty()
         && index.where_clause.is_none()
@@ -442,18 +444,6 @@ pub(crate) fn idents_in(node: &NodeEnum) -> Vec<String> {
     names
 }
 
-fn dml_target(node: &NodeEnum) -> Option<&str> {
-    let relation = match node {
-        NodeEnum::DeleteStmt(stmt) if stmt.with_clause.is_none() => stmt.relation.as_ref(),
-        NodeEnum::UpdateStmt(stmt) if stmt.with_clause.is_none() => stmt.relation.as_ref(),
-        NodeEnum::InsertStmt(stmt) if stmt.with_clause.is_none() => stmt.relation.as_ref(),
-        NodeEnum::MergeStmt(stmt) if stmt.with_clause.is_none() => stmt.relation.as_ref(),
-        NodeEnum::CopyStmt(stmt) if stmt.is_from => stmt.relation.as_ref(),
-        _ => None,
-    };
-    relation.map(|relation| relation.relname.as_str())
-}
-
 /// Returns the pending entries that must be applied before `node` executes so that it sees
 /// the same schema it would see after a plain migration.
 ///
@@ -507,30 +497,11 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
                 .filter(|entry| entry.kind == DeferredKind::ForeignKey)
                 .collect(),
         ),
-        // INSERT, UPDATE, DELETE, MERGE, and COPY check the foreign keys and unique indexes of
-        // the tables they write. A non-unique index is not consulted. Triggers, rules, and
-        // policies are a separate catalog check in the migration runner.
-        _ if let Some(target) = dml_target(node) => {
-            Observed::Only(flush_for_dml(node, target, pending))
-        }
-        // ALTER TABLE is allowlisted per command. A reg* cast or a mentioned pending name can
-        // see every deferred index and foreign key, which the plain command would also see.
-        NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
-            let mut due = flush_for_alter_table(alter, pending);
-            if depends_on_pending(node, pending) {
-                due.extend(catalog_dependencies(pending));
-            }
-            Observed::Only(due)
-        }
-        // A plain CREATE TABLE resolves type names, the new relation name, constraint names,
-        // and the unique index a foreign key references. It has no default, check, LIKE, or
-        // inheritance expression that could call a function.
+        // The runner checks generated key names against the live and pending namespaces.
         NodeEnum::CreateStmt(create) if plain_create_table(create) => {
             Observed::Only(plain_table_observations(create, pending))
         }
-        // A plain index build scans the named table's heap. With no expression and no
-        // predicate, PostgreSQL does not call user code that could read another index. It does
-        // resolve the new index name and the target table in pg_class.
+        // The runner separately checks that the target and operator classes are eligible.
         NodeEnum::IndexStmt(index) if plain_index_build(index) => {
             Observed::Only(index_name_hits(index, pending))
         }
@@ -539,25 +510,6 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
         // A comment resolves one named object. PostgreSQL does not read a different pending
         // index. The named object is flushed so "missing" and "wrong relation kind" stay distinct.
         NodeEnum::CommentStmt(_) => Observed::Only(flush_for_comment(node, pending)),
-        // A schema rename can move every pending object. A column rename propagates to
-        // descendants whose names are absent from this statement.
-        NodeEnum::RenameStmt(rename)
-            if matches!(
-                ObjectType::try_from(rename.rename_type),
-                Ok(ObjectType::ObjectSchema | ObjectType::ObjectColumn)
-            ) =>
-        {
-            Observed::All
-        }
-        NodeEnum::AlterTableStmt(_)
-        | NodeEnum::RenameStmt(_)
-        | NodeEnum::AlterObjectSchemaStmt(_) => {
-            Observed::Only(flush_for_named_objects(node, pending))
-        }
-        // Dropping a parent can affect descendants absent from the parsed names.
-        NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectTable as i32 => {
-            Observed::All
-        }
         NodeEnum::DropStmt(drop) if drop.remove_type == ObjectType::ObjectIndex as i32 => {
             let mut due = flush_for_named_objects(node, pending);
             due.extend(
@@ -567,32 +519,23 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
             );
             Observed::Only(due)
         }
-        // Not allowlisted: expressions, predicates, SQL bodies, %TYPE, LOCK, DO, views used as
-        // the comment target of a pending index are handled above only when the name matches.
-        // Every other statement can observe a pending object, so all of them are flushed.
+        // Other statements can allocate names or execute SQL that observes pending objects.
         _ => Observed::All,
     }
 }
 
-/// Shapes whose execution cannot read a pending index or foreign key.
-///
-/// A plain plpgsql function stores its body as text. The built-in validator parses
-/// that text and resolves `%TYPE`, which this shape excludes, and it does not execute
-/// the body or call another validator. `CREATE TYPE ... AS ENUM` writes `pg_type` and
-/// `pg_enum`. `SET`, `SHOW`, `LISTEN`, `NOTIFY`, `UNLISTEN`, and `CHECKPOINT` do not
-/// resolve relations.
+/// Utility statements that cannot resolve or execute pending objects.
 fn observes_nothing(node: &NodeEnum) -> bool {
-    match node {
-        NodeEnum::CreateFunctionStmt(function) => plain_plpgsql(function),
+    matches!(
+        node,
         NodeEnum::CreateEnumStmt(_)
-        | NodeEnum::VariableSetStmt(_)
-        | NodeEnum::VariableShowStmt(_)
-        | NodeEnum::ListenStmt(_)
-        | NodeEnum::NotifyStmt(_)
-        | NodeEnum::UnlistenStmt(_)
-        | NodeEnum::CheckPointStmt(_) => true,
-        _ => false,
-    }
+            | NodeEnum::VariableSetStmt(_)
+            | NodeEnum::VariableShowStmt(_)
+            | NodeEnum::ListenStmt(_)
+            | NodeEnum::NotifyStmt(_)
+            | NodeEnum::UnlistenStmt(_)
+            | NodeEnum::CheckPointStmt(_)
+    )
 }
 
 fn plain_index_build(index: &IndexStmt) -> bool {
@@ -625,7 +568,7 @@ fn index_name_hits<'a>(index: &IndexStmt, pending: &'a [DeferredEntry]) -> Vec<&
         .collect()
 }
 
-fn plain_create_table(create: &CreateStmt) -> bool {
+pub(super) fn plain_create_table(create: &CreateStmt) -> bool {
     create.inh_relations.is_empty()
         && create.partbound.is_none()
         && create.partspec.is_none()
@@ -657,14 +600,23 @@ fn plain_column(column: &ColumnDef) -> bool {
     let Some(ty) = &column.type_name else {
         return false;
     };
-    !ty.pct_type
-        && !ty.names.is_empty()
+    let names: Vec<_> = ty.names.iter().map(node_text).collect();
+    matches!(
+        names.as_slice(),
+        [
+            Some("pg_catalog"),
+            Some("int2" | "int4" | "int8" | "bool" | "uuid" | "bytea")
+        ]
+    ) && !ty.pct_type
+        && ty.typmods.is_empty()
+        && ty.array_bounds.is_empty()
         && column.raw_default.is_none()
         && column.cooked_default.is_none()
         && column.identity.is_empty()
         && column.generated.is_empty()
         && column.coll_clause.is_none()
         && column.fdwoptions.is_empty()
+        && column.compression.is_empty()
         && column.constraints.iter().all(plain_key_constraint)
 }
 
@@ -681,7 +633,6 @@ fn plain_key_constraint(node: &Node) -> bool {
             | ConstrType::ConstrNotnull
             | ConstrType::ConstrPrimary
             | ConstrType::ConstrUnique
-            | ConstrType::ConstrForeign
             | ConstrType::ConstrAttrDeferrable
             | ConstrType::ConstrAttrNotDeferrable
             | ConstrType::ConstrAttrDeferred
@@ -711,11 +662,6 @@ fn plain_table_observations<'a>(
         .filter(|entry| {
             table_name
                 .is_some_and(|name| entry.kind.is_index() && entry.created_name() == Some(name))
-                || create
-                    .table_elts
-                    .iter()
-                    .chain(&create.constraints)
-                    .any(|elt| references_unique_index(elt, entry))
                 || constraint_names
                     .iter()
                     .any(|name| entry.created_name() == Some(name.as_str()))
@@ -723,226 +669,63 @@ fn plain_table_observations<'a>(
         .collect()
 }
 
-fn plain_plpgsql(function: &pg_query::protobuf::CreateFunctionStmt) -> bool {
-    if function.is_procedure || function.sql_body.is_some() {
-        return false;
-    }
-    let Some(language) = option_text(&function.options, "language") else {
-        return false;
-    };
-    if !language.eq_ignore_ascii_case("plpgsql") {
-        return false;
-    }
-    if !function.options.iter().all(|option| {
-        let Some(NodeEnum::DefElem(elem)) = option.node.as_ref() else {
-            return false;
-        };
-        matches!(
-            elem.defname.to_ascii_lowercase().as_str(),
-            "language" | "as"
-        )
-    }) {
-        return false;
-    }
-    let Some(body) = as_body(&function.options) else {
-        return false;
-    };
-    let body = body.to_ascii_lowercase();
-    if body.contains("%type") || body.contains("%rowtype") {
-        return false;
-    }
-    if function.return_type.as_ref().is_some_and(|ty| ty.pct_type) {
-        return false;
-    }
-    function.parameters.iter().all(|param| {
-        let Some(NodeEnum::FunctionParameter(param)) = param.node.as_ref() else {
-            return false;
-        };
-        param.defexpr.is_none() && param.arg_type.as_ref().is_none_or(|ty| !ty.pct_type)
-    })
-}
-
-fn catalog_dependencies(pending: &[DeferredEntry]) -> Vec<&DeferredEntry> {
-    pending
-        .iter()
-        .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
-        .collect()
-}
-
-/// A reg* cast cannot be proved independent of pending indexes, and neither can a
-/// statement that names one of those indexes or foreign keys.
-fn depends_on_pending(node: &NodeEnum, pending: &[DeferredEntry]) -> bool {
-    contains_reg_literal(node) || mentions_pending_object(node, pending)
-}
-
-/// True when `node` names a pending index or foreign key.
-///
-/// The index's own name is not a dependency: `CREATE INDEX idx_t_a ON other (a)`
-/// collides with `idx_t_a` and must not install every other pending index.
-fn mentions_pending_object(node: &NodeEnum, pending: &[DeferredEntry]) -> bool {
-    let idents = idents_in(node);
-    let own_name = match node {
-        NodeEnum::IndexStmt(index) if !index.idxname.is_empty() => Some(index.idxname.as_str()),
-        _ => None,
-    };
-    pending.iter().any(|entry| {
-        if !(entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey) {
-            return false;
-        }
-        let Some(name) = entry.created_name() else {
-            return false;
-        };
-        if own_name == Some(name) {
-            return false;
-        }
-        idents.iter().any(|ident| ident == name)
-    })
-}
-
-/// True when the statement binds a reg* value, including `regclass('name')`.
-///
-/// A failure to inspect the statement is treated as a literal: the caller flushes.
-fn contains_reg_literal(node: &NodeEnum) -> bool {
-    let Ok(value) = serde_json::to_value(node) else {
-        return true;
-    };
-    reg_literal_value(&value)
-}
-
-fn reg_literal_value(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => {
-            cast_is_reg(map) || call_is_reg(map) || map.values().any(reg_literal_value)
-        }
-        serde_json::Value::Array(items) => items.iter().any(reg_literal_value),
-        serde_json::Value::String(text) => text_has_reg_cast(text),
-        _ => false,
-    }
-}
-
-fn text_has_reg_cast(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.match_indices("::").any(|(index, _)| {
-        let rest = &lower[index + 2..];
-        let end = rest
-            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-            .unwrap_or(rest.len());
-        is_reg_type(&rest[..end])
-    })
-}
-
-fn option_text(options: &[Node], name: &str) -> Option<String> {
-    let arg = option_arg(options, name)?;
-    node_text(arg).map(str::to_owned)
-}
-
-fn as_body(options: &[Node]) -> Option<String> {
-    let arg = option_arg(options, "as")?;
-    match arg.node.as_ref()? {
-        NodeEnum::List(list) => {
-            let mut parts = Vec::new();
-            for item in &list.items {
-                parts.push(node_text(item)?);
-            }
-            (parts.len() == 1).then(|| parts[0].to_owned())
-        }
-        NodeEnum::String(value) => Some(value.sval.clone()),
-        _ => None,
-    }
-}
-
-fn option_arg<'a>(options: &'a [Node], name: &str) -> Option<&'a Node> {
-    options.iter().find_map(|option| {
-        let NodeEnum::DefElem(elem) = option.node.as_ref()? else {
-            return None;
-        };
-        elem.defname
-            .eq_ignore_ascii_case(name)
-            .then_some(elem.arg.as_deref())
-            .flatten()
-    })
-}
-
 fn node_text(node: &Node) -> Option<&str> {
     match node.node.as_ref()? {
-        NodeEnum::String(value) => Some(value.sval.as_str()),
+        NodeEnum::String(value) => Some(&value.sval),
         _ => None,
     }
 }
 
-fn cast_is_reg(map: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let Some(cast) = json_field(map, &["typeCast", "TypeCast", "type_cast"])
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-    let Some(type_name) = json_field(cast, &["typeName", "type_name", "TypeName"]) else {
-        return true;
-    };
-    let names = json_strings(type_name);
-    names.is_empty() || names.iter().any(|name| is_reg_type(name))
+pub(super) struct TableKey {
+    pub(super) primary: bool,
+    pub(super) columns: Vec<String>,
 }
 
-fn call_is_reg(map: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let Some(call) = json_field(map, &["funcCall", "FuncCall", "func_call"])
-        .and_then(serde_json::Value::as_object)
-    else {
-        return false;
-    };
-    let Some(func_name) = json_field(call, &["funcname", "funcName", "func_name"]) else {
-        return true;
-    };
-    let names = json_strings(func_name);
-    names.is_empty() || names.last().is_some_and(|name| is_reg_type(name))
-}
-
-fn json_field<'a>(
-    map: &'a serde_json::Map<String, serde_json::Value>,
-    names: &[&str],
-) -> Option<&'a serde_json::Value> {
-    map.iter()
-        .find(|(key, _)| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
-        .map(|(_, value)| value)
-}
-
-fn json_strings(value: &serde_json::Value) -> Vec<String> {
-    let mut names = Vec::new();
-    collect_strings(value, &mut names);
-    names
-}
-
-fn collect_strings(value: &serde_json::Value, names: &mut Vec<String>) {
-    match value {
-        serde_json::Value::String(text) => names.push(text.clone()),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_strings(item, names);
-            }
+/// PostgreSQL can combine or reorder equivalent constraints in one statement.
+/// Only a single key has a name we can predict independently of that transformation.
+pub(super) fn generated_table_key(create: &CreateStmt) -> Result<Option<TableKey>, ()> {
+    let mut key = None;
+    let mut seen = false;
+    let constraints = create
+        .table_elts
+        .iter()
+        .chain(&create.constraints)
+        .chain(&create.nnconstraints)
+        .flat_map(|node| {
+            let (nodes, column) = match node.node.as_ref() {
+                Some(NodeEnum::ColumnDef(column)) => {
+                    (column.constraints.as_slice(), Some(column.colname.as_str()))
+                }
+                _ => (std::slice::from_ref(node), None),
+            };
+            nodes.iter().map(move |node| (node, column))
+        });
+    for (node, column) in constraints {
+        let Some(NodeEnum::Constraint(constraint)) = node.node.as_ref() else {
+            continue;
+        };
+        let primary = match ConstrType::try_from(constraint.contype) {
+            Ok(ConstrType::ConstrPrimary) => true,
+            Ok(ConstrType::ConstrUnique) => false,
+            _ => continue,
+        };
+        if seen || constraint.without_overlaps {
+            return Err(());
         }
-        serde_json::Value::Object(map) => {
-            for child in map.values() {
-                collect_strings(child, names);
-            }
+        seen = true;
+        if constraint.conname.is_empty() {
+            let columns = column
+                .into_iter()
+                .map(Some)
+                .chain(constraint.keys.iter().map(node_text))
+                .chain(constraint.including.iter().map(node_text))
+                .map(|name| name.map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(())?;
+            key = Some(TableKey { primary, columns });
         }
-        _ => {}
     }
-}
-
-fn is_reg_type(name: &str) -> bool {
-    const REG_TYPES: &[&str] = &[
-        "regclass",
-        "regcollation",
-        "regconfig",
-        "regdictionary",
-        "regnamespace",
-        "regoper",
-        "regoperator",
-        "regproc",
-        "regprocedure",
-        "regrole",
-        "regtype",
-    ];
-    REG_TYPES.iter().any(|reg| name.eq_ignore_ascii_case(reg))
+    Ok(key)
 }
 
 /// Flushes the deferred object a comment resolves, not every object on its table.
@@ -954,12 +737,15 @@ fn flush_for_comment<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&
         return pending.iter().collect();
     };
     match (kind, parts.as_slice()) {
-        (ObjectType::ObjectIndex, [name] | [_, name])
-        | (ObjectType::ObjectTabconstraint, [_, name] | [_, _, name]) => pending
+        (ObjectType::ObjectIndex, [name] | [_, name]) => pending
+            .iter()
+            .filter(|entry| entry.kind.is_index() && entry.created_name() == Some(*name))
+            .collect(),
+        (ObjectType::ObjectTabconstraint, [table, name] | [_, table, name]) => pending
             .iter()
             .filter(|entry| {
-                entry.object_name.as_deref() == Some(*name)
-                    || entry.resolved_name.as_deref() == Some(*name)
+                (entry.kind == DeferredKind::ForeignKey && entry.created_name() == Some(*name))
+                    || (entry.kind.is_index() && entry.created_name() == Some(*table))
             })
             .collect(),
         (
@@ -1010,21 +796,6 @@ fn flush_for_named_objects<'a>(
 }
 
 /// An immediate foreign key may rely on a previously deferred unique index.
-fn references_unique_index(node: &Node, entry: &DeferredEntry) -> bool {
-    if entry.kind != DeferredKind::UniqueIndex {
-        return false;
-    }
-    if let Some(NodeEnum::ColumnDef(column)) = node.node.as_ref() {
-        return column
-            .constraints
-            .iter()
-            .any(|node| references_unique_index(node, entry));
-    }
-    foreign_key(node)
-        .and_then(|constraint| constraint.pktable.as_ref())
-        .is_some_and(|relation| relation.relname == entry.relation_name)
-}
-
 fn stated_constraint_names(create: &CreateStmt) -> Vec<String> {
     let mut names = Vec::new();
     collect_constraint_names(&create.table_elts, &mut names);
@@ -1047,107 +818,6 @@ fn collect_constraint_names(nodes: &[Node], names: &mut Vec<String>) {
 }
 
 /// Pending objects whose recorded name is an explicit constraint name in `node`.
-fn explicit_constraint_entries<'a>(
-    node: &Node,
-    pending: &'a [DeferredEntry],
-) -> Vec<&'a DeferredEntry> {
-    let mut names = Vec::new();
-    collect_constraint_names(std::slice::from_ref(node), &mut names);
-    pending
-        .iter()
-        .filter(|entry| {
-            names
-                .iter()
-                .any(|name| entry.created_name() == Some(name.as_str()))
-                && (entry.kind == DeferredKind::ForeignKey || entry.kind.is_index())
-        })
-        .collect()
-}
-
-/// `ALTER TABLE` commands that propagate to descendants flush all entries.
-fn flush_for_alter_table<'a>(
-    alter: &AlterTableStmt,
-    pending: &'a [DeferredEntry],
-) -> Vec<&'a DeferredEntry> {
-    let Some(relation) = alter
-        .relation
-        .as_ref()
-        .map(|relation| relation.relname.as_str())
-    else {
-        return pending.iter().collect();
-    };
-    let mut due: Vec<&DeferredEntry> = Vec::new();
-    for cmd in &alter.cmds {
-        let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node.as_ref() else {
-            return pending.iter().collect();
-        };
-        if cmd.subtype == AlterTableType::AtAddColumn as i32
-            || cmd.subtype == AlterTableType::AtAlterColumnType as i32
-            || cmd.subtype == AlterTableType::AtValidateConstraint as i32
-            || matches!(cmd.def.as_ref().and_then(|def| def.node.as_ref()),
-                Some(NodeEnum::Constraint(constraint)) if constraint.contype == ConstrType::ConstrCheck as i32)
-        {
-            due.extend(pending.iter().filter(|entry| {
-                entry.kind == DeferredKind::ForeignKey || entry.kind == DeferredKind::UniqueIndex
-            }));
-        }
-        if is_additive_alter_cmd(cmd.subtype) {
-            if let Some(def) = cmd.def.as_ref() {
-                due.extend(pending.iter().filter(|entry| {
-                    references_unique_index(def, entry)
-                        || matches!(def.node.as_ref(), Some(NodeEnum::Constraint(constraint))
-                            if !constraint.indexname.is_empty() && entry.kind.is_index()
-                                && entry.relation_name == relation
-                                && entry.created_name().is_none_or(|name| name == constraint.indexname))
-                }));
-                due.extend(explicit_constraint_entries(def, pending));
-            }
-            continue;
-        }
-        let is = |kind: AlterTableType| kind as i32 == cmd.subtype;
-        let matched: Vec<&DeferredEntry> = if is(AlterTableType::AtAttachPartition)
-            || is(AlterTableType::AtDetachPartition)
-            || is(AlterTableType::AtDetachPartitionFinalize)
-        {
-            // Partition changes can affect constraints and indexes on either side,
-            // including descendants whose names are not present in this statement.
-            pending.iter().collect()
-        } else if is(AlterTableType::AtDropColumn)
-            || is(AlterTableType::AtAlterColumnType)
-            || is(AlterTableType::AtSetExpression)
-            || is(AlterTableType::AtDropExpression)
-        {
-            // These changes can propagate to descendants and their dependencies.
-            pending.iter().collect()
-        } else if is(AlterTableType::AtDropConstraint) || is(AlterTableType::AtAlterConstraint) {
-            // A parent constraint can own indexes on descendants referenced by FKs.
-            pending
-                .iter()
-                .filter(|entry| entry.kind == DeferredKind::ForeignKey)
-                .collect()
-        } else if is(AlterTableType::AtValidateConstraint) {
-            pending
-                .iter()
-                .filter(|entry| {
-                    entry.kind == DeferredKind::ForeignKey
-                        && (entry.relation_name == relation
-                            && entry.created_name().is_none_or(|name| name == cmd.name))
-                })
-                .collect()
-        } else {
-            pending
-                .iter()
-                .filter(|entry| {
-                    entry.relation_name == relation
-                        || entry.referenced_relation.as_deref() == Some(relation)
-                })
-                .collect()
-        };
-        due.extend(matched);
-    }
-    due
-}
-
 fn entry_names(entry: &DeferredEntry) -> impl Iterator<Item = &str> {
     [
         Some(entry.relation_name.as_str()),
@@ -1158,40 +828,6 @@ fn entry_names(entry: &DeferredEntry) -> impl Iterator<Item = &str> {
     ]
     .into_iter()
     .flatten()
-}
-
-/// Table writes can check foreign keys or uniqueness, even without `ON CONFLICT`.
-fn flush_for_dml<'a>(
-    node: &NodeEnum,
-    target: &str,
-    pending: &'a [DeferredEntry],
-) -> Vec<&'a DeferredEntry> {
-    // Referential actions can recursively write any table in the FK graph. Installing
-    // all pending foreign keys before an update or delete preserves that graph.
-    let cascading_write = matches!(
-        node,
-        NodeEnum::DeleteStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::MergeStmt(_)
-    ) || matches!(node, NodeEnum::InsertStmt(insert) if insert.on_conflict_clause.is_some());
-    let mutates_referenced_rows = matches!(
-        node,
-        NodeEnum::DeleteStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::MergeStmt(_)
-    ) || matches!(node, NodeEnum::InsertStmt(insert) if insert.on_conflict_clause.is_some());
-    let writes_values = !matches!(node, NodeEnum::DeleteStmt(_));
-    pending
-        .iter()
-        .filter(|entry| match entry.kind {
-            DeferredKind::ForeignKey => {
-                cascading_write
-                    || writes_values && entry.relation_name == target
-                    || mutates_referenced_rows
-                        && entry.referenced_relation.as_deref() == Some(target)
-            }
-            DeferredKind::UniqueIndex => writes_values && entry.relation_name == target,
-            DeferredKind::Index | DeferredKind::IndexComment | DeferredKind::ForeignKeyComment => {
-                false
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1497,18 +1133,21 @@ mod tests {
         assert_eq!(flush("DROP INDEX idx_t_a"), ["t"]);
         assert_eq!(flush("COMMENT ON INDEX idx_t_a IS 'x'"), ["t"]);
         assert_eq!(flush("CREATE INDEX idx_t_a ON other (a)"), ["t"]);
-        assert_eq!(flush("ALTER INDEX idx_other RENAME TO idx_o2"), ["other"]);
+        assert_eq!(
+            flush("ALTER INDEX idx_other RENAME TO idx_o2"),
+            ["t", "other"]
+        );
         assert_eq!(flush("ALTER TABLE t DROP COLUMN a"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t DROP COLUMN unrelated").len(), 2);
         assert_eq!(flush("ALTER TABLE t RENAME COLUMN a TO b"), ["t", "other"]);
         assert_eq!(flush("ALTER TABLE t RENAME COLUMN z TO y"), ["t", "other"]);
-        assert_eq!(flush("ALTER TABLE t OWNER TO someone"), ["t"]);
+        assert_eq!(flush("ALTER TABLE t OWNER TO someone"), ["t", "other"]);
         assert_eq!(
             flush("ALTER TABLE t ALTER COLUMN a TYPE bigint"),
             ["t", "other"]
         );
         assert_eq!(flush("DROP TABLE t"), ["t", "other"]);
-        assert_eq!(flush("ALTER TABLE t RENAME TO t2"), ["t"]);
+        assert_eq!(flush("ALTER TABLE t RENAME TO t2"), ["t", "other"]);
         assert_eq!(flush("DROP TABLE unrelated").len(), 2);
         assert_eq!(flush("DO $$ BEGIN PERFORM 1; END $$").len(), 2);
     }
@@ -1556,7 +1195,7 @@ mod tests {
             "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
             "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass('t_idx'); END $$",
         ] {
-            assert_eq!(flush(sql), 0, "{sql}");
+            assert_eq!(flush(sql), 1, "{sql}");
         }
     }
 
@@ -1576,13 +1215,11 @@ mod tests {
         ];
         let flush = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
         for sql in [
-            "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$",
             "CREATE INDEX child_parent_brin ON child USING brin (parent_id)",
             "COMMENT ON TABLE child IS 'child rows'",
             "COMMENT ON COLUMN child.parent_id IS 'parent'",
             "CREATE TABLE notes (id bigint PRIMARY KEY, body bigint NOT NULL)",
             "CREATE INDEX notes_body ON notes (body)",
-            "CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
             "CREATE TYPE mood AS ENUM ('calm', 'busy')",
         ] {
             assert_eq!(flush(sql), 0, "{sql}");
@@ -1591,6 +1228,8 @@ mod tests {
         // flushed here; the migration runner separately keeps a catalog-checked
         // BEFORE UPDATE trigger on an ordinary table.
         for sql in [
+            "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$",
+            "CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
             "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
             "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0",
             "CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION notes_touch()",
@@ -1602,10 +1241,9 @@ mod tests {
     }
 
     #[test]
-    fn additive_and_plain_dml_statements_do_not_flush() {
+    fn simple_utility_statements_do_not_flush() {
         let pending = vec![pending_entry(DeferredKind::Index, "t", Some("idx_t_a"))];
         for sql in [
-            "ALTER TABLE t ADD COLUMN b int",
             "CREATE INDEX idx_b ON t (b)",
             "CREATE TYPE mood AS ENUM ('calm', 'busy')",
             "COMMENT ON TABLE t IS 'x'",
@@ -1615,9 +1253,6 @@ mod tests {
             "CHECKPOINT",
             "SET CONSTRAINTS ALL DEFERRED",
             "SET CONSTRAINTS ALL IMMEDIATE",
-            "INSERT INTO t VALUES (1)",
-            "UPDATE t SET a = 1",
-            "DELETE FROM t",
         ] {
             assert!(
                 entries_to_flush(&node_of(sql), &pending).is_empty(),
@@ -1639,20 +1274,20 @@ mod tests {
     }
 
     #[test]
-    fn dml_flushes_only_semantic_entries() {
+    fn row_writes_flush_all_pending_objects() {
         let mut foreign_key = pending_entry(DeferredKind::ForeignKey, "child", None);
         foreign_key.referenced_relation = Some("parent".into());
         let mut unique = pending_entry(DeferredKind::UniqueIndex, "t", Some("u"));
         unique.seq = 2;
         let pending = vec![foreign_key, unique];
         let count = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
-        assert_eq!(count("DELETE FROM parent WHERE id = 1"), 1);
-        assert_eq!(count("DELETE FROM child WHERE id = 1"), 1);
-        assert_eq!(count("INSERT INTO child VALUES (1)"), 1);
-        assert_eq!(count("COPY child FROM '/input'"), 1);
-        assert_eq!(count("UPDATE child SET a = 1"), 1);
+        assert_eq!(count("DELETE FROM parent WHERE id = 1"), 2);
+        assert_eq!(count("DELETE FROM child WHERE id = 1"), 2);
+        assert_eq!(count("INSERT INTO child VALUES (1)"), 2);
+        assert_eq!(count("COPY child FROM '/input'"), 2);
+        assert_eq!(count("UPDATE child SET a = 1"), 2);
         assert_eq!(count("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING"), 2);
-        assert_eq!(count("INSERT INTO t VALUES (1)"), 1);
+        assert_eq!(count("INSERT INTO t VALUES (1)"), 2);
         assert_eq!(
             count("WITH written AS (INSERT INTO t VALUES (1)) SELECT 1"),
             2
@@ -1694,8 +1329,11 @@ mod tests {
             "ALTER TABLE another ADD FOREIGN KEY (p) REFERENCES parent (a)",
         ] {
             let due = entries_to_flush(&node_of(sql), &pending);
-            assert_eq!(due.len(), 1, "{sql}");
-            assert_eq!(due[0].seq, 1, "{sql}");
+            assert_eq!(
+                due.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+                [1, 2],
+                "{sql}"
+            );
         }
         let due = entries_to_flush(
             &node_of("ALTER TABLE another ADD COLUMN p int REFERENCES parent (a)"),

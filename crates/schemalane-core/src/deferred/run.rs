@@ -5,7 +5,10 @@ use pg_query::protobuf::ConstrType;
 use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
-use super::classify::{Classified, NewEntry, classify, defers_index};
+use super::classify::{
+    Classified, NewEntry, classify, defers_index, generated_table_key, plain_create_table,
+    simple_index_syntax,
+};
 use super::comments::{
     Work, attached_comments, classify_comment, commented_parents, finish_work,
     is_existing_unrelated_constraint,
@@ -68,6 +71,14 @@ async fn eligible_index(
     if !defers_index(index, policy) {
         return Ok(false);
     }
+    builtin_index_dependencies(client, index, "btree").await
+}
+
+async fn builtin_index_dependencies(
+    client: &impl GenericClient,
+    index: &pg_query::protobuf::IndexStmt,
+    method: &str,
+) -> Result<bool, SchemalaneError> {
     let Some(relation) = &index.relation else {
         return Ok(false);
     };
@@ -91,7 +102,7 @@ async fn eligible_index(
     Ok(client.query_one(
         "SELECT (NOT $3 OR pg_catalog.current_setting('server_version_num')::integer >= 150000) \
          AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-         WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' \
+         WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' AND c.relam = 2 \
          AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::text[]) AS k(name) \
          WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
          WHERE a.attrelid = c.oid AND a.attname = k.name AND a.attnum > 0 \
@@ -103,15 +114,19 @@ async fn eligible_index(
          AND EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc \
          JOIN pg_catalog.pg_namespace ns ON ns.oid = oc.opcnamespace \
          JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod \
-         WHERE ns.nspname = 'pg_catalog' AND am.amname = 'btree' AND oc.opcdefault \
-         AND oc.opcintype = a.atttypid AND oc.opcname = CASE a.atttypid \
+         WHERE ns.nspname = 'pg_catalog' AND am.amname = $4 AND oc.opcdefault \
+         AND oc.opcintype = a.atttypid AND oc.oid < 16384 \
+         AND oc.opcname = CASE WHEN $4 = 'brin' THEN CASE a.atttypid \
+         WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_minmax_ops' \
+         WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_minmax_ops' \
+         WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_minmax_ops' END ELSE CASE a.atttypid \
          WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_ops' \
          WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_ops' \
          WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_ops' \
          WHEN 'pg_catalog.bool'::pg_catalog.regtype THEN 'bool_ops' \
          WHEN 'pg_catalog.uuid'::pg_catalog.regtype THEN 'uuid_ops' \
-         WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END))))",
-        &[&name, &columns, &index.unique],
+         WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END END))))",
+        &[&name, &columns, &index.unique, &method],
     ).await?.get(0))
 }
 
@@ -142,6 +157,76 @@ pub(crate) async fn validate_index_replay(
         )));
     }
     Ok(())
+}
+
+async fn stable_builtin_brin(
+    client: &impl GenericClient,
+    index: &pg_query::protobuf::IndexStmt,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    if index.access_method != "brin"
+        || index.unique
+        || !index.index_including_params.is_empty()
+        || !simple_index_syntax(index)
+        || !builtin_index_dependencies(client, index, "brin").await?
+    {
+        return Ok(false);
+    }
+    if !index.idxname.is_empty() {
+        return Ok(true);
+    }
+    let live = generated_index_name(client, index, &[]).await?;
+    Ok(live.is_some() && live == generated_index_name(client, index, pending).await?)
+}
+
+async fn stable_table_names(
+    client: &impl GenericClient,
+    create: &pg_query::protobuf::CreateStmt,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let Some(relation) = &create.relation else {
+        return Ok(false);
+    };
+    let Ok(key) = generated_table_key(create) else {
+        return Ok(false);
+    };
+    let row = client
+        .query_one(
+            "SELECT COALESCE(NULLIF($1, ''), pg_catalog.current_schema()::text), \
+                    pg_catalog.current_setting('default_table_access_method') = 'heap' \
+                    AND pg_catalog.current_setting('max_identifier_length') = '63' \
+                    AND pg_catalog.current_setting('server_encoding') = 'UTF8', \
+                    pg_catalog.current_setting('server_version_num')::integer >= 180000",
+            &[&relation.schemaname],
+        )
+        .await?;
+    let schema: Option<String> = row.get(0);
+    let usual_naming: bool = row.get(1);
+    let named_not_null: bool = row.get(2);
+    let Some(schema) = schema else {
+        return Ok(false);
+    };
+    if !usual_naming
+        || schema.starts_with("pg_temp")
+        // NOT NULL can allocate a catalog constraint independently of the key.
+        || named_not_null
+            && pending.iter().any(|entry| {
+                entry.kind == DeferredKind::ForeignKey && entry.target_schema == schema
+            })
+    {
+        return Ok(false);
+    }
+    let Some(key) = key else {
+        return Ok(true);
+    };
+    let mut live = load_namespace(client, &schema, &[], None).await?;
+    let mut with_pending = load_namespace(client, &schema, pending, None).await?;
+    for namespace in [&mut live, &mut with_pending] {
+        namespace.reserve_relation(&relation.relname);
+    }
+    let live = live.allocate_key(&relation.relname, key.primary, &key.columns);
+    let with_pending = with_pending.allocate_key(&relation.relname, key.primary, &key.columns);
+    Ok(matches!(live, NameDecision::Assigned(_)) && live == with_pending)
 }
 
 // A regular BEFORE UPDATE trigger cannot observe an INSERT or constraint installation.
@@ -243,127 +328,75 @@ impl Deferral<'_> {
         client: &impl GenericClient,
         node: Option<&NodeEnum>,
     ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+        if self.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unnamed_index = self
+            .pending
+            .iter()
+            .any(|entry| entry.kind.is_index() && entry.created_name().is_none());
+        let safe_index = match node {
+            Some(NodeEnum::IndexStmt(index)) if !unnamed_index => {
+                eligible_index(client, index, self.policy).await?
+                    || stable_builtin_brin(client, index, &self.pending).await?
+            }
+            _ => false,
+        };
+        let safe_table = match node {
+            Some(NodeEnum::CreateStmt(create)) if !unnamed_index && plain_create_table(create) => {
+                stable_table_names(client, create, &self.pending).await?
+            }
+            _ => false,
+        };
         let harmless_trigger = match node {
-            Some(NodeEnum::CreateTrigStmt(trigger)) => {
+            Some(NodeEnum::CreateTrigStmt(trigger))
+                if !unnamed_index
+                    && trigger.relation.as_ref().is_some_and(|relation| {
+                        !self.pending.iter().any(|entry| {
+                            entry.kind.is_index() && entry.created_name() == Some(&relation.relname)
+                        })
+                    }) =>
+            {
                 harmless_update_trigger(client, trigger).await?
             }
             _ => false,
         };
         let harmless_comment = if let Some(node @ NodeEnum::CommentStmt(_)) = node {
-            is_existing_unrelated_constraint(client, node, &self.pending).await?
+            !unnamed_index && is_existing_unrelated_constraint(client, node, &self.pending).await?
         } else {
             false
         };
-        let mut due: Vec<DeferredEntry> = node
-            .map_or_else(
-                || self.pending.iter().collect(),
-                |node| {
-                    if harmless_trigger || harmless_comment {
-                        Vec::new()
-                    } else {
-                        entries_to_flush(node, &self.pending)
-                    }
-                },
-            )
+        let selected = match node {
+            _ if harmless_trigger || harmless_comment => Vec::new(),
+            Some(NodeEnum::IndexStmt(_)) if !safe_index => self.pending.iter().collect(),
+            Some(NodeEnum::CreateStmt(_)) if !safe_table => self.pending.iter().collect(),
+            Some(NodeEnum::CommentStmt(_) | NodeEnum::DropStmt(_)) if unnamed_index => {
+                self.pending.iter().collect()
+            }
+            Some(NodeEnum::ConstraintsSetStmt(stmt)) if !stmt.deferred => {
+                // IMMEDIATE can execute queued user triggers.
+                self.pending.iter().collect()
+            }
+            Some(node) => entries_to_flush(node, &self.pending),
+            None => self.pending.iter().collect(),
+        };
+        let mut due: Vec<_> = selected
             .into_iter()
             .filter(|entry| !entry.kind.is_comment())
             .cloned()
             .collect();
-        // Partitioned indexes allocate child names that are absent from their SQL.
-        // An index-targeting statement may refer to one of those names.
+        // Older deferrals can contain partitioned index builds whose child names are not
+        // recorded. A name-based shortcut must materialize those builds first.
         if matches!(
             node,
             Some(
                 NodeEnum::IndexStmt(_)
+                    | NodeEnum::CreateStmt(_)
                     | NodeEnum::CommentStmt(_)
                     | NodeEnum::CreateTrigStmt(_)
-                    | NodeEnum::RenameStmt(_)
-                    | NodeEnum::AlterTableStmt(_)
-                    | NodeEnum::AlterObjectSchemaStmt(_)
                     | NodeEnum::DropStmt(_)
             )
         ) && has_partitioned_index_target(client, &index_target_names(&self.pending)).await?
-        {
-            due.extend(
-                self.pending
-                    .iter()
-                    .filter(|entry| entry.kind.is_index())
-                    .cloned(),
-            );
-        }
-        // An ineligible plain index build can still reserve a name a pending index
-        // needs. Predicates and expressions are not exempt: the classifier already
-        // requires their flush, and this pass only adds indexes it left pending.
-        if let Some(NodeEnum::IndexStmt(index)) = node
-            && index.where_clause.is_none()
-            && !index.access_method.eq_ignore_ascii_case("brin")
-            && !eligible_index(client, index, self.policy).await?
-        {
-            due.extend(
-                self.pending
-                    .iter()
-                    .filter(|entry| entry.kind.is_index())
-                    .cloned(),
-            );
-        }
-        if let Some(NodeEnum::IndexStmt(index)) = node
-            && index.idxname.is_empty()
-            && (index.where_clause.is_some() || index.access_method.eq_ignore_ascii_case("brin"))
-            && generated_index_name(client, index, &self.pending)
-                .await?
-                .is_none()
-        {
-            due.extend(
-                self.pending
-                    .iter()
-                    .filter(|entry| entry.kind.is_index())
-                    .cloned(),
-            );
-        }
-        let cascading_write = matches!(
-            node,
-            Some(NodeEnum::DeleteStmt(_) | NodeEnum::UpdateStmt(_) | NodeEnum::MergeStmt(_))
-        ) || matches!(node, Some(NodeEnum::InsertStmt(insert)) if insert.on_conflict_clause.is_some());
-        let writes_rows = matches!(node, Some(NodeEnum::InsertStmt(_) | NodeEnum::CopyStmt(_)));
-        if writes_rows {
-            due.extend(
-                self.pending
-                    .iter()
-                    .filter(|entry| {
-                        entry.kind == super::DeferredKind::ForeignKey
-                            || entry.kind == super::DeferredKind::UniqueIndex
-                    })
-                    .cloned(),
-            );
-        }
-        // Defaults and triggers can read comments anywhere in the catalog.
-        let runs_queued_triggers =
-            matches!(node, Some(NodeEnum::ConstraintsSetStmt(stmt)) if !stmt.deferred);
-        if writes_rows || runs_queued_triggers {
-            due.extend(commented_parents(&self.pending).cloned());
-        }
-        // SET CONSTRAINTS IMMEDIATE fires queued triggers before commit.
-        // A row write can also run a trigger, rule, policy, or stored expression
-        // that names a pending index. Plain INSERT and COPY do not.
-        if runs_queued_triggers
-            || (writes_rows && write_can_observe_pending(client, &self.pending).await?)
-        {
-            due.extend(
-                self.pending
-                    .iter()
-                    .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
-                    .cloned(),
-            );
-        }
-        if cascading_write
-            || matches!(
-                node,
-                Some(
-                    NodeEnum::AlterTableStmt(_)
-                        | NodeEnum::RenameStmt(_)
-                        | NodeEnum::AlterObjectSchemaStmt(_)
-                )
-            )
             || due.iter().any(|entry| entry.kind.is_index())
         {
             due.extend(
@@ -609,13 +642,6 @@ impl Deferral<'_> {
                     "interrupted deferred index target changed for {}",
                     migration.script
                 )));
-            }
-            if index.idxname.is_empty()
-                && (index.where_clause.is_some()
-                    || index.access_method.eq_ignore_ascii_case("brin"))
-                && let Some(name) = generated_index_name(client, index, &self.pending).await?
-            {
-                return Ok(Prepared::Run(stamp_index_name(&statement.sql, &name)?));
             }
             return Ok(Prepared::Run(statement.sql.clone()));
         }
@@ -1200,18 +1226,6 @@ async fn generated_index_name(
     )
 }
 
-fn stamp_index_name(sql: &str, name: &str) -> Result<String, SchemalaneError> {
-    let NodeEnum::IndexStmt(mut index) = parse_statement(sql)? else {
-        return Err(SchemalaneError::Internal(
-            "index statement does not parse".into(),
-        ));
-    };
-    if index.idxname.is_empty() {
-        name.clone_into(&mut index.idxname);
-    }
-    deparse(&NodeEnum::IndexStmt(index))
-}
-
 fn index_columns(index: &pg_query::protobuf::IndexStmt) -> Option<Vec<String>> {
     let mut columns = Vec::new();
     for node in index
@@ -1410,50 +1424,6 @@ pub(crate) async fn use_entry_context(
     set_semantic_settings(client, &entry.semantic_settings, false).await?;
     set_search_path(client, &entry.search_path, false).await?;
     validate_search_path(client, Some(&entry.search_path), false).await
-}
-
-async fn write_can_observe_pending(
-    client: &impl GenericClient,
-    pending: &[DeferredEntry],
-) -> Result<bool, SchemalaneError> {
-    let observer: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
-             WHERE NOT tgisinternal AND tgenabled <> 'D') \
-             OR EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE rulename <> '_RETURN') \
-             OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy)",
-            &[],
-        )
-        .await?
-        .get(0);
-    if observer {
-        return Ok(true);
-    }
-    let names: Vec<String> = pending
-        .iter()
-        .filter(|entry| entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
-        .filter_map(|entry| entry.created_name().map(str::to_owned))
-        .collect();
-    if names.is_empty() {
-        return Ok(false);
-    }
-    let mentioned: bool = client
-        .query_one(
-            "SELECT EXISTS ( \
-               SELECT 1 FROM pg_catalog.pg_attrdef d \
-               CROSS JOIN pg_catalog.unnest($1::text[]) AS n(name) \
-               WHERE pg_catalog.strpos(pg_catalog.pg_get_expr(d.adbin, d.adrelid), n.name) > 0 \
-             ) OR EXISTS ( \
-               SELECT 1 FROM pg_catalog.pg_constraint c \
-               CROSS JOIN pg_catalog.unnest($1::text[]) AS n(name) \
-               WHERE c.conbin IS NOT NULL \
-                 AND pg_catalog.strpos(pg_catalog.pg_get_expr(c.conbin, c.conrelid), n.name) > 0 \
-             )",
-            &[&names],
-        )
-        .await?
-        .get(0);
-    Ok(mentioned)
 }
 
 /// Owner is acceptable and no other non-superuser role can CREATE in `schema`.

@@ -178,9 +178,10 @@ pub(super) async fn is_existing_unrelated_constraint(
         return Ok(false);
     };
     if pending.iter().any(|entry| {
-        target.matches_parent_kind(entry)
+        (target.matches_parent_kind(entry)
             && entry.relation_name == table
-            && entry.object_name.as_deref() == Some(target.name)
+            && entry.object_name.as_deref() == Some(target.name))
+            || (entry.kind.is_index() && entry.created_name() == Some(table))
     }) {
         return Ok(false);
     }
@@ -213,6 +214,13 @@ pub(super) async fn classify_comment<'a>(
     let Some(target) = Target::parse(node) else {
         return Ok(None);
     };
+    if target.table.is_some_and(|table| {
+        pending.iter().any(|entry| {
+            entry.kind.is_index() && entry.created_name().is_none_or(|name| name == table)
+        })
+    }) {
+        return Ok(None);
+    }
     let schemas = target.binding_schemas(client).await?;
     let mut candidates = pending.iter().filter(|entry| {
         target.matches_parent_kind(entry)
