@@ -145,11 +145,25 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         .await?;
     ddl.batch_execute("REVOKE history_owner FROM app_runner")
         .await?;
+    ddl.batch_execute(
+        "CREATE TABLE history_trust.commit_log (id int);
+         GRANT INSERT ON history_trust.commit_log TO app_runner;
+         CREATE FUNCTION history_trust.log_item() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO commit_log VALUES (NEW.id); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER log_item AFTER INSERT ON history_trust.items
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION history_trust.log_item()",
+    )
+    .await?;
     fs::write(
         dir.path().join("V4__insert.sql"),
         "INSERT INTO items VALUES (4)",
     )?;
     assert_eq!(migrator.up(&runner).await?.applied.len(), 1);
+    let logged: i32 = ddl
+        .query_one("SELECT id FROM history_trust.commit_log", &[])
+        .await?
+        .get(0);
+    assert_eq!(logged, 4);
     ddl.batch_execute("ALTER SCHEMA history_trust OWNER TO history_owner")
         .await?;
     assert_history_rejection(migrator.up(&runner).await, "Transfer schema ownership");
@@ -814,12 +828,14 @@ async fn concurrent_spellings_keep_one_success_index(
     let stored = format!("t{}", "雪".repeat(20));
     let first = format!("{stored}雪_one");
     let second = format!("{stored}雪_two");
+    let schema = format!("s{}", "界".repeat(20));
+    let qualified = format!("\"{schema}\".\"{stored}\"");
     admin
         .get()
         .await?
         .batch_execute(&format!(
-            "CREATE SCHEMA index_lock;
-             CREATE TABLE index_lock.\"{stored}\" (
+            "CREATE SCHEMA \"{schema}\";
+             CREATE TABLE {qualified} (
                \"installed_rank\" INTEGER NOT NULL,
                \"version\" VARCHAR(50),
                \"description\" VARCHAR(200) NOT NULL,
@@ -832,13 +848,13 @@ async fn concurrent_spellings_keep_one_success_index(
                \"success\" BOOLEAN NOT NULL,
                CONSTRAINT index_lock_hist_pk PRIMARY KEY (\"installed_rank\")
              );
-             INSERT INTO index_lock.\"{stored}\" (
+             INSERT INTO {qualified} (
                \"installed_rank\", \"version\", \"description\", \"type\", \"script\",
                \"checksum\", \"installed_by\", \"execution_time\", \"success\"
              ) VALUES (
                1, '1', 'items', 'SQL', 'V1__items.sql', {ITEMS_MIGRATION_CHECKSUM}, 'postgres', 0, true
              );
-             CREATE TABLE index_lock.items (id int);
+             CREATE TABLE \"{schema}\".items (id int);
              CREATE OR REPLACE FUNCTION schemalane_index_lock_fn() RETURNS event_trigger
              LANGUAGE plpgsql AS $fn$
              BEGIN
@@ -854,20 +870,19 @@ async fn concurrent_spellings_keep_one_success_index(
     let left = admin.clone();
     let right = admin.clone();
     let watcher = admin.clone();
-    let left_name = first.clone();
-    let right_name = second.clone();
+    let left_schema = format!("{schema}界_one");
+    let right_schema = format!("{schema}界_two");
     let left_task = tokio::spawn(async move {
-        migrate(&left, "index_lock", &left_name)
+        migrate(&left, &left_schema, &first)
             .await
             .map_err(|error| error.to_string())
     });
     let right_task = tokio::spawn(async move {
-        migrate(&right, "index_lock", &right_name)
+        migrate(&right, &right_schema, &second)
             .await
             .map_err(|error| error.to_string())
     });
-    let saw_wait =
-        wait_for_history_index_lock(&watcher, &format!("index_lock.\"{stored}\"")).await?;
+    let saw_wait = wait_for_history_index_lock(&watcher, &qualified).await?;
     let left_report = left_task.await?.map_err(std::io::Error::other)?;
     let right_report = right_task.await?.map_err(std::io::Error::other)?;
     assert!(
@@ -880,7 +895,7 @@ async fn concurrent_spellings_keep_one_success_index(
         "{:?}",
         right_report.applied
     );
-    assert_eq!(success_index_count(&admin, "index_lock", &stored).await?, 1);
+    assert_eq!(success_index_count(&admin, &schema, &stored).await?, 1);
     Ok(())
 }
 

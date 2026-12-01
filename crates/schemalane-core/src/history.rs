@@ -57,7 +57,6 @@ impl HistoryRepository {
         lock_mode: Option<&str>,
     ) -> Result<bool, SchemalaneError> {
         // Migration SQL may have put a writable schema ahead of pg_catalog.
-        // The protected operation is the last work in this transaction.
         transaction
             .batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")
             .await?;
@@ -222,10 +221,8 @@ impl HistoryRepository {
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
-        let preflight = history_transaction(client).await?;
-        let present = self.validate_if_present(&preflight, None).await?;
-        preflight.commit().await?;
-        if !present {
+        let mut transaction = history_transaction(client).await?;
+        if !self.validate_if_present(&transaction, None).await? {
             let ddl = format!(
                 "\
 CREATE TABLE {table} (\
@@ -244,8 +241,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 table = self.qualified,
                 pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
             );
-            create_object(
-                client,
+            create_in_transaction(
+                &mut transaction,
                 &ddl,
                 &format!("history table {}", self.qualified),
                 CatalogObject::Table {
@@ -258,12 +255,12 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
         // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
         // the 0.4.0 name, and only when this table has no success index yet.
-        if self.success_index_present(client).await? {
+        if self.success_index_present(&transaction).await? {
+            transaction.commit().await?;
             return Ok(());
         }
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
-        let mut transaction = history_transaction(client).await?;
         self.lock_and_validate(&transaction).await?;
         if !self.success_index_present(&transaction).await? {
             let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
@@ -273,24 +270,17 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 quote_ident(&index),
                 self.qualified
             );
-            let attempt = transaction.transaction().await?;
-            match attempt.batch_execute(&ddl).await {
-                Ok(()) => attempt.commit().await?,
-                Err(error) => {
-                    attempt.rollback().await?;
-                    handle_create_error(
-                        &transaction,
-                        error,
-                        &format!("index {qualified_index}"),
-                        CatalogObject::Index {
-                            schema: &self.schema,
-                            name: &index,
-                            table: &self.history_table,
-                        },
-                    )
-                    .await?;
-                }
-            }
+            create_in_transaction(
+                &mut transaction,
+                &ddl,
+                &format!("index {qualified_index}"),
+                CatalogObject::Index {
+                    schema: &self.schema,
+                    name: &index,
+                    table: &self.history_table,
+                },
+            )
+            .await?;
         }
         transaction.commit().await?;
         Ok(())
@@ -445,7 +435,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        self.lock_and_validate(transaction).await?;
+        self.lock(transaction).await?;
+        let migration_path: String = transaction
+            .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
+            .await?
+            .get(0);
+        self.require_valid_locked_relation(transaction, "ShareUpdateExclusiveLock")
+            .await?;
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
             self.qualified,
@@ -464,6 +460,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             &success,
         ];
         transaction.execute(&sql, &params).await?;
+        // Application constraint triggers may still run when the migration commits.
+        transaction
+            .execute(
+                "SELECT pg_catalog.set_config('search_path', $1, true)",
+                &[&migration_path],
+            )
+            .await?;
         Ok(())
     }
 
@@ -561,6 +564,24 @@ pub(crate) async fn create_object(
     Ok(())
 }
 
+async fn create_in_transaction(
+    transaction: &mut Transaction<'_>,
+    sql: &str,
+    object: &str,
+    intended: CatalogObject<'_>,
+) -> Result<(), SchemalaneError> {
+    // A failed CREATE aborts its transaction. Roll back only the attempt so
+    // the catalog recheck and privilege diagnostics can still run.
+    let attempt = transaction.transaction().await?;
+    match attempt.batch_execute(sql).await {
+        Ok(()) => Ok(attempt.commit().await?),
+        Err(error) => {
+            attempt.rollback().await?;
+            handle_create_error(transaction, error, object, intended).await
+        }
+    }
+}
+
 async fn handle_create_error(
     client: &impl GenericClient,
     error: tokio_postgres::Error,
@@ -602,7 +623,7 @@ async fn handle_create_error(
             source: error,
         });
     }
-    return Err(error.into());
+    Err(error.into())
 }
 
 async fn table_privilege_denial(
@@ -814,29 +835,4 @@ pub(crate) fn latest_history_by_script(history: &[HistoryRow]) -> HashMap<&str, 
         latest.insert(row.script.as_str(), row);
     }
     latest
-}
-
-#[cfg(test)]
-mod tests {
-    use super::success_index_lock_id;
-
-    #[test]
-    fn truncated_spellings_share_one_success_index_lock() {
-        let stored = format!("t{}", "雪".repeat(20));
-        let first = format!("{stored}雪_one");
-        let second = format!("{stored}雪_two");
-        assert_eq!(
-            success_index_lock_id("spell", &first),
-            success_index_lock_id("spell", &second)
-        );
-        assert_ne!(
-            success_index_lock_id("spell", &first),
-            success_index_lock_id("other", &first)
-        );
-        let schema = format!("s{}", "界".repeat(20));
-        assert_eq!(
-            success_index_lock_id(&format!("{schema}界_one"), &first),
-            success_index_lock_id(&format!("{schema}界_two"), &second)
-        );
-    }
 }
