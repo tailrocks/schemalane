@@ -12,6 +12,9 @@ All notable changes to Schemalane are documented here.
   before reading or writing it. Hold a PostgreSQL relation lock through
   validation and use. Delegated history ownership now requires explicit opt-in
   and a schema with restricted `CREATE` grants (#62).
+- A migration role with `CREATE` on the target schema can shadow functions
+  resolved through that schema in migration SQL. Restrict `CREATE` grants on
+  schemas used by migrations.
 
 ### Breaking changes
 
@@ -26,7 +29,8 @@ All notable changes to Schemalane are documented here.
   the history table against the effective PostgreSQL role. Inherited ownership
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
   history owner on every connection and keep their history rows. Deferred
-  commands require that ownership.
+  commands require that ownership. When a connection URL sets this role,
+  `installed_by` records the history owner.
 - For ordinary migrations, opt in to delegated history ownership with
   `--allow-delegated-history-owner` or
   `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Revoke schema
@@ -38,8 +42,10 @@ All notable changes to Schemalane are documented here.
   modes, revoke table and column grants to roles other than the history owner
   and runner.
 - Deferred operations also validate the canonical sidecar structure and its
-  identity sequence. Pending SQL migrations that import a transaction snapshot
-  with `SET TRANSACTION SNAPSHOT` now fail validation.
+  identity sequence. On PostgreSQL 14, `up --defer` in `public` requires
+  revoking `CREATE` on `public` from `PUBLIC`. Pending SQL migrations that
+  import a transaction snapshot with `SET TRANSACTION SNAPSHOT` now fail
+  validation.
 - Rust callers constructing `SchemalaneConfig` with struct literals must supply
   `allow_delegated_history_owner`. The constructor defaults to `false`.
 
