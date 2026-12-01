@@ -296,31 +296,13 @@ async fn run_up_command(
     report_execution_result(&observer, result)
 }
 
-fn report_execution_result(
+pub(crate) fn report_execution_result(
     observer: &CliProgressObserver,
     result: Result<schemalane_core::RunReport, SchemalaneError>,
 ) -> Result<(), SchemalaneError> {
     let Err(err) = result else {
         return Ok(());
     };
-    eprintln!();
-    eprintln!(
-        "{}",
-        "Execution Error".if_supports_color(Stream::Stderr, |text| {
-            text.style(Style::new().bright_red().bold())
-        })
-    );
-    if let Some(last_error) = observer.last_error() {
-        eprintln!(
-            "{}",
-            last_error.if_supports_color(Stream::Stderr, |text| text.bright_black())
-        );
-    } else {
-        eprintln!(
-            "{}",
-            format!("{err}").if_supports_color(Stream::Stderr, |text| text.bright_black())
-        );
-    }
     if let Some(report) = observer.planned_report() {
         print_error_diagnostics(&report, &err);
     }

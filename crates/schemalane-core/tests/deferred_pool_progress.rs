@@ -3,7 +3,6 @@ use std::{error::Error, fs, time::Duration};
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{ApplyDeferredOptions, DeferPolicy, SchemalaneConfig, SchemalaneMigrator};
-use testcontainers::runners::SyncRunner;
 
 use tokio_postgres::NoTls;
 

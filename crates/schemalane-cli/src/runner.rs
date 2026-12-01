@@ -44,10 +44,7 @@ impl EmbeddedRunner {
 
     /// Runs with process arguments and exits using the specification's error code.
     pub async fn run(self) {
-        if let Err(err) = self.run_with(std::env::args_os()).await {
-            eprintln!("{}", format_error_chain(&err));
-            std::process::exit(err.exit_code());
-        }
+        exit_on_error(self.run_with(std::env::args_os()).await);
     }
 
     /// Runs with caller-provided arguments and returns errors to the caller.
@@ -80,7 +77,11 @@ impl EmbeddedRunner {
 
 /// Runs the standalone CLI and exits using the specification's error code.
 pub async fn run_cli() {
-    if let Err(err) = run_cli_with(std::env::args_os()).await {
+    exit_on_error(run_cli_with(std::env::args_os()).await);
+}
+
+fn exit_on_error(result: Result<(), SchemalaneError>) {
+    if let Err(err) = result {
         eprintln!("{}", format_error_chain(&err));
         std::process::exit(err.exit_code());
     }
@@ -122,6 +123,34 @@ mod tests {
     use clap::{Parser, error::ErrorKind};
     use schemalane_core::{FkMode, MigrationState, StatusEntry, StatusReport, StatusSummary};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn migration_error_is_printed_once() {
+        const CHILD: &str = "SCHEMALANE_TEST_MIGRATION_ERROR_CHILD";
+        let error = schemalane_core::SchemalaneError::FailedHistory("V1__example.sql".into());
+        let message = error.to_string();
+        if std::env::var_os(CHILD).is_some() {
+            let observer = crate::observer::CliProgressObserver::new(Verbosity::Minimal);
+            super::exit_on_error(crate::commands::report_execution_result(
+                &observer,
+                Err(error),
+            ));
+            panic!("migration error should exit the process");
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "runner::tests::migration_error_is_printed_once",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run migration error test in a subprocess");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 error output");
+        assert_eq!(output.status.code(), Some(error.exit_code()), "{stderr}");
+        assert_eq!(stderr.trim(), message);
+    }
 
     #[test]
     fn error_rendering_preserves_nested_causes() {
