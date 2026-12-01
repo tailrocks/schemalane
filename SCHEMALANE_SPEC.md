@@ -373,7 +373,8 @@ matching Flyway's `mixed=false` default.
 
 Before running migrations, schemalane:
 
-- Creates the configured schema if missing (`CREATE SCHEMA IF NOT EXISTS "<schema>"`).
+- Checks the PostgreSQL catalog and runs `CREATE SCHEMA "<schema>"` only when the
+  configured schema is missing.
 - Sets the session `search_path` to the configured schema (`SET search_path TO "<schema>"`) on every connection used to execute a migration.
 
 Both behaviors mirror Flyway's handling of `-schemas=<name>`. They ensure unqualified DDL in user migrations (e.g. `CREATE TABLE foo (...)`) lands in the target schema rather than `public`.
@@ -394,7 +395,7 @@ Default fully-qualified table name:
 ### 6.1 DDL
 
 ```sql
-CREATE TABLE IF NOT EXISTS "public"."flyway_schema_history" (
+CREATE TABLE "public"."flyway_schema_history" (
     "installed_rank" INTEGER NOT NULL,
     "version" VARCHAR(50),
     "description" VARCHAR(200) NOT NULL,
@@ -408,9 +409,13 @@ CREATE TABLE IF NOT EXISTS "public"."flyway_schema_history" (
     CONSTRAINT "flyway_schema_history_pk" PRIMARY KEY ("installed_rank")
 );
 
-CREATE INDEX IF NOT EXISTS "flyway_schema_history_s_idx"
+CREATE INDEX "flyway_schema_history_s_idx"
     ON "public"."flyway_schema_history" ("success");
 ```
+
+Schemalane checks for the history table and its success index before issuing
+DDL. Initialization requires the appropriate creation privileges only when an
+object is missing.
 
 ### 6.2 Write Semantics
 
