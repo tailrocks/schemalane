@@ -16,7 +16,6 @@ use crate::render::{print_pending_migrations, print_status_overview};
 pub(crate) struct CliProgressObserver {
     verbosity: Verbosity,
     max_script_len: Mutex<usize>,
-    last_error: Mutex<Option<String>>,
     planned_report: Mutex<Option<StatusReport>>,
 }
 
@@ -25,13 +24,8 @@ impl CliProgressObserver {
         Self {
             verbosity,
             max_script_len: Mutex::new(0),
-            last_error: Mutex::new(None),
             planned_report: Mutex::new(None),
         }
-    }
-
-    pub(crate) fn last_error(&self) -> Option<String> {
-        self.last_error.lock().ok().and_then(|e| e.clone())
     }
 
     pub(crate) fn planned_report(&self) -> Option<StatusReport> {
@@ -128,10 +122,6 @@ impl MigrationObserver for CliProgressObserver {
         let idx = pad_index(event.index, event.total);
         let total = pad_index(event.total, event.total);
         let elapsed = format_elapsed(event.execution_time_ms);
-
-        if let Ok(mut e) = self.last_error.lock() {
-            *e = Some(event.error.clone());
-        }
 
         if self.verbosity == Verbosity::Minimal {
             let padded = format!(
@@ -239,10 +229,6 @@ impl MigrationObserver for CliProgressObserver {
         let idx = pad_index(event.statement_index, event.total_statements);
         let total = pad_index(event.total_statements, event.total_statements);
         let elapsed = format_elapsed(event.execution_time_ms);
-
-        if let Ok(mut e) = self.last_error.lock() {
-            *e = Some(event.error.clone());
-        }
 
         match self.verbosity {
             Verbosity::Compact => {
