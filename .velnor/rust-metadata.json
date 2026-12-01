@@ -5,7 +5,7 @@
       "members": [
         {
           "name": "schemalane-core",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "manifest": "crates/schemalane-core/Cargo.toml",
           "dependencies": [
             {
@@ -80,11 +80,10 @@
               "manifest": null
             },
             {
-              "name": "testcontainers-modules",
+              "name": "testcontainers",
               "kind": "dev",
               "manifest": null,
               "features": [
-                "postgres",
                 "blocking",
                 "aws-lc-rs"
               ]
@@ -146,16 +145,6 @@
               "requires_features": false
             },
             {
-              "name": "deferred_review_threads",
-              "kinds": [
-                "test"
-              ],
-              "tests": true,
-              "doctest": false,
-              "source": "crates/schemalane-core/tests/deferred_review_threads.rs",
-              "requires_features": false
-            },
-            {
               "name": "documentation_examples",
               "kinds": [
                 "test"
@@ -183,6 +172,16 @@
               "tests": true,
               "doctest": false,
               "source": "crates/schemalane-core/tests/postgres_integration.rs",
+              "requires_features": false
+            },
+            {
+              "name": "schema_privilege",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/schema_privilege.rs",
               "requires_features": false
             }
           ]
@@ -264,7 +263,7 @@
         },
         {
           "name": "schemalane-cli",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "manifest": "crates/schemalane-cli/Cargo.toml",
           "dependencies": [
             {
@@ -444,13 +443,13 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "21d8cc561bbfaa211cc15ce956e5a5e48ab23197a41bf2f1c197ff43ff18a642",
+    "Cargo.toml": "bc159093f198dc7fa3b2936c57e129f5ac7608671a134f7fb5253fe97fd51b1d",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "099d3eaa6b5a2c74a95a5bef6c6716a4a9ef3061858ab5818e97043c4e101d55",
-    "crates/schemalane-core/Cargo.toml": "a263ce5ca388cf4c679cb281ac5b0665d2879d5fa6becdc00e293d6badb8e190",
+    "crates/schemalane-cli/Cargo.toml": "e4a23b6abf0492c1b3602194c41b6f7033664fd9e47df3130fe4ba8276669aba",
+    "crates/schemalane-core/Cargo.toml": "46e17efe34e344d61008a0370aad36fd6c44ccdde17178012d77e00eede2c112",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "c8f26ecdf7592bbe8cd0d796ff4ca5ebeefffc754d17647e53d4669d28f3e9dc"
+  "layout": "60618d7e5e3bfd4916ae578b47b902998878ce342fc82071b9cf70407a3e79a5"
 }

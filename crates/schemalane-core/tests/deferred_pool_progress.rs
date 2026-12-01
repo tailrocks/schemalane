@@ -3,17 +3,18 @@ use std::{error::Error, fs, time::Duration};
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{ApplyDeferredOptions, DeferPolicy, SchemalaneConfig, SchemalaneMigrator};
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::runners::SyncRunner;
+
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unrelated_target_progresses_while_another_waits_for_a_table_lock() -> Result<(), Box<dyn Error>>
 {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
@@ -62,7 +63,7 @@ fn unrelated_target_progresses_while_another_waits_for_a_table_lock() -> Result<
 #[test]
 #[ignore = "requires Docker daemon"]
 fn saturated_pool_releases_target_lock_before_retrying() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
@@ -113,7 +114,7 @@ fn saturated_pool_releases_target_lock_before_retrying() -> Result<(), Box<dyn E
 #[test]
 #[ignore = "requires Docker daemon"]
 fn apply_acquisition_times_out_and_releases_its_sessions() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
@@ -176,7 +177,7 @@ fn apply_acquisition_times_out_and_releases_its_sessions() -> Result<(), Box<dyn
 #[test]
 #[ignore = "requires Docker daemon"]
 fn no_new_index_needs_no_worker_slot() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
@@ -224,7 +225,7 @@ fn no_new_index_needs_no_worker_slot() -> Result<(), Box<dyn Error>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn index_worker_is_released_before_waiting_on_foreign_key() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
@@ -271,7 +272,7 @@ fn index_worker_is_released_before_waiting_on_foreign_key() -> Result<(), Box<dy
 #[test]
 #[ignore = "requires Docker daemon"]
 fn worker_deadline_closes_coordinator_and_releases_target_lock() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,

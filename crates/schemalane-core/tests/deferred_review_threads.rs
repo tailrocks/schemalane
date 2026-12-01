@@ -13,11 +13,11 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::runners::SyncRunner;
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 type TestResult = Result<(), Box<dyn Error + 'static>>;
 
@@ -53,7 +53,7 @@ fn partial_and_brin_indexes_keep_earlier_generated_names() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn function_creation_rejects_pending_work_when_an_event_trigger_exists() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -131,7 +131,7 @@ fn queued_deferrable_trigger_cannot_bypass_pending_foreign_key() -> TestResult {
          ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); \
          CREATE INDEX child_id_idx ON child(id); \
          COMMENT ON INDEX child_id_idx IS 'lookup';";
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -194,7 +194,7 @@ fn partitioned_mixed_foreign_keys_keep_plain_names() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn sql_standard_function_body_sees_deferred_index() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -222,7 +222,7 @@ fn sql_standard_function_body_sees_deferred_index() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn sql_string_regclass_spellings_see_deferred_index() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -255,7 +255,7 @@ fn sql_string_regclass_spellings_see_deferred_index() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn plpgsql_regclass_body_leaves_index_deferred() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -384,7 +384,7 @@ fn queued_trigger_sees_uncommented_index() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn qualified_schema_pin_requires_create_trust() -> TestResult {
     for version in ["18", "19"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         tokio::runtime::Runtime::new()?.block_on(async move {
             let pool = create_pool(&db_url, 2)?;
@@ -477,7 +477,7 @@ fn qualified_schema_pin_requires_create_trust() -> TestResult {
 
 fn on_servers(schema: &str, sql: &str) -> TestResult {
     for version in ["18", "19"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         tokio::runtime::Runtime::new()?.block_on(async move {
             let pool = create_pool(&db_url, 2)?;
@@ -490,7 +490,7 @@ fn on_servers(schema: &str, sql: &str) -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn latin1_generated_index_name_matches_plain_execution() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let admin = create_pool(&db_url, 1)?;
@@ -520,7 +520,7 @@ fn latin1_generated_index_name_matches_plain_execution() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn volatile_default_binds_foreign_key_before_search_path_change() -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -566,7 +566,7 @@ fn volatile_default_binds_foreign_key_before_search_path_change() -> TestResult 
 }
 
 fn same_catalog(schema: &str, sql: &str) -> TestResult {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
@@ -603,7 +603,7 @@ async fn same_catalog_on(pool: &Pool, schema: &str, sql: &str) -> TestResult {
 }
 
 fn connection_string(
-    node: &testcontainers_modules::testcontainers::core::Container<Postgres>,
+    node: &testcontainers::Container<testcontainers::GenericImage>,
 ) -> Result<String, Box<dyn Error + 'static>> {
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
