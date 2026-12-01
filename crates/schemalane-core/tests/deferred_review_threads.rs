@@ -999,6 +999,31 @@ mod review_thread_repros {
     use super::*;
     use std::time::{Duration, Instant};
 
+    macro_rules! ensure {
+        ($cond:expr, $($msg:tt)*) => {{
+            if !$cond {
+                return Err(format!($($msg)*).into());
+            }
+        }};
+    }
+
+    macro_rules! ensure_eq {
+        ($left:expr, $right:expr, $($msg:tt)*) => {{
+            let left = $left;
+            let right = $right;
+            if left != right {
+                return Err(format!("{}: left {left:?} right {right:?}", format!($($msg)*)).into());
+            }
+        }};
+        ($left:expr, $right:expr) => {{
+            let left = $left;
+            let right = $right;
+            if left != right {
+                return Err(format!("left {left:?} right {right:?}").into());
+            }
+        }};
+    }
+
     #[test]
     #[ignore = "requires Docker daemon"]
     fn postgres_14() -> TestResult {
@@ -1122,7 +1147,7 @@ mod review_thread_repros {
             .query_one(&format!("SELECT path FROM {history}.path_probe"), &[])
             .await?
             .get(0);
-        assert!(
+        ensure!(
             !recorded
                 .split(',')
                 .any(|part| part.trim().trim_matches('"') == shared),
@@ -1143,9 +1168,18 @@ mod review_thread_repros {
             .await?;
         let name = index_on(pool, &shared, "t").await?;
         if !exists {
-            assert_ne!(name, "t_a_idx", "replay kept a pin in an untrusted schema");
+            ensure!(
+                name != "t_a_idx",
+                "replay kept a pin in an untrusted schema, index {name}"
+            );
+        } else {
+            // The index was installed during up, so the predicted name was not pinned.
+            ensure!(
+                name == "t_a_idx",
+                "qualified index was created during up under a different name {name}"
+            );
         }
-        assert!(!name.is_empty());
+        ensure!(!name.is_empty(), "missing index on {shared}.t");
         Ok(())
     }
 
@@ -1166,7 +1200,7 @@ mod review_thread_repros {
                 .query_one(&format!("SELECT {schema}_{suffix}.f()"), &[])
                 .await?
                 .get(0);
-            assert_eq!(value, 1, "{schema}_{suffix}");
+            ensure_eq!(value, 1, "{schema}_{suffix}");
         }
         Ok(())
     }
@@ -1216,7 +1250,7 @@ mod review_thread_repros {
                     .await?;
                 let recorded = migrator(&dir_v1, &history);
                 let status = recorded.deferred_status(&pool1).await?;
-                assert_eq!(status.pending, 1, "{mode} named index was not deferred");
+                ensure_eq!(status.pending, 1, "{mode} named index was not deferred");
                 let row = pool1
                     .get()
                     .await?
@@ -1231,13 +1265,16 @@ mod review_thread_repros {
                     .await?;
                 let object_name: String = row.get(0);
                 let search_path: String = row.get(1);
-                assert_eq!(object_name, "i");
-                assert_eq!(search_path, schema_a, "recorded search path");
-                assert!(!regclass(&pool1, &format!("{schema_a}.i")).await?);
+                ensure_eq!(object_name, "i");
+                ensure_eq!(search_path, schema_a, "recorded search path");
+                ensure!(
+                    !regclass(&pool1, &format!("{schema_a}.i")).await?,
+                    "named index {schema_a}.i was installed before the fallback"
+                );
                 migrator(&dir_v2, &history)
                     .up_deferred(&pool2, &DeferPolicy::default())
                     .await?;
-                assert!(
+                ensure!(
                     regclass(&pool2, &format!("{schema_a}.i")).await?,
                     "fallback flush did not install the named index"
                 );
@@ -1252,7 +1289,7 @@ mod review_thread_repros {
         let plain =
             index_definitions_for(&database, db_url, &format!("p{version}_plain_a")).await?;
         let bulk = index_definitions_for(&database, db_url, &format!("p{version}_bulk_a")).await?;
-        assert_eq!(bulk, plain, "latin1 index catalog");
+        ensure_eq!(bulk, plain, "latin1 index catalog");
         Ok(())
     }
 
@@ -1298,15 +1335,44 @@ mod review_thread_repros {
             .iter()
             .filter(|entry| entry.status == DeferredStatus::Pending)
             .collect();
-        assert_eq!(pending.len(), 2, "both indexes should stay pending");
-        assert!(
-            pending.iter().all(|entry| entry.object_name.is_some()),
-            "recorded names: {:?}",
-            pending
+        if pending.len() != 2 || pending.iter().any(|entry| entry.object_name.is_none()) {
+            let rows = pool
+                .get()
+                .await?
+                .query(
+                    "SELECT c.relname::text, t.relname::text \
+                     FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid \
+                     JOIN pg_catalog.pg_class t ON t.oid = i.indrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1",
+                    &[&bulk_schema],
+                )
+                .await?;
+            let live: Vec<(String, String)> =
+                rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+            let recorded: Vec<String> = status
+                .entries
                 .iter()
-                .map(|entry| entry.object_name.clone())
-                .collect::<Vec<_>>()
-        );
+                .map(|entry| {
+                    format!(
+                        "{:?} {}.{} name={:?} status={:?} flushed={}",
+                        entry.kind,
+                        entry.relation_schema.as_deref().unwrap_or(""),
+                        entry.relation_name,
+                        entry.object_name,
+                        entry.status,
+                        entry.flushed
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "pending {} of {} live {live:?} recorded {recorded:?}",
+                pending.len(),
+                status.entries.len(),
+            )
+            .into());
+        }
         pool.get()
             .await?
             .batch_execute(&format!(
@@ -1350,9 +1416,10 @@ mod review_thread_repros {
                 "unnamed index was built while the earlier explicit index was locked".into(),
             );
         }
-        assert_eq!(
+        ensure_eq!(
             index_definitions(pool, &bulk_schema).await?,
-            index_definitions(pool, &plain_schema).await?
+            index_definitions(pool, &plain_schema).await?,
+            "replay order catalog"
         );
         Ok(())
     }
@@ -1372,15 +1439,28 @@ mod review_thread_repros {
         let deferred = migrator(&path, &history);
         deferred.up_deferred(pool, &DeferPolicy::default()).await?;
         let status = deferred.deferred_status(pool).await?;
-        assert!(
+        ensure!(
             status.entries.iter().any(|entry| {
                 entry.status == DeferredStatus::Pending
                     && entry.object_name.as_deref() == Some("t_a_idx")
             }),
-            "expected a pinned generated name t_a_idx, pending={}",
-            status.pending
+            "expected a pinned generated name t_a_idx, pending={} entries={:?}",
+            status.pending,
+            status
+                .entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{:?} {:?} {:?}",
+                        entry.kind, entry.status, entry.object_name
+                    )
+                })
+                .collect::<Vec<_>>()
         );
-        assert!(!regclass(pool, "t_a_idx.t_a_idx").await?);
+        ensure!(
+            !regclass(pool, "t_a_idx.t_a_idx").await?,
+            "generated relation already existed before the squatter"
+        );
         pool.get()
             .await?
             .batch_execute(&format!(
@@ -1391,7 +1471,7 @@ mod review_thread_repros {
         deferred
             .apply_deferred(pool, &ApplyDeferredOptions::new())
             .await?;
-        assert_eq!(index_on(pool, "t_a_idx", "t").await?, "t_a_idx1");
+        ensure_eq!(index_on(pool, "t_a_idx", "t").await?, "t_a_idx1");
         Ok(())
     }
 
@@ -1410,7 +1490,7 @@ mod review_thread_repros {
                 .query_one(&format!("SELECT flag FROM {schema}_{suffix}.seen"), &[])
                 .await?
                 .get(0);
-            assert!(flag, "{schema}_{suffix} stored the index as absent");
+            ensure!(flag, "{schema}_{suffix} stored the index as absent");
         }
         Ok(())
     }

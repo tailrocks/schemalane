@@ -1,4 +1,4 @@
-use testcontainers::{ContainerRequest, GenericImage, ImageExt, core::WaitFor};
+use testcontainers::{core::WaitFor, ContainerRequest, GenericImage, ImageExt};
 
 pub fn postgres(tag: &str) -> ContainerRequest<GenericImage> {
     let tag = match tag {
