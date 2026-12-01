@@ -4,6 +4,19 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A runner that can use the target schema and read history no longer needs
+  `CREATE` when the schema, history table, and history index already exist.
+  PostgreSQL checks that privilege before `IF NOT EXISTS`. Startup reads the
+  catalogs and creates an object only when it is missing. A missing object
+  still requires `CREATE`, and the error names that privilege. A concurrent
+  creator that wins the gap is treated as success (`duplicate_schema`,
+  `duplicate_table`, `duplicate_object`, or a catalog `unique_violation` such
+  as `pg_namespace_nspname_index`). Flyway does the same existence check
+  against `pg_namespace` and runs `CREATE SCHEMA` only when the schema is
+  absent.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
