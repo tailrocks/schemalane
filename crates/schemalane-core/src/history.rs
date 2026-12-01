@@ -161,12 +161,27 @@ impl HistoryRepository {
         if let Some(reason) = self.relation_rejection(&row, is_owner) {
             return Err(self.untrusted(&reason));
         }
-        transaction
+        // Rename takes AccessExclusiveLock on the schema object. FOR SHARE on
+        // pg_namespace needs UPDATE, which only a superuser has. This call locks
+        // the same object with AccessShareLock and is executable by the migration role.
+        let schema_pinned: bool = transaction
             .query_one(
-                "SELECT n.oid FROM pg_namespace n WHERE n.oid = $1 FOR SHARE OF n",
+                "SELECT (pg_catalog.pg_get_object_address(
+                            'schema',
+                            ARRAY[n.nspname]::pg_catalog.text[],
+                            ARRAY[]::pg_catalog.text[]
+                        )).objid = n.oid
+                 FROM pg_catalog.pg_namespace n
+                 WHERE n.oid = $1",
                 &[&namespace],
             )
-            .await?;
+            .await?
+            .get(0);
+        if !schema_pinned {
+            return Err(self.untrusted(
+                "the relation changed while acquiring its lock. Restore the history table and retry",
+            ));
+        }
         let pinned = transaction
             .query_one(
                 "SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS relation,

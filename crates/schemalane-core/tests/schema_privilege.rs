@@ -325,7 +325,8 @@ async fn owner_check_does_not_run(admin: &Pool, runner: &Pool) -> Result<(), Box
             matches!(error, SchemalaneError::Validation(ref message)
                 if message.contains("\"owner_check\".\"flyway_schema_history\"")
                     && message.contains("does not match the Schemalane history table structure")),
-            "{operation}: {error}"
+            "{operation}: {}",
+            error_chain(&error)
         );
     }
     let planted: i64 = ddl
@@ -517,6 +518,17 @@ async fn create_grant_blocks_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Er
     assert!(relation_present(admin, "create_grant.kept").await?);
     assert!(!relation_present(admin, "create_grant.applied_marker").await?);
     Ok(())
+}
+
+fn error_chain(error: &dyn Error) -> String {
+    let mut detail = error.to_string();
+    let mut current = error.source();
+    while let Some(next) = current {
+        detail.push_str(" | ");
+        detail.push_str(&next.to_string());
+        current = next.source();
+    }
+    detail
 }
 
 fn record_history_rejection<T>(
