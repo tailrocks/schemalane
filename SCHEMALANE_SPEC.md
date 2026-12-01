@@ -511,9 +511,11 @@ Execution sequence:
 
 1. Discover migrations and validate their metadata and Rust executor registration.
 2. Acquire the target's advisory lock.
-3. Drop the target schema with `CASCADE`, destroying every object in it, then recreate
-   the schema empty. Recreating the schema also resets its ownership and ACLs to those
-   established by the migration connection.
+3. Refuse the target schema when its owner is not the effective role or a superuser,
+   or when another role has `CREATE`. Otherwise drop it with `CASCADE`, destroying every
+   object in it, then recreate the schema empty. Recreating the schema also resets its
+   ownership and ACLs to those established by the migration connection. An untrusted
+   schema is left in place.
 4. Recreate `flyway_schema_history`.
 5. Apply every migration; SQL parsing and transaction-mode gates run as each migration
    is prepared for execution.

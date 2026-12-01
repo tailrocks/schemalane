@@ -42,7 +42,7 @@ Schemalane CLI supports:
 
 Schemalane checks the history relation before reading or writing it, including
 in `status`, `info`, and `validate`. Use an ordinary table without inheritance,
-partitions, user triggers, rules, or enabled row-level security. The containing
+partitions, triggers, rules, or enabled row-level security. The containing
 schema must be owned by the effective PostgreSQL role (`current_user`) or a
 superuser. A schema owned by `pg_database_owner` is trusted when that database
 owner is the effective role or a superuser. No other role may have `CREATE` on

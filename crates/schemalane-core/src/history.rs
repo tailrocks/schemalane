@@ -193,14 +193,12 @@ impl HistoryRepository {
             .await?
             .get::<_, Option<bool>>(0);
         if canonical != Some(true) {
-            return Err(self.untrusted(
-                "the table does not match the Schemalane history table structure",
-            ));
+            return Err(
+                self.untrusted("the table does not match the Schemalane history table structure")
+            );
         }
         if !is_owner && lock_mode != "AccessExclusiveLock" {
-            return Err(
-                self.untrusted("ownership changed while acquiring the history lock. Retry"),
-            );
+            return Err(self.untrusted("ownership changed while acquiring the history lock. Retry"));
         }
         Ok(LockedHistory {
             relation: pinned.get("relation"),
@@ -219,11 +217,7 @@ impl HistoryRepository {
         ))
     }
 
-    fn relation_rejection(
-        &self,
-        row: &tokio_postgres::Row,
-        is_owner: bool,
-    ) -> Option<String> {
+    fn relation_rejection(&self, row: &tokio_postgres::Row, is_owner: bool) -> Option<String> {
         if !row.get::<_, bool>("locked") {
             return Some(
                 "the relation changed while acquiring its lock. Restore the history table and retry"
@@ -388,7 +382,11 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        if self.probe(&transaction).await?.is_some_and(|probe| !probe.is_owner) {
+        if self
+            .probe(&transaction)
+            .await?
+            .is_some_and(|probe| !probe.is_owner)
+        {
             self.lock_and_validate(&transaction).await?;
             transaction.commit().await?;
             return Ok(());

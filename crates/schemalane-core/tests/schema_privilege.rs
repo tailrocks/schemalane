@@ -286,7 +286,10 @@ async fn history_validation_gaps(admin_url: &str) -> Result<(), Box<dyn Error>> 
 async fn owner_check_does_not_run(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Error>> {
     let schema = "owner_check";
     let dir = TempDir::new()?;
-    fs::write(dir.path().join("V1__items.sql"), "CREATE TABLE items (id int);\n")?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
     let migrator = configured(schema, dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     let ddl = admin.get().await?;
@@ -302,11 +305,14 @@ async fn owner_check_does_not_run(admin: &Pool, runner: &Pool) -> Result<(), Box
          GRANT app_runner TO owner_planter;
          SET ROLE owner_planter;
          ALTER TABLE owner_check.flyway_schema_history
-           ADD CONSTRAINT planted CHECK (owner_check.planted(installed_rank));
+           ADD CONSTRAINT planted CHECK (owner_check.planted(installed_rank)) NOT VALID;
          RESET ROLE;",
     )
     .await?;
-    fs::write(dir.path().join("V2__next.sql"), "INSERT INTO items VALUES (2);\n")?;
+    fs::write(
+        dir.path().join("V2__next.sql"),
+        "INSERT INTO items VALUES (2);\n",
+    )?;
     for (operation, result) in [
         ("status", migrator.status(runner).await.map(|_| ())),
         ("validate", migrator.validate(runner).await.map(|_| ())),
@@ -319,7 +325,8 @@ async fn owner_check_does_not_run(admin: &Pool, runner: &Pool) -> Result<(), Box
             matches!(error, SchemalaneError::Validation(ref message)
                 if message.contains("\"owner_check\".\"flyway_schema_history\"")
                     && message.contains("does not match the Schemalane history table structure")),
-            "{operation}: {error}"
+            "{operation}: {}",
+            error_chain(&error)
         );
     }
     let planted: i64 = ddl
@@ -334,7 +341,10 @@ async fn owner_check_does_not_run(admin: &Pool, runner: &Pool) -> Result<(), Box
 async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dyn Error>> {
     let schema = "swap_hist";
     let dir = TempDir::new()?;
-    fs::write(dir.path().join("V1__items.sql"), "CREATE TABLE items (id int);\n")?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
     let mut migrator = configured(schema, dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     let original: u32 = admin
@@ -348,7 +358,10 @@ async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dy
         )
         .await?
         .get(0);
-    fs::write(dir.path().join("V2__swap.rs"), "// executor swaps the history schema\n")?;
+    fs::write(
+        dir.path().join("V2__swap.rs"),
+        "// executor swaps the history schema\n",
+    )?;
     migrator.register_rust_migration(
         "V2__swap.rs",
         RustMigrationExecutor::new(|client| {
@@ -383,7 +396,10 @@ async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dy
             })
         }),
     );
-    let error = migrator.up(admin).await.expect_err("substituted history must be rejected");
+    let error = migrator
+        .up(admin)
+        .await
+        .expect_err("substituted history must be rejected");
     assert!(
         matches!(error, SchemalaneError::Validation(ref message)
             if message.contains("does not match the Schemalane history table structure")),
@@ -412,10 +428,7 @@ async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dy
     let substitute_rows: i64 = admin
         .get()
         .await?
-        .query_one(
-            "SELECT count(*) FROM swap_hist.flyway_schema_history",
-            &[],
-        )
+        .query_one("SELECT count(*) FROM swap_hist.flyway_schema_history", &[])
         .await?
         .get(0);
     assert_eq!(substitute_rows, 0);
@@ -425,7 +438,10 @@ async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dy
 async fn inbound_foreign_key_does_not_run_on_repair(admin: &Pool) -> Result<(), Box<dyn Error>> {
     let schema = "fk_repair";
     let dir = TempDir::new()?;
-    fs::write(dir.path().join("V1__items.sql"), "CREATE TABLE items (id int);\n")?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
     let migrator = configured(schema, dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     let ddl = admin.get().await?;
@@ -446,7 +462,10 @@ async fn inbound_foreign_key_does_not_run_on_repair(admin: &Pool) -> Result<(), 
            FOR EACH ROW EXECUTE FUNCTION public.fk_repair_log_fn();",
     )
     .await?;
-    let error = migrator.repair(admin).await.expect_err("repair must reject the foreign key");
+    let error = migrator
+        .repair(admin)
+        .await
+        .expect_err("repair must reject the foreign key");
     assert!(
         matches!(error, SchemalaneError::Validation(ref message)
             if message.contains("remove foreign keys to or from the history table")),
@@ -476,7 +495,10 @@ async fn create_grant_blocks_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Er
         "CREATE TABLE applied_marker (id int);\n",
     )?;
     let migrator = configured("create_grant", dir.path());
-    let up_error = migrator.up(admin).await.expect_err("CREATE grant must block up");
+    let up_error = migrator
+        .up(admin)
+        .await
+        .expect_err("CREATE grant must block up");
     assert!(
         matches!(up_error, SchemalaneError::Validation(ref message)
             if message.contains("\"create_grant\".\"flyway_schema_history\"")
@@ -496,6 +518,17 @@ async fn create_grant_blocks_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Er
     assert!(relation_present(admin, "create_grant.kept").await?);
     assert!(!relation_present(admin, "create_grant.applied_marker").await?);
     Ok(())
+}
+
+fn error_chain(error: &dyn Error) -> String {
+    let mut detail = error.to_string();
+    let mut current = error.source();
+    while let Some(next) = current {
+        detail.push_str(" | ");
+        detail.push_str(&next.to_string());
+        current = next.source();
+    }
+    detail
 }
 
 fn record_history_rejection<T>(
