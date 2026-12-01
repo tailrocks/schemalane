@@ -60,8 +60,8 @@ use crate::{SchemalaneConfig, SchemalaneError};
 
 use crate::{
     AppliedMigration, MigrationFailed, MigrationFinished, MigrationObserver, MigrationStarted,
-    NoopMigrationObserver, PlannedMigration, PlannedTransactionMode, RunReport, StatusReport,
-    UpPlan,
+    NoopMigrationObserver, PlannedMigration, PlannedTransactionMode, RemovedFailedMigration,
+    RepairReport, RunReport, StatusReport, UpPlan,
 };
 
 #[cfg(test)]
@@ -116,17 +116,20 @@ impl SchemalaneMigrator {
     }
 
     /// Transactional SQL migrations commit their history row atomically with the migration.
-    /// Non-transactional SQL and Rust migrations record history after execution and therefore
-    /// have at-least-once semantics; make those migrations idempotent. A pool size of one is
-    /// sufficient because one detached connection owns the complete migration session.
+    /// A rolled-back transactional migration, including a lock timeout, leaves no failed
+    /// history row, and the next call retries it. Non-transactional SQL and Rust migrations
+    /// record a failed history row after execution and therefore have at-least-once semantics;
+    /// make those migrations idempotent. A pool size of one is sufficient because one detached
+    /// connection owns the complete migration session.
     pub async fn up(&self, pool: &Pool) -> Result<RunReport, SchemalaneError> {
         self.up_with_observer(pool, &NoopMigrationObserver).await
     }
 
     /// Applies pending migrations while reporting lifecycle events.
     ///
-    /// Transactional SQL and its history row commit atomically. Non-transactional
-    /// SQL and Rust migrations have at-least-once semantics and should be idempotent.
+    /// Transactional SQL and its history row commit atomically. A rollback leaves no
+    /// failed history row. Non-transactional SQL and Rust migrations have at-least-once
+    /// semantics and should be idempotent.
     pub async fn up_with_observer<O>(
         &self,
         pool: &Pool,
@@ -532,7 +535,11 @@ impl SchemalaneMigrator {
                 }
                 Err(err) => {
                     let mut error_message = err.to_string();
-                    if !matches!(err, SchemalaneError::MixedStatements { .. }) {
+                    // A rolled-back transaction never committed a history row. Recording one
+                    // afterwards would block the retry Flyway performs for the same failure.
+                    if !matches!(err, SchemalaneError::MixedStatements { .. })
+                        && !self.failure_rolled_back(migration)
+                    {
                         match history_repository
                             .insert_client(client, &history_write, execution_time_ms, false)
                             .await
@@ -761,6 +768,55 @@ impl SchemalaneMigrator {
 
     pub(crate) fn history_repository(&self) -> HistoryRepository {
         HistoryRepository::new(&self.config.schema, &self.config.history_table)
+    }
+
+    /// Deletes failed history rows so a later `up` can retry them.
+    ///
+    /// This matches Flyway `repair` for a non-transactional failure: every
+    /// `success = false` row is removed, ranks are not renumbered, and
+    /// application objects are left as they are. A history table that does not
+    /// exist yet is unchanged. A failed row already stored by an older
+    /// Schemalane still blocks `up` until repair removes it. Successful rows
+    /// stay in place.
+    pub async fn repair(&self, pool: &Pool) -> Result<RepairReport, SchemalaneError> {
+        let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
+        let result = async {
+            let client: &mut Client = &mut session;
+            let repository = self.history_repository();
+            if !repository.exists(client).await? {
+                return Ok(RepairReport::default());
+            }
+            let removed = repository.delete_failed(client).await?;
+            Ok(RepairReport {
+                failed_rows_removed: removed
+                    .into_iter()
+                    .map(|(installed_rank, script)| RemovedFailedMigration {
+                        installed_rank,
+                        script,
+                    })
+                    .collect(),
+            })
+        }
+        .await;
+        Self::finish_locked_session(&session, lock_id, result).await
+    }
+
+    /// True when this migration's effects ran inside a transaction that rolled back.
+    fn failure_rolled_back(&self, migration: &DiscoveredMigration) -> bool {
+        match &migration.source {
+            MigrationSource::SqlFile { content, .. } => parse_sql_migration(content)
+                .ok()
+                .and_then(|statements| {
+                    resolve_sql_transaction_mode(&statements, &migration.script).ok()
+                })
+                .is_some_and(|mode| mode == SqlTransactionMode::Transactional),
+            MigrationSource::RustFile(_) => self
+                .rust_migrations
+                .get(migration.script.as_str())
+                .is_some_and(|executor| {
+                    executor.transaction_mode() == crate::RustTransactionMode::Transaction
+                }),
+        }
     }
 
     async fn ensure_no_pending_deferred(&self, client: &Client) -> Result<(), SchemalaneError> {

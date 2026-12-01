@@ -34,6 +34,7 @@ Schemalane CLI supports:
 - `schemalane migrate status`
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
+- `schemalane migrate repair`
 - `schemalane migrate apply-deferred`
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
@@ -165,6 +166,13 @@ DATABASE_URL="$DATABASE_URL" cargo run -p schemalane-cli -- migrate validate
 or checksum mismatch with exit code 3. A successful applied migration newer than
 the highest local version is reported as future, with a warning, and does not
 fail validation. Pending migrations are valid unless `--fail-on-pending` is set.
+
+A transactional migration that rolls back, including a lock timeout, leaves no
+failed history row. The next `up` retries it. A non-transactional failure records
+`success = false` and blocks until `migrate repair` deletes that row. Repair
+does not drop objects created before the failure, does not renumber history,
+and does not realign checksums or mark missing migrations deleted. A failed row
+already present from an older run still blocks `up` until repair removes it.
 `--format table|json` controls output; JSON wraps the status report with
 `"validation": { "valid": ... }`.
 
@@ -206,7 +214,7 @@ client certificates are also not supported yet. Channel binding accepts
   filename approach: underscores in versions are normalized to dots, and the
   raw description is everything after the first `__` separator. As in Flyway,
   the separator and description may be omitted when the description is empty.
-- SQL runs in a transaction by default.
+- SQL runs in a transaction by default. A rolled-back migration is retried on the next `up`.
 - Rust migration transaction mode is controlled by executor registration.
 - `src/lib.rs` uses `embed_migrations!("./migrations")` to auto-register Rust migration files by script name.
 - generated `src/main.rs` is minimal and uses shared CLI via `embedded::migrations::runner().run().await` (backed by `schemalane-cli`).

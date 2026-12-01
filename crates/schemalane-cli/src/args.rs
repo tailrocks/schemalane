@@ -115,6 +115,11 @@ pub(crate) enum MigrateCommand {
         #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
         format: StatusFormat,
     },
+    /// Remove failed history rows so a later migrate can retry them.
+    Repair {
+        #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
+        format: StatusFormat,
+    },
 }
 
 #[derive(Debug, Default, Args)]
@@ -214,6 +219,7 @@ impl MigrateCommand {
             Self::ApplyDeferred(_) => "migrate apply-deferred",
             Self::DeferredStatus { .. } => "migrate deferred-status",
             Self::VerifyDeferred { .. } => "migrate verify-deferred",
+            Self::Repair { .. } => "migrate repair",
         }
     }
 }
