@@ -2,6 +2,27 @@ use pg_query::protobuf;
 
 use crate::SchemalaneError;
 
+/// Check after executing the migration body. Checking earlier can take the
+/// migration's first snapshot before a leading SET TRANSACTION statement.
+pub(crate) async fn transaction_is_open(client: &impl tokio_postgres::GenericClient) -> bool {
+    // A single simple-protocol statement gets equal timestamps when it starts
+    // its own transaction. An already aborted transaction returns 25P02.
+    match client
+        .simple_query("SELECT pg_catalog.transaction_timestamp() OPERATOR(pg_catalog.<>) pg_catalog.statement_timestamp()")
+        .await
+    {
+        Ok(messages) => messages.iter().any(|message| {
+            matches!(
+                message,
+                tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")
+            )
+        }),
+        Err(error) => {
+            error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
+        }
+    }
+}
+
 pub(crate) async fn ensure_lexical_settings(
     client: &impl tokio_postgres::GenericClient,
 ) -> Result<(), SchemalaneError> {
@@ -117,6 +138,13 @@ pub(crate) fn resolve_sql_transaction_mode(
     let mut first_transactional_line = None;
     let mut first_non_transactional_line = None;
     for statement in statements {
+        if matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(pg_query::NodeEnum::VariableSetStmt(set)) if set.name == "TRANSACTION SNAPSHOT")
+        {
+            return Err(SchemalaneError::Validation(format!(
+                "{script} imports a transaction snapshot. Remove SET TRANSACTION SNAPSHOT so history validation can see current PostgreSQL catalog state"
+            )));
+        }
         let slot = if is_non_transactional(statement) {
             &mut first_non_transactional_line
         } else {
