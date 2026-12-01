@@ -514,10 +514,11 @@ Execution sequence:
 1. Discover migrations and validate their metadata and Rust executor registration.
 2. Acquire the target's advisory lock.
 3. Check the existing schema and history against §6.2, and check the deferred
-   namespace restrictions in deferred mode. A failed check leaves the schema in
-   place. Otherwise drop it with `CASCADE` and recreate it empty. Recreating
-   the schema resets ownership and ACLs to those established by the migration
-   connection.
+   namespace restrictions in deferred mode. If the schema has no history
+   table to lock, only the schema owner and effective role may have `CREATE`.
+   A failed check leaves the schema in place. Otherwise drop it with `CASCADE`
+   and recreate it empty. Recreating the schema resets ownership and ACLs to
+   those established by the migration connection.
 4. Recreate `flyway_schema_history`.
 5. Apply every migration; SQL parsing and transaction-mode gates run as each migration
    is prepared for execution.

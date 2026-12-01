@@ -498,21 +498,28 @@ async fn inbound_foreign_key_does_not_run_on_repair(admin: &Pool) -> Result<(), 
 async fn create_grant_blocks_delegated_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Error>> {
     let schema = "create_grant";
     let dir = TempDir::new()?;
-    configured(schema, dir.path()).up(admin).await?;
     let ddl = admin.get().await?;
     ddl.batch_execute(
         "CREATE ROLE create_other NOLOGIN;
          CREATE ROLE delegated_owner NOLOGIN;
+         CREATE SCHEMA create_grant;
          CREATE TABLE create_grant.kept (id int);
-         ALTER TABLE create_grant.flyway_schema_history OWNER TO delegated_owner;
          GRANT CREATE ON SCHEMA create_grant TO create_other;",
     )
     .await?;
+    let migrator = with_delegated_history(schema, dir.path());
+    assert_history_rejection(
+        migrator.fresh(admin, true).await,
+        "Initialize canonical history",
+    );
+    assert!(relation_present(admin, "create_grant.kept").await?);
+    migrator.up(admin).await?;
+    ddl.batch_execute("ALTER TABLE create_grant.flyway_schema_history OWNER TO delegated_owner")
+        .await?;
     fs::write(
         dir.path().join("V1__marker.sql"),
         "CREATE TABLE applied_marker (id int);\n",
     )?;
-    let migrator = with_delegated_history(schema, dir.path());
     let up_error = migrator
         .up(admin)
         .await

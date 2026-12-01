@@ -54,7 +54,8 @@ allow other roles to have `CREATE` on the schema. This includes the `PUBLIC`
 grant on `public` in PostgreSQL 14 and earlier and on upgraded databases.
 Schemalane resolves its bookkeeping against PostgreSQL's catalogs and uses
 the target schema on `search_path` for migration SQL. `fresh` checks the
-existing schema and history before dropping the schema.
+existing schema and history before dropping the schema. If other roles have
+`CREATE`, initialize runner-owned history with `up` before using `fresh`.
 
 Run as the history table owner. If your 0.4.0 deployment uses a separate login,
 grant it permission to `SET ROLE` to the history owner and select that role on
@@ -69,11 +70,11 @@ Outside deferred mode, opt out of direct history ownership with
 history, revoke `CREATE` from `PUBLIC` and from every role other than the schema
 owner and the effective role, including grants inherited through membership.
 Grant the runner `SELECT` to read history, plus `INSERT` to migrate or `DELETE`
-to repair. Delegated reads also need `MAINTAIN` on PostgreSQL 17 and newer to
-hold the `ACCESS EXCLUSIVE` lock through validation and use. On PostgreSQL 16
-and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE` for that lock,
-so a role with only read privileges cannot read delegated history through
-Schemalane on those versions.
+to repair. A delegated role with `SELECT` can add `MAINTAIN` on PostgreSQL 17
+and newer to hold the `ACCESS EXCLUSIVE` lock through validation and use. On
+PostgreSQL 16 and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE`
+for that lock, so a role with only read privileges cannot read delegated
+history through Schemalane on those versions.
 
 For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and
 foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,

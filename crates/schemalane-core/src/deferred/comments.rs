@@ -254,16 +254,24 @@ pub(crate) async fn supersede_comment(
         |schema| qualified_table(schema, relation),
     );
     let row = if target.kind == DeferredKind::IndexComment {
-        transaction.query_opt(
-            "SELECT indexrelid FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass($1)",
-            &[&qualified],
-        ).await?
+        transaction
+            .query_opt(
+                "SELECT indexrelid FROM pg_catalog.pg_index
+             WHERE indexrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)",
+                &[&qualified],
+            )
+            .await?
     } else {
-        transaction.query_opt(
-            "SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) \
-             AND conname = $2 AND contype = 'f' AND conparentid = 0",
-            &[&qualified, &target.name],
-        ).await?
+        transaction
+            .query_opt(
+                "SELECT oid FROM pg_catalog.pg_constraint
+             WHERE conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+               AND conname OPERATOR(pg_catalog.=) $2
+               AND contype OPERATOR(pg_catalog.=) 'f'
+               AND conparentid OPERATOR(pg_catalog.=) 0",
+                &[&qualified, &target.name],
+            )
+            .await?
     };
     if let Some(row) = row {
         repository

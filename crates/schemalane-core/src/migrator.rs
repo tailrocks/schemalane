@@ -166,7 +166,7 @@ impl SchemalaneMigrator {
             let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
             self.ensure_target_schema(client).await?;
-            self.set_search_path(client).await?;
+            self.set_search_path(client, &history_repository).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
             }
@@ -407,7 +407,7 @@ impl SchemalaneMigrator {
             let deferred_repository = self.deferred_repository();
             history_repository.drop_schema_for_fresh(client).await?;
             self.ensure_target_schema(client).await?;
-            self.set_search_path(client).await?;
+            self.set_search_path(client, &history_repository).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
             }
@@ -894,8 +894,12 @@ impl SchemalaneMigrator {
     /// caller-configured paths), which silently hides extensions installed
     /// there — e.g. `citext` referenced as an unqualified type by tokio-postgres
     /// when binding parameters of `public.citext` columns.
-    pub(crate) async fn set_search_path(&self, client: &Client) -> Result<(), SchemalaneError> {
-        self.history_repository().validate_schema(client).await?;
+    pub(crate) async fn set_search_path(
+        &self,
+        client: &Client,
+        history_repository: &HistoryRepository,
+    ) -> Result<(), SchemalaneError> {
+        history_repository.validate_schema(client).await?;
         let original: String = client
             .query_one(
                 "SELECT pg_catalog.current_setting('search_path') AS path",

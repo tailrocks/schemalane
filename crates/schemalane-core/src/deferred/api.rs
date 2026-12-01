@@ -175,9 +175,9 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            self.set_search_path(client).await?;
-            repository.validate_namespace(client).await?;
             let history = self.history_repository().for_deferred(true);
+            self.set_search_path(client, &history).await?;
+            repository.validate_namespace(client).await?;
             let migrations = self.discover_migrations()?;
             Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
             apply_session_settings(client, &options.session_settings).await?;
@@ -303,7 +303,8 @@ impl SchemalaneMigrator {
                             )
                         })??;
                     let mut connection = crate::migrator::OwnedSession::new(object);
-                    self.set_search_path(&connection).await?;
+                    let history = self.history_repository().for_deferred(true);
+                    self.set_search_path(&connection, &history).await?;
                     apply_session_settings(&connection, &options.session_settings).await?;
                     apply_index_group(&mut connection, repository, entries, options.concurrently)
                         .await

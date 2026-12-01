@@ -100,6 +100,13 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
                             FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
                             WHERE a.grantee OPERATOR(pg_catalog.<>) n.nspowner
                               AND a.privilege_type OPERATOR(pg_catalog.=) 'CREATE'
+                        ) AND NOT EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_roles grant_holder
+                            WHERE NOT grant_holder.rolsuper
+                              AND grant_holder.oid OPERATOR(pg_catalog.<>) n.nspowner
+                              AND grant_holder.oid OPERATOR(pg_catalog.<>) actor.oid
+                              AND grant_holder.rolname OPERATOR(pg_catalog.<>) 'pg_database_owner'
+                              AND pg_catalog.has_schema_privilege(grant_holder.oid, n.oid, 'CREATE')
                         )
                  FROM pg_catalog.pg_namespace n
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user

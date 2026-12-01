@@ -69,6 +69,15 @@ impl HistoryRepository {
     pub(crate) async fn validate_schema(
         &self,
         client: &impl GenericClient,
+    ) -> Result<(), SchemalaneError> {
+        self.validate_schema_binding(client, false).await?;
+        Ok(())
+    }
+
+    async fn validate_schema_binding(
+        &self,
+        client: &impl GenericClient,
+        fresh_without_history: bool,
     ) -> Result<Option<u32>, SchemalaneError> {
         let sql = schema_trust_sql(
             "n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name",
@@ -79,11 +88,15 @@ impl HistoryRepository {
                   AND h.relowner OPERATOR(pg_catalog.<>) actor.oid
             )",
         );
+        let require_private_schema = self.deferred || fresh_without_history;
         let row = client
-            .query_opt(&sql, &[&self.schema, &self.history_table, &self.deferred])
+            .query_opt(
+                &sql,
+                &[&self.schema, &self.history_table, &require_private_schema],
+            )
             .await?;
         row.map(|row| {
-            self.reject_untrusted_schema(&row)?;
+            self.reject_untrusted_schema(&row, fresh_without_history)?;
             Ok(row.get("namespace"))
         })
         .transpose()
@@ -94,13 +107,22 @@ impl HistoryRepository {
         client: &mut Client,
     ) -> Result<(), SchemalaneError> {
         let transaction = self.transaction(client, None).await?;
-        if let Some(namespace) = self.validate_schema(&transaction).await? {
-            if let Some(probe) = self.probe(&transaction).await? {
-                self.reject_irregular(&probe)?;
+        // A missing schema only needs creation. A DROP by name could otherwise
+        // target a schema created by another session after this check.
+        if let Some(namespace) = self.validate_schema_binding(&transaction, false).await? {
+            let probe = self.probe(&transaction).await?;
+            if let Some(probe) = &probe {
+                self.reject_irregular(probe)?;
+                if !probe.is_owner && (self.deferred || !self.allow_delegated_owner) {
+                    return Err(self.owner_mismatch(&probe.owner));
+                }
                 self.lock_and_validate(&transaction).await?;
             }
             self.pin_schema(&transaction, namespace).await?;
-            self.validate_schema(&transaction).await?;
+            // Without a relation lock, another schema creator could fill the
+            // history name between this check and DROP.
+            self.validate_schema_binding(&transaction, probe.is_none())
+                .await?;
             let sql = format!("DROP SCHEMA {} CASCADE", quote_ident(&self.schema));
             transaction.batch_execute(&sql).await?;
         }
@@ -215,11 +237,12 @@ impl HistoryRepository {
             ));
         }
         let trust_sql = schema_trust_sql("n.oid = $1", "$2");
-        let delegated = !is_owner;
+        let require_private_schema = self.deferred || !is_owner;
         self.reject_untrusted_schema(
             &transaction
-                .query_one(&trust_sql, &[&namespace, &delegated])
+                .query_one(&trust_sql, &[&namespace, &require_private_schema])
                 .await?,
+            false,
         )?;
         let server_version = row.get("server_version");
         let canonical = transaction
@@ -341,7 +364,11 @@ impl HistoryRepository {
         None
     }
 
-    fn reject_untrusted_schema(&self, row: &tokio_postgres::Row) -> Result<(), SchemalaneError> {
+    fn reject_untrusted_schema(
+        &self,
+        row: &tokio_postgres::Row,
+        fresh_without_history: bool,
+    ) -> Result<(), SchemalaneError> {
         if !row.get::<_, bool>("owner_trusted") {
             let owner: String = row.get("schema_owner");
             return Err(self.untrusted(&format!(
@@ -352,6 +379,8 @@ impl HistoryRepository {
         if row.get::<_, bool>("other_create") {
             let reason = if self.deferred {
                 "another role has CREATE on the schema. Revoke CREATE from every role except the schema owner and the effective role before using deferred metadata"
+            } else if fresh_without_history {
+                "another role has CREATE on the schema and no history table could be locked. Initialize canonical history as the effective role or revoke CREATE from all untrusted roles before using fresh"
             } else {
                 "another role has CREATE on the schema. Run as the history table owner or revoke CREATE from all untrusted roles before using delegated history ownership"
             };

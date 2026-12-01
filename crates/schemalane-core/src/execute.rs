@@ -317,6 +317,11 @@ where
     if !in_transaction {
         return Ok(Applied::NeedsHistoryRow);
     }
+    if !history_locked {
+        // A migration containing only utility statements can reach the history
+        // write without taking a snapshot or locking the history relation.
+        history_write.repository.lock(transaction).await?;
+    }
     if let Some(deferral) = deferral
         && may_have_queued_triggers
     {
