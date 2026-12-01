@@ -111,45 +111,7 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         dir.path().join("V3__insert.sql"),
         "INSERT INTO items VALUES (3)",
     )?;
-    for (add, remove, diagnosis) in [
-        (
-            "CREATE TRIGGER history_insert BEFORE INSERT ON history_trust.flyway_schema_history
-               FOR EACH ROW EXECUTE FUNCTION history_trust.identity_trigger()",
-            "DROP TRIGGER history_insert ON history_trust.flyway_schema_history",
-            "drop user trigger \"history_insert\"",
-        ),
-        (
-            "CREATE RULE history_insert AS ON INSERT TO history_trust.flyway_schema_history DO INSTEAD NOTHING",
-            "DROP RULE history_insert ON history_trust.flyway_schema_history",
-            "drop user rule \"history_insert\"",
-        ),
-        (
-            "ALTER TABLE history_trust.flyway_schema_history FORCE ROW LEVEL SECURITY",
-            "ALTER TABLE history_trust.flyway_schema_history NO FORCE ROW LEVEL SECURITY",
-            "remove FORCE ROW LEVEL SECURITY",
-        ),
-        (
-            "ALTER TABLE history_trust.flyway_schema_history ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE history_trust.flyway_schema_history DISABLE ROW LEVEL SECURITY",
-            "disable row-level security",
-        ),
-    ] {
-        ddl.batch_execute(add).await?;
-        assert_history_rejection(migrator.up(&runner).await, "owner \"history_owner\"");
-        assert_history_rejection(migrator.up(&admin).await, "owner \"history_owner\"");
-        ddl.batch_execute("GRANT history_owner TO app_runner")
-            .await?;
-        assert_history_rejection(migrator.up(&runner).await, diagnosis);
-        let error = migrator
-            .repair(&runner)
-            .await
-            .expect_err("repair must validate history");
-        assert!(error.to_string().contains(diagnosis), "{error}");
-        ddl.batch_execute(remove).await?;
-        ddl.batch_execute("REVOKE history_owner FROM app_runner")
-            .await?;
-        assert_eq!(history_rows(&admin, "history_trust").await?, 2);
-    }
+    reject_unsafe_history_metadata(&admin, &runner, &ddl, &migrator).await?;
 
     ddl.batch_execute("GRANT history_owner TO app_runner")
         .await?;
@@ -232,6 +194,54 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         "{error}"
     );
     assert_eq!(history_rows(&admin, "history_trust_deferred").await?, 0);
+    Ok(())
+}
+
+async fn reject_unsafe_history_metadata(
+    admin: &Pool,
+    runner: &Pool,
+    ddl: &tokio_postgres::Client,
+    migrator: &SchemalaneMigrator,
+) -> Result<(), Box<dyn Error>> {
+    for (add, remove, diagnosis) in [
+        (
+            "CREATE TRIGGER history_insert BEFORE INSERT ON history_trust.flyway_schema_history
+               FOR EACH ROW EXECUTE FUNCTION history_trust.identity_trigger()",
+            "DROP TRIGGER history_insert ON history_trust.flyway_schema_history",
+            "drop user trigger \"history_insert\"",
+        ),
+        (
+            "CREATE RULE history_insert AS ON INSERT TO history_trust.flyway_schema_history DO INSTEAD NOTHING",
+            "DROP RULE history_insert ON history_trust.flyway_schema_history",
+            "drop user rule \"history_insert\"",
+        ),
+        (
+            "ALTER TABLE history_trust.flyway_schema_history FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE history_trust.flyway_schema_history NO FORCE ROW LEVEL SECURITY",
+            "remove FORCE ROW LEVEL SECURITY",
+        ),
+        (
+            "ALTER TABLE history_trust.flyway_schema_history ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE history_trust.flyway_schema_history DISABLE ROW LEVEL SECURITY",
+            "disable row-level security",
+        ),
+    ] {
+        ddl.batch_execute(add).await?;
+        assert_history_rejection(migrator.up(runner).await, "owner \"history_owner\"");
+        assert_history_rejection(migrator.up(admin).await, "owner \"history_owner\"");
+        ddl.batch_execute("GRANT history_owner TO app_runner")
+            .await?;
+        assert_history_rejection(migrator.up(runner).await, diagnosis);
+        let error = migrator
+            .repair(runner)
+            .await
+            .expect_err("repair must validate history");
+        assert!(error.to_string().contains(diagnosis), "{error}");
+        ddl.batch_execute(remove).await?;
+        ddl.batch_execute("REVOKE history_owner FROM app_runner")
+            .await?;
+        assert_eq!(history_rows(admin, "history_trust").await?, 2);
+    }
     Ok(())
 }
 
