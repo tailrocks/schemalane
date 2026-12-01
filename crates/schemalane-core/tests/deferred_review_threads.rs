@@ -1198,16 +1198,16 @@ mod review_thread_repros {
             .apply_deferred(pool, &ApplyDeferredOptions::new())
             .await?;
         let name = index_on(pool, &shared, "t").await?;
-        if !exists {
-            ensure!(
-                name != "t_a_idx",
-                "replay kept a pin in an untrusted schema, index {name}"
-            );
-        } else {
+        if exists {
             // The index was installed during up, so the predicted name was not pinned.
             ensure!(
                 name == "t_a_idx",
                 "qualified index was created during up under a different name {name}"
+            );
+        } else {
+            ensure!(
+                name != "t_a_idx",
+                "replay kept a pin in an untrusted schema, index {name}"
             );
         }
         ensure!(!name.is_empty(), "missing index on {shared}.t");
@@ -1273,7 +1273,7 @@ mod review_thread_repros {
             let pool1 = pool_from_config(first, 2)?;
             let mut second: tokio_postgres::Config = db_url.parse()?;
             second.dbname(&database);
-            second.options(&format!("-c search_path={schema_a},{schema_b}"));
+            second.options(format!("-c search_path={schema_a},{schema_b}"));
             let pool2 = pool_from_config(second, 2)?;
             if mode == "bulk" {
                 migrator(&dir_v1, &history)
@@ -1428,14 +1428,22 @@ mod review_thread_repros {
         tokio::pin!(apply);
         let started = Instant::now();
         let mut released = false;
-        let mut saw_foo = false;
+        let mut saw_foo_while_locked = false;
+        let mut saw_waiter = false;
+        let relation = format!("{bulk_schema}.bar");
         let apply_result = loop {
             tokio::select! {
                 biased;
                 result = &mut apply => break result,
-                () = tokio::time::sleep(Duration::from_millis(200)) => {
-                    saw_foo |= index_on(pool, &bulk_schema, "foo").await.is_ok();
-                    if !released && started.elapsed() > Duration::from_secs(5) {
+                () = tokio::time::sleep(Duration::from_millis(200)), if !released => {
+                    saw_foo_while_locked |= index_on(pool, &bulk_schema, "foo").await.is_ok();
+                    saw_waiter |= pool.get().await?.query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                         WHERE relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+                         AND NOT granted)",
+                        &[&relation],
+                    ).await?.get(0);
+                    if saw_waiter || started.elapsed() > Duration::from_secs(20) {
                         locker.batch_execute("COMMIT").await?;
                         released = true;
                     }
@@ -1445,12 +1453,16 @@ mod review_thread_repros {
         if !released {
             locker.batch_execute("COMMIT").await?;
         }
-        apply_result.map_err(|error| format!("apply: {error}"))?;
-        if saw_foo {
+        apply_result.map_err(|error| format!("apply: {}", error_chain(&error)))?;
+        if saw_foo_while_locked {
             return Err(
                 "unnamed index was built while the earlier explicit index was locked".into(),
             );
         }
+        ensure!(
+            saw_waiter,
+            "apply did not wait on the locked table before building later indexes"
+        );
         ensure_eq!(
             index_definitions(pool, &bulk_schema).await?,
             index_definitions(pool, &plain_schema).await?,
@@ -1550,7 +1562,7 @@ mod review_thread_repros {
                 .await
                 .map(|_| ());
             let deferred_migrator = migrator(&dir, &bulk_schema);
-            let deferred = async {
+            let deferred: Result<(), SchemalaneError> = async {
                 deferred_migrator
                     .up_deferred(pool, &DeferPolicy::default())
                     .await?;
