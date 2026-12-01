@@ -1151,6 +1151,7 @@ async fn set_history_reader(
 async fn concurrent_spellings_keep_one_success_index(
     admin_url: &str,
 ) -> Result<(), Box<dyn Error>> {
+    const INDEX_DDL_BARRIER: i64 = 9_712_505;
     let admin = pool(admin_url, 4)?;
     let stored = format!("t{}", "雪".repeat(20));
     let first = format!("{stored}雪_one");
@@ -1185,7 +1186,7 @@ async fn concurrent_spellings_keep_one_success_index(
              CREATE OR REPLACE FUNCTION schemalane_index_lock_fn() RETURNS event_trigger
              LANGUAGE plpgsql AS $fn$
              BEGIN
-                 PERFORM pg_catalog.pg_sleep(2);
+                 PERFORM pg_catalog.pg_advisory_xact_lock({INDEX_DDL_BARRIER});
              END;
              $fn$;
              CREATE EVENT TRIGGER schemalane_index_lock ON ddl_command_start
@@ -1194,6 +1195,15 @@ async fn concurrent_spellings_keep_one_success_index(
         ))
         .await?;
 
+    // Keep CREATE INDEX paused after its runner takes the history relation lock.
+    let mut barrier_client = admin.get().await?;
+    let barrier = barrier_client.transaction().await?;
+    barrier
+        .query_one(
+            "SELECT pg_catalog.pg_advisory_xact_lock($1)",
+            &[&INDEX_DDL_BARRIER],
+        )
+        .await?;
     let left = admin.clone();
     let right = admin.clone();
     let watcher = admin.clone();
@@ -1209,11 +1219,13 @@ async fn concurrent_spellings_keep_one_success_index(
             .await
             .map_err(|error| error.to_string())
     });
-    let saw_wait = wait_for_history_index_lock(&watcher, &qualified).await?;
-    let left_report = left_task.await?.map_err(std::io::Error::other)?;
-    let right_report = right_task.await?.map_err(std::io::Error::other)?;
+    let saw_wait = wait_for_history_index_lock(&watcher, &qualified).await;
+    barrier.commit().await?;
+    let (left_result, right_result) = tokio::join!(left_task, right_task);
+    let left_report = left_result?.map_err(std::io::Error::other)?;
+    let right_report = right_result?.map_err(std::io::Error::other)?;
     assert!(
-        saw_wait,
+        saw_wait?,
         "one spelling did not wait for the other's success index"
     );
     assert!(left_report.applied.is_empty(), "{:?}", left_report.applied);
@@ -1236,7 +1248,7 @@ async fn wait_for_history_index_lock(admin: &Pool, table: &str) -> Result<bool, 
                 "SELECT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_locks
                     WHERE relation = pg_catalog.to_regclass($1::text)
-                      AND mode = 'AccessExclusiveLock' AND NOT granted
+                      AND mode = 'ShareUpdateExclusiveLock' AND NOT granted
                 )",
                 &[&table],
             )

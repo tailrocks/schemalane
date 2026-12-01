@@ -38,6 +38,8 @@ enum HistoryAccess {
 }
 
 impl HistoryRepository {
+    const OWNER_WRITE_LOCK: (&'static str, &'static str) =
+        ("SHARE UPDATE EXCLUSIVE", "ShareUpdateExclusiveLock");
     const SELECT_COLUMNS: &'static str = "\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"installed_on\"::text AS \"installed_on\", \"execution_time\", \"success\"";
     // installed_on is intentionally omitted: PostgreSQL supplies its now() default.
     const INSERT_COLUMNS: &'static str = "\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"execution_time\", \"success\"";
@@ -176,12 +178,20 @@ impl HistoryRepository {
             // keeps the checked ACL stable. Choose before taking a snapshot.
             ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
         } else {
-            ("SHARE UPDATE EXCLUSIVE", "ShareUpdateExclusiveLock")
+            Self::OWNER_WRITE_LOCK
         }
     }
 
     pub(crate) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
-        let (mode, _) = self.write_lock_mode();
+        self.acquire_lock(transaction, self.write_lock_mode().0)
+            .await
+    }
+
+    async fn acquire_lock(
+        &self,
+        transaction: &Transaction<'_>,
+        mode: &str,
+    ) -> Result<(), SchemalaneError> {
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
@@ -276,8 +286,12 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         }
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
+        // Only the owner may repair the index. Recheck ownership after locking.
         let mut transaction = self.transaction(client, None).await?;
-        self.lock_and_validate(&transaction).await?;
+        let (mode, catalog_mode) = Self::OWNER_WRITE_LOCK;
+        self.acquire_lock(&transaction, mode).await?;
+        self.require_valid_locked_relation(&transaction, catalog_mode)
+            .await?;
         if !self.success_index_present(&transaction).await? {
             let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
             let qualified_index = qualified_table(&self.schema, &index);
