@@ -30,7 +30,7 @@ All notable changes to Schemalane are documented here.
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
   history owner on every connection and keep their history rows. Deferred
   commands require that ownership. When a connection URL sets this role,
-  `installed_by` records the history owner.
+  `installed_by` defaults to the history owner.
 - For ordinary migrations, opt in to delegated history ownership with
   `--allow-delegated-history-owner` or
   `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Revoke schema
@@ -56,6 +56,8 @@ All notable changes to Schemalane are documented here.
   missing objects only, matching Flyway's schema existence check. The runner
   still needs the privileges for any objects it creates, its history operations,
   and the SQL in pending migrations (#60).
+- Print a migration execution error once on stderr while retaining its causes
+  and exit code.
 
 ### Upgrade from 0.4.0
 
@@ -77,7 +79,7 @@ All notable changes to Schemalane are documented here.
   migration behavior, including checksum drift, missing older migrations, and
   successful applied migrations newer than the local set (#63).
 - Pull PostgreSQL images for integration tests through a public registry mirror
-  (#64).
+  (#64), with Docker Hub as a fallback if the mirror pull fails.
 
 ## [0.4.0] - 2026-12-01
 
