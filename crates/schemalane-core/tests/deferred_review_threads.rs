@@ -14,7 +14,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers::{ImageExt, runners::SyncRunner};
 use tokio_postgres::NoTls;
 
 mod support;
@@ -592,9 +591,9 @@ mod randomized_migrations_match_plain_catalog_and_observations {
 }
 
 fn check_generated_migrations(version: &str) -> TestResult {
-    let node = postgres(version)
-        .with_container_name(format!("schemalane-sch56b-pg{version}"))
-        .start()?;
+    let mut fixture = postgres(version);
+    fixture.container_name = Some(format!("schemalane-sch56b-pg{version}"));
+    let node = fixture.start()?;
     let pool = create_pool(&connection_string(&node)?, 2)?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let server: i32 = pool
@@ -1037,12 +1036,12 @@ mod review_thread_repros {
     }
 
     fn run_version(version: &str) -> TestResult {
-        let node = postgres(version)
-            .with_container_name(format!(
-                "schemalane-review-pg{version}-{}",
-                std::process::id()
-            ))
-            .start()?;
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!(
+            "schemalane-review-pg{version}-{}",
+            std::process::id()
+        ));
+        let node = fixture.start()?;
         let db_url = connection_string(&node)?;
         tokio::runtime::Runtime::new()?.block_on(run_all(version, &db_url))
     }

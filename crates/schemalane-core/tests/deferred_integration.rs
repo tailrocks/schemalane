@@ -3892,9 +3892,9 @@ fn later_migration_index_dependencies_pg19() -> TestResult {
 
 fn later_migration_index_dependencies(tag: &str) -> TestResult {
     let container = format!("schemalane-deferred-classes-pg{tag}");
-    let node = postgres(tag)
-        .with_container_name(container.clone())
-        .start()?;
+    let mut fixture = postgres(tag);
+    fixture.container_name = Some(container.clone());
+    let node = fixture.start()?;
     let db_url = connection_string(&node)?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let pool = create_pool(&db_url, 2)?;
