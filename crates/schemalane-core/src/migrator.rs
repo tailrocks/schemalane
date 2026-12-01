@@ -54,7 +54,7 @@ use crate::execute::{
     Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
 };
 use crate::history::latest_history_by_script;
-use crate::history::{CatalogObject, create_object};
+use crate::history::{CatalogObject, create_object, intended_present};
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
 use crate::report::{
@@ -893,21 +893,15 @@ impl SchemalaneMigrator {
     /// treats a concurrent creator's catalog conflict as success.
     async fn ensure_target_schema(&self, client: &Client) -> Result<(), SchemalaneError> {
         let schema = &self.config.schema;
-        let present: bool = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1) AS present",
-                &[schema],
-            )
-            .await?
-            .get("present");
-        if present {
+        let intended = CatalogObject::Schema(schema);
+        if intended_present(client, intended).await? {
             return Ok(());
         }
         create_object(
             client,
             &format!("CREATE SCHEMA {}", quote_ident(schema)),
             &format!("schema {}", quote_ident(schema)),
-            CatalogObject::Schema(schema),
+            intended,
         )
         .await
     }

@@ -111,7 +111,11 @@ async fn index_requires_create_on_schema(admin_url: &str) -> Result<(), Box<dyn 
     let runner = create_runner(&admin, admin_url).await?;
     let dir = TempDir::new()?;
     let migrator = configured("index_create", dir.path());
-    migrator.up(&admin).await?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
     admin
         .get()
         .await?
@@ -137,13 +141,14 @@ async fn index_requires_create_on_schema(admin_url: &str) -> Result<(), Box<dyn 
         "{message}"
     );
     assert!(!relation_present(&admin, "index_create.flyway_schema_history_s_idx").await?);
+    assert_eq!(history_rows(&admin, "index_create").await?, 1);
 
     admin
         .get()
         .await?
         .batch_execute("GRANT CREATE ON SCHEMA index_create TO app_runner")
         .await?;
-    migrator.up(&runner).await?;
+    assert_eq!(migrator.up(&runner).await?.skipped, 1);
     assert!(relation_present(&admin, "index_create.flyway_schema_history_s_idx").await?);
     Ok(())
 }

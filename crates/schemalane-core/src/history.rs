@@ -123,7 +123,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
     async fn require_schema_usage(&self, client: &Client) -> Result<(), SchemalaneError> {
         let allowed: bool = client
             .query_one(
-                "SELECT pg_catalog.has_schema_privilege(current_user, $1::name, 'USAGE')",
+                "SELECT pg_catalog.has_schema_privilege(current_user, $1::text::name, 'USAGE')",
                 &[&self.schema],
             )
             .await?
@@ -301,8 +301,8 @@ pub(crate) enum CatalogObject<'a> {
 /// right kind. A primary-key or index name owned by another relation is
 /// returned unchanged.
 ///
-/// An index requires ownership of its table. A table requires `CREATE` on its
-/// schema. A schema requires `CREATE` on the database.
+/// An index requires ownership of its table and `CREATE` on its schema.
+/// A table requires `CREATE` on its schema. A schema requires `CREATE` on the database.
 pub(crate) async fn create_object(
     client: &impl GenericClient,
     sql: &str,
@@ -317,12 +317,28 @@ pub(crate) async fn create_object(
             return Err(error.into());
         }
         if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
-            let detail = error.as_db_error().map(|db| db.message().to_owned());
-            let postgres_message = detail.unwrap_or_else(|| error.to_string());
+            let postgres_message = error
+                .as_db_error()
+                .map_or_else(|| error.to_string(), |db| db.message().to_owned());
+            let (privilege, message) = match intended {
+                CatalogObject::Schema(_) => ("CREATE", postgres_message),
+                CatalogObject::Table { schema, .. } => (
+                    "CREATE",
+                    format!("CREATE on the schema {schema} is required: {postgres_message}"),
+                ),
+                CatalogObject::Index { schema, table, .. } => {
+                    let Some(denial) =
+                        index_privilege_denial(client, schema, table, &postgres_message).await
+                    else {
+                        return Err(error.into());
+                    };
+                    denial
+                }
+            };
             return Err(SchemalaneError::InsufficientPrivilege {
-                privilege: privilege_name(intended),
+                privilege,
                 object: object.to_owned(),
-                message: privilege_message(intended, &postgres_message),
+                message,
                 source: error,
             });
         }
@@ -331,26 +347,41 @@ pub(crate) async fn create_object(
     Ok(())
 }
 
-fn privilege_name(intended: CatalogObject<'_>) -> &'static str {
-    match intended {
-        CatalogObject::Schema(_) | CatalogObject::Table { .. } => "CREATE",
-        CatalogObject::Index { .. } => "table ownership",
+async fn index_privilege_denial(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+    postgres_message: &str,
+) -> Option<(&'static str, String)> {
+    // PostgreSQL checks ownership before schema CREATE. Inspect effective
+    // privileges so the classification also works with localized errors.
+    let qualified = qualified_table(schema, table);
+    let row = client
+        .query_opt(
+            "SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE'),
+                    pg_catalog.has_schema_privilege(c.relnamespace, 'CREATE')
+             FROM pg_catalog.pg_class c
+             WHERE c.oid = pg_catalog.to_regclass($1::text)",
+            &[&qualified],
+        )
+        .await
+        .ok()??;
+    match (row.get::<_, bool>(0), row.get::<_, bool>(1)) {
+        (false, _) => Some((
+            "table ownership",
+            format!("table ownership is required to create the index: {postgres_message}"),
+        )),
+        (true, false) => Some((
+            "CREATE",
+            format!("CREATE on the schema {schema} is required: {postgres_message}"),
+        )),
+        (true, true) => None,
     }
 }
 
-fn privilege_message(intended: CatalogObject<'_>, postgres_message: &str) -> String {
-    match intended {
-        CatalogObject::Schema(_) => postgres_message.to_owned(),
-        CatalogObject::Table { schema, .. } => {
-            format!("CREATE on the schema {schema} is required: {postgres_message}")
-        }
-        CatalogObject::Index { .. } => {
-            format!("table ownership is required to create the index: {postgres_message}")
-        }
-    }
-}
-
-async fn intended_present(
+// Bind identifiers as text, then let PostgreSQL cast them to name with the
+// same multibyte-safe truncation as quoted identifiers in DDL.
+pub(crate) async fn intended_present(
     client: &impl GenericClient,
     intended: CatalogObject<'_>,
 ) -> Result<bool, SchemalaneError> {
@@ -359,7 +390,7 @@ async fn intended_present(
             client
                 .query_one(
                     "SELECT EXISTS (
-                        SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1
+                        SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text::name
                     ) AS present",
                     &[&name],
                 )
@@ -372,7 +403,8 @@ async fn intended_present(
                         SELECT 1
                         FROM pg_catalog.pg_class c
                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'r'
+                        WHERE n.nspname = $1::text::name AND c.relname = $2::text::name
+                          AND c.relkind = 'r'
                     ) AS present",
                     &[&schema, &name],
                 )
@@ -392,8 +424,9 @@ async fn intended_present(
                         JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
                         JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
                         JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
-                        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'i'
-                          AND tn.nspname = $1 AND t.relname = $3
+                        WHERE n.nspname = $1::text::name AND c.relname = $2::text::name
+                          AND c.relkind = 'i'
+                          AND tn.nspname = $1::text::name AND t.relname = $3::text::name
                     ) AS present",
                     &[&schema, &name, &table],
                 )
