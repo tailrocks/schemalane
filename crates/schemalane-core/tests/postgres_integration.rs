@@ -7,17 +7,18 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::runners::SyncRunner;
+
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn transactional_rust_migration_can_set_isolation_after_deferred_flush()
 -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let dir = TempDir::new()?;
     write_migration(
@@ -72,7 +73,7 @@ fn transactional_rust_migration_can_set_isolation_after_deferred_flush()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
     let dir = TempDir::new()?;
     write_migration(
@@ -133,7 +134,7 @@ fn deferred_dependencies_flush_before_sql_and_rust_migrations() -> Result<(), Bo
 #[test]
 #[ignore = "requires Docker daemon"]
 fn up_and_status_with_sql_migrations() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -214,7 +215,7 @@ CREATE TABLE price_histories (
 #[ignore = "requires Docker daemon"]
 fn characterize_late_migration_below_the_applied_version_is_ignored()
 -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -299,7 +300,7 @@ fn characterize_late_migration_below_the_applied_version_is_ignored()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn status_sees_history_in_mixed_case_schema() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -333,7 +334,7 @@ fn status_sees_history_in_mixed_case_schema() -> Result<(), Box<dyn Error + 'sta
 #[test]
 #[ignore = "requires Docker daemon"]
 fn advisory_locks_do_not_contend_across_schemas() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -374,7 +375,7 @@ fn advisory_locks_do_not_contend_across_schemas() -> Result<(), Box<dyn Error + 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn fresh_recreates_schema() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -432,7 +433,7 @@ CREATE TABLE cake (
 #[test]
 #[ignore = "requires Docker daemon"]
 fn fresh_drops_only_target_schema() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -487,7 +488,7 @@ fn fresh_drops_only_target_schema() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn status_detects_checksum_mismatch() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -554,7 +555,7 @@ CREATE TABLE cake (
 #[test]
 #[ignore = "requires Docker daemon"]
 fn rust_migration_success_and_history_type() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -612,7 +613,7 @@ fn rust_migration_success_and_history_type() -> Result<(), Box<dyn Error + 'stat
 #[test]
 #[ignore = "requires Docker daemon"]
 fn rust_migration_transaction_mode_rolls_back_on_failure() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -674,7 +675,7 @@ fn rust_migration_transaction_mode_rolls_back_on_failure() -> Result<(), Box<dyn
 #[ignore = "requires Docker daemon"]
 fn rust_migration_no_transaction_mode_persists_partial_work_on_failure()
 -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -733,7 +734,7 @@ fn rust_migration_no_transaction_mode_persists_partial_work_on_failure()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn rust_migration_requires_registered_executor() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
 
     let temp = TempDir::new()?;
@@ -760,7 +761,7 @@ fn rust_migration_requires_registered_executor() -> Result<(), Box<dyn Error + '
 }
 
 fn connection_string(
-    node: &testcontainers_modules::testcontainers::core::Container<Postgres>,
+    node: &testcontainers::Container<testcontainers::GenericImage>,
 ) -> Result<String, Box<dyn Error + 'static>> {
     let host = node.get_host()?;
     let port = node.get_host_port_ipv4(5432)?;
@@ -772,7 +773,7 @@ fn connection_string(
 #[test]
 #[ignore = "requires Docker daemon"]
 fn sql_migration_failure_rolls_back_without_failed_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -807,7 +808,7 @@ fn sql_migration_failure_rolls_back_without_failed_row() -> Result<(), Box<dyn E
 #[test]
 #[ignore = "requires Docker daemon"]
 fn transactional_migration_and_history_commit_atomically() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -842,7 +843,7 @@ fn transactional_migration_and_history_commit_atomically() -> Result<(), Box<dyn
 #[test]
 #[ignore = "requires Docker daemon"]
 fn failed_transactional_migration_leaves_no_history_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -876,7 +877,7 @@ fn failed_transactional_migration_leaves_no_history_row() -> Result<(), Box<dyn 
 #[ignore = "requires Docker daemon"]
 fn syntax_error_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
     for version in ["18", "19"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         let temp = TempDir::new()?;
         let migrations_dir = temp.path().join("migrations");
@@ -920,7 +921,7 @@ fn syntax_error_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
 #[ignore = "requires Docker daemon"]
 fn failure_before_begin_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
     for version in ["18", "19"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let db_url = connection_string(&node)?;
         let temp = TempDir::new()?;
         let migrations_dir = temp.path().join("migrations");
@@ -978,7 +979,7 @@ fn failure_before_begin_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'st
 #[test]
 #[ignore = "requires Docker daemon"]
 fn committed_script_failure_keeps_failed_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1023,7 +1024,7 @@ const UNPARSEABLE_VALID_SQL: &str = "SELECT lag(1) IGNORE NULLS OVER ()";
 #[ignore = "requires Docker daemon"]
 fn unparseable_valid_sql_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
     // PostgreSQL 19 accepts IGNORE NULLS. The pinned parser is PostgreSQL 18.
-    let node = Postgres::default().with_tag("19").start()?;
+    let node = postgres("19").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1061,7 +1062,7 @@ fn unparseable_valid_sql_leaves_no_failed_row() -> Result<(), Box<dyn Error + 's
 #[test]
 #[ignore = "requires Docker daemon"]
 fn existing_failed_history_row_still_blocks_until_repair() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1113,7 +1114,7 @@ fn existing_failed_history_row_still_blocks_until_repair() -> Result<(), Box<dyn
 #[ignore = "requires Docker daemon"]
 fn lock_timeout_rolls_back_without_failed_row_and_retries() -> Result<(), Box<dyn Error + 'static>>
 {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1162,7 +1163,7 @@ fn lock_timeout_rolls_back_without_failed_row_and_retries() -> Result<(), Box<dy
 #[ignore = "requires Docker daemon"]
 fn nontransactional_failure_keeps_failed_row_until_repair() -> Result<(), Box<dyn Error + 'static>>
 {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1213,7 +1214,7 @@ fn nontransactional_failure_keeps_failed_row_until_repair() -> Result<(), Box<dy
 #[test]
 #[ignore = "requires Docker daemon"]
 fn mixed_statements_records_no_history_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1247,7 +1248,7 @@ fn mixed_statements_records_no_history_row() -> Result<(), Box<dyn Error + 'stat
 #[test]
 #[ignore = "requires Docker daemon"]
 fn non_transactional_sql_executes_outside_txn() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1280,7 +1281,7 @@ fn non_transactional_sql_executes_outside_txn() -> Result<(), Box<dyn Error + 's
 #[test]
 #[ignore = "requires Docker daemon"]
 fn up_blocks_while_lock_held() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1312,7 +1313,7 @@ fn up_blocks_while_lock_held() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn lock_released_after_successful_up() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1340,7 +1341,7 @@ fn lock_released_after_successful_up() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn failed_transactional_sql_records_no_history_row() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1368,7 +1369,7 @@ fn failed_transactional_sql_records_no_history_row() -> Result<(), Box<dyn Error
 #[test]
 #[ignore = "requires Docker daemon"]
 fn up_works_with_pool_max_size_one() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1394,7 +1395,7 @@ fn up_works_with_pool_max_size_one() -> Result<(), Box<dyn Error + 'static>> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn cancelled_up_releases_detached_session_lock() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = TempDir::new()?;
     let migrations_dir = temp.path().join("migrations");
@@ -1446,7 +1447,7 @@ fn cancelled_up_releases_detached_session_lock() -> Result<(), Box<dyn Error + '
 #[test]
 #[ignore = "requires Docker daemon"]
 fn baseline_marker_does_not_apply_older_versions() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[
         ("V1__one.sql", "CREATE TABLE below_one (id int);"),
@@ -1478,7 +1479,7 @@ fn baseline_marker_does_not_apply_older_versions() -> Result<(), Box<dyn Error +
 #[test]
 #[ignore = "requires Docker daemon"]
 fn baseline_applies_only_versions_above_it() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[
         ("V1__old.sql", "CREATE TABLE under_baseline (id int);"),
@@ -1508,7 +1509,7 @@ fn baseline_applies_only_versions_above_it() -> Result<(), Box<dyn Error + 'stat
 #[test]
 #[ignore = "requires Docker daemon"]
 fn future_version_with_no_pending_is_reported() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[
         ("V1__kept.sql", "CREATE TABLE kept_plain (id int);"),
@@ -1538,7 +1539,7 @@ fn future_version_with_no_pending_is_reported() -> Result<(), Box<dyn Error + 's
 #[test]
 #[ignore = "requires Docker daemon"]
 fn future_applied_row_rejects_pending_migrations() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[
         ("V1__kept.sql", "CREATE TABLE kept_gap (id int);"),
@@ -1589,7 +1590,7 @@ fn future_applied_row_rejects_pending_migrations() -> Result<(), Box<dyn Error +
 #[test]
 #[ignore = "requires Docker daemon"]
 fn repeatable_history_row_is_missing_not_future() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[("V1__kept.sql", "CREATE TABLE kept_repeatable (id int);")])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -1620,7 +1621,7 @@ fn repeatable_history_row_is_missing_not_future() -> Result<(), Box<dyn Error + 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn future_row_rejects_deferred_pending_migration() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[("V5__ahead.sql", "CREATE TABLE ahead_deferred (id int);")])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
@@ -1664,7 +1665,7 @@ fn future_row_rejects_deferred_pending_migration() -> Result<(), Box<dyn Error +
 #[test]
 #[ignore = "requires Docker daemon"]
 fn failed_future_row_blocks_with_exit_four() -> Result<(), Box<dyn Error + 'static>> {
-    let node = Postgres::default().start()?;
+    let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let temp = temp_migrations(&[(
         "V1__local.sql",

@@ -4,17 +4,18 @@ use std::{error::Error, fs};
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{ApplyDeferredOptions, DeferPolicy, SchemalaneConfig, SchemalaneMigrator};
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::SyncRunner},
-};
+use testcontainers::runners::SyncRunner;
+
 use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
 
 #[test]
 #[ignore = "requires Docker daemon"]
 fn unique_index_deferral_respects_server_version() -> Result<(), Box<dyn Error>> {
     for version in ["11", "18"] {
-        let node = Postgres::default().with_tag(version).start()?;
+        let node = postgres(version).start()?;
         let url = format!(
             "postgres://postgres:postgres@{}:{}/postgres",
             node.get_host()?,
@@ -82,7 +83,7 @@ fn unique_index_deferral_respects_server_version() -> Result<(), Box<dyn Error>>
 #[ignore = "requires Docker daemon"]
 fn expression_and_partial_indexes_run_in_order_while_plain_index_is_deferred()
 -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
@@ -153,7 +154,7 @@ fn expression_and_partial_indexes_run_in_order_while_plain_index_is_deferred()
 #[test]
 #[ignore = "requires Docker daemon"]
 fn changed_column_type_blocks_deferred_apply_and_migration_flush() -> Result<(), Box<dyn Error>> {
-    let node = Postgres::default().with_tag("18").start()?;
+    let node = postgres("18").start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,
