@@ -24,6 +24,7 @@ pub(crate) struct HistoryRow {
 /// Owns every SQL statement touching the Flyway-compatible history table.
 /// Its DDL and column set are the compatibility contract from spec section 6.
 pub(crate) struct HistoryRepository {
+    schema: String,
     qualified: String,
     history_table: String,
 }
@@ -39,16 +40,17 @@ impl HistoryRepository {
 
     pub(crate) fn new(schema: &str, history_table: &str) -> Self {
         Self {
+            schema: schema.to_owned(),
             qualified: qualified_table(schema, history_table),
             history_table: history_table.to_owned(),
         }
     }
 
     pub(crate) async fn ensure_table(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let success_idx = quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx"));
-        let ddl = format!(
-            "\
-CREATE TABLE IF NOT EXISTS {table} (\
+        if !self.exists(client).await? {
+            let ddl = format!(
+                "\
+CREATE TABLE {table} (\
 \"installed_rank\" INTEGER NOT NULL,\
 \"version\" VARCHAR(50),\
 \"description\" VARCHAR(200) NOT NULL,\
@@ -60,23 +62,27 @@ CREATE TABLE IF NOT EXISTS {table} (\
 \"execution_time\" INTEGER NOT NULL,\
 \"success\" BOOLEAN NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
-);\
-CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
-            table = self.qualified,
-            pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
-        );
-        client.batch_execute(&ddl).await?;
+)",
+                table = self.qualified,
+                pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
+            );
+            create_object(client, &ddl, &format!("history table {}", self.qualified)).await?;
+        }
+        let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
+        let qualified_index = qualified_table(&self.schema, &index);
+        if !relation_exists(client, &qualified_index).await? {
+            let ddl = format!(
+                "CREATE INDEX {} ON {} (\"success\")",
+                quote_ident(&index),
+                self.qualified
+            );
+            create_object(client, &ddl, &format!("index {qualified_index}")).await?;
+        }
         Ok(())
     }
 
     pub(crate) async fn exists(&self, client: &Client) -> Result<bool, SchemalaneError> {
-        let row = client
-            .query_one(
-                "SELECT pg_catalog.to_regclass($1) IS NOT NULL AS exists",
-                &[&self.qualified],
-            )
-            .await?;
-        Ok(row.get("exists"))
+        relation_exists(client, &self.qualified).await
     }
 
     pub(crate) async fn load(&self, client: &Client) -> Result<Vec<HistoryRow>, SchemalaneError> {
@@ -182,8 +188,75 @@ CREATE INDEX IF NOT EXISTS {success_idx} ON {table} (\"success\");",
 use crate::SchemalaneError;
 use crate::ident::{qualified_table, quote_ident};
 use std::collections::HashMap;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, GenericClient, Transaction};
+
+/// Create `object` with `sql` when the caller has already found it missing.
+///
+/// PostgreSQL checks `CREATE` before `IF NOT EXISTS`, so startup must not send
+/// the statement when the object is present. A concurrent session can commit
+/// in the gap after that catalog read. A duplicate-object error or a catalog
+/// `unique_violation` means the object is present, and startup continues.
+pub(crate) async fn create_object(
+    client: &impl GenericClient,
+    sql: &str,
+    object: &str,
+) -> Result<(), SchemalaneError> {
+    if let Err(error) = client.batch_execute(sql).await {
+        if already_present(&error) {
+            return Ok(());
+        }
+        if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+            let detail = error.as_db_error().map(|db| db.message().to_owned());
+            let message = detail.unwrap_or_else(|| error.to_string());
+            return Err(SchemalaneError::InsufficientPrivilege {
+                privilege: "CREATE",
+                object: object.to_owned(),
+                message,
+                source: error,
+            });
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn already_present(error: &tokio_postgres::Error) -> bool {
+    let Some(db) = error.as_db_error() else {
+        return false;
+    };
+    if matches!(
+        db.code(),
+        &SqlState::DUPLICATE_SCHEMA | &SqlState::DUPLICATE_TABLE | &SqlState::DUPLICATE_OBJECT
+    ) {
+        return true;
+    }
+    db.code() == &SqlState::UNIQUE_VIOLATION && db.constraint().is_some_and(catalog_name_constraint)
+}
+
+fn catalog_name_constraint(name: &str) -> bool {
+    matches!(
+        name,
+        "pg_namespace_nspname_index"
+            | "pg_class_relname_nsp_index"
+            | "pg_type_typname_nsp_index"
+            | "pg_constraint_conrelid_contypid_conname_index"
+    )
+}
+
+async fn relation_exists(
+    client: &impl GenericClient,
+    qualified: &str,
+) -> Result<bool, SchemalaneError> {
+    let row = client
+        .query_one(
+            "SELECT pg_catalog.to_regclass($1::text) IS NOT NULL AS exists",
+            &[&qualified],
+        )
+        .await?;
+    Ok(row.get("exists"))
+}
 
 pub(crate) fn latest_history_by_script(history: &[HistoryRow]) -> HashMap<&str, &HistoryRow> {
     let mut latest = HashMap::new();

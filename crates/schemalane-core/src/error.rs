@@ -10,6 +10,19 @@ pub enum SchemalaneError {
     /// `PostgreSQL` rejected a connection, query, transaction, or protocol operation.
     #[error("Database error: {0}")]
     Db(#[from] tokio_postgres::Error),
+    /// The role cannot create a missing schema, history table, or history index.
+    #[error("missing {privilege} privilege to create {object}: {message}")]
+    InsufficientPrivilege {
+        /// Privilege `PostgreSQL` required for the missing object.
+        privilege: &'static str,
+        /// Schema, history table, or index that was absent.
+        object: String,
+        /// `PostgreSQL` message that reported the denial.
+        message: String,
+        /// `PostgreSQL` error that reported the denial.
+        #[source]
+        source: tokio_postgres::Error,
+    },
     /// A connection could not be acquired from the configured pool.
     #[error("Pool error: {0}")]
     Pool(#[from] deadpool_postgres::PoolError),
@@ -72,7 +85,7 @@ impl SchemalaneError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Validation(_) => 2,
-            Self::Config(_) | Self::Internal(_) => 1,
+            Self::Config(_) | Self::Internal(_) | Self::InsufficientPrivilege { .. } => 1,
             Self::Drift(_) => 3,
             Self::FailedHistory(_) => 4,
             Self::PendingMigrations(_) => 5,

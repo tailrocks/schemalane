@@ -53,6 +53,7 @@ use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
 use crate::execute::{
     Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
 };
+use crate::history::create_object;
 use crate::history::latest_history_by_script;
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
@@ -884,15 +885,30 @@ impl SchemalaneMigrator {
         }
     }
 
-    /// Create the configured schema if it does not already exist. Mirrors
-    /// Flyway's behavior with `-schemas=<name>`, which auto-creates the schema.
+    /// Create the configured schema when `pg_namespace` has no row for it.
+    ///
+    /// PostgreSQL requires `CREATE` on the database before `IF NOT EXISTS` can
+    /// notice that the schema is already there. Flyway reads `pg_namespace`
+    /// and issues `CREATE SCHEMA` only when the row is absent. `create_object`
+    /// treats a concurrent creator's catalog conflict as success.
     async fn ensure_target_schema(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "CREATE SCHEMA IF NOT EXISTS {}",
-            quote_ident(&self.config.schema)
-        );
-        client.batch_execute(&sql).await?;
-        Ok(())
+        let schema = &self.config.schema;
+        let present: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1) AS present",
+                &[schema],
+            )
+            .await?
+            .get("present");
+        if present {
+            return Ok(());
+        }
+        create_object(
+            client,
+            &format!("CREATE SCHEMA {}", quote_ident(schema)),
+            &format!("schema {}", quote_ident(schema)),
+        )
+        .await
     }
 
     /// Prepend the configured schema to the connection's existing `search_path`
