@@ -162,11 +162,22 @@ DATABASE_URL="$DATABASE_URL" cargo run -p schemalane-cli -- migrate validate
 ```
 
 `validate` rejects failed history with exit code 4 and a missing older migration
-or checksum mismatch with exit code 3. A successful applied migration newer than
-the highest local version is reported as future, with a warning, and does not
-fail validation. Pending migrations are valid unless `--fail-on-pending` is set.
+or checksum mismatch with exit code 3. A successful versioned migration newer than
+every local migration is future. `validate` and `migrate` allow it, and warn, only
+when nothing local is pending. `BASELINE`, `SCHEMA`, and `DELETED` rows are never
+future. A baseline version covers local versions at or below it, so those files are
+not applied. If any applied row is future, a pending local migration fails
+`validate`, `up`, and `up --dry-run` with exit code 2 (`resolved migration not applied`),
+including `up --defer`. `RunReport.future` and the dry-run plan list those future
+scripts. Pending migrations are otherwise valid unless `--fail-on-pending` is set.
 `--format table|json` controls output; JSON wraps the status report with
 `"validation": { "valid": ... }`.
+
+A failed history row whose version is newer than the local set still fails here
+with exit code 4. Flyway OSS 13.13.0 exits 0 and warns for that row: its default
+future ignore pattern treats the row as outside the local set. Schemalane keeps
+the failed row, including after a rolled-back transactional migration, so ignoring
+it would continue past a migration that did not succeed.
 
 Preview the exact pending `up` plan without applying it:
 

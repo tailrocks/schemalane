@@ -2,7 +2,7 @@ use crate::discovery::DiscoveredMigration;
 use crate::filename::ParsedVersion;
 use crate::history::{HistoryRow, latest_history_by_script};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -20,11 +20,17 @@ pub enum MigrationState {
     Missing,
     /// Local content differs from the checksum stored in history.
     ChecksumMismatch,
-    /// A successful applied migration whose version is newer than every local migration.
+    /// A successful applied versioned migration whose version is newer than every local migration.
     ///
-    /// With no local versioned migration, every successful history row that has a
-    /// parseable version is future. Future migrations are allowed and are not drift.
+    /// With no local versioned migration, every successful versioned migration row that
+    /// has a parseable version is future. `BASELINE`, `SCHEMA`, and `DELETED` rows are
+    /// never future. Future migrations are allowed only when nothing local is pending,
+    /// and they are not drift.
     Future,
+    /// A local version at or below the applied baseline version. It is not pending.
+    BelowBaseline,
+    /// A successful `BASELINE` history marker. It is not a migration and not drift.
+    Baseline,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,6 +177,11 @@ pub struct RunReport {
     pub applied: Vec<AppliedMigration>,
     /// Already-applied migrations skipped by this run.
     pub skipped: usize,
+    /// Applied migration scripts newer than every local migration.
+    ///
+    /// Empty when this run did not see a future row. A failed future row does not
+    /// appear here; that run returns [`crate::SchemalaneError::FailedHistory`].
+    pub future: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Default)]
 #[non_exhaustive]
@@ -224,16 +235,58 @@ pub struct UpPlan {
     pub history_table: String,
     /// Pending migrations in execution order.
     pub migrations: Vec<PlannedMigration>,
+    /// Applied migration scripts newer than every local migration.
+    pub future: Vec<String>,
 }
-/// A successful applied version is future when it is newer than every local
-/// version. An empty local set has no highest version, so every parseable
-/// applied version is future. A missing version, or a version that cannot be
-/// parsed, is not future.
-pub(crate) fn applied_version_is_future(
-    version: Option<&str>,
-    migrations: &[DiscoveredMigration],
+pub(crate) fn is_history_marker(migration_type: &str) -> bool {
+    matches!(migration_type, "BASELINE" | "SCHEMA" | "DELETED")
+}
+
+fn is_versioned_migration_type(migration_type: &str) -> bool {
+    matches!(
+        migration_type,
+        "SQL"
+            | "RUST"
+            | "JDBC"
+            | "SPRING_JDBC"
+            | "CUSTOM"
+            | "UNDO_SQL"
+            | "UNDO_JDBC"
+            | "UNDO_SPRING_JDBC"
+    )
+}
+
+/// Highest successful `BASELINE` version. A marker whose version is missing or
+/// not numeric does not contribute one.
+pub(crate) fn baseline_version(history: &[HistoryRow]) -> Option<ParsedVersion> {
+    history
+        .iter()
+        .filter(|row| row.success && row.migration_type == "BASELINE")
+        .filter_map(|row| row.version.as_deref())
+        .filter_map(|version| ParsedVersion::parse(version).ok())
+        .max()
+}
+
+pub(crate) fn version_is_covered_by_baseline(
+    version: &ParsedVersion,
+    baseline: Option<&ParsedVersion>,
 ) -> bool {
-    let Some(applied) = version.and_then(|value| ParsedVersion::parse(value).ok()) else {
+    baseline.is_some_and(|baseline| version <= baseline)
+}
+
+/// A successful versioned migration row is future when its version is newer
+/// than every local version. Markers, failed rows, and rows without a numeric
+/// version are not future. An empty local set has no highest version, so every
+/// such applied version is future.
+pub(crate) fn row_is_future(row: &HistoryRow, migrations: &[DiscoveredMigration]) -> bool {
+    if !row.success || !is_versioned_migration_type(&row.migration_type) {
+        return false;
+    }
+    let Some(applied) = row
+        .version
+        .as_deref()
+        .and_then(|value| ParsedVersion::parse(value).ok())
+    else {
         return false;
     };
     migrations
@@ -241,6 +294,29 @@ pub(crate) fn applied_version_is_future(
         .map(|migration| &migration.version)
         .max()
         .is_none_or(|highest| applied > *highest)
+}
+
+pub(crate) fn future_scripts(
+    migrations: &[DiscoveredMigration],
+    history: &[HistoryRow],
+) -> Vec<String> {
+    let local: HashSet<&str> = migrations
+        .iter()
+        .map(|migration| migration.script.as_str())
+        .collect();
+    let mut found = Vec::new();
+    for row in latest_history_by_script(history).values() {
+        if local.contains(row.script.as_str()) || !row_is_future(row, migrations) {
+            continue;
+        }
+        let version = row
+            .version
+            .as_deref()
+            .and_then(|value| ParsedVersion::parse(value).ok());
+        found.push((version, row.script.clone()));
+    }
+    found.sort();
+    found.into_iter().map(|(_, script)| script).collect()
 }
 
 pub(crate) fn build_status_report(
@@ -252,6 +328,7 @@ pub(crate) fn build_status_report(
     let latest = latest_history_by_script(history);
     let local_by_script: HashMap<&str, &DiscoveredMigration> =
         migrations.iter().map(|m| (m.script.as_str(), m)).collect();
+    let baseline = baseline_version(history);
 
     let mut entries = Vec::new();
 
@@ -299,7 +376,11 @@ pub(crate) fn build_status_report(
                 installed_rank: None,
                 installed_on: None,
                 execution_time_ms: None,
-                state: MigrationState::Pending,
+                state: if version_is_covered_by_baseline(&migration.version, baseline.as_ref()) {
+                    MigrationState::BelowBaseline
+                } else {
+                    MigrationState::Pending
+                },
             },
         };
 
@@ -307,12 +388,10 @@ pub(crate) fn build_status_report(
     }
 
     for row in latest.values() {
-        if row.success && !local_by_script.contains_key(row.script.as_str()) {
-            let state = if applied_version_is_future(row.version.as_deref(), migrations) {
-                MigrationState::Future
-            } else {
-                MigrationState::Missing
-            };
+        if local_by_script.contains_key(row.script.as_str()) {
+            continue;
+        }
+        if !row.success {
             entries.push(StatusEntry {
                 version: row.version.clone(),
                 description: row.description.clone(),
@@ -322,9 +401,42 @@ pub(crate) fn build_status_report(
                 installed_rank: Some(row.installed_rank),
                 installed_on: Some(row.installed_on.clone()),
                 execution_time_ms: Some(row.execution_time),
-                state,
+                state: MigrationState::Failed,
             });
+            continue;
         }
+        if is_history_marker(&row.migration_type) {
+            if row.migration_type == "BASELINE" {
+                entries.push(StatusEntry {
+                    version: row.version.clone(),
+                    description: row.description.clone(),
+                    migration_type: row.migration_type.clone(),
+                    script: row.script.clone(),
+                    checksum: row.checksum,
+                    installed_rank: Some(row.installed_rank),
+                    installed_on: Some(row.installed_on.clone()),
+                    execution_time_ms: Some(row.execution_time),
+                    state: MigrationState::Baseline,
+                });
+            }
+            continue;
+        }
+        let state = if row_is_future(row, migrations) {
+            MigrationState::Future
+        } else {
+            MigrationState::Missing
+        };
+        entries.push(StatusEntry {
+            version: row.version.clone(),
+            description: row.description.clone(),
+            migration_type: row.migration_type.clone(),
+            script: row.script.clone(),
+            checksum: row.checksum,
+            installed_rank: Some(row.installed_rank),
+            installed_on: Some(row.installed_on.clone()),
+            execution_time_ms: Some(row.execution_time),
+            state,
+        });
     }
 
     entries.sort_by(|a, b| {
@@ -352,6 +464,7 @@ pub(crate) fn build_status_report(
             MigrationState::Missing => summary.missing += 1,
             MigrationState::ChecksumMismatch => summary.checksum_mismatch += 1,
             MigrationState::Future => summary.future += 1,
+            MigrationState::BelowBaseline | MigrationState::Baseline => {}
         }
     }
 
