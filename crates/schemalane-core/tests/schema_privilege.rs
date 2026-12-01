@@ -578,13 +578,7 @@ async fn runner_owned_public_history(admin_url: &str) -> Result<(), Box<dyn Erro
     assert_eq!(migrator.status(&runner).await?.summary.pending, 0);
     assert_eq!(migrator.validate(&runner).await?.summary.pending, 0);
     assert!(migrator.plan_up(&runner).await?.migrations.is_empty());
-    assert!(
-        migrator
-            .repair(&runner)
-            .await?
-            .failed_rows_removed
-            .is_empty()
-    );
+    assert_eq!(migrator.repair(&runner).await?.failed_rows_removed, []);
     assert!(relation_present(&admin, "public.items").await?);
     assert!(relation_present(&admin, "public.creator_table").await?);
     assert_eq!(history_rows(&admin, "public").await?, 1);
