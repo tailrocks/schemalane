@@ -175,25 +175,15 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            self.set_search_path(client).await?;
+            let history = self.history_repository().for_deferred(true);
+            self.set_search_path(client, &history).await?;
             repository.validate_namespace(client).await?;
-            repository
-                .validate_history(client, &self.config.history_table)
-                .await?;
-            let history = self.history_repository();
-            if history.exists(client).await? {
-                let migrations = self.discover_migrations()?;
-                Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
-            }
+            let migrations = self.discover_migrations()?;
+            Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
             apply_session_settings(client, &options.session_settings).await?;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let entries = repository.load(client).await?;
-            let migrations = self.discover_migrations()?;
-            let history_rows = if history.exists(client).await? {
-                history.load(client).await?
-            } else {
-                Vec::new()
-            };
+            let history_rows = history.load(client).await?;
             Self::ensure_pending_origins(&entries, &migrations, &history_rows, false)?;
             if entries
                 .iter()
@@ -313,7 +303,8 @@ impl SchemalaneMigrator {
                             )
                         })??;
                     let mut connection = crate::migrator::OwnedSession::new(object);
-                    self.set_search_path(&connection).await?;
+                    let history = self.history_repository().for_deferred(true);
+                    self.set_search_path(&connection, &history).await?;
                     apply_session_settings(&connection, &options.session_settings).await?;
                     apply_index_group(&mut connection, repository, entries, options.concurrently)
                         .await
@@ -397,11 +388,12 @@ impl SchemalaneMigrator {
         let row = if entry.kind.is_index() {
             client
                 .query_opt(
-                    "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_catalog.pg_index i \
-                     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
-                     JOIN pg_catalog.pg_class r ON r.oid = i.indrelid \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
-                     WHERE n.nspname = $1 AND r.relname = $2 AND c.relname = $3 AND c.oid = $4",
+                    "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_catalog.pg_index i
+                     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
+                     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) i.indrelid
+                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) r.relnamespace
+                     WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND r.relname OPERATOR(pg_catalog.=) $2
+                       AND c.relname OPERATOR(pg_catalog.=) $3 AND c.oid OPERATOR(pg_catalog.=) $4",
                     &[&schema, &entry.relation_name, &name, &entry.created_oid],
                 )
                 .await?
@@ -409,11 +401,12 @@ impl SchemalaneMigrator {
             let referenced = foreign_key_reference(&entry.sql)?;
             client
                 .query_opt(
-                    "SELECT k.convalidated AS valid FROM pg_catalog.pg_constraint k \
-                     JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
-                     WHERE n.nspname = $1 AND r.relname = $2 AND k.conname = $3 \
-                     AND k.contype = 'f' AND k.confrelid = pg_catalog.to_regclass($4) AND k.oid = $5",
+                    "SELECT k.convalidated AS valid FROM pg_catalog.pg_constraint k
+                     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.conrelid
+                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) r.relnamespace
+                     WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND r.relname OPERATOR(pg_catalog.=) $2
+                       AND k.conname OPERATOR(pg_catalog.=) $3 AND k.contype OPERATOR(pg_catalog.=) 'f'
+                       AND k.confrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($4) AND k.oid OPERATOR(pg_catalog.=) $5",
                     &[
                         &schema,
                         &entry.relation_name,

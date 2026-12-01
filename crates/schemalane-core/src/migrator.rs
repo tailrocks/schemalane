@@ -163,13 +163,12 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            let history_repository = self.history_repository();
+            let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
             self.ensure_target_schema(client).await?;
-            self.set_search_path(client).await?;
+            self.set_search_path(client, &history_repository).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
-                deferred_repository.validate_history(client, &self.config.history_table).await?;
             }
             history_repository.ensure_table(client).await?;
             let installed_by = self.resolve_installed_by(client).await?;
@@ -262,15 +261,9 @@ impl SchemalaneMigrator {
 
     /// Compares discovered migrations with schema history without changing either.
     pub async fn status(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
-        let client = pool.get().await?;
+        let mut client = pool.get().await?;
         let migrations = self.discover_migrations()?;
-        let history_repository = self.history_repository();
-
-        let history = if history_repository.exists(&client).await? {
-            history_repository.load(&client).await?
-        } else {
-            Vec::new()
-        };
+        let history = self.history_repository().load(&mut client).await?;
 
         Ok(build_status_report(
             &self.config.schema,
@@ -291,13 +284,8 @@ impl SchemalaneMigrator {
     /// at or below a baseline are not pending.
     pub async fn validate(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
         let migrations = self.discover_migrations()?;
-        let client = pool.get().await?;
-        let repository = self.history_repository();
-        let history = if repository.exists(&client).await? {
-            repository.load(&client).await?
-        } else {
-            Vec::new()
-        };
+        let mut client = pool.get().await?;
+        let history = self.history_repository().load(&mut client).await?;
         Self::ensure_no_blocking_history(&migrations, &history)?;
         Ok(build_status_report(
             &self.config.schema,
@@ -316,14 +304,10 @@ impl SchemalaneMigrator {
     pub async fn plan_up(&self, pool: &Pool) -> Result<UpPlan, SchemalaneError> {
         let migrations = self.discover_migrations()?;
         self.ensure_rust_executors_registered(&migrations)?;
-        let client = pool.get().await?;
+        let mut client = pool.get().await?;
         crate::sql_analysis::ensure_lexical_settings(&**client).await?;
         let repository = self.history_repository();
-        let history = if repository.exists(&client).await? {
-            repository.load(&client).await?
-        } else {
-            Vec::new()
-        };
+        let history = repository.load(&mut client).await?;
         Self::ensure_no_blocking_history(&migrations, &history)?;
         self.ensure_no_pending_deferred(&client).await?;
         let latest = latest_history_by_script(&history);
@@ -420,15 +404,13 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            let history_repository = self.history_repository();
+            let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
-            self.reset_target_schema(client).await?;
-            self.set_search_path(client).await?;
+            history_repository.drop_schema_for_fresh(client).await?;
+            self.ensure_target_schema(client).await?;
+            self.set_search_path(client, &history_repository).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
-                deferred_repository
-                    .validate_history(client, &self.config.history_table)
-                    .await?;
             }
             history_repository.ensure_table(client).await?;
             observer.on_run_planned(&build_status_report(
@@ -560,38 +542,35 @@ impl SchemalaneMigrator {
                     });
                 }
                 Err(failure) => {
-                    let mut error_message = failure.error.to_string();
-                    // Only a non-transactional run may have committed part of the migration.
-                    // A rollback, a failure before BEGIN, and a client-side parse error leave
-                    // no row, matching the retry Flyway performs for those failures.
-                    if failure.records_failed_row() {
-                        match history_repository
-                            .insert_client(client, &history_write, execution_time_ms, false)
-                            .await
-                        {
-                            Ok(()) => *next_rank += 1,
-                            Err(insert_err) => {
-                                error_message = format!(
-                                    "{error_message} (additionally: failed to record failed history row: {insert_err})"
-                                );
-                            }
-                        }
-                    }
-                    let _ = next_rank;
-                    observer.on_migration_failed(&MigrationFailed {
-                        migration: migration_info,
-                        index: applied_index,
-                        total: total_to_apply,
-                        execution_time_ms,
-                        error: error_message,
-                    });
-                    return Err(match failure.error {
+                    let records_failed_row = failure.records_failed_row();
+                    let mut error = match failure.error {
                         SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
                             script: migration.script.clone(),
                             source,
                         },
                         other => other,
+                    };
+                    // Only a non-transactional run may have committed part of the migration.
+                    // A rollback, a failure before BEGIN, and a client-side parse error leave
+                    // no row, matching the retry Flyway performs for those failures.
+                    if records_failed_row
+                        && let Err(history) = history_repository
+                            .insert_client(client, &history_write, execution_time_ms, false)
+                            .await
+                    {
+                        error = SchemalaneError::FailedHistoryWrite {
+                            migration: Box::new(error),
+                            history: Box::new(history),
+                        };
+                    }
+                    observer.on_migration_failed(&MigrationFailed {
+                        migration: migration_info,
+                        index: applied_index,
+                        total: total_to_apply,
+                        execution_time_ms,
+                        error: error.to_string(),
                     });
+                    return Err(error);
                 }
             }
         }
@@ -846,7 +825,11 @@ impl SchemalaneMigrator {
     }
 
     pub(crate) fn history_repository(&self) -> HistoryRepository {
-        HistoryRepository::new(&self.config.schema, &self.config.history_table)
+        HistoryRepository::new(
+            &self.config.schema,
+            &self.config.history_table,
+            self.config.allow_delegated_history_owner,
+        )
     }
 
     /// Deletes failed history rows so a later `up` can retry them.
@@ -862,9 +845,6 @@ impl SchemalaneMigrator {
         let result = async {
             let client: &mut Client = &mut session;
             let repository = self.history_repository();
-            if !repository.exists(client).await? {
-                return Ok(RepairReport::default());
-            }
             let removed = repository.delete_failed(client).await?;
             Ok(RepairReport {
                 failed_rows_removed: removed
@@ -916,7 +896,12 @@ impl SchemalaneMigrator {
     /// caller-configured paths), which silently hides extensions installed
     /// there — e.g. `citext` referenced as an unqualified type by tokio-postgres
     /// when binding parameters of `public.citext` columns.
-    pub(crate) async fn set_search_path(&self, client: &Client) -> Result<(), SchemalaneError> {
+    pub(crate) async fn set_search_path(
+        &self,
+        client: &Client,
+        history_repository: &HistoryRepository,
+    ) -> Result<(), SchemalaneError> {
+        history_repository.validate_schema(client).await?;
         let original: String = client
             .query_one(
                 "SELECT pg_catalog.current_setting('search_path') AS path",
@@ -944,18 +929,6 @@ impl SchemalaneMigrator {
             .await?;
         let current_user: String = row.get("current_user");
         Ok(current_user)
-    }
-
-    /// Drop the configured target schema (CASCADE) and recreate it empty.
-    /// `fresh` is scoped to this single schema per `SCHEMALANE_SPEC.md` §9 —
-    /// it must never touch other schemas in the database.
-    async fn reset_target_schema(&self, client: &Client) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE",
-            quote_ident(&self.config.schema)
-        );
-        client.batch_execute(&sql).await?;
-        self.ensure_target_schema(client).await
     }
 }
 
