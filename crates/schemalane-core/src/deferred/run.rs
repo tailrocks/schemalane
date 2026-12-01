@@ -199,7 +199,7 @@ async fn stable_builtin_brin(
     if !index.idxname.is_empty() {
         return Ok(true);
     }
-    if !utf8_server(client).await? {
+    if !utf8_server(client).await? || !schema_trusted_for_pinning(client, &schema).await? {
         return Ok(false);
     }
     let (Some(relation), Some(columns)) = (&index.relation, index_columns(index)) else {
@@ -256,6 +256,9 @@ async fn stable_table_names(
     let Some(key) = key else {
         return Ok(true);
     };
+    if !schema_trusted_for_pinning(client, &schema).await? {
+        return Ok(false);
+    }
     let mut live = load_namespace(client, &schema, &[], None).await?;
     live.reserve_relation(&relation.relname);
     let mut with_pending = live.clone();
@@ -1441,23 +1444,40 @@ async fn schema_trusted_for_pinning(
 ) -> Result<bool, SchemalaneError> {
     let trusted: Option<bool> = client
         .query_opt(
-            "SELECT NOT (n.nspname LIKE 'pg_temp%' AND n.oid <> pg_catalog.pg_my_temp_schema()) \
-             AND NOT ( \
-               NOT (owner_role.rolsuper OR n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-                 OR (owner_role.rolname = 'pg_database_owner' AND EXISTS (SELECT 1 FROM pg_catalog.pg_database d \
-                   JOIN pg_catalog.pg_roles db_owner ON db_owner.oid = d.datdba \
-                   WHERE d.datname = pg_catalog.current_database() AND (db_owner.rolname = current_user OR db_owner.rolsuper)))) \
-               OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a \
-                 WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
-                 AND a.grantee <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles grantee WHERE grantee.oid = a.grantee AND grantee.rolsuper)) \
-               OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper AND r.oid <> n.nspowner \
-                 AND r.rolname <> current_user AND (pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') \
-                   OR pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE WITH GRANT OPTION'))) \
-             ) \
-             FROM pg_catalog.pg_namespace n \
-             JOIN pg_catalog.pg_roles owner_role ON owner_role.oid = n.nspowner \
-             WHERE n.nspname = $1",
+            "SELECT NOT (n.nspname::pg_catalog.text OPERATOR(pg_catalog.~~) 'pg_temp%'
+                         AND n.oid OPERATOR(pg_catalog.<>) pg_catalog.pg_my_temp_schema())
+             AND (owner_role.rolsuper OR n.nspowner OPERATOR(pg_catalog.=) runner.oid
+                 OR (owner_role.rolname OPERATOR(pg_catalog.=) 'pg_database_owner'
+                     AND EXISTS (
+                         SELECT 1 FROM pg_catalog.pg_database d
+                         JOIN pg_catalog.pg_roles db_owner
+                           ON db_owner.oid OPERATOR(pg_catalog.=) d.datdba
+                         WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+                         AND (db_owner.oid OPERATOR(pg_catalog.=) runner.oid OR db_owner.rolsuper)
+                     )))
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_catalog.aclexplode(
+                     COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))
+                 ) a
+                 WHERE a.privilege_type OPERATOR(pg_catalog.=) 'CREATE'
+                 AND a.grantee OPERATOR(pg_catalog.<>) n.nspowner
+                 AND a.grantee OPERATOR(pg_catalog.<>) runner.oid
+                 AND NOT EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_roles grantee
+                     WHERE grantee.oid OPERATOR(pg_catalog.=) a.grantee AND grantee.rolsuper
+                 )
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper
+                 AND r.oid OPERATOR(pg_catalog.<>) n.nspowner
+                 AND r.oid OPERATOR(pg_catalog.<>) runner.oid
+                 AND (pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE')
+                      OR pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE WITH GRANT OPTION'))
+             )
+             FROM pg_catalog.pg_namespace n
+             JOIN pg_catalog.pg_roles owner_role ON owner_role.oid OPERATOR(pg_catalog.=) n.nspowner
+             JOIN pg_catalog.pg_roles runner ON runner.rolname OPERATOR(pg_catalog.=) current_user
+             WHERE n.nspname OPERATOR(pg_catalog.=) $1",
             &[&schema],
         )
         .await?
