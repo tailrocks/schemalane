@@ -1036,6 +1036,30 @@ fn tablespace_denial_is_not_schema_create_postgres_19() -> Result<(), Box<dyn Er
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres("14", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_15() -> Result<(), Box<dyn Error>> {
+    with_postgres("15", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_16() -> Result<(), Box<dyn Error>> {
+    with_postgres("16", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn released_success_index_postgres_17() -> Result<(), Box<dyn Error>> {
+    with_postgres("17", "upgrade", &released_success_index_is_kept)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn released_success_index_postgres_18() -> Result<(), Box<dyn Error>> {
     with_postgres("18", "upgrade", &released_success_index_is_kept)
 }
@@ -1492,12 +1516,25 @@ async fn set_history_reader(
     history: &str,
     grant: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let sql = if grant {
-        format!("GRANT SELECT, MAINTAIN ON TABLE {schema}.\"{history}\" TO app_runner")
+    let client = admin.get().await?;
+    let supports_maintain: bool = client
+        .query_one(
+            "SELECT current_setting('server_version_num')::integer >= 170000",
+            &[],
+        )
+        .await?
+        .get(0);
+    let lock_privilege = if supports_maintain {
+        "MAINTAIN"
     } else {
-        format!("REVOKE SELECT, MAINTAIN ON TABLE {schema}.\"{history}\" FROM app_runner")
+        "UPDATE"
     };
-    admin.get().await?.batch_execute(&sql).await?;
+    let sql = if grant {
+        format!("GRANT SELECT, {lock_privilege} ON TABLE {schema}.\"{history}\" TO app_runner")
+    } else {
+        format!("REVOKE SELECT, {lock_privilege} ON TABLE {schema}.\"{history}\" FROM app_runner")
+    };
+    client.batch_execute(&sql).await?;
     Ok(())
 }
 
