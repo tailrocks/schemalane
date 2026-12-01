@@ -79,14 +79,15 @@ set `options=-c%20role%3Dhistory_owner`, substituting your role name. This works
 with a `NOINHERIT` login and keeps existing history rows. Deferred commands
 require the effective role to own the history table.
 
-Outside deferred mode, opt out of direct history ownership with
+For ordinary migrations, opt in to delegated history ownership with
 `schemalane migrate --allow-delegated-history-owner up` or
 `SchemalaneConfig::with_allow_delegated_history_owner(true)`. With delegated
 history, revoke `CREATE` from `PUBLIC` and from every role other than the schema
 owner and the effective role, including grants inherited through membership.
-Grant the runner `SELECT` to read history, plus `INSERT` to migrate or `DELETE`
-to repair. A delegated role with `SELECT` can add `MAINTAIN` on PostgreSQL 17
-and newer to hold the `ACCESS EXCLUSIVE` lock through validation and use. On
+Grant the runner `USAGE` on the schema and `SELECT` on the history table, plus
+`INSERT` to migrate or `DELETE` to repair. A delegated role with `SELECT` can add
+`MAINTAIN` on PostgreSQL 17 and newer to hold the `ACCESS EXCLUSIVE` lock through
+validation and use. On
 PostgreSQL 16 and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE`
 for that lock, so a role with only read privileges cannot read delegated
 history through Schemalane on those versions.

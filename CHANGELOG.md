@@ -27,7 +27,7 @@ All notable changes to Schemalane are documented here.
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
   history owner on every connection and keep their history rows. Deferred
   commands require that ownership.
-- Outside deferred mode, opt out of direct ownership with
+- For ordinary migrations, opt in to delegated history ownership with
   `--allow-delegated-history-owner` or
   `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Revoke schema
   `CREATE` from `PUBLIC` and from roles other than the schema owner and runner,

@@ -419,7 +419,8 @@ History may grant table and column privileges only to its owner and the
 effective role. Delegated operations hold an `ACCESS EXCLUSIVE` relation lock
 through validation and use. PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
-delegated role. The role also needs the privileges for its history operation.
+delegated role. The role also needs `USAGE` on the schema and the privileges for
+its history operation.
 
 These ownership rules take effect in Schemalane 0.5.0. An existing canonical
 0.4.0 history table can be reused in place. A separate login can `SET ROLE` to
