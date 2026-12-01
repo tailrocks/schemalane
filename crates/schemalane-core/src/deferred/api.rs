@@ -9,9 +9,10 @@ use tokio_postgres::{Client, Transaction};
 
 use super::comments::{Work, finish_work, verify_comment};
 use super::run::{
-    create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid, foreign_key_reference,
-    has_event_triggers, has_partitioned_index_target, index_catalog, index_sql, index_target_names,
-    use_entry_context, validate_foreign_key, validate_index_replay,
+    choose_constraint_name, create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid,
+    foreign_key_reference, has_event_triggers, has_partitioned_index_target, index_catalog,
+    index_sql, index_target_names, key_index_sql, promote_key, use_entry_context,
+    validate_foreign_key, validate_index_replay, validate_key_replay,
 };
 use super::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredReport,
@@ -210,7 +211,7 @@ impl SchemalaneMigrator {
                 .count();
             let (indexes, foreign_keys): (Vec<_>, Vec<_>) = Work::pending(entries)
                 .into_iter()
-                .partition(|work| work.entry.kind.is_index());
+                .partition(|work| work.entry.kind.is_build());
             let mut worker =
                 if options.concurrently && indexes.iter().any(|work| !work.entry.index_started) {
                     if pool.status().max_size < 2 {
@@ -364,7 +365,9 @@ impl SchemalaneMigrator {
                 (
                     exists,
                     valid,
-                    entry.kind.is_index() || !fk_not_valid_sql(&entry.sql)?.1,
+                    entry.kind.is_index()
+                        || entry.kind.is_key_constraint()
+                        || !fk_not_valid_sql(&entry.sql)?.1,
                 )
             };
             if entry.status != DeferredStatus::Superseded
@@ -403,6 +406,24 @@ impl SchemalaneMigrator {
                      JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
                      WHERE n.nspname = $1 AND r.relname = $2 AND c.relname = $3 AND c.oid = $4",
                     &[&schema, &entry.relation_name, &name, &entry.created_oid],
+                )
+                .await?
+        } else if entry.kind.is_key_constraint() {
+            let contype = entry.kind.constraint_type().unwrap_or('p').to_string();
+            client
+                .query_opt(
+                    "SELECT k.convalidated AS valid FROM pg_catalog.pg_constraint k \
+                     JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
+                     WHERE n.nspname = $1 AND r.relname = $2 AND k.conname = $3 \
+                     AND k.contype::text = $4 AND k.conparentid = 0 AND k.oid = $5",
+                    &[
+                        &schema,
+                        &entry.relation_name,
+                        &name,
+                        &contype,
+                        &entry.created_oid,
+                    ],
                 )
                 .await?
         } else {
@@ -479,6 +500,9 @@ async fn apply_index(
     let entry = &work.entry;
     let started = Instant::now();
     use_entry_context(client, entry).await?;
+    if entry.kind.is_key_constraint() {
+        return apply_key_constraint(client, repository, work).await;
+    }
     if entry.index_started {
         return finish_concurrent_index(client, repository, work, entry.index_oid, started).await;
     }
@@ -503,7 +527,21 @@ async fn apply_concurrent_index(
     if entry.index_started {
         return finish_concurrent_index(client, repository, work, entry.index_oid, started).await;
     }
-    validate_index_replay(client, entry).await?;
+    let key_name = if entry.kind.is_key_constraint() {
+        validate_key_replay(client, entry).await?;
+        if let Some(name) = &entry.resolved_name {
+            Some(name.clone())
+        } else {
+            let name = choose_constraint_name(client, entry).await?;
+            repository
+                .record_resolved_name(client, entry.seq, &name)
+                .await?;
+            Some(name)
+        }
+    } else {
+        validate_index_replay(client, entry).await?;
+        None
+    };
     let version: String = client
         .query_one("SHOW server_version_num", &[])
         .await?
@@ -521,7 +559,11 @@ async fn apply_concurrent_index(
     let backend = connection.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
-    let sql = index_sql(&entry.sql, true)?;
+    let sql = if let Some(name) = &key_name {
+        key_index_sql(&entry.sql, name, true)?
+    } else {
+        index_sql(&entry.sql, true)?
+    };
     let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
     let blocker = client
         .build_transaction()
@@ -660,7 +702,21 @@ async fn finish_concurrent_index(
             entry.seq
         )));
     }
-    let applied = record_applied(&transaction, repository, work, &name, started, index_oid).await?;
+    let applied = if entry.kind.is_key_constraint() {
+        let constraint_name = entry.resolved_name.clone().unwrap_or(name);
+        promote_key(&transaction, entry, &constraint_name).await?;
+        record_applied(
+            &transaction,
+            repository,
+            work,
+            &constraint_name,
+            started,
+            None,
+        )
+        .await?
+    } else {
+        record_applied(&transaction, repository, work, &name, started, index_oid).await?
+    };
     transaction.commit().await?;
     Ok(applied)
 }
@@ -749,12 +805,68 @@ async fn record_applied(
 
 fn entry_error(error: SchemalaneError, entry: &DeferredEntry) -> SchemalaneError {
     match error {
-        SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
-            script: format!("{} (deferred statement {})", entry.script, entry.seq),
-            source,
-        },
+        SchemalaneError::Db(source) => {
+            let duplicate =
+                source.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION);
+            let script = if duplicate {
+                format!(
+                    "duplicate rows prevent the unique build on {} (deferred statement {})",
+                    entry.relation_name, entry.seq
+                )
+            } else {
+                format!("{} (deferred statement {})", entry.script, entry.seq)
+            };
+            SchemalaneError::MigrationExecution { script, source }
+        }
         other => other,
     }
+}
+
+async fn apply_key_constraint(
+    client: &mut Client,
+    repository: &DeferredRepository,
+    work: &Work,
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let entry = &work.entry;
+    let started = Instant::now();
+    if entry.index_started {
+        let name = entry.resolved_name.clone().ok_or_else(|| {
+            SchemalaneError::Validation(format!(
+                "deferred constraint {} is missing the index name from its interrupted build",
+                entry.seq
+            ))
+        })?;
+        let transaction = client.transaction().await?;
+        promote_key(&transaction, entry, &name).await?;
+        let applied = record_applied(&transaction, repository, work, &name, started, None).await?;
+        transaction.commit().await?;
+        return Ok(applied);
+    }
+    let transaction = client.transaction().await?;
+    let name = if let Some(name) = &entry.resolved_name {
+        name.clone()
+    } else {
+        choose_constraint_name(&transaction, entry).await?
+    };
+    super::run::create_key_index(&transaction, entry, &name, false).await?;
+    let index_oid: u32 = transaction
+        .query_one(
+            "SELECT c.oid FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&entry.target_schema, &name],
+        )
+        .await?
+        .get(0);
+    repository
+        .record_constraint_build(&transaction, entry.seq, &name, index_oid)
+        .await?;
+    transaction.commit().await?;
+    let transaction = client.transaction().await?;
+    promote_key(&transaction, entry, &name).await?;
+    let applied = record_applied(&transaction, repository, work, &name, started, None).await?;
+    transaction.commit().await?;
+    Ok(applied)
 }
 
 async fn apply_session_settings(

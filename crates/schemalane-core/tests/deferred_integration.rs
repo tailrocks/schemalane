@@ -3048,3 +3048,192 @@ fn unrelated_deferred_trigger_does_not_flush_new_declarative_ddl() -> TestResult
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_primary_and_unique_constraints_match_plain_catalog_order() -> TestResult {
+    for tag in ["11", "18"] {
+        deferred_keys_match_plain_catalog(tag)?;
+    }
+    Ok(())
+}
+
+fn deferred_keys_match_plain_catalog(tag: &str) -> TestResult {
+    let node = Postgres::default().with_tag(tag).start()?;
+    let db_url = connection_string(&node)?;
+    let sql = "\
+CREATE TABLE ledger (\
+  id bigint NOT NULL,\
+  code bigint NOT NULL,\
+  CONSTRAINT ledger_pk PRIMARY KEY (id),\
+  CONSTRAINT ledger_code_uq UNIQUE (code)\
+);\
+CREATE INDEX ledger_code_idx ON ledger (code);\
+CREATE TABLE note (\
+  id bigint NOT NULL,\
+  ledger_id bigint NOT NULL,\
+  CONSTRAINT note_pk PRIMARY KEY (id),\
+  CONSTRAINT note_ledger_fk FOREIGN KEY (ledger_id) REFERENCES ledger (id)\
+);";
+    let (_temp, dir) = migrations(&[("V1__ledger.sql", sql)])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        let policy = DeferPolicy::default()
+            .with_primary_keys(true)
+            .with_unique_constraints(true)
+            .with_unique_indexes(true);
+        migrator(&dir, "plain").up(&pool).await?;
+        let stock = migrator(&dir, "stock");
+        stock.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(
+            history_rows(&pool, "stock").await?,
+            history_rows(&pool, "plain").await?
+        );
+        let stock_keys = strings(
+            &pool,
+            "SELECT k.conname::text FROM pg_constraint k \
+             JOIN pg_class r ON r.oid = k.conrelid \
+             JOIN pg_namespace n ON n.oid = r.relnamespace \
+             WHERE n.nspname = 'stock' AND k.contype IN ('p', 'u')",
+            &[],
+        )
+        .await?;
+        assert!(stock_keys.contains("ledger_pk"), "{stock_keys:?}");
+
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &policy).await?;
+        assert_eq!(
+            history_rows(&pool, "bulk").await?,
+            history_rows(&pool, "plain").await?
+        );
+        let pending = deferred.deferred_status(&pool).await?;
+        assert!(pending.pending >= 4, "{pending:?}");
+        let early = strings(
+            &pool,
+            "SELECT k.conname::text FROM pg_constraint k \
+             JOIN pg_class r ON r.oid = k.conrelid \
+             JOIN pg_namespace n ON n.oid = r.relnamespace \
+             WHERE n.nspname = 'bulk' AND r.relname IN ('ledger', 'note') \
+             AND k.contype IN ('p', 'u', 'f')",
+            &[],
+        )
+        .await?;
+        assert!(early.is_empty(), "keys exist before apply: {early:?}");
+
+        let client = pool.get().await?;
+        client
+            .batch_execute("INSERT INTO bulk.ledger (id, code) VALUES (1, 10), (1, 11)")
+            .await?;
+        drop(client);
+        let error = deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("duplicate primary key");
+        match &error {
+            SchemalaneError::MigrationExecution { script, source } => {
+                assert!(script.contains("duplicate"), "{script}");
+                assert!(script.contains("ledger"), "{script}");
+                assert_eq!(
+                    source.code().map(tokio_postgres::error::SqlState::code),
+                    Some("23505"),
+                    "{source}"
+                );
+            }
+            other => panic!("expected execution error, got {other}"),
+        }
+        assert!(
+            deferred
+                .deferred_status(&pool)
+                .await?
+                .entries
+                .iter()
+                .any(|entry| {
+                    entry.kind == DeferredKind::PrimaryKey
+                        && entry.status == DeferredStatus::Pending
+                })
+        );
+        let client = pool.get().await?;
+        client
+            .batch_execute("DELETE FROM bulk.ledger WHERE code = 11")
+            .await?;
+        drop(client);
+        deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let bulk_indexes = ordered_names(&pool, &index_order_sql("bulk")).await?;
+        let plain_indexes = ordered_names(&pool, &index_order_sql("plain")).await?;
+        assert_eq!(bulk_indexes, plain_indexes, "index oid order");
+        let bulk_constraints = ordered_names(&pool, &constraint_order_sql("bulk")).await?;
+        let plain_constraints = ordered_names(&pool, &constraint_order_sql("plain")).await?;
+        assert_eq!(bulk_constraints, plain_constraints, "constraint oid order");
+        assert_eq!(
+            index_definitions(&pool, "bulk").await?,
+            index_definitions(&pool, "plain").await?
+        );
+        assert_eq!(
+            constraint_definitions(&pool, "bulk").await?,
+            constraint_definitions(&pool, "plain").await?
+        );
+
+        let resume = migrator(&dir, "resume");
+        resume.up_deferred(&pool, &policy).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE UNIQUE INDEX ledger_pk ON resume.ledger (id); \
+                 UPDATE resume.flyway_schema_history_deferred \
+                 SET index_started = TRUE, \
+                     resolved_name = 'ledger_pk', \
+                     index_oid = (SELECT c.oid FROM pg_class c \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname = 'resume' AND c.relname = 'ledger_pk') \
+                 WHERE kind = 'PRIMARY_KEY' AND relation_name = 'ledger'",
+            )
+            .await?;
+        drop(client);
+        resume
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let indexes = ordered_names(&pool, &index_order_sql("resume")).await?;
+        assert_eq!(
+            indexes.iter().filter(|name| *name == "ledger_pk").count(),
+            1,
+            "{indexes:?}"
+        );
+        assert_eq!(indexes, plain_indexes, "resumed catalog order");
+        Ok(())
+    })
+}
+
+fn index_order_sql(schema: &str) -> String {
+    format!(
+        "SELECT ic.relname::text FROM pg_index i \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         JOIN pg_class r ON r.oid = i.indrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         WHERE n.nspname = '{schema}' AND r.relname NOT LIKE 'flyway_schema_history%' \
+         ORDER BY i.indexrelid"
+    )
+}
+
+fn constraint_order_sql(schema: &str) -> String {
+    format!(
+        "SELECT r.relname || ' ' || k.conname || ' ' || k.contype::text \
+         FROM pg_constraint k \
+         JOIN pg_class r ON r.oid = k.conrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         WHERE n.nspname = '{schema}' AND r.relname NOT LIKE 'flyway_schema_history%' \
+         AND k.contype IN ('p', 'u', 'f') \
+         ORDER BY k.oid"
+    )
+}
+
+async fn ordered_names(pool: &Pool, sql: &str) -> Result<Vec<String>, Box<dyn Error + 'static>> {
+    let client = pool.get().await?;
+    Ok(client
+        .query(sql, &[])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}

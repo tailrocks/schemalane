@@ -286,6 +286,35 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
+    pub(crate) async fn record_resolved_name(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        name: &str,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"resolved_name\" = $2 WHERE \"seq\" = $1 AND \"resolved_name\" IS NULL",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &name]).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_constraint_build(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        name: &str,
+        index_oid: u32,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"resolved_name\" = $2, \"index_started\" = TRUE, \"index_oid\" = $3 WHERE \"seq\" = $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &name, &index_oid]).await?;
+        Ok(())
+    }
+
     pub(crate) async fn record_index_start(
         &self,
         client: &impl GenericClient,
@@ -336,7 +365,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         expected_oid: Option<u32>,
     ) -> Result<DeferredEntry, SchemalaneError> {
         let lookup = format!(
-            "SELECT CASE WHEN d.\"kind\" = 'FOREIGN_KEY' THEN (SELECT k.oid FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = 'f' AND k.conparentid = 0) ELSE (SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND c.relname = $2) END FROM {} d WHERE d.\"seq\" = $1",
+            "SELECT CASE WHEN d.\"kind\" = 'FOREIGN_KEY' THEN (SELECT k.oid FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = 'f' AND k.conparentid = 0) WHEN d.\"kind\" IN ('PRIMARY_KEY', 'UNIQUE_CONSTRAINT') THEN (SELECT k.oid FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND k.conname = $2 AND k.contype = CASE d.\"kind\" WHEN 'PRIMARY_KEY' THEN 'p' ELSE 'u' END AND k.conparentid = 0) ELSE (SELECT i.indexrelid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\")) AND c.relname = $2) END FROM {} d WHERE d.\"seq\" = $1",
             self.qualified
         );
         let oid: Option<u32> = client

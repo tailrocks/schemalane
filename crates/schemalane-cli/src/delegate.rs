@@ -178,6 +178,9 @@ fn push_deferral(args: &mut Vec<OsString>, deferral: &DeferArgs) {
     if deferral.defer_unique_indexes {
         args.push(OsString::from("--defer-unique-indexes"));
     }
+    if deferral.defer_constraints {
+        args.push(OsString::from("--defer-constraints"));
+    }
 }
 
 fn push_format(args: &mut Vec<OsString>, format: StatusFormat) {

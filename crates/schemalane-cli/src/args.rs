@@ -130,12 +130,19 @@ pub(crate) struct DeferArgs {
     /// Also defer eligible standalone unique indexes.
     #[arg(long, requires = "defer")]
     pub(crate) defer_unique_indexes: bool,
+    /// Also defer primary keys, unique constraints, and unique indexes.
+    #[arg(long, requires = "defer")]
+    pub(crate) defer_constraints: bool,
 }
 
 impl DeferArgs {
     pub(crate) fn policy(&self) -> Option<DeferPolicy> {
-        self.defer
-            .then(|| DeferPolicy::default().with_unique_indexes(self.defer_unique_indexes))
+        self.defer.then(|| {
+            DeferPolicy::default()
+                .with_unique_indexes(self.defer_unique_indexes || self.defer_constraints)
+                .with_primary_keys(self.defer_constraints)
+                .with_unique_constraints(self.defer_constraints)
+        })
     }
 }
 

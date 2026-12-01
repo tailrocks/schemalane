@@ -314,6 +314,15 @@ mod tests {
         };
         let policy = deferral.policy().expect("up deferral enabled");
         assert!(policy.secondary_indexes && policy.foreign_keys && policy.unique_indexes);
+        assert!(!policy.primary_keys && !policy.unique_constraints);
+
+        let MigrateCommand::Up { deferral, .. } =
+            delegated_embedded_command(&["up", "--defer", "--defer-constraints"])
+        else {
+            panic!("expected up");
+        };
+        let policy = deferral.policy().expect("constraint deferral enabled");
+        assert!(policy.primary_keys && policy.unique_constraints && policy.unique_indexes);
 
         let MigrateCommand::Fresh { confirm, deferral } =
             delegated_embedded_command(&["fresh", "--confirm", "yes", "--defer"])
@@ -322,6 +331,7 @@ mod tests {
         };
         let policy = deferral.policy().expect("fresh deferral enabled");
         assert!(policy.secondary_indexes && policy.foreign_keys && !policy.unique_indexes);
+        assert!(!policy.primary_keys && !policy.unique_constraints);
         assert_eq!(confirm.as_deref(), Some("yes"));
     }
 
