@@ -397,12 +397,19 @@ CREATE INDEX IF NOT EXISTS "flyway_schema_history_s_idx"
 ### 6.2 Write Semantics
 
 History operations require an ordinary, non-inherited table without partitions.
-The effective role must own it for deferred operations. Outside deferred mode,
-explicit delegation allows a different owner when the table has the exact
-column, default, constraint, and index definitions above and has no triggers,
-rules, or row-level security policies. History may grant table and column
-privileges only to its owner and the effective role. See the README for required
-privileges and the 0.4.0 upgrade path.
+Every mode checks the canonical column, default, constraint, and index
+definitions above. Foreign keys to or from the table, and any trigger, are
+rejected for the owner and for a delegated role. The history schema is trusted
+only when its owner is the effective role or a superuser. A schema owned by
+`pg_database_owner` uses the database owner for that check. No other role may
+have `CREATE`, including through membership. `up` and `fresh` change
+`search_path` only after the schema is trusted. `fresh` does not drop a schema
+that fails that check. The effective role must own the table for deferred
+operations. Outside deferred mode, explicit delegation allows a different owner
+of that same canonical table, with no triggers, rules, or row-level security
+policies. History may grant table and column privileges only to its owner and
+the effective role. See the README for required privileges and the 0.4.0
+upgrade path.
 
 A successful migration inserts one row with:
 
@@ -504,9 +511,11 @@ Execution sequence:
 
 1. Discover migrations and validate their metadata and Rust executor registration.
 2. Acquire the target's advisory lock.
-3. Drop the target schema with `CASCADE`, destroying every object in it, then recreate
-   the schema empty. Recreating the schema also resets its ownership and ACLs to those
-   established by the migration connection.
+3. Refuse the target schema when its owner is not the effective role or a superuser,
+   or when another role has `CREATE`. Otherwise drop it with `CASCADE`, destroying every
+   object in it, then recreate the schema empty. Recreating the schema also resets its
+   ownership and ACLs to those established by the migration connection. An untrusted
+   schema is left in place.
 4. Recreate `flyway_schema_history`.
 5. Apply every migration; SQL parsing and transaction-mode gates run as each migration
    is prepared for execution.

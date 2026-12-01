@@ -67,6 +67,28 @@ fn exact_history_contract_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "exact-history-contract", &exact_history_contract)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_validation_gaps_postgres_18() -> Result<(), Box<dyn Error>> {
+    with_container(
+        "schemalane-schema-owner4",
+        "18",
+        "validation-gaps",
+        &history_validation_gaps,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_validation_gaps_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_container(
+        "schemalane-schema-owner4",
+        "19",
+        "validation-gaps",
+        &history_validation_gaps,
+    )
+}
+
 const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
     (
         "default",
@@ -248,6 +270,252 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
         migrator.up_deferred(&runner, &DeferPolicy::default()).await,
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+async fn history_validation_gaps(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    owner_check_does_not_run(&admin, &runner).await?;
+    substituted_table_check_does_not_run(&admin).await?;
+    inbound_foreign_key_does_not_run_on_repair(&admin).await?;
+    create_grant_blocks_up_and_fresh(&admin).await?;
+    Ok(())
+}
+
+async fn owner_check_does_not_run(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Error>> {
+    let schema = "owner_check";
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured(schema, dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    let ddl = admin.get().await?;
+    ddl.batch_execute(
+        "CREATE TABLE owner_check.plant_log (id int);
+         CREATE FUNCTION owner_check.planted(rank integer) RETURNS boolean
+           LANGUAGE plpgsql AS $$ BEGIN INSERT INTO owner_check.plant_log VALUES (rank); RETURN true; END $$;
+         ALTER TABLE owner_check.flyway_schema_history OWNER TO app_runner;
+         GRANT USAGE ON SCHEMA owner_check TO app_runner;
+         GRANT SELECT, INSERT, DELETE, MAINTAIN ON owner_check.flyway_schema_history TO app_runner;
+         GRANT INSERT ON owner_check.items TO app_runner;
+         CREATE ROLE owner_planter NOLOGIN;
+         GRANT app_runner TO owner_planter;
+         SET ROLE owner_planter;
+         ALTER TABLE owner_check.flyway_schema_history
+           ADD CONSTRAINT planted CHECK (owner_check.planted(installed_rank)) NOT VALID;
+         RESET ROLE;",
+    )
+    .await?;
+    fs::write(
+        dir.path().join("V2__next.sql"),
+        "INSERT INTO items VALUES (2);\n",
+    )?;
+    for (operation, result) in [
+        ("status", migrator.status(runner).await.map(|_| ())),
+        ("validate", migrator.validate(runner).await.map(|_| ())),
+        ("plan", migrator.plan_up(runner).await.map(|_| ())),
+        ("repair", migrator.repair(runner).await.map(|_| ())),
+        ("up", migrator.up(runner).await.map(|_| ())),
+    ] {
+        let error = result.expect_err(operation);
+        assert!(
+            matches!(error, SchemalaneError::Validation(ref message)
+                if message.contains("\"owner_check\".\"flyway_schema_history\"")
+                    && message.contains("does not match the Schemalane history table structure")),
+            "{operation}: {error}"
+        );
+    }
+    let planted: i64 = ddl
+        .query_one("SELECT count(*) FROM owner_check.plant_log", &[])
+        .await?
+        .get(0);
+    assert_eq!(planted, 0);
+    assert_eq!(history_rows(admin, schema).await?, 1);
+    Ok(())
+}
+
+async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let schema = "swap_hist";
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let mut migrator = configured(schema, dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    let original: u32 = admin
+        .get()
+        .await?
+        .query_one(
+            "SELECT c.oid FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'swap_hist' AND c.relname = 'flyway_schema_history'",
+            &[],
+        )
+        .await?
+        .get(0);
+    fs::write(
+        dir.path().join("V2__swap.rs"),
+        "// executor swaps the history schema\n",
+    )?;
+    migrator.register_rust_migration(
+        "V2__swap.rs",
+        RustMigrationExecutor::new(|client| {
+            Box::pin(async move {
+                client
+                    .batch_execute(
+                        "CREATE TABLE public.swap_plant_log (id int);
+                         ALTER SCHEMA swap_hist RENAME TO swap_hist_old;
+                         CREATE SCHEMA swap_hist;
+                         CREATE TABLE swap_hist.flyway_schema_history (
+                           \"installed_rank\" INTEGER NOT NULL,
+                           \"version\" VARCHAR(50),
+                           \"description\" VARCHAR(200) NOT NULL,
+                           \"type\" VARCHAR(20) NOT NULL,
+                           \"script\" VARCHAR(1000) NOT NULL,
+                           \"checksum\" INTEGER,
+                           \"installed_by\" VARCHAR(100) NOT NULL,
+                           \"installed_on\" TIMESTAMP NOT NULL DEFAULT now(),
+                           \"execution_time\" INTEGER NOT NULL,
+                           \"success\" BOOLEAN NOT NULL,
+                           CONSTRAINT flyway_schema_history_pk PRIMARY KEY (\"installed_rank\")
+                         );
+                         CREATE INDEX flyway_schema_history_s_idx
+                           ON swap_hist.flyway_schema_history (\"success\");
+                         CREATE FUNCTION swap_hist.planted(rank integer) RETURNS boolean
+                           LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.swap_plant_log VALUES (rank); RETURN true; END $$;
+                         ALTER TABLE swap_hist.flyway_schema_history
+                           ADD CONSTRAINT planted CHECK (swap_hist.planted(installed_rank));
+                         CREATE TABLE swap_hist.items (id int);",
+                    )
+                    .await
+            })
+        }),
+    );
+    let error = migrator
+        .up(admin)
+        .await
+        .expect_err("substituted history must be rejected");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+            if message.contains("does not match the Schemalane history table structure")),
+        "{error}"
+    );
+    let planted: i64 = admin
+        .get()
+        .await?
+        .query_one("SELECT count(*) FROM public.swap_plant_log", &[])
+        .await?
+        .get(0);
+    assert_eq!(planted, 0);
+    let still_original: bool = admin
+        .get()
+        .await?
+        .query_one(
+            "SELECT c.oid = $1 FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'swap_hist_old' AND c.relname = 'flyway_schema_history'",
+            &[&original],
+        )
+        .await?
+        .get(0);
+    assert!(still_original);
+    assert_eq!(history_rows(admin, "swap_hist_old").await?, 1);
+    let substitute_rows: i64 = admin
+        .get()
+        .await?
+        .query_one("SELECT count(*) FROM swap_hist.flyway_schema_history", &[])
+        .await?
+        .get(0);
+    assert_eq!(substitute_rows, 0);
+    Ok(())
+}
+
+async fn inbound_foreign_key_does_not_run_on_repair(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let schema = "fk_repair";
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured(schema, dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    let ddl = admin.get().await?;
+    ddl.batch_execute(
+        "INSERT INTO fk_repair.flyway_schema_history (
+           \"installed_rank\", \"version\", \"description\", \"type\", \"script\",
+           \"checksum\", \"installed_by\", \"execution_time\", \"success\"
+         ) VALUES (2, '2', 'failed', 'SQL', 'V2__failed.sql', NULL, 'postgres', 0, false);
+         CREATE TABLE public.fk_repair_log (id int);
+         CREATE TABLE fk_repair.child (rank integer PRIMARY KEY);
+         ALTER TABLE fk_repair.child
+           ADD CONSTRAINT child_rank_fkey FOREIGN KEY (rank)
+           REFERENCES fk_repair.flyway_schema_history (installed_rank) ON DELETE CASCADE;
+         INSERT INTO fk_repair.child VALUES (2);
+         CREATE FUNCTION public.fk_repair_log_fn() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.fk_repair_log VALUES (OLD.rank); RETURN OLD; END $$;
+         CREATE TRIGGER child_del AFTER DELETE ON fk_repair.child
+           FOR EACH ROW EXECUTE FUNCTION public.fk_repair_log_fn();",
+    )
+    .await?;
+    let error = migrator
+        .repair(admin)
+        .await
+        .expect_err("repair must reject the foreign key");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+            if message.contains("remove foreign keys to or from the history table")),
+        "{error}"
+    );
+    let logged: i64 = ddl
+        .query_one("SELECT count(*) FROM public.fk_repair_log", &[])
+        .await?
+        .get(0);
+    assert_eq!(logged, 0);
+    assert_eq!(history_rows(admin, schema).await?, 2);
+    Ok(())
+}
+
+async fn create_grant_blocks_up_and_fresh(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let ddl = admin.get().await?;
+    ddl.batch_execute(
+        "CREATE ROLE create_other NOLOGIN;
+         CREATE SCHEMA create_grant;
+         CREATE TABLE create_grant.kept (id int);
+         GRANT CREATE ON SCHEMA create_grant TO create_other;",
+    )
+    .await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__marker.sql"),
+        "CREATE TABLE applied_marker (id int);\n",
+    )?;
+    let migrator = configured("create_grant", dir.path());
+    let up_error = migrator
+        .up(admin)
+        .await
+        .expect_err("CREATE grant must block up");
+    assert!(
+        matches!(up_error, SchemalaneError::Validation(ref message)
+            if message.contains("\"create_grant\".\"flyway_schema_history\"")
+                && message.contains("CREATE")),
+        "{up_error}"
+    );
+    assert!(relation_present(admin, "create_grant.kept").await?);
+    assert!(!relation_present(admin, "create_grant.applied_marker").await?);
+    let fresh_error = migrator
+        .fresh(admin, true)
+        .await
+        .expect_err("CREATE grant must block fresh");
+    assert!(
+        matches!(fresh_error, SchemalaneError::Validation(ref message) if message.contains("CREATE")),
+        "{fresh_error}"
+    );
+    assert!(relation_present(admin, "create_grant.kept").await?);
+    assert!(!relation_present(admin, "create_grant.applied_marker").await?);
     Ok(())
 }
 
@@ -717,9 +985,18 @@ fn with_postgres(
     case: &str,
     scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
+    with_container("schemalane-schema-owner3", version, case, scenario)
+}
+
+fn with_container(
+    container: &str,
+    version: &str,
+    case: &str,
+    scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     let node = Postgres::default()
         .with_tag(version)
-        .with_container_name(format!("schemalane-schema-owner3-{case}-{version}"))
+        .with_container_name(format!("{container}-{case}-{version}"))
         .start()?;
     if case == "tablespace" {
         let mut created = node.exec(ExecCommand::new([
