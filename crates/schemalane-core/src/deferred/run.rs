@@ -466,7 +466,7 @@ impl Deferral<'_> {
                     choose_constraint_name(client, &entry).await?
                 };
                 create_key_index(client, &entry, &name, false).await?;
-                promote_key(client, &entry, &name).await?;
+                promote_key(client, &entry, &name, &name).await?;
                 name
             } else if let Some(name) = &entry.resolved_name {
                 validate_foreign_key(client, &entry, name).await?;
@@ -1449,7 +1449,11 @@ pub(crate) fn key_index_sql(
     })))
 }
 
-pub(crate) fn key_promote_sql(sql: &str, name: &str) -> Result<String, SchemalaneError> {
+pub(crate) fn key_promote_sql(
+    sql: &str,
+    name: &str,
+    index_name: &str,
+) -> Result<String, SchemalaneError> {
     let NodeEnum::AlterTableStmt(mut alter) = parse_statement(sql)? else {
         return Err(SchemalaneError::Internal(
             "deferred key entry is not ALTER TABLE".to_owned(),
@@ -1465,9 +1469,12 @@ pub(crate) fn key_promote_sql(sql: &str, name: &str) -> Result<String, Schemalan
             continue;
         };
         name.clone_into(&mut constraint.conname);
-        name.clone_into(&mut constraint.indexname);
+        index_name.clone_into(&mut constraint.indexname);
         constraint.keys.clear();
         constraint.including.clear();
+        // The unique index already carries NULLS NOT DISTINCT. Repeating it
+        // beside USING INDEX is a syntax error.
+        constraint.nulls_not_distinct = false;
     }
     deparse(&NodeEnum::AlterTableStmt(alter))
 }
@@ -1509,7 +1516,14 @@ pub(crate) async fn choose_constraint_name(
         return Ok(name.clone());
     }
     let constraint = constraint_of(&entry.sql)?;
-    let columns: Vec<&str> = constraint.keys.iter().filter_map(key_name).collect();
+    // PostgreSQL's implicit unique names include INCLUDE columns: t(a) INCLUDE (b)
+    // becomes t_a_b_key. Primary keys ignore the column list and use table_pkey.
+    let columns: Vec<&str> = constraint
+        .keys
+        .iter()
+        .chain(&constraint.including)
+        .filter_map(key_name)
+        .collect();
     let addition = if entry.kind == super::DeferredKind::PrimaryKey {
         None
     } else {
@@ -1674,14 +1688,9 @@ pub(crate) async fn create_key_index(
     name: &str,
     concurrently: bool,
 ) -> Result<(), SchemalaneError> {
-    if concurrently {
-        return Err(SchemalaneError::Validation(
-            "concurrent deferred index builds cannot establish object ownership safely".to_owned(),
-        ));
-    }
     validate_key_replay(client, entry).await?;
     client
-        .batch_execute(&key_index_sql(&entry.sql, name, false)?)
+        .batch_execute(&key_index_sql(&entry.sql, name, concurrently)?)
         .await?;
     Ok(())
 }
@@ -1690,6 +1699,7 @@ pub(crate) async fn promote_key(
     client: &impl GenericClient,
     entry: &DeferredEntry,
     name: &str,
+    index_name: &str,
 ) -> Result<(), SchemalaneError> {
     let contype = entry.kind.constraint_type().unwrap_or('p').to_string();
     let exists: bool = client
@@ -1705,7 +1715,7 @@ pub(crate) async fn promote_key(
         return Ok(());
     }
     client
-        .batch_execute(&key_promote_sql(&entry.sql, name)?)
+        .batch_execute(&key_promote_sql(&entry.sql, name, index_name)?)
         .await?;
     Ok(())
 }
@@ -1734,10 +1744,26 @@ mod tests {
         assert!(!index.contains("CONCURRENTLY"), "{index}");
         let concurrent = key_index_sql(sql, "ledger_pk", true).expect("concurrent");
         assert!(concurrent.contains("CONCURRENTLY"), "{concurrent}");
-        let promote = key_promote_sql(sql, "ledger_pk").expect("promote");
+        let promote = key_promote_sql(sql, "ledger_pk", "ledger_pk").expect("promote");
         assert!(promote.contains("USING INDEX"), "{promote}");
         assert!(promote.contains("PRIMARY KEY"), "{promote}");
         assert!(promote.contains("ledger_pk"), "{promote}");
+    }
+
+    #[test]
+    fn promote_omits_nulls_not_distinct_already_stored_on_the_index() {
+        let sql = "ALTER TABLE t ADD CONSTRAINT t_a_key UNIQUE NULLS NOT DISTINCT (a)";
+        let index = key_index_sql(sql, "__schemalane_key_abc", false).expect("index");
+        assert!(index.contains("NULLS NOT DISTINCT"), "{index}");
+        assert!(index.contains("__schemalane_key_abc"), "{index}");
+        let promote = key_promote_sql(sql, "t_a_key", "__schemalane_key_abc").expect("promote");
+        assert!(promote.contains("USING INDEX"), "{promote}");
+        assert!(promote.contains("t_a_key"), "{promote}");
+        assert!(promote.contains("__schemalane_key_abc"), "{promote}");
+        assert!(
+            !promote.to_ascii_uppercase().contains("NULLS NOT DISTINCT"),
+            "{promote}"
+        );
     }
 
     #[test]
