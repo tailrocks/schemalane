@@ -529,13 +529,14 @@ fn observes_nothing(node: &NodeEnum) -> bool {
     matches!(
         node,
         NodeEnum::CreateEnumStmt(_)
-            | NodeEnum::VariableSetStmt(_)
             | NodeEnum::VariableShowStmt(_)
             | NodeEnum::ListenStmt(_)
             | NodeEnum::NotifyStmt(_)
             | NodeEnum::UnlistenStmt(_)
             | NodeEnum::CheckPointStmt(_)
-    )
+    ) || matches!(node, NodeEnum::VariableSetStmt(stmt)
+        if !matches!(stmt.name.as_str(), "role" | "session_authorization")
+            && stmt.kind() != pg_query::protobuf::VariableSetKind::VarResetAll)
 }
 
 fn plain_index_build(index: &IndexStmt) -> bool {
@@ -795,7 +796,6 @@ fn flush_for_named_objects<'a>(
         .collect()
 }
 
-/// An immediate foreign key may rely on a previously deferred unique index.
 fn stated_constraint_names(create: &CreateStmt) -> Vec<String> {
     let mut names = Vec::new();
     collect_constraint_names(&create.table_elts, &mut names);
@@ -817,7 +817,6 @@ fn collect_constraint_names(nodes: &[Node], names: &mut Vec<String>) {
     }
 }
 
-/// Pending objects whose recorded name is an explicit constraint name in `node`.
 fn entry_names(entry: &DeferredEntry) -> impl Iterator<Item = &str> {
     [
         Some(entry.relation_name.as_str()),

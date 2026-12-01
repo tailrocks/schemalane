@@ -101,7 +101,7 @@ async fn builtin_index_dependencies(
     Ok(client.query_one(
         "SELECT (NOT $3 OR pg_catalog.current_setting('server_version_num')::integer >= 150000) \
          AND EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-         WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' AND c.relam = 2 \
+         WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' AND c.relam IN (0, 2) \
          AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::text[]) AS k(name) \
          WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
          WHERE a.attrelid = c.oid AND a.attname = k.name AND a.attnum > 0 \
@@ -191,11 +191,13 @@ async fn stable_table_names(
     };
     let row = client
         .query_one(
-            "SELECT COALESCE(NULLIF($1, ''), pg_catalog.current_schema()::text), \
-                    pg_catalog.current_setting('default_table_access_method') = 'heap' \
-                    AND pg_catalog.current_setting('max_identifier_length') = '63' \
-                    AND pg_catalog.current_setting('server_encoding') = 'UTF8', \
-                    pg_catalog.current_setting('server_version_num')::integer >= 180000",
+            "SELECT COALESCE(NULLIF($1, ''), pg_catalog.current_schema()::pg_catalog.text), \
+                    COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') \
+                        OPERATOR(pg_catalog.=) 'heap' \
+                    AND pg_catalog.current_setting('max_identifier_length') OPERATOR(pg_catalog.=) '63' \
+                    AND pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'UTF8', \
+                    pg_catalog.current_setting('server_version_num')::pg_catalog.int4 \
+                        OPERATOR(pg_catalog.>=) 180000",
             &[&relation.schemaname],
         )
         .await?;
@@ -219,10 +221,9 @@ async fn stable_table_names(
         return Ok(true);
     };
     let mut live = load_namespace(client, &schema, &[], None).await?;
-    let mut with_pending = load_namespace(client, &schema, pending, None).await?;
-    for namespace in [&mut live, &mut with_pending] {
-        namespace.reserve_relation(&relation.relname);
-    }
+    live.reserve_relation(&relation.relname);
+    let mut with_pending = live.clone();
+    reserve_pending_names(&mut with_pending, &schema, pending, None);
     let live = live.allocate_key(&relation.relname, key.primary, &key.columns);
     let with_pending = with_pending.allocate_key(&relation.relname, key.primary, &key.columns);
     Ok(matches!(live, NameDecision::Assigned(_)) && live == with_pending)
@@ -267,6 +268,7 @@ pub(crate) struct Deferral<'a> {
     pub(crate) policy: DeferPolicy,
     pub(crate) repository: &'a DeferredRepository,
     pub(crate) installed_by: &'a str,
+    pub(crate) recording_role: String,
     pub(crate) pending: Vec<DeferredEntry>,
     pub(crate) checksum: Option<i32>,
     pub(crate) held_scripts: HashSet<String>,
@@ -653,10 +655,17 @@ impl Deferral<'_> {
             }
             return Ok(Prepared::Run(statement.sql.clone()));
         }
-        if has_event_triggers(client).await? {
+        let recording_role_active: bool = client
+            .query_one(
+                "SELECT current_user::pg_catalog.text OPERATOR(pg_catalog.=) $1",
+                &[&self.recording_role],
+            )
+            .await?
+            .get(0);
+        if !recording_role_active || has_event_triggers(client).await? {
             if held_here {
                 return Err(SchemalaneError::Validation(format!(
-                    "event triggers prevent resuming deferred migration {}",
+                    "the current role or event triggers prevent resuming deferred migration {}",
                     migration.script
                 )));
             }
@@ -1147,6 +1156,16 @@ async fn load_namespace(
     {
         namespace.reserve_constraint(&row.get::<_, String>(0));
     }
+    reserve_pending_names(&mut namespace, schema, pending, skip);
+    Ok(namespace)
+}
+
+fn reserve_pending_names(
+    namespace: &mut Namespace,
+    schema: &str,
+    pending: &[DeferredEntry],
+    skip: Option<(&str, i32)>,
+) {
     for entry in pending {
         if entry.target_schema != schema {
             continue;
@@ -1165,7 +1184,6 @@ async fn load_namespace(
             namespace.reserve_constraint(name);
         }
     }
-    Ok(namespace)
 }
 
 async fn generated_index_name(

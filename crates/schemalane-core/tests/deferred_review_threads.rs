@@ -588,6 +588,7 @@ fn randomized_migrations_match_plain_catalog_and_observations() -> TestResult {
                     .await
                     .map_err(|error| format!("PostgreSQL {version}, seed {seed}: {error:?}"))?;
             }
+            assert_rowtype_error_matches(&pool).await?;
             Ok::<(), Box<dyn Error>>(())
         })?;
     }
@@ -603,18 +604,18 @@ fn generated_migrations(seed: u64) -> Result<Vec<String>, std::fmt::Error> {
         state >> 32
     };
     let mut statements = Vec::new();
-    let mut kinds: Vec<_> = (0..6).chain(0..6).collect();
+    let mut kinds: Vec<_> = (0..7).chain(0..7).collect();
     kinds.sort_by_cached_key(|_| random());
     for (i, kind) in kinds.into_iter().enumerate() {
         let table = format!("target_{i}");
         let source = format!("source_{i}");
         let index = match kind {
             0 => format!("{table}_pkey"),
-            1 => format!("{table}_id_key"),
+            1 | 6 => format!("{table}_id_key"),
             _ => format!("{source}_id_idx"),
         };
         statements.push(format!("CREATE TABLE {source}(id int);"));
-        if random().is_multiple_of(2) || kind <= 1 {
+        if random().is_multiple_of(2) || matches!(kind, 0 | 1 | 6) {
             statements.push(format!("CREATE INDEX {index} ON {source}(id);"));
         } else {
             statements.push(format!("CREATE INDEX ON {source}(id);"));
@@ -635,8 +636,9 @@ fn generated_migrations(seed: u64) -> Result<Vec<String>, std::fmt::Error> {
                     "%/* gap */"
                 };
                 format!(
-                    "CREATE FUNCTION read_{i}() RETURNS int LANGUAGE plpgsql AS $$ \
-                     DECLARE value {index}.id{separator}TYPE; BEGIN RETURN value; END $$;"
+                    "CREATE FUNCTION read_{i}(arg regclass DEFAULT '{index}'::regclass) \
+                     RETURNS int LANGUAGE plpgsql AS $$ \
+                     DECLARE value {source}.id{separator}TYPE; BEGIN RETURN value; END $$;"
                 )
             }
             4 => format!(
@@ -644,6 +646,7 @@ fn generated_migrations(seed: u64) -> Result<Vec<String>, std::fmt::Error> {
                  CREATE INDEX ON {source}(id) WHERE id > {i}; \
                  COMMENT ON INDEX {index} IS 'lookup';"
             ),
+            6 => format!("CREATE TABLE {table}(id int UNIQUE);"),
             _ => format!(
                 "CREATE TABLE {table}(id int PRIMARY KEY); \
                  ALTER TABLE {source} ADD FOREIGN KEY(id) REFERENCES {table}(id);"
@@ -665,6 +668,44 @@ fn generated_migrations(seed: u64) -> Result<Vec<String>, std::fmt::Error> {
     // Exercise apply_deferred even if the generated statements flush all earlier work.
     migrations.push("CREATE INDEX observation_lookup ON observations(id);".to_owned());
     Ok(migrations)
+}
+
+async fn assert_rowtype_error_matches(pool: &Pool) -> TestResult {
+    for (i, separator) in [" % ", "%/* gap */"].into_iter().enumerate() {
+        let statement = format!(
+            "CREATE FUNCTION inspect_index() RETURNS int LANGUAGE plpgsql AS $$ \
+             DECLARE value lookup{separator}ROWTYPE; BEGIN RETURN 1; END $$;"
+        );
+        let (_temp, dir) = migrations(&[
+            (
+                "V1__index.sql",
+                "CREATE TABLE source(id int); CREATE INDEX lookup ON source(id);",
+            ),
+            ("V2__function.sql", &statement),
+        ])?;
+        let plain = migrator(&dir, &format!("rowtype_{i}_plain"))
+            .up(pool)
+            .await
+            .expect_err("an index has no composite row type");
+        let deferred = migrator(&dir, &format!("rowtype_{i}_bulk"))
+            .up_deferred(pool, &DeferPolicy::default())
+            .await
+            .expect_err("deferral preserves the relation kind seen by the validator");
+        let database_error = |error| match error {
+            schemalane_core::SchemalaneError::MigrationExecution { source, .. } => {
+                let error = source.as_db_error().expect("PostgreSQL validation error");
+                (error.code().clone(), error.message().to_owned())
+            }
+            other => panic!("expected migration execution error, got {other:?}"),
+        };
+        let plain = database_error(plain);
+        assert!(
+            plain.1.contains("does not have a composite type"),
+            "{plain:?}"
+        );
+        assert_eq!(database_error(deferred), plain);
+    }
+    Ok(())
 }
 
 async fn compare_generated_migrations(pool: &Pool, schema: &str, seed: u64) -> TestResult {
