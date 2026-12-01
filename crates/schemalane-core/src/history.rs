@@ -68,7 +68,7 @@ impl HistoryRepository {
             .await?;
         let row = transaction
             .query_opt(
-                "SELECT c.oid,
+                "SELECT c.oid, current_setting('server_version_num')::integer AS server_version,
                         c.relkind = 'r' AND NOT c.relispartition AND NOT EXISTS (
                             SELECT 1 FROM pg_inherits i
                             WHERE i.inhparent = c.oid OR i.inhrelid = c.oid
@@ -150,8 +150,9 @@ impl HistoryRepository {
                 None => return Ok(Some(HistoryAccess::Delegated)),
                 Some("ShareUpdateExclusiveLock") => {
                     let oid = row.get::<_, u32>("oid");
+                    let server_version = row.get("server_version");
                     let canonical = transaction
-                        .query_one(include_str!("history_shape.sql"), &[&oid])
+                        .query_one(history_shape_query(server_version).as_ref(), &[&oid])
                         .await?
                         .get::<_, Option<bool>>(0);
                     if canonical == Some(true) {
@@ -515,10 +516,28 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
 }
 use crate::SchemalaneError;
 use crate::ident::{qualified_table, quote_ident};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
+
+fn history_shape_query(server_version: i32) -> Cow<'static, str> {
+    // Refer to catalog fields directly. Serializing a whole catalog row can
+    // invoke type output functions (e.g. pg_attribute.attmissingval).
+    let query = include_str!("history_shape.sql");
+    if server_version >= 180_000 {
+        return Cow::Borrowed(query);
+    }
+    let mut query = query.replace("k.conenforced", "true");
+    if server_version < 150_000 {
+        query = query.replace("i.indnullsnotdistinct", "false");
+    }
+    if server_version < 120_000 {
+        query = query.replace("a.attgenerated = ''", "true");
+    }
+    Cow::Owned(query)
+}
 
 async fn history_transaction(
     client: &mut Client,

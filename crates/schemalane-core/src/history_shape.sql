@@ -21,7 +21,7 @@ WITH expected_columns (num, name, type, modifier, required, has_default) AS (
            pg_am.amname = 'btree' AND c.relkind = 'i' AND c.reloptions IS NULL
                AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
                AND NOT i.indisexclusion AND NOT i.indisreplident
-               AND NOT COALESCE((to_jsonb(i)->>'indnullsnotdistinct')::boolean, false)
+               AND NOT i.indnullsnotdistinct
                AND i.indisunique = i.indisprimary
                AND i.indnatts = 1 AND i.indnkeyatts = 1
                AND i.indoption[0] = 0 AND i.indcollation[0] = 0
@@ -35,7 +35,7 @@ WITH expected_columns (num, name, type, modifier, required, has_default) AS (
     WHERE i.indrelid = $1
 ), constraints AS (
     SELECT k.*, NOT k.condeferrable AND NOT k.condeferred AND k.convalidated
-               AND COALESCE((to_jsonb(k)->>'conenforced')::boolean, true)
+               AND k.conenforced
                AND k.conislocal AND k.coninhcount = 0 AND k.conparentid = 0 AS canonical
     FROM pg_constraint k WHERE k.conrelid = $1
 ), default_matches AS (
@@ -61,8 +61,8 @@ SELECT
         WHERE (a.attname = e.name AND a.atttypid = e.type AND a.atttypmod = e.modifier
             AND a.attnotnull = e.required AND a.atthasdef = e.has_default
             AND a.attcollation = a.typcollation AND a.attidentity = ''
-            AND COALESCE(to_jsonb(a)->>'attgenerated', '') = ''
-            AND a.attislocal AND a.attinhcount = 0 AND a.attoptions IS NULL) IS NOT TRUE
+            AND a.attgenerated = ''
+            AND a.attislocal AND a.attinhcount = 0) IS NOT TRUE
     )
     AND (SELECT count(*) = 1 AND bool_and(canonical) FROM default_matches)
     AND (SELECT count(*) = 2 AND bool_and(canonical IS TRUE) FROM indexes)
@@ -88,4 +88,5 @@ SELECT
         THEN (SELECT count(*) FROM expected_columns WHERE required) ELSE 0 END
     AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = $1)
     AND NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = $1)
+    AND NOT EXISTS (SELECT 1 FROM pg_statistic_ext WHERE stxrelid = $1)
     AND NOT EXISTS (SELECT 1 FROM pg_rewrite WHERE ev_class = $1);
