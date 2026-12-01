@@ -11,7 +11,6 @@ use std::path::Path;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
-use testcontainers::{ImageExt, runners::SyncRunner};
 use tokio_postgres::{Client, NoTls};
 
 mod support;
@@ -165,9 +164,9 @@ fn flyway_rules_hold_on_postgresql_19() -> Result<(), Box<dyn Error>> {
 }
 
 fn flyway_rules_on(version: &str) -> Result<(), Box<dyn Error>> {
-    let node = postgres(version)
-        .with_container_name(format!("schemalane-prop-migrations-pg{version}"))
-        .start()?;
+    let mut fixture = postgres(version);
+    fixture.container_name = Some(format!("schemalane-prop-migrations-pg{version}"));
+    let node = fixture.start()?;
     let url = format!(
         "postgres://postgres:postgres@{}:{}/postgres",
         node.get_host()?,

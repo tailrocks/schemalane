@@ -12,7 +12,7 @@ use schemalane_core::{
     SchemalaneConfig, SchemalaneError, SchemalaneMigrator,
 };
 use tempfile::TempDir;
-use testcontainers::{ImageExt, core::ExecCommand, runners::SyncRunner};
+use testcontainers::core::ExecCommand;
 
 use tokio_postgres::NoTls;
 use tokio_postgres::error::SqlState;
@@ -1095,9 +1095,9 @@ fn with_postgres(
     case: &str,
     scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
-    let node = postgres(version)
-        .with_container_name(format!("schemalane-schema-owner5-{case}-{version}"))
-        .start()?;
+    let mut fixture = postgres(version);
+    fixture.container_name = Some(format!("schemalane-schema-owner5-{case}-{version}"));
+    let node = fixture.start()?;
     if case == "tablespace" {
         let mut created = node.exec(ExecCommand::new([
             "sh",

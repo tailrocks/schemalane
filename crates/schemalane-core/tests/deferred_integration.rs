@@ -14,7 +14,6 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
-use testcontainers::{ImageExt, runners::SyncRunner};
 
 use tokio_postgres::NoTls;
 
@@ -2562,9 +2561,9 @@ fn sidecar_sequence_grants_are_rejected() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn altered_sidecar_structure_is_rejected_before_loading() -> TestResult {
     for version in ["11", "18"] {
-        let node = postgres(version)
-            .with_container_name(format!("schemalane-schema-owner5-sidecar-{version}"))
-            .start()?;
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!("schemalane-schema-owner5-sidecar-{version}"));
+        let node = fixture.start()?;
         let db_url = connection_string(&node)?;
         let (_temp, dir) = migrations(&[(
             "V1__index.sql",

@@ -34,7 +34,6 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
-use testcontainers::runners::SyncRunner;
 
 use tokio_postgres::NoTls;
 
