@@ -3225,3 +3225,391 @@ fn existing_constraint_comments_keep_unrelated_foreign_key_pending() -> TestResu
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn catalog_boundary_preserves_ordinary_role_search_path() -> TestResult {
+    for version in ["11", "18"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[(
+            "V1__boundary.sql",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);",
+        )])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let admin = create_pool(&db_url, 1)?;
+            let client = admin.get().await?;
+            client.batch_execute("CREATE ROLE boundary_runner NOLOGIN; GRANT CREATE ON DATABASE postgres TO boundary_runner; CREATE SCHEMA boundary_lookup; GRANT USAGE ON SCHEMA boundary_lookup TO boundary_runner; CREATE TABLE boundary_lookup.pg_class (id integer)").await?;
+            drop(client);
+            let mut config: tokio_postgres::Config = db_url.parse()?;
+            config.options("-c role=boundary_runner -c search_path=boundary_lookup,pg_catalog");
+            let pool = pool_from_config(config, 2)?;
+            let runner = migrator(&dir, "boundary_target");
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+            runner.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+            assert!(runner.verify_deferred(&pool).await?.ok);
+            let client = pool.get().await?;
+            let path: String = client.query_one("SELECT pg_catalog.current_setting('search_path')", &[]).await?.get(0);
+            assert_eq!(path, "boundary_lookup,pg_catalog");
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn concurrent_partitioned_target_is_rejected_before_any_build() -> TestResult {
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__indexes.sql",
+        "CREATE TABLE t(a int); CREATE TABLE p(a int); CREATE INDEX t_idx ON t(a); CREATE INDEX p_idx ON p(a);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(deferred.deferred_status(&pool).await?.pending, 2);
+        let client = pool.get().await?;
+        client
+            .batch_execute("DROP TABLE bulk.p; CREATE TABLE bulk.p (a int) PARTITION BY RANGE (a)")
+            .await?;
+        drop(client);
+        let error = deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))
+            .await
+            .expect_err("partitioned parent must be rejected before applying indexes");
+        assert!(
+            error.to_string().contains("not an ordinary table"),
+            "{error}"
+        );
+        let after = deferred.deferred_status(&pool).await?;
+        assert_eq!((after.pending, after.applied), (2, 0));
+        let client = pool.get().await?;
+        assert!(
+            client
+                .query_one("SELECT to_regclass('bulk.t_idx') IS NULL", &[])
+                .await?
+                .get::<_, bool>(0)
+        );
+        client.batch_execute("DROP TABLE bulk.p CASCADE").await?;
+        drop(client);
+        assert!(
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new().with_concurrently(true))
+                .await
+                .is_err()
+        );
+        let after_missing = deferred.deferred_status(&pool).await?;
+        assert_eq!((after_missing.pending, after_missing.applied), (2, 0));
+        let client = pool.get().await?;
+        assert!(
+            client
+                .query_one("SELECT to_regclass('bulk.t_idx') IS NULL", &[])
+                .await?
+                .get::<_, bool>(0)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unnamed_objects_match_plain_execution() -> TestResult {
+    let long_table = "a".repeat(60);
+    let unicode_table = "界".repeat(20);
+    let cases = [
+        Case {
+            name: "comment_inline",
+            sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int REFERENCES parent (id), b int); CREATE INDEX ON child (b); COMMENT ON CONSTRAINT child_parent_id_fkey ON child IS 'fk note'; COMMENT ON INDEX child_b_idx IS 'idx note';",
+            expect: Expect::Match {
+                indexes: 1,
+                foreign_keys: 1,
+            },
+        },
+        Case {
+            name: "comment_alter",
+            sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (parent_id int); ALTER TABLE child ADD FOREIGN KEY (parent_id) REFERENCES parent (id); COMMENT ON CONSTRAINT child_parent_id_fkey ON child IS 'fk note';",
+            expect: Expect::Match {
+                indexes: 0,
+                foreign_keys: 1,
+            },
+        },
+        Case {
+            name: "partial_steal",
+            sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX ON t (a) WHERE a > 0;",
+            expect: Expect::Match {
+                indexes: 1,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "brin_steal",
+            sql: "CREATE TABLE t (a int); CREATE INDEX ON t (a); CREATE INDEX ON t USING brin (a);",
+            expect: Expect::Match {
+                indexes: 1,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "two_then_partial",
+            sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX ON t (b); CREATE INDEX ON t (a) WHERE a > 0;",
+            expect: Expect::Match {
+                indexes: 2,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "named_partial",
+            sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX named_b ON t (b) WHERE b > 0;",
+            expect: Expect::Match {
+                indexes: 1,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "cross_table",
+            sql: "CREATE TABLE t (a int, b int); CREATE TABLE u (a int); CREATE INDEX u_a_idx ON t (b); CREATE INDEX ON u (a);",
+            expect: Expect::Match {
+                indexes: 2,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "multi_column",
+            sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a, b); CREATE INDEX ON t (a, b) WHERE a > 0;",
+            expect: Expect::Match {
+                indexes: 1,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "include_column",
+            sql: "CREATE TABLE t (a int, b int, c int); CREATE INDEX ON t (a, b) INCLUDE (c); CREATE INDEX ON t (a, b, c);",
+            expect: Expect::Match {
+                indexes: 2,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "quoted_names",
+            sql: "CREATE TABLE \"T\" (\"A\" int); CREATE INDEX ON \"T\" (\"A\"); CREATE INDEX ON \"T\" (\"A\") WHERE \"A\" > 0;",
+            expect: Expect::Match {
+                indexes: 1,
+                foreign_keys: 0,
+            },
+        },
+        Case {
+            name: "two_foreign_keys",
+            sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (a int REFERENCES parent (id), b int REFERENCES parent (id));",
+            expect: Expect::Match {
+                indexes: 0,
+                foreign_keys: 2,
+            },
+        },
+        Case {
+            name: "foreign_key_suffix",
+            sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (a int); ALTER TABLE child ADD FOREIGN KEY (a) REFERENCES parent (id); ALTER TABLE child ADD FOREIGN KEY (a) REFERENCES parent (id);",
+            expect: Expect::Match {
+                indexes: 0,
+                foreign_keys: 2,
+            },
+        },
+        Case {
+            name: "primary_not_null_fk",
+            sql: "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES parent (id));",
+            expect: Expect::Match {
+                indexes: 0,
+                foreign_keys: 1,
+            },
+        },
+        Case {
+            name: "explicit_index",
+            sql: "CREATE TABLE t (a int, b int); CREATE INDEX ON t (a); CREATE INDEX t_a_idx ON t (b);",
+            expect: Expect::SameError,
+        },
+        Case {
+            name: "explicit_partial",
+            sql: "CREATE TABLE t (a int); CREATE INDEX ON t (a); CREATE INDEX t_a_idx ON t (a) WHERE a > 0;",
+            expect: Expect::SameError,
+        },
+    ];
+    let long_sql = format!(
+        "CREATE TABLE \"{long_table}\" (a int); CREATE INDEX ON \"{long_table}\" (a); CREATE INDEX ON \"{long_table}\" (a) WHERE a > 0;"
+    );
+    let unicode_sql = format!(
+        "CREATE TABLE \"{unicode_table}\" (a int); CREATE INDEX ON \"{unicode_table}\" (a); CREATE INDEX ON \"{unicode_table}\" (a) WHERE a > 0;"
+    );
+    let node = Postgres::default().with_tag("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        let mut residue = Vec::new();
+        for case in cases {
+            residue.push((case.name, compare_case(&pool, case).await?));
+        }
+        residue.push((
+            "long_ascii",
+            compare_case(
+                &pool,
+                Case {
+                    name: "long_ascii",
+                    sql: &long_sql,
+                    expect: Expect::Match {
+                        indexes: 1,
+                        foreign_keys: 0,
+                    },
+                },
+            )
+            .await?,
+        ));
+        residue.push((
+            "unicode_boundary",
+            compare_case(
+                &pool,
+                Case {
+                    name: "unicode_boundary",
+                    sql: &unicode_sql,
+                    expect: Expect::Match {
+                        indexes: 1,
+                        foreign_keys: 0,
+                    },
+                },
+            )
+            .await?,
+        ));
+        eprintln!("case\tresult");
+        for (name, result) in &residue {
+            eprintln!("{name}\t{result}");
+        }
+        Ok(())
+    })
+}
+
+enum Expect {
+    Match { indexes: usize, foreign_keys: usize },
+    SameError,
+}
+
+struct Case<'a> {
+    name: &'a str,
+    sql: &'a str,
+    expect: Expect,
+}
+
+async fn compare_case(pool: &Pool, case: Case<'_>) -> Result<String, Box<dyn Error + 'static>> {
+    let (_temp, dir) = migrations(&[("V1__objects.sql", case.sql)])?;
+    let plain_schema = format!("{}_plain", case.name);
+    let bulk_schema = format!("{}_bulk", case.name);
+    let plain = migrator(&dir, &plain_schema).up(pool).await;
+    let deferred_migrator = migrator(&dir, &bulk_schema);
+    let deferred = deferred_migrator
+        .up_deferred(pool, &DeferPolicy::default())
+        .await;
+    match case.expect {
+        Expect::SameError => {
+            let plain_state = sqlstate(plain.expect_err("plain execution must fail"));
+            let deferred_state = sqlstate(deferred.expect_err("deferred execution must fail"));
+            assert_eq!(plain_state, deferred_state, "{}", case.name);
+            let state = plain_state.expect("postgresql sqlstate");
+            Ok(state)
+        }
+        Expect::Match {
+            indexes,
+            foreign_keys,
+        } => {
+            plain?;
+            deferred?;
+            let status = deferred_migrator.deferred_status(pool).await?;
+            let pending = |kind| {
+                status
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.status == DeferredStatus::Pending && entry.kind == kind)
+                    .count()
+            };
+            assert_eq!(pending(DeferredKind::Index), indexes, "{}", case.name);
+            assert_eq!(
+                pending(DeferredKind::ForeignKey),
+                foreign_keys,
+                "{}",
+                case.name
+            );
+            deferred_migrator
+                .apply_deferred(pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert!(
+                deferred_migrator.verify_deferred(pool).await?.ok,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                deferred_migrator.deferred_status(pool).await?.pending,
+                0,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                index_definitions(pool, &bulk_schema).await?,
+                index_definitions(pool, &plain_schema).await?,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                constraint_definitions(pool, &bulk_schema).await?,
+                constraint_definitions(pool, &plain_schema).await?,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                comment_texts(pool, &bulk_schema).await?,
+                comment_texts(pool, &plain_schema).await?,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                history_rows(pool, &bulk_schema).await?,
+                history_rows(pool, &plain_schema).await?,
+                "{}",
+                case.name
+            );
+            Ok("match".to_owned())
+        }
+    }
+}
+
+fn sqlstate(error: SchemalaneError) -> Option<String> {
+    match error {
+        SchemalaneError::MigrationExecution { source, .. } => {
+            source.code().map(|code| code.code().to_owned())
+        }
+        _ => None,
+    }
+}
+
+async fn comment_texts(
+    pool: &Pool,
+    schema: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error + 'static>> {
+    strings(
+        pool,
+        "SELECT 'index ' || c.relname || ' ' || d.description \
+         FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_class c ON c.oid = d.objoid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE d.classoid = 'pg_catalog.pg_class'::regclass AND n.nspname = $1 \
+         AND c.relname NOT LIKE 'flyway_schema_history%' \
+         UNION ALL \
+         SELECT 'constraint ' || c.relname || ' ' || k.conname || ' ' || d.description \
+         FROM pg_catalog.pg_description d \
+         JOIN pg_catalog.pg_constraint k ON k.oid = d.objoid \
+         JOIN pg_catalog.pg_class c ON c.oid = k.conrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE d.classoid = 'pg_catalog.pg_constraint'::regclass AND n.nspname = $1 \
+         AND c.relname NOT LIKE 'flyway_schema_history%'",
+        &[&schema],
+    )
+    .await
+}
