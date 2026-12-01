@@ -932,17 +932,22 @@ fn concurrent_index_recording_blocks_replacement() -> TestResult {
         let mut holder = external.get().await?;
         let holder_tx = holder.transaction().await?;
         holder_tx.query_one("SELECT seq FROM bulk.flyway_schema_history_deferred FOR UPDATE", &[]).await?;
+        // Drop the snapshot before the table lock is released. CREATE INDEX
+        // CONCURRENTLY waits for it, and a later statement would publish another.
+        holder_tx.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
         writer_tx.commit().await?;
         drop(writer);
+        let observer = external.get().await?;
         tokio::time::timeout(Duration::from_secs(45), async {
             loop {
-                holder_tx.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
-                let found: bool = holder_tx.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE query LIKE 'UPDATE %created_oid%' AND wait_event_type = 'Lock')", &[]).await?.get(0);
+                observer.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
+                let found: bool = observer.query_one("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity WHERE query LIKE 'UPDATE %created_oid%' AND wait_event_type = 'Lock')", &[]).await?.get(0);
                 if found { break; }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok::<(), tokio_postgres::Error>(())
         }).await.expect("index completion must wait on the sidecar row")?;
+        drop(observer);
         let attacker = external.get().await?;
         let replace = tokio::spawn(async move { attacker.batch_execute("DROP INDEX bulk.target_idx; CREATE INDEX target_idx ON bulk.t(b)").await });
         tokio::time::timeout(Duration::from_secs(45), async {
@@ -1768,6 +1773,63 @@ fn ordinary_trigger_preserves_or_flushes_pending_work() -> TestResult {
             assert_eq!(bulk_triggers.len(), 1);
             assert_eq!(bulk_triggers, strings(&pool, trigger_sql, &[&plain]).await?);
         }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn enum_creation_keeps_prior_deferred_work_pending() -> TestResult {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[
+        (
+            "V1__base.sql",
+            "CREATE TABLE parent(id integer PRIMARY KEY); CREATE TABLE child(id integer PRIMARY KEY, parent_id integer);",
+        ),
+        (
+            "V2__objects.sql",
+            "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY(parent_id) REFERENCES parent(id); CREATE INDEX child_parent_idx ON child(parent_id); COMMENT ON INDEX child_parent_idx IS 'parent lookup'; COMMENT ON CONSTRAINT child_parent_fk ON child IS 'parent integrity'; CREATE TYPE first_mood AS ENUM ('calm', 'busy');",
+        ),
+        (
+            "V3__enum.sql",
+            "CREATE TYPE second_mood AS ENUM ('new', 'done');",
+        ),
+    ])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 3)?;
+        migrator(&dir, "enum_plain").up(&pool).await?;
+        let deferred = migrator(&dir, "enum_bulk");
+        deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+        let status = deferred.deferred_status(&pool).await?;
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::Index && entry.status == DeferredStatus::Pending));
+        assert!(status.entries.iter().any(|entry| entry.kind == DeferredKind::ForeignKey && entry.status == DeferredStatus::Pending));
+        for kind in [DeferredKind::IndexComment, DeferredKind::ForeignKeyComment] {
+            assert!(status.entries.iter().any(|entry| entry.kind == kind && entry.status == DeferredStatus::Pending));
+        }
+        assert_eq!(history_rows(&pool, "enum_bulk").await?, history_rows(&pool, "enum_plain").await?);
+        drop(deferred);
+        drop(pool);
+        let pool = create_pool(&db_url, 3)?;
+        let deferred = migrator(&dir, "enum_bulk");
+        deferred.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?;
+        assert!(deferred.verify_deferred(&pool).await?.ok);
+        assert_eq!(index_definitions(&pool, "enum_bulk").await?, index_definitions(&pool, "enum_plain").await?);
+        assert_eq!(constraint_definitions(&pool, "enum_bulk").await?, constraint_definitions(&pool, "enum_plain").await?);
+        let query = "SELECT t.typname || ':' || e.enumlabel FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace JOIN pg_catalog.pg_enum e ON e.enumtypid = t.oid WHERE n.nspname = $1 ORDER BY t.typname, e.enumsortorder";
+        assert_eq!(strings(&pool, query, &[&"enum_bulk"]).await?, strings(&pool, query, &[&"enum_plain"]).await?);
+        let comments = "SELECT 'index:' || c.relname || ':' || coalesce(pg_catalog.obj_description(c.oid, 'pg_class'), '') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'child_parent_idx' UNION ALL SELECT 'constraint:' || k.conname || ':' || coalesce(pg_catalog.obj_description(k.oid, 'pg_constraint'), '') FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace WHERE n.nspname = $1 AND k.conname = 'child_parent_fk'";
+        let actual_comments = strings(&pool, comments, &[&"enum_bulk"]).await?;
+        assert_eq!(actual_comments, strings(&pool, comments, &[&"enum_plain"]).await?);
+        assert!(actual_comments.contains("index:child_parent_idx:parent lookup"));
+        assert!(actual_comments.contains("constraint:child_parent_fk:parent integrity"));
+        drop(deferred);
+        drop(pool);
+        let pool = create_pool(&db_url, 3)?;
+        let resumed = migrator(&dir, "enum_bulk");
+        assert!(resumed.up(&pool).await?.applied.is_empty());
+        assert!(resumed.apply_deferred(&pool, &ApplyDeferredOptions::new()).await?.applied.is_empty());
+        assert_eq!(history_rows(&pool, "enum_bulk").await?, history_rows(&pool, "enum_plain").await?);
         Ok(())
     })
 }
