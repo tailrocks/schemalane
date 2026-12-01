@@ -46,7 +46,9 @@ inherits. For a table intentionally owned by a different superuser, pass
 writes, grant the writer the required DML privileges and `MAINTAIN` on the table.
 On PostgreSQL 16 and earlier, `UPDATE`, `DELETE`, or `TRUNCATE` also allows the
 lock. Existing history must have no user triggers, user rules, or row-level
-security, including `FORCE ROW LEVEL SECURITY`.
+security, including `FORCE ROW LEVEL SECURITY`. The containing schema must be
+owned by the session user, an inherited role, or a superuser so that an
+untrusted schema owner cannot change the name while history is in use.
 
 For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and
 foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,

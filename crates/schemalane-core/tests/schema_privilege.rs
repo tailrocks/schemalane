@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
-    DeferPolicy, MigrationObserver, MigrationStarted, RunReport, SchemalaneConfig, SchemalaneError,
-    SchemalaneMigrator,
+    DeferPolicy, MigrationObserver, MigrationStarted, RunReport, RustMigrationExecutor,
+    SchemalaneConfig, SchemalaneError, SchemalaneMigrator,
 };
 use tempfile::TempDir;
 use testcontainers_modules::{
@@ -150,9 +150,32 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         "INSERT INTO items VALUES (4)",
     )?;
     assert_eq!(migrator.up(&runner).await?.applied.len(), 1);
+    ddl.batch_execute("ALTER SCHEMA history_trust OWNER TO history_owner")
+        .await?;
+    assert_history_rejection(migrator.up(&runner).await, "Transfer schema ownership");
+    ddl.batch_execute("ALTER SCHEMA history_trust OWNER TO postgres")
+        .await?;
+
+    let snapshot = dir.path().join("V5__snapshot.sql");
+    fs::write(
+        &snapshot,
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT 'fixture'",
+    )?;
+    let error = migrator
+        .up(&runner)
+        .await
+        .expect_err("imported snapshots must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("Remove SET TRANSACTION SNAPSHOT"),
+        "{error}"
+    );
+    fs::remove_file(snapshot)?;
     drop(ddl);
 
     history_owner_change_is_rechecked(&admin, &runner, &dir).await?;
+    failed_migration_reports_history_rejection(&admin).await?;
 
     let deferred_dir = TempDir::new()?;
     fs::write(
@@ -171,6 +194,40 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         "{error}"
     );
     assert_eq!(history_rows(&admin, "history_trust_deferred").await?, 0);
+    Ok(())
+}
+
+async fn failed_migration_reports_history_rejection(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let script = "V1__failed.rs";
+    fs::write(
+        dir.path().join(script),
+        "// executor registered in the test",
+    )?;
+    let mut migrator = configured("history_trust_failed", dir.path());
+    migrator.register_rust_migration(
+        script,
+        RustMigrationExecutor::new(|client| {
+            Box::pin(async {
+                client
+                    .batch_execute("ALTER TABLE flyway_schema_history FORCE ROW LEVEL SECURITY")
+                    .await?;
+                client.batch_execute("SELECT 1 / 0").await
+            })
+        }),
+    );
+    let error = migrator
+        .up(admin)
+        .await
+        .expect_err("history diagnosis must reach the caller");
+    assert!(
+        matches!(error, SchemalaneError::FailedHistoryWrite { ref migration, ref history }
+        if matches!(&**migration, SchemalaneError::MigrationExecution { source, .. }
+            if source.code() == Some(&SqlState::DIVISION_BY_ZERO))
+        && history.to_string().contains("remove FORCE ROW LEVEL SECURITY")),
+        "{error}"
+    );
+    assert_eq!(history_rows(admin, "history_trust_failed").await?, 0);
     Ok(())
 }
 
@@ -809,7 +866,8 @@ async fn concurrent_spellings_keep_one_success_index(
             .await
             .map_err(|error| error.to_string())
     });
-    let saw_wait = wait_for_advisory_lock(&watcher).await?;
+    let saw_wait =
+        wait_for_history_index_lock(&watcher, &format!("index_lock.\"{stored}\"")).await?;
     let left_report = left_task.await?.map_err(std::io::Error::other)?;
     let right_report = right_task.await?.map_err(std::io::Error::other)?;
     assert!(
@@ -826,7 +884,7 @@ async fn concurrent_spellings_keep_one_success_index(
     Ok(())
 }
 
-async fn wait_for_advisory_lock(admin: &Pool) -> Result<bool, Box<dyn Error>> {
+async fn wait_for_history_index_lock(admin: &Pool, table: &str) -> Result<bool, Box<dyn Error>> {
     let started = std::time::Instant::now();
     loop {
         let seen: bool = admin
@@ -834,12 +892,11 @@ async fn wait_for_advisory_lock(admin: &Pool) -> Result<bool, Box<dyn Error>> {
             .await?
             .query_one(
                 "SELECT EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_stat_activity
-                    WHERE pid <> pg_backend_pid()
-                      AND wait_event_type = 'Lock'
-                      AND wait_event = 'advisory'
+                    SELECT 1 FROM pg_catalog.pg_locks
+                    WHERE relation = pg_catalog.to_regclass($1::text)
+                      AND mode = 'ShareUpdateExclusiveLock' AND NOT granted
                 )",
-                &[],
+                &[&table],
             )
             .await?
             .get(0);
@@ -869,6 +926,7 @@ fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator
         SchemalaneConfig::new()
             .with_schema(schema)
             .with_history_table(table)
+            .with_allow_superuser_history_owner(true)
             .with_migrations_dir(dir),
     )
 }

@@ -79,6 +79,17 @@ where
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     let statements = parse_sql_migration(sql)
         .map_err(|error| execution_failed(FailureKind::ClientParse, error))?;
+    if statements.iter().any(|statement| {
+        matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(pg_query::NodeEnum::VariableSetStmt(set)) if set.name == "TRANSACTION SNAPSHOT")
+    }) {
+        return Err(ExecutionFailure::before_begin(SchemalaneError::Validation(
+            format!(
+                "{} imports a transaction snapshot. Remove SET TRANSACTION SNAPSHOT so history validation can see current PostgreSQL catalog state",
+                migration.script
+            ),
+        )));
+    }
     let total_statements = statements.len();
     match resolve_sql_transaction_mode(&statements, &migration.script)
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?
@@ -140,13 +151,7 @@ where
                         .await
                         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
                 }
-                pg_query::NodeEnum::VariableSetStmt(_)
-                | pg_query::NodeEnum::VariableShowStmt(_)
-                | pg_query::NodeEnum::LockStmt(_)
-                | pg_query::NodeEnum::ListenStmt(_)
-                | pg_query::NodeEnum::NotifyStmt(_)
-                | pg_query::NodeEnum::UnlistenStmt(_)
-                | pg_query::NodeEnum::CheckPointStmt(_) => {}
+                node if is_snapshot_free(node) => {}
                 _ => break,
             }
         }
@@ -230,24 +235,11 @@ where
     let mut history_locked = false;
     for (index, statement) in statements.iter().enumerate() {
         ensure_lexical_settings(transaction).await?;
+        let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
         // A migration may choose REPEATABLE READ or SERIALIZABLE. Lock before
         // the first snapshot so the final catalog check cannot see older DDL.
         // Leave leading utilities free to set the transaction characteristics.
-        if !history_locked
-            && !matches!(
-                statement.node.as_ref().and_then(|node| node.node.as_ref()),
-                Some(
-                    pg_query::NodeEnum::ConstraintsSetStmt(_)
-                        | pg_query::NodeEnum::VariableSetStmt(_)
-                        | pg_query::NodeEnum::VariableShowStmt(_)
-                        | pg_query::NodeEnum::LockStmt(_)
-                        | pg_query::NodeEnum::ListenStmt(_)
-                        | pg_query::NodeEnum::NotifyStmt(_)
-                        | pg_query::NodeEnum::UnlistenStmt(_)
-                        | pg_query::NodeEnum::CheckPointStmt(_)
-                )
-            )
-        {
+        if !history_locked && !node.is_some_and(is_snapshot_free) {
             history_write.repository.lock(transaction).await?;
             history_locked = true;
         }
@@ -260,7 +252,7 @@ where
             continue;
         }
         if let Some(deferral) = deferral.as_deref_mut()
-            && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
+            && let Some(node) = node
         {
             deferral.flush_for(transaction, Some(node)).await?;
         }
@@ -311,6 +303,20 @@ where
         )
         .await?;
     Ok(())
+}
+
+fn is_snapshot_free(node: &pg_query::NodeEnum) -> bool {
+    matches!(
+        node,
+        pg_query::NodeEnum::ConstraintsSetStmt(_)
+            | pg_query::NodeEnum::VariableSetStmt(_)
+            | pg_query::NodeEnum::VariableShowStmt(_)
+            | pg_query::NodeEnum::LockStmt(_)
+            | pg_query::NodeEnum::ListenStmt(_)
+            | pg_query::NodeEnum::NotifyStmt(_)
+            | pg_query::NodeEnum::UnlistenStmt(_)
+            | pg_query::NodeEnum::CheckPointStmt(_)
+    )
 }
 
 async fn run_without_transaction<O>(

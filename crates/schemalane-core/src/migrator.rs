@@ -172,7 +172,7 @@ impl SchemalaneMigrator {
             }
             history_repository.ensure_table(client).await?;
             let installed_by = self.resolve_installed_by(client).await?;
-            let history = history_repository.load(client).await?;
+            let history = history_repository.load_checked(client).await?;
             Self::ensure_no_blocking_history(&migrations, &history)?;
             let mut deferral = if let Some(policy) = defer {
                 deferred_repository.ensure_table(client).await?;
@@ -554,38 +554,35 @@ impl SchemalaneMigrator {
                     });
                 }
                 Err(failure) => {
-                    let mut error_message = failure.error.to_string();
-                    // Only a non-transactional run may have committed part of the migration.
-                    // A rollback, a failure before BEGIN, and a client-side parse error leave
-                    // no row, matching the retry Flyway performs for those failures.
-                    if failure.records_failed_row() {
-                        match history_repository
-                            .insert_client(client, &history_write, execution_time_ms, false)
-                            .await
-                        {
-                            Ok(()) => *next_rank += 1,
-                            Err(insert_err) => {
-                                error_message = format!(
-                                    "{error_message} (additionally: failed to record failed history row: {insert_err})"
-                                );
-                            }
-                        }
-                    }
-                    let _ = next_rank;
-                    observer.on_migration_failed(&MigrationFailed {
-                        migration: migration_info,
-                        index: applied_index,
-                        total: total_to_apply,
-                        execution_time_ms,
-                        error: error_message,
-                    });
-                    return Err(match failure.error {
+                    let records_failed_row = failure.records_failed_row();
+                    let mut error = match failure.error {
                         SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
                             script: migration.script.clone(),
                             source,
                         },
                         other => other,
+                    };
+                    // Only a non-transactional run may have committed part of the migration.
+                    // A rollback, a failure before BEGIN, and a client-side parse error leave
+                    // no row, matching the retry Flyway performs for those failures.
+                    if records_failed_row
+                        && let Err(history) = history_repository
+                            .insert_client(client, &history_write, execution_time_ms, false)
+                            .await
+                    {
+                        error = SchemalaneError::FailedHistoryWrite {
+                            migration: Box::new(error),
+                            history: Box::new(history),
+                        };
+                    }
+                    observer.on_migration_failed(&MigrationFailed {
+                        migration: migration_info,
+                        index: applied_index,
+                        total: total_to_apply,
+                        execution_time_ms,
+                        error: error.to_string(),
                     });
+                    return Err(error);
                 }
             }
         }
