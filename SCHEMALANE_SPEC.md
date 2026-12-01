@@ -98,10 +98,23 @@ When `--migration-dir` points to a migration crate with `Cargo.toml`, CLI execut
 ### 2.3 Read-only Validation and Planning
 
 `validate` compares discovered migrations with database history without applying
-migrations. Failed history is invalid with exit code 4. Missing or checksum-mismatched
-history is invalid with exit code 3. Pending migrations are valid unless
-`--fail-on-pending` is set, which exits 5. Table output is the status report; JSON
-output is `{ "report": <status>, "validation": { "valid": <bool> } }`.
+migrations. Failed history is invalid with exit code 4, including a failed row
+whose version is newer than the local set. Flyway OSS 13.13.0 exits 0 and warns
+for that future failed row. Schemalane does not: a failed row means that migration
+did not succeed, and continuing would hide it. A missing older migration or a
+checksum mismatch is invalid with exit code 3. A successful versioned migration
+(`SQL`, `RUST`, `JDBC`, `SPRING_JDBC`, `CUSTOM`, or an undo type) whose version is
+newer than every local migration is future. It is allowed, and output warns, only
+when no local migration is pending. `BASELINE`, `SCHEMA`, and `DELETED` rows are
+never future and are not drift. The highest successful numeric `BASELINE` version
+covers every local version at or below it; those files are not pending and are not
+applied. If any applied row is future and any local migration is pending,
+`validate`, `plan`, `up`, and `up --defer` fail with exit code 2 and
+`resolved migration not applied`. With no local versioned migration, every
+successful versioned migration row that has a parseable version is future.
+`up --dry-run` and `RunReport.future` name those scripts. Other pending migrations
+are valid unless `--fail-on-pending` is set, which exits 5. Table output is the
+status report; JSON output is `{ "report": <status>, "validation": { "valid": <bool> } }`.
 
 `up --dry-run` runs the same discovery, executor-registration, history, drift,
 failed-history, SQL parsing, and transaction-mode gates as `up`, then outputs only
@@ -405,12 +418,27 @@ This produces byte-identical `checksum` values to Flyway for SQL files that don'
   - Checksum matches current local migration
 - `Pending`:
   - Local migration not present in successful history rows
+  - Its version is above any applied baseline
 - `Failed`:
   - History row exists with `success = false`
 - `Missing`:
-  - Successful history row has no corresponding local migration
+  - Successful versioned history row has no corresponding local migration
+  - Its version is absent, unparseable, or not newer than the highest local version
+  - `BASELINE`, `SCHEMA`, and `DELETED` rows are not missing
 - `ChecksumMismatch`:
   - Successful history row exists for same migration identity, checksum differs
+- `Future`:
+  - Successful versioned history row has no corresponding local migration
+  - Its type is a versioned migration, not `BASELINE`, `SCHEMA`, or `DELETED`
+  - Its version is newer than every local migration
+  - With no local versioned migration, every parseable applied version of a versioned migration is future
+- `BelowBaseline`:
+  - Local version is less than or equal to the highest successful numeric `BASELINE` version
+  - No successful history row exists for that script
+  - The file is not applied
+- `Baseline`:
+  - Successful history row of type `BASELINE`
+  - Not drift, and not a migration to apply
 
 ### 7.1 Drift Definition
 
@@ -418,6 +446,11 @@ Drift is any migration in:
 
 - `Missing`
 - `ChecksumMismatch`
+
+`Future`, `BelowBaseline`, and `Baseline` are not drift. A failed history row is still invalid
+when its version is newer than the local set, with exit code 4. Flyway OSS 13.13.0
+exits 0 and warns for that failed future row. Schemalane refuses it because the
+failed row means the migration did not succeed.
 
 ## 8. Exit Codes
 
