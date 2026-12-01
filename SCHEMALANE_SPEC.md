@@ -187,9 +187,11 @@ security, user triggers, rewrite rules, or inherited children. Roles that can as
 role, database superusers, and roles with `pg_write_all_data` remain trusted;
 `pg_write_all_data` bypasses table ACLs. Pending entries must match their
 migration statement and contain exactly one SQL statement.
-The sidecar's `seq` identity sequence must be owned by the table owner and have
-no privileges granted to other roles. Sidecar creation and validation run in a
-single transaction, so incompatible default privileges cause creation to roll back.
+The sidecar must have Schemalane's column definitions, defaults, primary key,
+and origin uniqueness constraint. Its `seq` identity sequence must be owned by
+the table owner and have no privileges granted to other roles. Sidecar creation
+and validation run in a single transaction, so incompatible default privileges
+cause creation to roll back.
 Migration files and objects in their search paths must also be trusted and stable.
 At recording and replay, each search-path schema must be owned by the migration
 role or a superuser, or by `pg_database_owner` when the database owner is the
@@ -399,17 +401,17 @@ CREATE INDEX IF NOT EXISTS "flyway_schema_history_s_idx"
 History operations require an ordinary, non-inherited table without partitions.
 Every mode checks the canonical column, default, constraint, and index
 definitions above. Foreign keys to or from the table, and any trigger, are
-rejected for the owner and for a delegated role. The history schema is trusted
-only when its owner is the effective role or a superuser. A schema owned by
-`pg_database_owner` uses the database owner for that check. No other role may
-have `CREATE`, including through membership. `up` and `fresh` change
-`search_path` only after the schema is trusted. `fresh` does not drop a schema
-that fails that check. The effective role must own the table for deferred
-operations. Outside deferred mode, explicit delegation allows a different owner
-of that same canonical table, with no triggers, rules, or row-level security
-policies. History may grant table and column privileges only to its owner and
-the effective role. See the README for required privileges and the 0.4.0
-upgrade path.
+rejected for the owner and for a delegated role. The history schema must be
+owned by the effective role, a superuser, or the database owner, including
+through `pg_database_owner`. Ordinary history operations with the effective
+role as table owner allow other roles to have `CREATE` on the schema. With
+explicit delegation, only the schema owner and effective role may have
+`CREATE`, including through membership. Deferred operations require the
+effective role to own the table and impose the schema restrictions in §2.4.
+History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
+`fresh` add the trusted schema to the migration search path for user SQL.
+History may grant table and column privileges only to its owner and the
+effective role. See the README for required privileges and the 0.4.0 upgrade path.
 
 A successful migration inserts one row with:
 
@@ -511,11 +513,11 @@ Execution sequence:
 
 1. Discover migrations and validate their metadata and Rust executor registration.
 2. Acquire the target's advisory lock.
-3. Refuse the target schema when its owner is not the effective role or a superuser,
-   or when another role has `CREATE`. Otherwise drop it with `CASCADE`, destroying every
-   object in it, then recreate the schema empty. Recreating the schema also resets its
-   ownership and ACLs to those established by the migration connection. An untrusted
-   schema is left in place.
+3. Check the existing schema and history against §6.2, and check the deferred
+   namespace restrictions in deferred mode. A failed check leaves the schema in
+   place. Otherwise drop it with `CASCADE` and recreate it empty. Recreating
+   the schema resets ownership and ACLs to those established by the migration
+   connection.
 4. Recreate `flyway_schema_history`.
 5. Apply every migration; SQL parsing and transaction-mode gates run as each migration
    is prepared for execution.

@@ -42,6 +42,7 @@ struct RelationProbe {
 }
 
 impl HistoryRepository {
+    const PIN_SEARCH_PATH: &'static str = "SET LOCAL search_path TO pg_catalog, pg_temp";
     const OWNER_WRITE_LOCK: (&'static str, &'static str) =
         ("SHARE UPDATE EXCLUSIVE", "ShareUpdateExclusiveLock");
     const SELECT_COLUMNS: &'static str = "\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"installed_on\"::text AS \"installed_on\", \"execution_time\", \"success\"";
@@ -68,10 +69,43 @@ impl HistoryRepository {
     pub(crate) async fn validate_schema(
         &self,
         client: &impl GenericClient,
+    ) -> Result<Option<u32>, SchemalaneError> {
+        let sql = schema_trust_sql(
+            "n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name",
+            "$3 OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class h
+                WHERE h.relnamespace OPERATOR(pg_catalog.=) n.oid
+                  AND h.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text::pg_catalog.name
+                  AND h.relowner OPERATOR(pg_catalog.<>) actor.oid
+            )",
+        );
+        let row = client
+            .query_opt(&sql, &[&self.schema, &self.history_table, &self.deferred])
+            .await?;
+        row.map(|row| {
+            self.reject_untrusted_schema(&row)?;
+            Ok(row.get("namespace"))
+        })
+        .transpose()
+    }
+
+    pub(crate) async fn drop_schema_for_fresh(
+        &self,
+        client: &mut Client,
     ) -> Result<(), SchemalaneError> {
-        let sql = schema_trust_sql("n.nspname = $1::text::name");
-        let row = client.query_opt(&sql, &[&self.schema]).await?;
-        self.reject_untrusted_schema(row)
+        let transaction = self.transaction(client, None).await?;
+        if let Some(namespace) = self.validate_schema(&transaction).await? {
+            if let Some(probe) = self.probe(&transaction).await? {
+                self.reject_irregular(&probe)?;
+                self.lock_and_validate(&transaction).await?;
+            }
+            self.pin_schema(&transaction, namespace).await?;
+            self.validate_schema(&transaction).await?;
+            let sql = format!("DROP SCHEMA {} CASCADE", quote_ident(&self.schema));
+            transaction.batch_execute(&sql).await?;
+        }
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn probe(
@@ -109,9 +143,6 @@ impl HistoryRepository {
         lock_mode: &str,
         require_success_index: bool,
     ) -> Result<LockedHistory, SchemalaneError> {
-        transaction
-            .batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")
-            .await?;
         let row = transaction
             .query_opt(
                 "SELECT c.oid, c.relnamespace AS namespace,
@@ -167,27 +198,7 @@ impl HistoryRepository {
         if let Some(reason) = self.relation_rejection(&row, is_owner) {
             return Err(self.untrusted(&reason));
         }
-        // Rename takes AccessExclusiveLock on the schema object. FOR SHARE on
-        // pg_namespace needs UPDATE, which only a superuser has. This call locks
-        // the same object with AccessShareLock and is executable by the migration role.
-        let schema_pinned: bool = transaction
-            .query_one(
-                "SELECT (pg_catalog.pg_get_object_address(
-                            'schema',
-                            ARRAY[n.nspname]::pg_catalog.text[],
-                            ARRAY[]::pg_catalog.text[]
-                        )).objid = n.oid
-                 FROM pg_catalog.pg_namespace n
-                 WHERE n.oid = $1",
-                &[&namespace],
-            )
-            .await?
-            .get(0);
-        if !schema_pinned {
-            return Err(self.untrusted(
-                "the relation changed while acquiring its lock. Restore the history table and retry",
-            ));
-        }
+        self.pin_schema(transaction, namespace).await?;
         let pinned = transaction
             .query_one(
                 "SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS relation,
@@ -203,8 +214,13 @@ impl HistoryRepository {
                 "the relation changed while acquiring its lock. Restore the history table and retry",
             ));
         }
-        let trust_sql = schema_trust_sql("n.oid = $1");
-        self.reject_untrusted_schema(transaction.query_opt(&trust_sql, &[&namespace]).await?)?;
+        let trust_sql = schema_trust_sql("n.oid = $1", "$2");
+        let delegated = !is_owner;
+        self.reject_untrusted_schema(
+            &transaction
+                .query_one(&trust_sql, &[&namespace, &delegated])
+                .await?,
+        )?;
         let server_version = row.get("server_version");
         let canonical = transaction
             .query_one(
@@ -224,6 +240,34 @@ impl HistoryRepository {
         Ok(LockedHistory {
             relation: pinned.get("relation"),
         })
+    }
+
+    async fn pin_schema(
+        &self,
+        transaction: &Transaction<'_>,
+        namespace: u32,
+    ) -> Result<(), SchemalaneError> {
+        // Schema rename takes AccessExclusiveLock. FOR SHARE on pg_namespace
+        // requires UPDATE. This call instead takes AccessShareLock on the schema.
+        let pinned = transaction
+            .query_opt(
+                "SELECT (pg_catalog.pg_get_object_address(
+                            'schema',
+                            ARRAY[n.nspname]::pg_catalog.text[],
+                            ARRAY[]::pg_catalog.text[]
+                        )).objid = n.oid
+                 FROM pg_catalog.pg_namespace n
+                 WHERE n.oid = $1 AND n.nspname = $2::pg_catalog.text::pg_catalog.name",
+                &[&namespace, &self.schema],
+            )
+            .await?;
+        if pinned.is_some_and(|row| row.get(0)) {
+            Ok(())
+        } else {
+            Err(self.untrusted(
+                "the relation changed while acquiring its lock. Restore the history table and retry",
+            ))
+        }
     }
 
     fn reject_irregular(&self, probe: &RelationProbe) -> Result<(), SchemalaneError> {
@@ -297,28 +341,23 @@ impl HistoryRepository {
         None
     }
 
-    fn reject_untrusted_schema(
-        &self,
-        row: Option<tokio_postgres::Row>,
-    ) -> Result<(), SchemalaneError> {
-        let Some(row) = row else {
-            return Ok(());
-        };
-        let owner_trusted = row.get::<_, bool>("owner_trusted");
-        let other_create = row.get::<_, bool>("other_create");
-        if owner_trusted && !other_create {
-            return Ok(());
-        }
-        let owner: String = row.get("schema_owner");
-        let reason = if owner_trusted {
-            "another role has CREATE on the schema. Revoke CREATE from every role except the schema owner and the effective role"
-        } else {
+    fn reject_untrusted_schema(&self, row: &tokio_postgres::Row) -> Result<(), SchemalaneError> {
+        if !row.get::<_, bool>("owner_trusted") {
+            let owner: String = row.get("schema_owner");
             return Err(self.untrusted(&format!(
-                "schema owner {} can change the history table's qualified name. Use a schema owned by the effective role or a superuser",
+                "schema owner {} can change the history table's qualified name. Use a schema owned by the effective role, a superuser, or the database owner",
                 quote_ident(&owner)
             )));
-        };
-        Err(self.untrusted(reason))
+        }
+        if row.get::<_, bool>("other_create") {
+            let reason = if self.deferred {
+                "another role has CREATE on the schema. Revoke CREATE from every role except the schema owner and the effective role before using deferred metadata"
+            } else {
+                "another role has CREATE on the schema. Run as the history table owner or revoke CREATE from all untrusted roles before using delegated history ownership"
+            };
+            return Err(self.untrusted(reason));
+        }
+        Ok(())
     }
 
     fn untrusted(&self, reason: &str) -> SchemalaneError {
@@ -609,14 +648,15 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        if let Some(probe) = self.probe(transaction).await? {
-            self.reject_irregular(&probe)?;
-        }
-        self.lock(transaction).await?;
         let migration_path: String = transaction
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
             .get(0);
+        transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
+        if let Some(probe) = self.probe(transaction).await? {
+            self.reject_irregular(&probe)?;
+        }
+        self.lock(transaction).await?;
         let locked = self
             .require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
             .await?;
@@ -696,11 +736,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 self.qualified
             )));
         }
-        Ok(client
+        let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
-            .await?)
+            .await?;
+        transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
+        Ok(transaction)
     }
 }
 use crate::SchemalaneError;
@@ -711,40 +753,44 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 
-fn schema_trust_sql(predicate: &str) -> String {
+fn schema_trust_sql(predicate: &str, check_create_grants: &str) -> String {
+    // Startup calls this outside the pinned history transaction.
     format!(
-        "SELECT owner_role.rolname::text AS schema_owner,
-                (owner_resolved.rolsuper OR owner_resolved.oid = actor.oid) AS owner_trusted,
-                EXISTS (
+        "SELECT n.oid AS namespace, owner_role.rolname::pg_catalog.text AS schema_owner,
+                (owner_resolved.rolsuper
+                 OR owner_resolved.oid OPERATOR(pg_catalog.=) actor.oid
+                 OR owner_resolved.oid OPERATOR(pg_catalog.=) db.datdba) AS owner_trusted,
+                CASE WHEN {check_create_grants} THEN EXISTS (
                     SELECT 1
                     FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) AS grant_row
-                    WHERE grant_row.privilege_type = 'CREATE'
-                      AND grant_row.grantee <> n.nspowner
-                      AND grant_row.grantee <> actor.oid
+                    WHERE grant_row.privilege_type OPERATOR(pg_catalog.=) 'CREATE'
+                      AND grant_row.grantee OPERATOR(pg_catalog.<>) n.nspowner
+                      AND grant_row.grantee OPERATOR(pg_catalog.<>) owner_resolved.oid
+                      AND grant_row.grantee OPERATOR(pg_catalog.<>) actor.oid
                       AND NOT EXISTS (
-                          SELECT 1 FROM pg_catalog.pg_roles grantee
-                          WHERE grantee.oid = grant_row.grantee AND grantee.rolsuper
+                          SELECT 1 FROM pg_catalog.pg_roles grantee WHERE
+                            grantee.oid OPERATOR(pg_catalog.=) grant_row.grantee AND grantee.rolsuper
                       )
                 ) OR EXISTS (
                     SELECT 1
                     FROM pg_catalog.pg_roles role
                     WHERE NOT role.rolsuper
-                      AND role.oid <> n.nspowner
-                      AND role.oid <> actor.oid
-                      AND role.rolname <> 'pg_database_owner'
+                      AND role.oid OPERATOR(pg_catalog.<>) n.nspowner
+                      AND role.oid OPERATOR(pg_catalog.<>) owner_resolved.oid
+                      AND role.oid OPERATOR(pg_catalog.<>) actor.oid
+                      AND role.rolname OPERATOR(pg_catalog.<>) 'pg_database_owner'
                       AND (
                           pg_catalog.has_schema_privilege(role.oid, n.oid, 'CREATE')
                           OR pg_catalog.has_schema_privilege(role.oid, n.oid, 'CREATE WITH GRANT OPTION')
                       )
-                ) AS other_create
+                ) ELSE FALSE END AS other_create
          FROM pg_catalog.pg_namespace n
-         JOIN pg_catalog.pg_roles owner_role ON owner_role.oid = n.nspowner
-         JOIN pg_catalog.pg_roles owner_resolved ON owner_resolved.oid = CASE
-             WHEN owner_role.rolname = 'pg_database_owner' THEN (
-                 SELECT d.datdba FROM pg_catalog.pg_database d
-                 WHERE d.datname = pg_catalog.current_database()
-             ) ELSE owner_role.oid END
-         JOIN pg_catalog.pg_roles actor ON actor.rolname = current_user
+         JOIN pg_catalog.pg_database db ON db.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+         JOIN pg_catalog.pg_roles owner_role ON owner_role.oid OPERATOR(pg_catalog.=) n.nspowner
+         JOIN pg_catalog.pg_roles owner_resolved ON owner_resolved.oid OPERATOR(pg_catalog.=) CASE
+             WHEN owner_role.rolname OPERATOR(pg_catalog.=) 'pg_database_owner'
+             THEN db.datdba ELSE owner_role.oid END
+         JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
          WHERE {predicate}"
     )
 }
@@ -977,7 +1023,8 @@ pub(crate) async fn intended_present(
             client
                 .query_one(
                     "SELECT EXISTS (
-                        SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::text::name
+                        SELECT 1 FROM pg_catalog.pg_namespace
+                        WHERE nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name
                     ) AS present",
                     &[&name],
                 )
@@ -1035,9 +1082,10 @@ async fn success_column_indexed(
                 FROM pg_catalog.pg_class t
                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
                 JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
                 WHERE n.nspname = $1::text::name
                   AND t.relname = $2::text::name
-                  AND pg_catalog.pg_get_indexdef(i.indexrelid, 1, true) = 'success'
+                  AND a.attname = 'success' AND NOT a.attisdropped
             )",
             &[&schema, &table],
         )

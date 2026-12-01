@@ -405,7 +405,8 @@ impl SchemalaneMigrator {
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
-            self.reset_target_schema(client).await?;
+            history_repository.drop_schema_for_fresh(client).await?;
+            self.ensure_target_schema(client).await?;
             self.set_search_path(client).await?;
             if defer.is_some() {
                 deferred_repository.validate_namespace(client).await?;
@@ -922,19 +923,6 @@ impl SchemalaneMigrator {
             .await?;
         let current_user: String = row.get("current_user");
         Ok(current_user)
-    }
-
-    /// Drop the configured target schema (CASCADE) and recreate it empty.
-    /// `fresh` is scoped to this single schema per `SCHEMALANE_SPEC.md` §9 —
-    /// it must never touch other schemas in the database.
-    async fn reset_target_schema(&self, client: &Client) -> Result<(), SchemalaneError> {
-        self.history_repository().validate_schema(client).await?;
-        let sql = format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE",
-            quote_ident(&self.config.schema)
-        );
-        client.batch_execute(&sql).await?;
-        self.ensure_target_schema(client).await
     }
 }
 
