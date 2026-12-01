@@ -4,6 +4,15 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+### Security
+
+- Validate the ownership, grants, and canonical structure of migration history
+  before reading or writing it. Hold a PostgreSQL relation lock through
+  validation and use. Delegated history ownership now requires explicit opt-in
+  and a schema with restricted `CREATE` grants (#62).
+
 ### Breaking changes
 
 - The history schema must be owned by the effective role, a superuser, or the
@@ -28,21 +37,29 @@ All notable changes to Schemalane are documented here.
   for the lock, so `SELECT` alone cannot support delegated reads. For all history
   modes, revoke table and column grants to roles other than the history owner
   and runner.
+- Deferred operations also validate the canonical sidecar structure and its
+  identity sequence. Pending SQL migrations that import a transaction snapshot
+  with `SET TRANSACTION SNAPSHOT` now fail validation.
+- Rust callers constructing `SchemalaneConfig` with struct literals must supply
+  `allow_delegated_history_owner`. The constructor defaults to `false`.
 
 ### Fixed
 
-- Check history relation kind and ownership under a PostgreSQL lock held
-  through each history read or write.
-- A runner that can use the target schema and read history no longer needs
-  `CREATE` when the schema, history table, and history index already exist.
-  PostgreSQL checks that privilege before `IF NOT EXISTS`. Startup reads the
-  catalogs and creates an object only when it is missing. A missing object
-  still requires `CREATE`, and the error names that privilege. A concurrent
-  creator that wins the gap is treated as success (`duplicate_schema`,
-  `duplicate_table`, `duplicate_object`, or a catalog `unique_violation` such
-  as `pg_namespace_nspname_index`). Flyway does the same existence check
-  against `pg_namespace` and runs `CREATE SCHEMA` only when the schema is
-  absent.
+- Startup no longer requires `CREATE` for an existing target schema,
+  history table, or success index. It checks the catalogs first and creates
+  missing objects only, matching Flyway's schema existence check. The runner
+  still needs the privileges for any objects it creates, its history operations,
+  and the SQL in pending migrations (#60).
+
+### Upgrade from 0.4.0
+
+- Existing canonical 0.4.0 migration history can be reused in place. The
+  upgrade tests cover PostgreSQL 14, 15, 16, 17, 18, and 19, using a 0.4.0
+  history fixture with an applied migration and the release's success index.
+  They verify that the migration stays applied and the index is preserved.
+- Review the ownership and privilege changes above before upgrading. For a
+  separate login, configure `SET ROLE` to the history owner on every connection
+  or use the documented delegation option for ordinary migrations.
 
 ## [0.4.0] - 2026-12-01
 
