@@ -388,11 +388,12 @@ impl SchemalaneMigrator {
         let row = if entry.kind.is_index() {
             client
                 .query_opt(
-                    "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_catalog.pg_index i \
-                     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
-                     JOIN pg_catalog.pg_class r ON r.oid = i.indrelid \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
-                     WHERE n.nspname = $1 AND r.relname = $2 AND c.relname = $3 AND c.oid = $4",
+                    "SELECT (i.indisvalid AND i.indisready) AS valid FROM pg_catalog.pg_index i
+                     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid
+                     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) i.indrelid
+                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) r.relnamespace
+                     WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND r.relname OPERATOR(pg_catalog.=) $2
+                       AND c.relname OPERATOR(pg_catalog.=) $3 AND c.oid OPERATOR(pg_catalog.=) $4",
                     &[&schema, &entry.relation_name, &name, &entry.created_oid],
                 )
                 .await?
@@ -400,11 +401,12 @@ impl SchemalaneMigrator {
             let referenced = foreign_key_reference(&entry.sql)?;
             client
                 .query_opt(
-                    "SELECT k.convalidated AS valid FROM pg_catalog.pg_constraint k \
-                     JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
-                     WHERE n.nspname = $1 AND r.relname = $2 AND k.conname = $3 \
-                     AND k.contype = 'f' AND k.confrelid = pg_catalog.to_regclass($4) AND k.oid = $5",
+                    "SELECT k.convalidated AS valid FROM pg_catalog.pg_constraint k
+                     JOIN pg_catalog.pg_class r ON r.oid OPERATOR(pg_catalog.=) k.conrelid
+                     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) r.relnamespace
+                     WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND r.relname OPERATOR(pg_catalog.=) $2
+                       AND k.conname OPERATOR(pg_catalog.=) $3 AND k.contype OPERATOR(pg_catalog.=) 'f'
+                       AND k.confrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($4) AND k.oid OPERATOR(pg_catalog.=) $5",
                     &[
                         &schema,
                         &entry.relation_name,

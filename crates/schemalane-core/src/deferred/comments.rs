@@ -134,11 +134,13 @@ impl<'a> Target<'a> {
                 |schema| qualified_table(schema, table),
             );
             let row = client.query_opt(
-                "SELECT n.nspname::text FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = c.oid) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.conname = $2)",
+                "SELECT n.nspname::pg_catalog.text FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+                   AND c.relkind OPERATOR(pg_catalog.=) 'r'
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid OPERATOR(pg_catalog.=) c.oid)
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k
+                                   WHERE k.conrelid OPERATOR(pg_catalog.=) c.oid AND k.conname OPERATOR(pg_catalog.=) $2)",
                 &[&relation, &self.name],
             ).await?;
             return Ok(row.map_or_else(Vec::new, |row| vec![row.get(0)]));
@@ -149,7 +151,7 @@ impl<'a> Target<'a> {
             |schema| qualified_table(schema, self.name),
         );
         let row = client.query_one(
-            "SELECT pg_catalog.to_regclass($1) IS NOT NULL, pg_catalog.current_schemas(true)::text[]",
+            "SELECT pg_catalog.to_regclass($1) IS NOT NULL, pg_catalog.current_schemas(true)::pg_catalog.text[]",
             &[&index],
         ).await?;
         // If another object already resolves under this name, let the normal flush
@@ -394,7 +396,10 @@ pub(super) async fn finish_work(
         }
         let expected = value(comment)?;
         let literal: String = client
-            .query_one("SELECT pg_catalog.quote_nullable($1::text)", &[&expected])
+            .query_one(
+                "SELECT pg_catalog.quote_nullable($1::pg_catalog.text)",
+                &[&expected],
+            )
             .await?
             .get(0);
         let sql = if parent.kind.is_index() {
@@ -461,20 +466,24 @@ async fn check_catalog(
     let row = if parent.kind.is_index() {
         let index = name.map(|name| qualified_table(&parent.target_schema, name));
         client.query_opt(
-            "SELECT pg_catalog.obj_description(i.indexrelid, 'pg_class') IS NOT DISTINCT FROM $4::text \
-             FROM pg_catalog.pg_index i WHERE i.indrelid = pg_catalog.to_regclass($1) \
-             AND i.indexrelid = pg_catalog.to_regclass($2) AND i.indexrelid = $3",
-            &[&table, &index, &parent.created_oid, &expected],
+            "SELECT pg_catalog.obj_description(i.indexrelid, 'pg_class') FROM pg_catalog.pg_index i
+             WHERE i.indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+               AND i.indexrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2)
+               AND i.indexrelid OPERATOR(pg_catalog.=) $3",
+            &[&table, &index, &parent.created_oid],
         ).await?
     } else {
         client.query_opt(
-            "SELECT pg_catalog.obj_description(k.oid, 'pg_constraint') IS NOT DISTINCT FROM $4::text \
-             FROM pg_catalog.pg_constraint k WHERE k.conrelid = pg_catalog.to_regclass($1) \
-             AND k.conname = $2 AND k.oid = $3 AND k.contype = 'f' AND k.conparentid = 0",
-            &[&table, &name, &parent.created_oid, &expected],
+            "SELECT pg_catalog.obj_description(k.oid, 'pg_constraint') FROM pg_catalog.pg_constraint k
+             WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+               AND k.conname OPERATOR(pg_catalog.=) $2 AND k.oid OPERATOR(pg_catalog.=) $3
+               AND k.contype OPERATOR(pg_catalog.=) 'f' AND k.conparentid OPERATOR(pg_catalog.=) 0",
+            &[&table, &name, &parent.created_oid],
         ).await?
     };
-    Ok(row.map_or((false, false), |row| (true, row.get(0))))
+    Ok(row.map_or((false, false), |row| {
+        (true, row.get::<_, Option<&str>>(0) == expected)
+    }))
 }
 
 #[cfg(test)]

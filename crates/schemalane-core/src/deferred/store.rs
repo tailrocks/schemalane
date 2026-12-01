@@ -224,7 +224,19 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         entry: &NewEntry,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "INSERT INTO {} AS existing (\"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"sql\", \"installed_by\", \"idents\", \"search_path\", \"target_schema\", \"migration_checksum\", \"semantic_settings\") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (\"script\", \"statement_ordinal\", \"item_ordinal\") DO UPDATE SET \"sql\" = existing.\"sql\" WHERE (existing.\"version\", existing.\"kind\", existing.\"relation_schema\", existing.\"relation_name\", existing.\"referenced_relation\", existing.\"object_name\", existing.\"sql\", existing.\"idents\", existing.\"search_path\", existing.\"target_schema\", existing.\"migration_checksum\", existing.\"semantic_settings\") IS NOT DISTINCT FROM (EXCLUDED.\"version\", EXCLUDED.\"kind\", EXCLUDED.\"relation_schema\", EXCLUDED.\"relation_name\", EXCLUDED.\"referenced_relation\", EXCLUDED.\"object_name\", EXCLUDED.\"sql\", EXCLUDED.\"idents\", EXCLUDED.\"search_path\", EXCLUDED.\"target_schema\", EXCLUDED.\"migration_checksum\", EXCLUDED.\"semantic_settings\") RETURNING \"seq\"",
+            "INSERT INTO {} AS existing (\"version\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\",
+                 \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"sql\", \"installed_by\",
+                 \"idents\", \"search_path\", \"target_schema\", \"migration_checksum\", \"semantic_settings\")
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+             ON CONFLICT (\"script\", \"statement_ordinal\", \"item_ordinal\") DO UPDATE SET \"sql\" = existing.\"sql\"
+             WHERE pg_catalog.record_eq(
+                 ROW(existing.\"version\", existing.\"kind\", existing.\"relation_schema\", existing.\"relation_name\",
+                     existing.\"referenced_relation\", existing.\"object_name\", existing.\"sql\", existing.\"idents\",
+                     existing.\"search_path\", existing.\"target_schema\", existing.\"migration_checksum\", existing.\"semantic_settings\"),
+                 ROW(EXCLUDED.\"version\", EXCLUDED.\"kind\", EXCLUDED.\"relation_schema\", EXCLUDED.\"relation_name\",
+                     EXCLUDED.\"referenced_relation\", EXCLUDED.\"object_name\", EXCLUDED.\"sql\", EXCLUDED.\"idents\",
+                     EXCLUDED.\"search_path\", EXCLUDED.\"target_schema\", EXCLUDED.\"migration_checksum\", EXCLUDED.\"semantic_settings\")
+             ) RETURNING \"seq\"",
             self.qualified
         );
         let kind = entry.kind.as_str();
