@@ -38,6 +38,7 @@ Schemalane CLI namespace:
 - `schemalane init`
 - `schemalane migrate up`
 - `schemalane migrate status`
+- `schemalane migrate info` (alias for `status`)
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
 - `schemalane migrate repair`
@@ -57,6 +58,7 @@ Schemalane CLI namespace:
 - `--verbosity <minimal|compact|detailed>` (default: `minimal`; affects `up`
   and `fresh` progress output)
 - `--advisory-lock-id <i64>` (default: derived from target schema and history table)
+- `--allow-delegated-history-owner` (require the canonical history structure when the effective role differs from the owner)
 
 `--database-url` also reads `DATABASE_URL`. Its PostgreSQL `sslmode` supports
 `disable` (plaintext), `prefer` (verified TLS when offered, otherwise plaintext), and
@@ -393,6 +395,14 @@ CREATE INDEX IF NOT EXISTS "flyway_schema_history_s_idx"
 ```
 
 ### 6.2 Write Semantics
+
+History operations require an ordinary, non-inherited table without partitions.
+The effective role must own it for deferred operations. Outside deferred mode,
+explicit delegation allows a different owner when the table has the exact
+column, default, constraint, and index definitions above and has no triggers,
+rules, or row-level security policies. History may grant table and column
+privileges only to its owner and the effective role. See the README for required
+privileges and the 0.4.0 upgrade path.
 
 A successful migration inserts one row with:
 

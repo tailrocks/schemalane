@@ -40,7 +40,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
             CommonDbArgs {
                 schema,
                 history_table,
-                allow_superuser_history_owner,
+                allow_delegated_history_owner,
                 installed_by,
                 advisory_lock_id,
                 verbosity,
@@ -62,7 +62,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
                 database_url: database_url.as_deref(),
                 schema: &schema,
                 history_table: &history_table,
-                allow_superuser_history_owner,
+                allow_delegated_history_owner,
                 installed_by: installed_by.as_deref(),
                 advisory_lock_id,
                 command: &command,
@@ -88,7 +88,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
     let config = SchemalaneConfig::new()
         .with_schema(schema)
         .with_history_table(history_table)
-        .with_allow_superuser_history_owner(allow_superuser_history_owner)
+        .with_allow_delegated_history_owner(allow_delegated_history_owner)
         .with_migrations_dir(DEFAULT_SQL_DIR)
         .with_installed_by(installed_by)
         .with_advisory_lock_id(advisory_lock_id);

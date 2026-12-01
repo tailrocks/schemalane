@@ -67,7 +67,7 @@ impl EmbeddedRunner {
         let config = SchemalaneConfig::new()
             .with_schema(cli.common.schema)
             .with_history_table(cli.common.history_table)
-            .with_allow_superuser_history_owner(cli.common.allow_superuser_history_owner)
+            .with_allow_delegated_history_owner(cli.common.allow_delegated_history_owner)
             .with_migrations_dir(migrations_dir)
             .with_installed_by(cli.common.installed_by)
             .with_advisory_lock_id(cli.common.advisory_lock_id);
@@ -159,7 +159,7 @@ mod tests {
             database_url: Some("postgres://u:pw-classified@h/db"),
             schema: "public",
             history_table: "flyway_schema_history",
-            allow_superuser_history_owner: false,
+            allow_delegated_history_owner: false,
             installed_by: None,
             advisory_lock_id: None,
             command: &MigrateCommand::Up {
@@ -185,7 +185,7 @@ mod tests {
             database_url: Some("postgres://u:secret@h/db"),
             schema: "tenant",
             history_table: "history",
-            allow_superuser_history_owner: true,
+            allow_delegated_history_owner: true,
             installed_by: Some("tester"),
             advisory_lock_id: Some(42),
             command,
@@ -218,7 +218,7 @@ mod tests {
                 "tenant",
                 "--history-table",
                 "history",
-                "--allow-superuser-history-owner",
+                "--allow-delegated-history-owner",
                 "--installed-by",
                 "tester",
                 "--advisory-lock-id",
@@ -549,6 +549,19 @@ mod tests {
             assert_eq!(args.migration_dir, PathBuf::from(DEFAULT_MIGRATION_DIR));
             assert!(matches!(args.command, Some(MigrateCommand::Status { .. })));
         });
+    }
+
+    #[test]
+    fn parse_info_as_status() {
+        let cli = Cli::try_parse_from(["schemalane", "migrate", "info", "--fail-on-pending"])
+            .expect("info should parse");
+        assert!(matches!(
+            unwrap_migrate(cli).command,
+            Some(MigrateCommand::Status {
+                fail_on_pending: true,
+                ..
+            })
+        ));
     }
 
     #[test]

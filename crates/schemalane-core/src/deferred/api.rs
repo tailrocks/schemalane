@@ -179,11 +179,11 @@ impl SchemalaneMigrator {
             repository.validate_namespace(client).await?;
             let history = self.history_repository().for_deferred(true);
             let migrations = self.discover_migrations()?;
-            Self::ensure_no_blocking_history(&migrations, &history.load_checked(client).await?)?;
+            Self::ensure_no_blocking_history(&migrations, &history.load(client).await?)?;
             apply_session_settings(client, &options.session_settings).await?;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let entries = repository.load(client).await?;
-            let history_rows = history.load_checked(client).await?;
+            let history_rows = history.load(client).await?;
             Self::ensure_pending_origins(&entries, &migrations, &history_rows, false)?;
             if entries
                 .iter()

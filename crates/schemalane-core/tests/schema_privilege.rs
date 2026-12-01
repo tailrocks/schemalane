@@ -67,20 +67,94 @@ fn exact_history_contract_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "exact-history-contract", &exact_history_contract)
 }
 
+const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
+    (
+        "default",
+        "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT '2000-01-01'",
+        "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT now()",
+    ),
+    (
+        "check",
+        "ALTER TABLE contract.flyway_schema_history ADD CHECK (installed_rank >= 0)",
+        "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT flyway_schema_history_installed_rank_check",
+    ),
+    (
+        "generated",
+        "ALTER TABLE contract.flyway_schema_history ADD COLUMN extra_rank int GENERATED ALWAYS AS (installed_rank) STORED",
+        "ALTER TABLE contract.flyway_schema_history DROP COLUMN extra_rank",
+    ),
+    (
+        "domain",
+        "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE contract.rank_domain",
+        "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE integer",
+    ),
+    (
+        "exclusion",
+        "ALTER TABLE contract.flyway_schema_history ADD CONSTRAINT no_duplicate_rank EXCLUDE USING btree (installed_rank WITH =)",
+        "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT no_duplicate_rank",
+    ),
+    (
+        "attached partition",
+        "ALTER TABLE contract.history_parent ATTACH PARTITION contract.flyway_schema_history FOR VALUES FROM (0) TO (10)",
+        "ALTER TABLE contract.history_parent DETACH PARTITION contract.flyway_schema_history",
+    ),
+    (
+        "inactive policy",
+        "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true)",
+        "DROP POLICY history_policy ON contract.flyway_schema_history",
+    ),
+    (
+        "active policy",
+        "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true); ALTER TABLE contract.flyway_schema_history ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE contract.flyway_schema_history DISABLE ROW LEVEL SECURITY; DROP POLICY history_policy ON contract.flyway_schema_history",
+    ),
+    (
+        "incoming foreign key",
+        "ALTER TABLE contract.link ADD FOREIGN KEY (rank) REFERENCES contract.flyway_schema_history",
+        "ALTER TABLE contract.link DROP CONSTRAINT link_rank_fkey",
+    ),
+    (
+        "table grant",
+        "GRANT INSERT ON contract.flyway_schema_history TO other_reader",
+        "REVOKE INSERT ON contract.flyway_schema_history FROM other_reader",
+    ),
+    (
+        "column grant",
+        "GRANT UPDATE (success) ON contract.flyway_schema_history TO other_reader",
+        "REVOKE UPDATE (success) ON contract.flyway_schema_history FROM other_reader",
+    ),
+    (
+        "extra index",
+        "CREATE INDEX other_idx ON contract.flyway_schema_history (description)",
+        "DROP INDEX contract.other_idx",
+    ),
+    (
+        "view",
+        "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT ON contract.flyway_schema_history TO app_runner",
+        "DROP VIEW contract.flyway_schema_history; ALTER TABLE contract.history_saved RENAME TO flyway_schema_history",
+    ),
+];
+
 async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 2)?;
     let runner = create_runner(&admin, admin_url).await?;
     let dir = TempDir::new()?;
-    let migrator = with_superuser_history("contract", dir.path());
+    let migrator = with_delegated_history("contract", dir.path());
     fs::write(
         dir.path().join("V1__items.sql"),
-        "CREATE TABLE items (id int)",
+        "CREATE TABLE items (id int);\n",
     )?;
-    migrator.up(&admin).await?;
+    install_history(
+        &admin,
+        "contract",
+        "flyway_schema_history",
+        "flyway_schema_history_pk",
+        "flyway_schema_history_s_idx",
+    )
+    .await?;
     let ddl = admin.get().await?;
     ddl.batch_execute(
-        "GRANT USAGE ON SCHEMA contract TO app_runner;
-         GRANT SELECT, INSERT, MAINTAIN ON contract.flyway_schema_history TO app_runner;
+        "GRANT SELECT, INSERT, MAINTAIN ON contract.flyway_schema_history TO app_runner;
          CREATE ROLE other_reader;
          CREATE DOMAIN contract.rank_domain AS integer;
          CREATE TABLE contract.link (rank int REFERENCES contract.flyway_schema_history);
@@ -92,73 +166,7 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     .await?;
     migrator.up(&runner).await?;
     let mut failures = Vec::new();
-    for (case, add, remove) in [
-        (
-            "default",
-            "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT '2000-01-01'",
-            "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT now()",
-        ),
-        (
-            "check",
-            "ALTER TABLE contract.flyway_schema_history ADD CHECK (installed_rank >= 0)",
-            "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT flyway_schema_history_installed_rank_check",
-        ),
-        (
-            "generated",
-            "ALTER TABLE contract.flyway_schema_history ADD COLUMN extra_rank int GENERATED ALWAYS AS (installed_rank) STORED",
-            "ALTER TABLE contract.flyway_schema_history DROP COLUMN extra_rank",
-        ),
-        (
-            "domain",
-            "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE contract.rank_domain",
-            "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE integer",
-        ),
-        (
-            "exclusion",
-            "ALTER TABLE contract.flyway_schema_history ADD CONSTRAINT no_duplicate_rank EXCLUDE USING btree (installed_rank WITH =)",
-            "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT no_duplicate_rank",
-        ),
-        (
-            "attached partition",
-            "ALTER TABLE contract.history_parent ATTACH PARTITION contract.flyway_schema_history FOR VALUES FROM (0) TO (10)",
-            "ALTER TABLE contract.history_parent DETACH PARTITION contract.flyway_schema_history",
-        ),
-        (
-            "inactive policy",
-            "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true)",
-            "DROP POLICY history_policy ON contract.flyway_schema_history",
-        ),
-        (
-            "active policy",
-            "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true); ALTER TABLE contract.flyway_schema_history ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE contract.flyway_schema_history DISABLE ROW LEVEL SECURITY; DROP POLICY history_policy ON contract.flyway_schema_history",
-        ),
-        (
-            "incoming foreign key",
-            "ALTER TABLE contract.link ADD FOREIGN KEY (rank) REFERENCES contract.flyway_schema_history",
-            "ALTER TABLE contract.link DROP CONSTRAINT link_rank_fkey",
-        ),
-        (
-            "table grant",
-            "GRANT INSERT ON contract.flyway_schema_history TO other_reader",
-            "REVOKE INSERT ON contract.flyway_schema_history FROM other_reader",
-        ),
-        (
-            "column grant",
-            "GRANT UPDATE (success) ON contract.flyway_schema_history TO other_reader",
-            "REVOKE UPDATE (success) ON contract.flyway_schema_history FROM other_reader",
-        ),
-        (
-            "extra index",
-            "CREATE INDEX other_idx ON contract.flyway_schema_history (description)",
-            "DROP INDEX contract.other_idx",
-        ),
-        (
-            "view",
-            "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT ON contract.flyway_schema_history TO app_runner",
-            "DROP VIEW contract.flyway_schema_history; ALTER TABLE contract.history_saved RENAME TO flyway_schema_history",
-        ),
-    ] {
+    for &(case, add, remove) in HISTORY_SHAPE_CHANGES {
         ddl.batch_execute(add).await?;
         record_history_rejection(
             &mut failures,
@@ -174,6 +182,7 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
         );
         record_history_rejection(&mut failures, case, "up", migrator.up(&runner).await);
         ddl.batch_execute(remove).await?;
+        migrator.status(&runner).await?;
     }
 
     ddl.batch_execute(
@@ -181,11 +190,11 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
          ALTER ROLE app_runner NOINHERIT;
          GRANT history_owner TO app_runner WITH INHERIT FALSE;
          GRANT USAGE ON SCHEMA contract TO history_owner;
+         REVOKE ALL PRIVILEGES ON contract.flyway_schema_history FROM app_runner;
          ALTER TABLE contract.flyway_schema_history OWNER TO history_owner",
     )
     .await?;
-    let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
-    let mut role_config: tokio_postgres::Config = runner_url.parse()?;
+    let mut role_config = runner_config(admin_url)?;
     role_config.options("-c role=history_owner");
     let role_pool = configured_pool(role_config, 1)?;
     let identities: (String, String) = {
@@ -200,14 +209,30 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
         ("app_runner".to_owned(), "history_owner".to_owned())
     );
     let owner_migrator = configured("contract", dir.path());
-    if let Err(error) = owner_migrator.up(&role_pool).await {
-        failures.push(format!("effective owner after SET ROLE: {error}"));
+    fs::write(dir.path().join("V2__start.sql"), "SELECT 1")?;
+    match owner_migrator.up(&role_pool).await {
+        Ok(report) => {
+            assert_eq!(report.skipped, 1);
+            assert_eq!(report.applied.len(), 1);
+            assert_eq!(history_rows(&admin, "contract").await?, 2);
+        }
+        Err(error) => failures.push(format!("effective owner after SET ROLE: {error}")),
     }
+    ddl.batch_execute(
+        "GRANT SELECT, INSERT, MAINTAIN ON contract.flyway_schema_history TO app_runner",
+    )
+    .await?;
     if let Err(error) = migrator.up(&runner).await {
         failures.push(format!(
             "explicit delegation to a non-superuser owner: {error}"
         ));
     }
+    record_history_rejection(
+        &mut failures,
+        "delegated owner",
+        "up --defer",
+        migrator.up_deferred(&runner, &DeferPolicy::default()).await,
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
@@ -251,7 +276,7 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
 
     assert_history_rejection(
         migrator.up(&runner).await,
-        "--allow-superuser-history-owner",
+        "--allow-delegated-history-owner",
     );
     let plan_error = migrator
         .plan_up(&runner)
@@ -260,11 +285,11 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     assert!(
         plan_error
             .to_string()
-            .contains("--allow-superuser-history-owner"),
+            .contains("--allow-delegated-history-owner"),
         "{plan_error}"
     );
     assert_eq!(
-        with_superuser_history("history_trust", dir.path())
+        with_delegated_history("history_trust", dir.path())
             .up(&runner)
             .await?
             .applied
@@ -273,7 +298,9 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     );
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner")
         .await?;
-    assert_eq!(migrator.up(&admin).await?.skipped, 2);
+    assert_history_rejection(migrator.up(&admin).await, "owner \"pg_database_owner\"");
+    let delegated = with_delegated_history("history_trust", dir.path());
+    assert_eq!(delegated.up(&runner).await?.skipped, 2);
 
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
         .await?;
@@ -281,11 +308,12 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         dir.path().join("V3__insert.sql"),
         "INSERT INTO items VALUES (3)",
     )?;
-    reject_unsafe_history_metadata(&admin, &runner, &ddl, &migrator).await?;
+    reject_unsafe_history_metadata(&admin, &runner, &ddl, &migrator, &delegated).await?;
 
     ddl.batch_execute("GRANT history_owner TO app_runner")
         .await?;
-    assert_eq!(migrator.up(&runner).await?.applied.len(), 1);
+    assert_history_rejection(migrator.up(&runner).await, "owner \"history_owner\"");
+    assert_eq!(delegated.up(&runner).await?.applied.len(), 1);
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO app_runner")
         .await?;
     ddl.batch_execute("REVOKE history_owner FROM app_runner")
@@ -372,6 +400,7 @@ async fn reject_unsafe_history_metadata(
     runner: &Pool,
     ddl: &tokio_postgres::Client,
     migrator: &SchemalaneMigrator,
+    delegated: &SchemalaneMigrator,
 ) -> Result<(), Box<dyn Error>> {
     for (add, remove, diagnosis) in [
         (
@@ -399,17 +428,13 @@ async fn reject_unsafe_history_metadata(
         ddl.batch_execute(add).await?;
         assert_history_rejection(migrator.up(runner).await, "owner \"history_owner\"");
         assert_history_rejection(migrator.up(admin).await, "owner \"history_owner\"");
-        ddl.batch_execute("GRANT history_owner TO app_runner")
-            .await?;
-        assert_history_rejection(migrator.up(runner).await, diagnosis);
-        let error = migrator
+        assert_history_rejection(delegated.up(runner).await, diagnosis);
+        let error = delegated
             .repair(runner)
             .await
             .expect_err("repair must validate history");
         assert!(error.to_string().contains(diagnosis), "{error}");
         ddl.batch_execute(remove).await?;
-        ddl.batch_execute("REVOKE history_owner FROM app_runner")
-            .await?;
         assert_eq!(history_rows(admin, "history_trust").await?, 2);
     }
     Ok(())
@@ -730,8 +755,13 @@ async fn create_runner(admin: &Pool, admin_url: &str) -> Result<Pool, Box<dyn Er
         .await?
         .batch_execute("CREATE ROLE app_runner LOGIN PASSWORD 'runner'")
         .await?;
-    let runner_url = admin_url.replace("postgres:postgres@", "app_runner:runner@");
-    pool(&runner_url, 2)
+    configured_pool(runner_config(admin_url)?, 2)
+}
+
+fn runner_config(admin_url: &str) -> Result<tokio_postgres::Config, tokio_postgres::Error> {
+    admin_url
+        .replace("postgres:postgres@", "app_runner:runner@")
+        .parse()
 }
 
 async fn index_requires_create_on_schema(admin_url: &str) -> Result<(), Box<dyn Error>> {
@@ -799,7 +829,7 @@ async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
         SchemalaneConfig::new()
             .with_schema(schema)
             .with_history_table(table)
-            .with_allow_superuser_history_owner(true)
+            .with_allow_delegated_history_owner(true)
             .with_migrations_dir(dir.path()),
     );
     assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
@@ -818,7 +848,7 @@ async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
     client
         .batch_execute(&format!(
             "GRANT USAGE ON SCHEMA \"{schema_prefix}\" TO app_runner;
-             GRANT SELECT ON TABLE {qualified} TO app_runner;"
+             GRANT SELECT, MAINTAIN ON TABLE {qualified} TO app_runner;"
         ))
         .await?;
     let report = migrator.up(&runner).await?;
@@ -887,7 +917,7 @@ async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), B
         .await?
         .batch_execute(&format!(
             "GRANT USAGE ON SCHEMA spell_shared TO app_runner;
-             GRANT SELECT ON TABLE spell_shared.\"{stored}\" TO app_runner;"
+             GRANT SELECT, MAINTAIN ON TABLE spell_shared.\"{stored}\" TO app_runner;"
         ))
         .await?;
     let report = SchemalaneMigrator::new(
@@ -895,7 +925,7 @@ async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), B
             .with_schema("spell_shared")
             .with_history_table(&second)
             .with_migrations_dir(shared.path())
-            .with_allow_superuser_history_owner(true),
+            .with_allow_delegated_history_owner(true),
     )
     .up(&runner)
     .await?;
@@ -905,6 +935,13 @@ async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), B
         success_index_count(&admin, "spell_shared", &stored).await?,
         1
     );
+    admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "REVOKE SELECT, MAINTAIN ON TABLE spell_shared.\"{stored}\" FROM app_runner"
+        ))
+        .await?;
     let again = history_migrator("spell_shared", &second, shared.path())
         .up(&admin)
         .await?;
@@ -986,6 +1023,7 @@ async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn E
     assert_ne!(legacy, stored);
 
     install_history(&admin, "from_040", &history, &pk, &legacy).await?;
+    set_history_reader(&admin, "from_040", &history, true).await?;
     let report = migrate(&runner, "from_040", &history).await?;
     assert!(report.applied.is_empty(), "{:?}", report.applied);
     assert_eq!(report.skipped, 1);
@@ -997,6 +1035,7 @@ async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn E
         success_index_name(&admin, "from_040", &stored_table).await?,
         legacy
     );
+    set_history_reader(&admin, "from_040", &history, false).await?;
     let owner = migrate(&admin, "from_040", &history).await?;
     assert_eq!(owner.skipped, 1);
     assert_eq!(
@@ -1017,6 +1056,7 @@ async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn E
         stored
     );
     assert!(!relation_present(&admin, &format!("from_stored.\"{legacy}\"")).await?);
+    set_history_reader(&admin, "from_stored", &history, true).await?;
     let reader = migrate(&runner, "from_stored", &history).await?;
     assert!(reader.applied.is_empty(), "{:?}", reader.applied);
     assert_eq!(
@@ -1073,10 +1113,24 @@ async fn install_history(
                1, '1', 'items', 'SQL', 'V1__items.sql', {ITEMS_MIGRATION_CHECKSUM}, 'postgres', 0, true
              );
              CREATE TABLE {schema}.items (id int);
-             GRANT USAGE ON SCHEMA {schema} TO app_runner;
-             GRANT SELECT ON TABLE {schema}.\"{history}\" TO app_runner;"
+             GRANT USAGE ON SCHEMA {schema} TO app_runner;"
         ))
         .await?;
+    Ok(())
+}
+
+async fn set_history_reader(
+    admin: &Pool,
+    schema: &str,
+    history: &str,
+    grant: bool,
+) -> Result<(), Box<dyn Error>> {
+    let sql = if grant {
+        format!("GRANT SELECT, MAINTAIN ON TABLE {schema}.\"{history}\" TO app_runner")
+    } else {
+        format!("REVOKE SELECT, MAINTAIN ON TABLE {schema}.\"{history}\" FROM app_runner")
+    };
+    admin.get().await?.batch_execute(&sql).await?;
     Ok(())
 }
 
@@ -1200,7 +1254,7 @@ fn history_migrator(schema: &str, table: &str, dir: &Path) -> SchemalaneMigrator
         SchemalaneConfig::new()
             .with_schema(schema)
             .with_history_table(table)
-            .with_allow_superuser_history_owner(true)
+            .with_allow_delegated_history_owner(true)
             .with_migrations_dir(dir),
     )
 }
@@ -1224,14 +1278,14 @@ async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Err
         dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int);\n",
     )?;
-    let migrator = with_superuser_history("applied", dir.path());
+    let migrator = with_delegated_history("applied", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     admin
         .get()
         .await?
         .batch_execute(
             "GRANT USAGE ON SCHEMA applied TO app_runner;
-             GRANT SELECT ON TABLE applied.flyway_schema_history TO app_runner;
+             GRANT SELECT, MAINTAIN ON TABLE applied.flyway_schema_history TO app_runner;
              GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE applied.items TO app_runner;",
         )
         .await?;
@@ -1268,7 +1322,7 @@ async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Err
         drift_dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int); -- changed\n",
     )?;
-    let drift = with_superuser_history("applied", drift_dir.path());
+    let drift = with_delegated_history("applied", drift_dir.path());
     let error = drift
         .up(runner)
         .await
@@ -1327,7 +1381,7 @@ async fn pending_migration_leaves_no_partial_state(
         dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int);\n",
     )?;
-    let migrator = with_superuser_history("pending", dir.path());
+    let migrator = with_delegated_history("pending", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     admin
         .get()
@@ -1478,7 +1532,7 @@ async fn missing_index_requires_table_ownership(
         dir.path().join("V1__items.sql"),
         "CREATE TABLE items (id int);\n",
     )?;
-    let migrator = with_superuser_history("owned_table", dir.path());
+    let migrator = with_delegated_history("owned_table", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     admin
         .get()
@@ -1492,12 +1546,17 @@ async fn missing_index_requires_table_ownership(
     let error = migrator
         .up(runner)
         .await
-        .expect_err("a non-owner cannot replace the missing success index");
-    let (object, message) = expect_privilege(error, "table ownership");
-    assert!(object.contains("flyway_schema_history_s_idx"), "{object}");
-    assert!(message.contains("table ownership"), "{message}");
+        .expect_err("delegated history must already contain the success index");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+            if message.contains("does not match the Schemalane history table structure")),
+        "{error}"
+    );
     assert!(!relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
     assert_eq!(history_rows(admin, "owned_table").await?, 1);
+    set_history_reader(admin, "owned_table", "flyway_schema_history", false).await?;
+    assert_eq!(migrator.up(admin).await?.skipped, 1);
+    assert!(relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
     Ok(())
 }
 
@@ -1722,12 +1781,12 @@ fn configured(schema: &str, dir: &Path) -> SchemalaneMigrator {
     )
 }
 
-fn with_superuser_history(schema: &str, dir: &Path) -> SchemalaneMigrator {
+fn with_delegated_history(schema: &str, dir: &Path) -> SchemalaneMigrator {
     SchemalaneMigrator::new(
         SchemalaneConfig::new()
             .with_schema(schema)
             .with_migrations_dir(dir)
-            .with_allow_superuser_history_owner(true),
+            .with_allow_delegated_history_owner(true),
     )
 }
 

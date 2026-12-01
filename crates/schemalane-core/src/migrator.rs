@@ -172,7 +172,7 @@ impl SchemalaneMigrator {
             }
             history_repository.ensure_table(client).await?;
             let installed_by = self.resolve_installed_by(client).await?;
-            let history = history_repository.load_checked(client).await?;
+            let history = history_repository.load(client).await?;
             Self::ensure_no_blocking_history(&migrations, &history)?;
             let mut deferral = if let Some(policy) = defer {
                 deferred_repository.ensure_table(client).await?;
@@ -260,15 +260,9 @@ impl SchemalaneMigrator {
 
     /// Compares discovered migrations with schema history without changing either.
     pub async fn status(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
-        let client = pool.get().await?;
+        let mut client = pool.get().await?;
         let migrations = self.discover_migrations()?;
-        let history_repository = self.history_repository();
-
-        let history = if history_repository.exists(&client).await? {
-            history_repository.load(&client).await?
-        } else {
-            Vec::new()
-        };
+        let history = self.history_repository().load(&mut client).await?;
 
         Ok(build_status_report(
             &self.config.schema,
@@ -289,13 +283,8 @@ impl SchemalaneMigrator {
     /// at or below a baseline are not pending.
     pub async fn validate(&self, pool: &Pool) -> Result<StatusReport, SchemalaneError> {
         let migrations = self.discover_migrations()?;
-        let client = pool.get().await?;
-        let repository = self.history_repository();
-        let history = if repository.exists(&client).await? {
-            repository.load(&client).await?
-        } else {
-            Vec::new()
-        };
+        let mut client = pool.get().await?;
+        let history = self.history_repository().load(&mut client).await?;
         Self::ensure_no_blocking_history(&migrations, &history)?;
         Ok(build_status_report(
             &self.config.schema,
@@ -317,7 +306,7 @@ impl SchemalaneMigrator {
         let mut client = pool.get().await?;
         crate::sql_analysis::ensure_lexical_settings(&**client).await?;
         let repository = self.history_repository();
-        let history = repository.load_checked(&mut client).await?;
+        let history = repository.load(&mut client).await?;
         Self::ensure_no_blocking_history(&migrations, &history)?;
         self.ensure_no_pending_deferred(&client).await?;
         let latest = latest_history_by_script(&history);
@@ -836,7 +825,7 @@ impl SchemalaneMigrator {
         HistoryRepository::new(
             &self.config.schema,
             &self.config.history_table,
-            self.config.allow_superuser_history_owner,
+            self.config.allow_delegated_history_owner,
         )
     }
 

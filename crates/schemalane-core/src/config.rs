@@ -8,8 +8,8 @@ pub struct SchemalaneConfig {
     pub schema: String,
     /// Unqualified history-table name created inside `schema`.
     pub history_table: String,
-    /// Permit a history table owned by a superuser outside the session user's roles.
-    pub allow_superuser_history_owner: bool,
+    /// Permit an exact Schemalane history table owned by a different effective role.
+    pub allow_delegated_history_owner: bool,
     /// Directory containing versioned `.sql` and `.rs` migration files.
     pub migrations_dir: PathBuf,
     /// Optional value stored in history rows; defaults to the database user.
@@ -23,7 +23,7 @@ impl Default for SchemalaneConfig {
         Self {
             schema: "public".to_owned(),
             history_table: "flyway_schema_history".to_owned(),
-            allow_superuser_history_owner: false,
+            allow_delegated_history_owner: false,
             migrations_dir: PathBuf::from("./migrations"),
             installed_by: None,
             advisory_lock_id: None,
@@ -48,10 +48,10 @@ impl SchemalaneConfig {
         self.history_table = value.into();
         self
     }
-    /// Opt in to writing a history table owned by a different superuser.
+    /// Opt in to using a canonical history table owned by another role outside deferred mode.
     #[must_use]
-    pub const fn with_allow_superuser_history_owner(mut self, value: bool) -> Self {
-        self.allow_superuser_history_owner = value;
+    pub const fn with_allow_delegated_history_owner(mut self, value: bool) -> Self {
+        self.allow_delegated_history_owner = value;
         self
     }
     /// Sets the migration source directory.

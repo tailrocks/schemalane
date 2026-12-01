@@ -4,12 +4,25 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- All history reads and writes, including `status`, `info`, and `validate`, check
+  the history table against the effective PostgreSQL role. Inherited ownership
+  alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
+  history owner on every connection and keep their history rows. Deferred
+  commands require that ownership.
+- Outside deferred mode, anyone running as a different role, including when
+  history is superuser-owned, must explicitly opt in with
+  `--allow-delegated-history-owner` or
+  `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Delegated
+  history must match the Schemalane table structure and delegated reads now
+  require the same lock privilege as writes. Revoke table and column grants to
+  roles other than the owner and effective role.
+
 ### Fixed
 
-- History writers validate table ownership, user triggers and rules, and
-  row-level security under a PostgreSQL lock held through the write. A history
-  table owned by another superuser requires `--allow-superuser-history-owner`
-  or the corresponding Rust configuration option.
+- Check history relation kind and ownership under a PostgreSQL lock held
+  through each history read or write.
 - A runner that can use the target schema and read history no longer needs
   `CREATE` when the schema, history table, and history index already exist.
   PostgreSQL checks that privilege before `IF NOT EXISTS`. Startup reads the

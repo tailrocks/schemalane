@@ -32,6 +32,7 @@ Schemalane CLI supports:
 - `schemalane init`
 - `schemalane migrate up`
 - `schemalane migrate status`
+- `schemalane migrate info` (alias for `status`)
 - `schemalane migrate validate`
 - `schemalane migrate fresh`
 - `schemalane migrate repair`
@@ -39,16 +40,30 @@ Schemalane CLI supports:
 - `schemalane migrate deferred-status`
 - `schemalane migrate verify-deferred`
 
-The history table must be owned by the PostgreSQL session user or a role it
-inherits. For a table intentionally owned by a different superuser, pass
-`schemalane migrate --allow-superuser-history-owner up` or set
-`SchemalaneConfig::with_allow_superuser_history_owner(true)`. For delegated
-writes, grant the writer the required DML privileges and `MAINTAIN` on the table.
-On PostgreSQL 16 and earlier, `UPDATE`, `DELETE`, or `TRUNCATE` also allows the
-lock. Existing history must have no user triggers, user rules, or row-level
-security, including `FORCE ROW LEVEL SECURITY`. The containing schema must be
-owned by the session user, an inherited role, or a superuser so that an
-untrusted schema owner cannot change the name while history is in use.
+Schemalane checks the history relation before reading or writing it, including
+in `status`, `info`, and `validate`. Use an ordinary table without inheritance,
+partitions, user triggers, rules, or enabled row-level security. The containing
+schema must be owned by the effective PostgreSQL role (`current_user`) or a
+superuser. Table and column privileges may be granted only to the history owner
+and the effective role.
+
+Run as the history table owner. If your 0.4.0 deployment uses a separate login,
+grant it permission to `SET ROLE` to the history owner and select that role on
+every connection before running Schemalane. For the CLI, a connection URL can
+set `options=-c%20role%3Dhistory_owner`, substituting your role name. This works
+with a `NOINHERIT` login and keeps existing history rows. Deferred commands
+require the effective role to own the history table.
+
+Outside deferred mode, you can use a different owner with
+`schemalane migrate --allow-delegated-history-owner up` or
+`SchemalaneConfig::with_allow_delegated_history_owner(true)`. Delegated history
+must match the columns, types, default, constraints, and two indexes Schemalane
+creates. Generated columns, domains, triggers (including foreign key triggers),
+and row-level security policies are excluded. Grant the runner the privileges
+its operation uses (`SELECT` to read, `INSERT` to migrate, `DELETE` to repair)
+and `MAINTAIN` to hold the relation lock through validation and use. On
+PostgreSQL 16 and earlier, `UPDATE`, `DELETE`, or `TRUNCATE` supplies the lock
+privilege.
 
 For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and
 foreign keys until after data is loaded. Run `schemalane migrate apply-deferred`,
