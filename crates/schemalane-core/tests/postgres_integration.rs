@@ -866,6 +866,192 @@ fn failed_transactional_migration_leaves_no_history_row() -> Result<(), Box<dyn 
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn syntax_error_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    for version in ["18", "19"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        let temp = TempDir::new()?;
+        let migrations_dir = temp.path().join("migrations");
+        fs::create_dir_all(&migrations_dir)?;
+        let script = migrations_dir.join("V1__syntax.sql");
+        fs::write(&script, "CREATE TABLE syntax_kept (id int);\nSELEC 1;\n")?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let pool = create_pool(&db_url)?;
+            let migrator = SchemalaneMigrator::new(
+                SchemalaneConfig::new().with_migrations_dir(&migrations_dir),
+            );
+            let err = migrator
+                .up(&pool)
+                .await
+                .expect_err("syntax error fails the migration");
+            assert!(
+                matches!(err, SchemalaneError::Validation(ref message) if message.contains("failed to parse") || message.contains("failed to split")),
+                "{version}: {err}"
+            );
+            assert_eq!(history_count(&pool, "TRUE").await?, 0, "{version}");
+            assert!(!table_exists(&pool, "syntax_kept").await?, "{version}");
+            let retry = migrator
+                .up(&pool)
+                .await
+                .expect_err("syntax error is retried");
+            assert!(
+                matches!(retry, SchemalaneError::Validation(_)),
+                "{version}: {retry}"
+            );
+            fs::write(&script, "CREATE TABLE syntax_kept (id int);\n")?;
+            assert_eq!(migrator.up(&pool).await?.applied.len(), 1, "{version}");
+            assert!(table_exists(&pool, "syntax_kept").await?, "{version}");
+            assert_eq!(history_count(&pool, "\"success\"").await?, 1, "{version}");
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn failure_before_begin_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    for version in ["18", "19"] {
+        let node = Postgres::default().with_tag(version).start()?;
+        let db_url = connection_string(&node)?;
+        let temp = TempDir::new()?;
+        let migrations_dir = temp.path().join("migrations");
+        fs::create_dir_all(&migrations_dir)?;
+        write_rust_migration(&migrations_dir, "V1__session.rs")?;
+        write_migration(
+            &migrations_dir,
+            "V2__before_begin.sql",
+            "CREATE TABLE before_begin (id int);",
+        )?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let pool = create_pool(&db_url)?;
+            let mut migrator = SchemalaneMigrator::new(
+                SchemalaneConfig::new().with_migrations_dir(&migrations_dir),
+            );
+            migrator.register_rust_migration(
+                "V1__session.rs",
+                RustMigrationExecutor::new(|client| {
+                    Box::pin(async move {
+                        client
+                            .batch_execute("SET backslash_quote = on")
+                            .await
+                    })
+                }),
+            );
+            let err = migrator
+                .up(&pool)
+                .await
+                .expect_err("lexical settings fail before BEGIN");
+            assert!(
+                matches!(err, SchemalaneError::Validation(ref message) if message.contains("backslash_quote=on")),
+                "{version}: {err}"
+            );
+            assert_eq!(history_count(&pool, "NOT \"success\"").await?, 0, "{version}");
+            assert_eq!(history_count(&pool, "\"success\"").await?, 1, "{version}");
+            assert!(!table_exists(&pool, "before_begin").await?, "{version}");
+            let retry_pool = create_pool(&db_url)?;
+            assert_eq!(
+                migrator.up(&retry_pool).await?.applied.len(),
+                1,
+                "{version}"
+            );
+            assert!(table_exists(&retry_pool, "before_begin").await?, "{version}");
+            assert_eq!(
+                history_count(&retry_pool, "\"success\"").await?,
+                2,
+                "{version}"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn committed_script_failure_keeps_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    let node = Postgres::default().start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    write_migration(
+        &migrations_dir,
+        "V1__commit.sql",
+        "CREATE TABLE committed_kept (id int);\nCOMMIT;\nSELECT 1/0;\n",
+    )?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url)?;
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        let err = migrator
+            .up(&pool)
+            .await
+            .expect_err("statement after COMMIT fails");
+        assert!(
+            matches!(err, SchemalaneError::MigrationExecution { .. }),
+            "{err}"
+        );
+        assert!(table_exists(&pool, "committed_kept").await?);
+        assert_eq!(history_count(&pool, "NOT \"success\"").await?, 1);
+        let blocked = migrator
+            .up(&pool)
+            .await
+            .expect_err("failed row blocks retry");
+        assert!(
+            matches!(blocked, SchemalaneError::FailedHistory(_)),
+            "{blocked}"
+        );
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+/// `IGNORE NULLS` is valid PostgreSQL and rejected by the pinned `pg_query`.
+/// Re-parsing that rejection used to look like a non-transactional failure.
+const UNPARSEABLE_VALID_SQL: &str = "SELECT lag(1) IGNORE NULLS OVER ()";
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn unparseable_valid_sql_leaves_no_failed_row() -> Result<(), Box<dyn Error + 'static>> {
+    // PostgreSQL 19 accepts IGNORE NULLS. The pinned parser is PostgreSQL 18.
+    let node = Postgres::default().with_tag("19").start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    let migrations_dir = temp.path().join("migrations");
+    fs::create_dir_all(&migrations_dir)?;
+    write_migration(&migrations_dir, "V1__unparsed.sql", UNPARSEABLE_VALID_SQL)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url)?;
+        pool.get()
+            .await?
+            .batch_execute(UNPARSEABLE_VALID_SQL)
+            .await
+            .expect("PostgreSQL accepts the statement");
+        let migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(&migrations_dir));
+        let err = migrator
+            .up(&pool)
+            .await
+            .expect_err("client parse fails before execution");
+        assert!(
+            matches!(err, SchemalaneError::Validation(ref message) if message.contains("failed to parse") || message.contains("failed to split")),
+            "{err}"
+        );
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
+        let retry = migrator
+            .up(&pool)
+            .await
+            .expect_err("parse error is retried");
+        assert!(matches!(retry, SchemalaneError::Validation(_)), "{retry}");
+        assert_eq!(history_count(&pool, "TRUE").await?, 0);
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn existing_failed_history_row_still_blocks_until_repair() -> Result<(), Box<dyn Error + 'static>> {
     let node = Postgres::default().start()?;
     let db_url = connection_string(&node)?;

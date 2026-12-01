@@ -50,7 +50,9 @@ pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
 }
 
 use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
-use crate::execute::{Applied, execute_rust_migration, execute_sql_migration, millis_i32};
+use crate::execute::{
+    Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
+};
 use crate::history::latest_history_by_script;
 use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
 use crate::ident::quote_ident;
@@ -552,13 +554,12 @@ impl SchemalaneMigrator {
                         execution_time_ms,
                     });
                 }
-                Err(err) => {
-                    let mut error_message = err.to_string();
-                    // A rolled-back transaction never committed a history row. Recording one
-                    // afterwards would block the retry Flyway performs for the same failure.
-                    if !matches!(err, SchemalaneError::MixedStatements { .. })
-                        && !self.failure_rolled_back(migration)
-                    {
+                Err(failure) => {
+                    let mut error_message = failure.error.to_string();
+                    // Only a non-transactional run may have committed part of the migration.
+                    // A rollback, a failure before BEGIN, and a client-side parse error leave
+                    // no row, matching the retry Flyway performs for those failures.
+                    if failure.records_failed_row() {
                         match history_repository
                             .insert_client(client, &history_write, execution_time_ms, false)
                             .await
@@ -579,7 +580,7 @@ impl SchemalaneMigrator {
                         execution_time_ms,
                         error: error_message,
                     });
-                    return Err(match err {
+                    return Err(match failure.error {
                         SchemalaneError::Db(source) => SchemalaneError::MigrationExecution {
                             script: migration.script.clone(),
                             source,
@@ -763,7 +764,7 @@ impl SchemalaneMigrator {
         observer: &O,
         history_write: &HistoryWrite<'_>,
         deferral: Option<&mut Deferral<'_>>,
-    ) -> Result<Applied, SchemalaneError>
+    ) -> Result<Applied, ExecutionFailure>
     where
         O: MigrationObserver + ?Sized,
     {
@@ -790,11 +791,11 @@ impl SchemalaneMigrator {
                     .rust_migrations
                     .get(migration.script.as_str())
                     .ok_or_else(|| {
-                        SchemalaneError::Validation(format!(
+                        ExecutionFailure::before_begin(SchemalaneError::Validation(format!(
                             "missing Rust migration executor for script {} ({})",
                             migration.script,
                             path.display()
-                        ))
+                        )))
                     })?;
                 execute_rust_migration(client, executor, deferral).await?;
                 Ok(Applied::NeedsHistoryRow)
@@ -853,24 +854,6 @@ impl SchemalaneMigrator {
         }
         .await;
         Self::finish_locked_session(&session, lock_id, result).await
-    }
-
-    /// True when this migration's effects ran inside a transaction that rolled back.
-    fn failure_rolled_back(&self, migration: &DiscoveredMigration) -> bool {
-        match &migration.source {
-            MigrationSource::SqlFile { content, .. } => parse_sql_migration(content)
-                .ok()
-                .and_then(|statements| {
-                    resolve_sql_transaction_mode(&statements, &migration.script).ok()
-                })
-                .is_some_and(|mode| mode == SqlTransactionMode::Transactional),
-            MigrationSource::RustFile(_) => self
-                .rust_migrations
-                .get(migration.script.as_str())
-                .is_some_and(|executor| {
-                    executor.transaction_mode() == crate::RustTransactionMode::Transaction
-                }),
-        }
     }
 
     async fn ensure_no_pending_deferred(&self, client: &Client) -> Result<(), SchemalaneError> {
@@ -971,6 +954,19 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn client_parser_rejects_statement_postgres_accepts() {
+        let sql = "SELECT lag(1) IGNORE NULLS OVER ()";
+        let Err(error) = parse_sql_migration(sql) else {
+            panic!("pg_query accepted the statement");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to parse") || message.contains("failed to split"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn delegated_error_exit_code_is_forwarded_verbatim() {
