@@ -1,5 +1,7 @@
 //! The sidecar table that records deferred statements.
 
+use std::borrow::Cow;
+
 use tokio_postgres::{Client, GenericClient, Row};
 
 use super::classify::NewEntry;
@@ -15,7 +17,7 @@ pub(crate) struct DeferredRepository {
 }
 
 impl DeferredRepository {
-    const COLUMNS: &'static str = "\"seq\", \"version\", \"migration_checksum\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"resolved_name\", \"sql\", \"status\", \"applied_on\"::text AS \"applied_on\", \"execution_time\", \"flushed\", \"idents\", \"staged_oid\", \"created_oid\", \"index_started\", \"index_oid\", \"search_path\", \"target_schema\", \"semantic_settings\"";
+    const COLUMNS: &'static str = "\"seq\", \"version\", \"migration_checksum\", \"script\", \"statement_ordinal\", \"item_ordinal\", \"kind\", \"relation_schema\", \"relation_name\", \"referenced_relation\", \"object_name\", \"resolved_name\", \"sql\", \"status\", \"applied_on\"::pg_catalog.text AS \"applied_on\", \"execution_time\", \"flushed\", \"idents\", \"staged_oid\", \"created_oid\", \"index_started\", \"index_oid\", \"search_path\", \"target_schema\", \"semantic_settings\"";
 
     pub(crate) fn new(schema: &str, history_table: &str) -> Self {
         let table = bounded_name(history_table, "_deferred");
@@ -32,7 +34,6 @@ impl DeferredRepository {
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         let transaction = client.transaction().await?;
-        self.validate_namespace(&transaction).await?;
         if self.exists(&transaction).await? {
             transaction.commit().await?;
             return Ok(());
@@ -52,21 +53,21 @@ CREATE TABLE {table} (\
 \"referenced_relation\" VARCHAR(200),\
 \"object_name\" VARCHAR(200),\
 \"resolved_name\" VARCHAR(200),\
-\"sql\" TEXT NOT NULL,\
+\"sql\" pg_catalog.text NOT NULL,\
 \"status\" VARCHAR(10) NOT NULL DEFAULT 'pending',\
 \"installed_by\" VARCHAR(100) NOT NULL,\
-\"created_on\" TIMESTAMP NOT NULL DEFAULT now(),\
+\"created_on\" TIMESTAMP NOT NULL DEFAULT pg_catalog.now(),\
 \"applied_on\" TIMESTAMP,\
 \"execution_time\" INTEGER,\
 \"flushed\" BOOLEAN NOT NULL DEFAULT FALSE,\
-\"idents\" TEXT[] NOT NULL DEFAULT '{{}}',\
-\"staged_oid\" OID,\
-\"created_oid\" OID,\
+\"idents\" pg_catalog.text[] NOT NULL DEFAULT '{{}}',\
+\"staged_oid\" pg_catalog.oid,\
+\"created_oid\" pg_catalog.oid,\
 \"index_started\" BOOLEAN NOT NULL DEFAULT FALSE,\
-\"index_oid\" OID,\
-\"search_path\" TEXT NOT NULL,\
-\"semantic_settings\" TEXT[] NOT NULL,\
-\"target_schema\" TEXT NOT NULL,\
+\"index_oid\" pg_catalog.oid,\
+\"search_path\" pg_catalog.text NOT NULL,\
+\"semantic_settings\" pg_catalog.text[] NOT NULL,\
+\"target_schema\" pg_catalog.text NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"seq\"),\
 CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")\
 ); COMMENT ON TABLE {table} IS 'schemalane deferred sidecar v1'",
@@ -89,7 +90,25 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         &self,
         client: &impl GenericClient,
     ) -> Result<(), SchemalaneError> {
-        let row = client.query_opt("SELECT (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) OR (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'pg_database_owner') AND (SELECT datdba FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user))) AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a WHERE a.grantee <> n.nspowner AND a.privilege_type = 'CREATE') FROM pg_catalog.pg_namespace n WHERE n.nspname = $1", &[&self.schema]).await?;
+        let row = client
+            .query_opt(
+                "SELECT (n.nspowner OPERATOR(pg_catalog.=) actor.oid OR (
+                            n.nspowner OPERATOR(pg_catalog.=) database_owner.oid
+                            AND db.datdba OPERATOR(pg_catalog.=) actor.oid
+                        )) AND NOT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
+                            WHERE a.grantee OPERATOR(pg_catalog.<>) n.nspowner
+                              AND a.privilege_type OPERATOR(pg_catalog.=) 'CREATE'
+                        )
+                 FROM pg_catalog.pg_namespace n
+                 JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
+                 JOIN pg_catalog.pg_database db ON db.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+                 LEFT JOIN pg_catalog.pg_roles database_owner ON database_owner.rolname OPERATOR(pg_catalog.=) 'pg_database_owner'
+                 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name",
+                &[&self.schema],
+            )
+            .await?;
         if row.is_none_or(|row| row.get::<_, Option<bool>>(0) != Some(true)) {
             return Err(SchemalaneError::Validation(format!(
                 "schema {} is not trusted for deferred metadata (check owner and CREATE privileges)",
@@ -105,47 +124,39 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
     ) -> Result<bool, SchemalaneError> {
         self.validate_namespace(client).await?;
         let row = client
-            .query_one(
-                "SELECT c.oid IS NOT NULL AS exists, pg_catalog.obj_description(c.oid, 'pg_class') AS marker, \
-                 COALESCE(c.relkind = 'r' AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-                 AND (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) OR \
-                   (n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'pg_database_owner') \
-                    AND (SELECT datdba FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user))) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid) AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.confrelid = c.oid OR (k.conrelid = c.oid AND k.contype = 'f')) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a WHERE a.grantee <> n.nspowner AND a.privilege_type = 'CREATE') \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a WHERE a.grantee <> c.relowner) \
-                 AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
-                   JOIN pg_catalog.pg_depend d ON d.refobjid = a.attrelid AND d.refobjsubid = a.attnum AND d.deptype = 'i' \
-                     AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objsubid = 0 \
-                   JOIN pg_catalog.pg_class s ON s.oid = d.objid \
-                   WHERE a.attrelid = c.oid AND a.attname = 'seq' AND NOT a.attisdropped AND a.attidentity IN ('a', 'd') \
-                   AND s.relkind = 'S' AND s.relowner = c.relowner \
-                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(s.relacl, pg_catalog.acldefault('S', s.relowner))) x WHERE x.grantee <> s.relowner)) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x WHERE a.attrelid = c.oid AND x.grantee <> c.relowner), FALSE) AS trusted \
-                 FROM (SELECT pg_catalog.to_regclass($1::text) AS oid) target \
-                 LEFT JOIN pg_catalog.pg_class c ON c.oid = target.oid \
-                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace",
-                &[&self.qualified],
-            )
+            .query_one(include_str!("sidecar_trust.sql"), &[&self.qualified])
             .await?;
-        let exists: bool = row.get("exists");
+        let Some(oid) = row.get::<_, Option<u32>>("oid") else {
+            return Ok(false);
+        };
         let marker: Option<String> = row.get("marker");
-        if exists && marker.as_deref() != Some("schemalane deferred sidecar v1") {
+        if marker.as_deref() != Some("schemalane deferred sidecar v1") {
             return Err(SchemalaneError::Validation(format!(
                 "{} exists but is not a Schemalane deferred sidecar",
                 self.qualified
             )));
         }
-        if exists && !row.get::<_, bool>("trusted") {
+        if !row.get::<_, bool>("trusted") {
             return Err(SchemalaneError::Validation(format!(
                 "{} is not a trusted deferred sidecar (check owner, schema, sequence, privileges, rules, and triggers)",
                 self.qualified
             )));
         }
-        Ok(exists)
+        let server_version = row.get::<_, i32>("server_version");
+        let canonical = client
+            .query_one(
+                sidecar_shape_query(server_version).as_ref(),
+                &[&oid, &server_version],
+            )
+            .await?
+            .get::<_, Option<bool>>(0);
+        if canonical != Some(true) {
+            return Err(SchemalaneError::Validation(format!(
+                "{} does not match the Schemalane deferred sidecar structure",
+                self.qualified
+            )));
+        }
+        Ok(true)
     }
 
     /// Loads every entry in execution order; an absent table means no entries.
@@ -174,12 +185,11 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         &self,
         client: &impl GenericClient,
     ) -> Result<usize, SchemalaneError> {
-        if !self.has_marker(client).await? {
+        if !self.has_marker(client).await? || !self.exists(client).await? {
             return Ok(0);
         }
-        self.exists(client).await?;
         let query = format!(
-            "SELECT count(*) AS pending FROM {} WHERE \"status\" = 'pending'",
+            "SELECT pg_catalog.count(*) AS pending FROM {} WHERE \"status\" OPERATOR(pg_catalog.=) 'pending'",
             self.qualified
         );
         let count: i64 = client.query_one(&query, &[]).await?.get("pending");
@@ -190,8 +200,13 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         &self,
         client: &impl GenericClient,
     ) -> Result<bool, SchemalaneError> {
-        let row = client.query_one("SELECT pg_catalog.obj_description(pg_catalog.to_regclass($1::text), 'pg_class') = 'schemalane deferred sidecar v1'", &[&self.qualified]).await?;
-        Ok(row.get::<_, Option<bool>>(0) == Some(true))
+        let row = client
+            .query_one(
+                "SELECT pg_catalog.obj_description(pg_catalog.to_regclass($1::pg_catalog.text), 'pg_class')",
+                &[&self.qualified],
+            )
+            .await?;
+        Ok(row.get::<_, Option<&str>>(0) == Some("schemalane deferred sidecar v1"))
     }
 
     /// Records an entry once per origin; a retried migration does not duplicate it.
@@ -386,7 +401,7 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         kind: DeferredKind,
         oid: u32,
     ) -> Result<(), SchemalaneError> {
-        let clauses = "WHERE \"status\" = 'applied' AND \"kind\" = $1 AND \"created_oid\" = $2";
+        let clauses = "WHERE \"status\" OPERATOR(pg_catalog.=) 'applied' AND \"kind\" OPERATOR(pg_catalog.=) $1 AND \"created_oid\" OPERATOR(pg_catalog.=) $2";
         let lookup = format!("SELECT EXISTS (SELECT 1 FROM {} {clauses})", self.qualified);
         let kind = kind.as_str();
         let found: bool = client.query_one(&lookup, &[&kind, &oid]).await?.get(0);
@@ -399,6 +414,21 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         }
         Ok(())
     }
+}
+
+fn sidecar_shape_query(server_version: i32) -> Cow<'static, str> {
+    let query = include_str!("sidecar_shape.sql");
+    if server_version >= 180_000 {
+        return Cow::Borrowed(query);
+    }
+    let mut query = query.replace("k.conenforced", "true");
+    if server_version < 150_000 {
+        query = query.replace("i.indnullsnotdistinct", "false");
+    }
+    if server_version < 120_000 {
+        query = query.replace("a.attgenerated OPERATOR(pg_catalog.=) ''", "true");
+    }
+    Cow::Owned(query)
 }
 
 /// Where a deferred statement came from.

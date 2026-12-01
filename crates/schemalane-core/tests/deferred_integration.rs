@@ -14,7 +14,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
-use testcontainers::runners::SyncRunner;
+use testcontainers::{ImageExt, runners::SyncRunner};
 
 use tokio_postgres::NoTls;
 
@@ -2551,6 +2551,57 @@ fn sidecar_sequence_grants_are_rejected() -> TestResult {
         assert!(matches!(runner.deferred_status(&pool).await, Err(SchemalaneError::Validation(_))));
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn altered_sidecar_structure_is_rejected_before_loading() -> TestResult {
+    for version in ["11", "18"] {
+        let node = postgres(version)
+            .with_container_name(format!("schemalane-schema-owner5-sidecar-{version}"))
+            .start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[(
+            "V1__index.sql",
+            "CREATE TABLE t(a int); CREATE INDEX idx ON t(a);",
+        )])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 2)?;
+            let runner = migrator(&dir, "sidecar_shape");
+            runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+            let client = pool.get().await?;
+            let table = "sidecar_shape.flyway_schema_history_deferred";
+            for (change, restore) in [
+                (
+                    format!("ALTER TABLE {table} ADD COLUMN extra text"),
+                    format!("ALTER TABLE {table} DROP COLUMN extra"),
+                ),
+                (
+                    format!("ALTER TABLE {table} ALTER COLUMN status SET DEFAULT 'other'"),
+                    format!("ALTER TABLE {table} ALTER COLUMN status SET DEFAULT 'pending'"),
+                ),
+                (
+                    format!("CREATE INDEX extra_idx ON {table} (status)"),
+                    "DROP INDEX sidecar_shape.extra_idx".to_owned(),
+                ),
+            ] {
+                assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+                client.batch_execute(&change).await?;
+                let error = runner
+                    .deferred_status(&pool)
+                    .await
+                    .expect_err("altered sidecar structure must be rejected");
+                assert!(
+                    matches!(error, SchemalaneError::Validation(ref reason) if reason.contains("deferred sidecar structure")),
+                    "{version}: {change}: {error}"
+                );
+                client.batch_execute(&restore).await?;
+            }
+            assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
