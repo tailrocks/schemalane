@@ -173,6 +173,7 @@ where
 fn harmless_ddl(statement: &ParsedSqlStatement) -> bool {
     use pg_query::NodeEnum;
     match statement.node.as_ref().and_then(|node| node.node.as_ref()) {
+        Some(NodeEnum::CreateEnumStmt(_)) => true,
         Some(NodeEnum::CreateStmt(table)) => {
             table.inh_relations.is_empty()
                 && table.partbound.is_none()

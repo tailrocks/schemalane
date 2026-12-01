@@ -322,6 +322,7 @@ impl Deferral<'_> {
             node,
             Some(
                 NodeEnum::CreateStmt(_)
+                    | NodeEnum::CreateEnumStmt(_)
                     | NodeEnum::IndexStmt(_)
                     | NodeEnum::AlterTableStmt(_)
                     | NodeEnum::CommentStmt(_)
