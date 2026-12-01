@@ -9,7 +9,7 @@ use crate::deferred::{
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
-    resolve_sql_transaction_mode,
+    resolve_sql_transaction_mode, transaction_is_open,
 };
 use crate::{
     MigrationInfo, MigrationObserver, RustMigrationExecutor, RustTransactionMode, SchemalaneError,
@@ -181,7 +181,7 @@ where
             }
         },
         Err(error) => {
-            let kind = if owns_migration_transaction(&transaction).await {
+            let kind = if transaction_is_open(&transaction).await {
                 FailureKind::RolledBack
             } else {
                 FailureKind::NonTransactional
@@ -589,7 +589,7 @@ pub(crate) async fn execute_rust_migration(
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if let Err(error) = migration.up(client).await {
-        let kind = if owns_migration_transaction(&*client).await {
+        let kind = if transaction_is_open(&*client).await {
             FailureKind::RolledBack
         } else {
             FailureKind::NonTransactional
@@ -602,30 +602,6 @@ pub(crate) async fn execute_rust_migration(
         return Err(execution_failed(FailureKind::RolledBack, error));
     }
     Ok(())
-}
-
-/// True when the transaction opened for this migration is still current.
-///
-/// Called only after a failure. A query before the migration body would take a
-/// snapshot, and `SET TRANSACTION` must be that transaction's first command.
-/// An aborted transaction answers `25P02`. This uses the simple protocol: one
-/// extended-protocol statement is several messages, so its timestamps differ
-/// even when that statement started the transaction.
-async fn owns_migration_transaction(client: &impl GenericClient) -> bool {
-    match client
-        .simple_query("SELECT transaction_timestamp() IS DISTINCT FROM statement_timestamp()")
-        .await
-    {
-        Ok(messages) => messages.iter().any(|message| {
-            matches!(
-                message,
-                tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")
-            )
-        }),
-        Err(error) => {
-            error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
-        }
-    }
 }
 
 async fn flush_pending_in_transaction(

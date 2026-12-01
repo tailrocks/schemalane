@@ -255,12 +255,14 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
         // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
         // the 0.4.0 name, and only when this table has no success index yet.
-        if self.success_index_present(&transaction).await? {
-            transaction.commit().await?;
+        let index_present = self.success_index_present(&transaction).await?;
+        transaction.commit().await?;
+        if index_present {
             return Ok(());
         }
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
+        let mut transaction = history_transaction(client).await?;
         self.lock_and_validate(&transaction).await?;
         if !self.success_index_present(&transaction).await? {
             let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
@@ -421,6 +423,14 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
+        // A raw migration callback can leave a transaction open. PostgreSQL
+        // ignores a nested BEGIN, which could keep its old catalog snapshot.
+        if crate::sql_analysis::transaction_is_open(&*client).await {
+            return Err(SchemalaneError::Validation(format!(
+                "cannot write {} after {} left a transaction open. Finish the transaction in the migration before returning",
+                self.qualified, history.script
+            )));
+        }
         let transaction = history_transaction(client).await?;
         self.insert_transaction(&transaction, history, execution_time, success)
             .await?;

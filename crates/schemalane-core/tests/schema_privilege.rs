@@ -242,6 +242,28 @@ async fn failed_migration_reports_history_rejection(admin: &Pool) -> Result<(), 
         "{error}"
     );
     assert_eq!(history_rows(admin, "history_trust_failed").await?, 0);
+
+    let mut migrator = configured("history_trust_open", dir.path());
+    migrator.register_rust_migration(
+        script,
+        RustMigrationExecutor::new(|client| {
+            Box::pin(async {
+                client
+                    .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1")
+                    .await
+            })
+        }),
+    );
+    let error = migrator
+        .up(admin)
+        .await
+        .expect_err("history needs its own transaction");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+        if message.contains("left a transaction open")),
+        "{error}"
+    );
+    assert_eq!(history_rows(admin, "history_trust_open").await?, 0);
     Ok(())
 }
 
