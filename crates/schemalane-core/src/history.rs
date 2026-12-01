@@ -89,34 +89,21 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
         // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
         // the 0.4.0 name, and only when this table has no success index yet.
-        let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
-        let stored_index =
-            crate::ident::bounded_name(crate::ident::postgres_name(&self.history_table), "_s_idx");
-        let mut index_present = intended_present(
-            client,
-            CatalogObject::Index {
-                schema: &self.schema,
-                name: &index,
-                table: &self.history_table,
-            },
-        )
-        .await?;
-        if !index_present && stored_index != index {
-            index_present = intended_present(
-                client,
-                CatalogObject::Index {
-                    schema: &self.schema,
-                    name: &stored_index,
-                    table: &self.history_table,
-                },
-            )
+        if self.success_index_present(client).await? {
+            return Ok(());
+        }
+        // Spellings that PostgreSQL stores as one table do not share the
+        // migration advisory lock. Hold one lock for the stored name across
+        // the recheck and the create, then release it before returning.
+        let lock_id = success_index_lock_id(&self.schema, &self.history_table);
+        client
+            .query_one("SELECT pg_catalog.pg_advisory_lock($1)", &[&lock_id])
             .await?;
-        }
-        if !index_present {
-            index_present =
-                success_column_indexed(client, &self.schema, &self.history_table).await?;
-        }
-        if !index_present {
+        let created = async {
+            if self.success_index_present(client).await? {
+                return Ok(());
+            }
+            let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
             let qualified_index = qualified_table(&self.schema, &index);
             let ddl = format!(
                 "CREATE INDEX {} ON {} (\"success\")",
@@ -133,9 +120,47 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                     table: &self.history_table,
                 },
             )
-            .await?;
+            .await
         }
+        .await;
+        let unlocked = client
+            .query_one("SELECT pg_catalog.pg_advisory_unlock($1)", &[&lock_id])
+            .await;
+        created?;
+        unlocked?;
         Ok(())
+    }
+
+    async fn success_index_present(&self, client: &Client) -> Result<bool, SchemalaneError> {
+        let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
+        let stored_index =
+            crate::ident::bounded_name(crate::ident::postgres_name(&self.history_table), "_s_idx");
+        if intended_present(
+            client,
+            CatalogObject::Index {
+                schema: &self.schema,
+                name: &index,
+                table: &self.history_table,
+            },
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+        if stored_index != index
+            && intended_present(
+                client,
+                CatalogObject::Index {
+                    schema: &self.schema,
+                    name: &stored_index,
+                    table: &self.history_table,
+                },
+            )
+            .await?
+        {
+            return Ok(true);
+        }
+        success_column_indexed(client, &self.schema, &self.history_table).await
     }
 
     /// `to_regclass` hides every relation when the role cannot see the schema.
@@ -517,6 +542,18 @@ pub(crate) async fn intended_present(
     Ok(row.get("present"))
 }
 
+/// Advisory lock for the history table PostgreSQL stores.
+///
+/// Bit 62 keeps this key off the migration lock's namespace. The low bits are
+/// the stored schema and table, so spellings that truncate together share it.
+fn success_index_lock_id(schema: &str, history_table: &str) -> i64 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(crate::ident::postgres_name(schema).as_bytes());
+    hasher.update(&[0]);
+    hasher.update(crate::ident::postgres_name(history_table).as_bytes());
+    i64::from(hasher.finalize()) | (1 << 62)
+}
+
 async fn success_column_indexed(
     client: &impl GenericClient,
     schema: &str,
@@ -574,6 +611,31 @@ async fn relation_exists(
         )
         .await?;
     Ok(row.get("exists"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::success_index_lock_id;
+
+    #[test]
+    fn truncated_spellings_share_one_success_index_lock() {
+        let stored = format!("t{}", "雪".repeat(20));
+        let first = format!("{stored}雪_one");
+        let second = format!("{stored}雪_two");
+        assert_eq!(
+            success_index_lock_id("spell", &first),
+            success_index_lock_id("spell", &second)
+        );
+        assert_ne!(
+            success_index_lock_id("spell", &first),
+            success_index_lock_id("other", &first)
+        );
+        let schema = format!("s{}", "界".repeat(20));
+        assert_eq!(
+            success_index_lock_id(&format!("{schema}界_one"), &first),
+            success_index_lock_id(&format!("{schema}界_two"), &second)
+        );
+    }
 }
 
 pub(crate) fn latest_history_by_script(history: &[HistoryRow]) -> HashMap<&str, &HistoryRow> {
