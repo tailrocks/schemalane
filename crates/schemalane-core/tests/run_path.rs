@@ -159,7 +159,7 @@ async fn wait_for_task_signal<T, E>(
         tokio::select! {
             biased;
             result = &mut *task => Err(task_ended(result, description)),
-            _ = signal => Ok(()),
+            () = signal => Ok(()),
         }
     })
     .await;
@@ -167,7 +167,7 @@ async fn wait_for_task_signal<T, E>(
     match result {
         Ok(Ok(())) => {}
         Ok(Err(message)) => panic!("{message}"),
-        Err(_) => panic!("timed out waiting for {description}"),
+        Err(error) => panic!("timed out waiting for {description}: {error}"),
     }
 }
 
