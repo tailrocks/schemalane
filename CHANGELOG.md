@@ -4,6 +4,19 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `--defer-constraints` defers primary keys, unique constraints, and unique
+  indexes. Apply builds each key with `CREATE UNIQUE INDEX`, then promotes it
+  with `ADD CONSTRAINT ... USING INDEX`. The flag is off unless requested.
+  Two primary keys in one statement are not deferred, so PostgreSQL rejects the
+  statement inside its migration. A key is recorded before the foreign keys of
+  its statement. The deferred set gains the kinds `PRIMARY_KEY`,
+  `UNIQUE_CONSTRAINT`, `PK_COMMENT` and `UQ_COMMENT`. A Schemalane release
+  that predates them fails on `deferred-status`, `apply-deferred` and
+  `verify-deferred` once a sidecar holds such a row, so upgrade every tool that
+  reads the sidecar before turning the flag on.
+
 ## [0.5.1] - 2026-12-02
 
 ### Fixed
@@ -139,9 +152,6 @@ All notable changes to Schemalane are documented here.
 - Deferred secondary index and foreign-key creation for bulk loads, with CLI
   and library operations to apply, inspect, and verify the deferred set. Unique
   indexes can be deferred explicitly.
-- `--defer-constraints` defers primary keys, unique constraints, and unique
-  indexes. Apply builds each key with `CREATE UNIQUE INDEX`, then promotes it
-  with `ADD CONSTRAINT ... USING INDEX`. The flag is off unless requested.
 
 ### Fixed
 
