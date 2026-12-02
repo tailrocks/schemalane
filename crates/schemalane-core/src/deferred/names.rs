@@ -104,19 +104,36 @@ impl Namespace {
         self.allocate_relation(table, Some(&addition), "idx", false)
     }
 
+    /// Reserves the next `table_pkey` or `table_columns_key` name.
+    ///
+    /// A key owns an index of that name, so the name is also a constraint name on `table`.
     pub(crate) fn allocate_key(
         &mut self,
         table: &str,
         primary: bool,
         columns: &[String],
     ) -> NameDecision {
-        if primary {
+        let decision = if primary {
             self.allocate_relation(table, None, "pkey", true)
         } else if let Some(addition) = name_addition(columns) {
             self.allocate_relation(table, Some(&addition), "key", true)
         } else {
             NameDecision::Unknown
+        };
+        if let NameDecision::Assigned(name) = &decision {
+            self.reserve_constraint(Some(table), name);
         }
+        decision
+    }
+
+    /// Reserves an explicit key name as both a relation and a constraint of `table`.
+    pub(crate) fn claim_key(&mut self, table: &str, name: &str) -> NameDecision {
+        if self.relations.contains(name) || self.has_constraint(table, name) {
+            return NameDecision::Taken;
+        }
+        self.reserve_relation(name);
+        self.reserve_constraint(Some(table), name);
+        NameDecision::Assigned(name.to_owned())
     }
 
     /// Reserves the next `table_columns_fkey` name.

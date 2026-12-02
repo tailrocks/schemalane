@@ -557,13 +557,9 @@ impl Deferral<'_> {
                         entry.seq
                     )));
                 }
-                let name = if let Some(name) = &entry.resolved_name {
-                    name.clone()
-                } else {
-                    choose_constraint_name(client, &entry).await?
-                };
+                let name = recorded_key_name(&entry)?.to_owned();
                 create_key_index(client, &entry, &name, false).await?;
-                promote_key(client, &entry, &name, &name).await?;
+                promote_key(client, &entry, &name).await?;
                 name
             } else if let Some(name) = &entry.resolved_name {
                 validate_foreign_key(client, &entry, name).await?;
@@ -713,8 +709,7 @@ impl Deferral<'_> {
             entry.script == migration.script && entry.statement_ordinal == statement_ordinal
         });
         if let Some(NodeEnum::IndexStmt(index)) = node
-            && (index_name_taken(client, index).await?
-                || !eligible_index(client, index, self.policy).await?)
+            && !eligible_index(client, index, self.policy).await?
         {
             if held_here {
                 return Err(SchemalaneError::Validation(format!(
@@ -992,7 +987,7 @@ impl Deferral<'_> {
             .iter()
             .filter(|entry| {
                 entry.target_schema == schema
-                    && (entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+                    && (entry.kind.is_build() || entry.kind == DeferredKind::ForeignKey)
             })
             .cloned()
             .collect();
@@ -1051,7 +1046,7 @@ impl Deferral<'_> {
                         .filter(|pending| {
                             pending.script == awaiting.script
                                 && pending.statement_ordinal == awaiting.statement_ordinal
-                                && (pending.kind.is_index()
+                                && (pending.kind.is_build()
                                     || pending.kind == DeferredKind::ForeignKey)
                         })
                         .cloned()
@@ -1252,7 +1247,7 @@ fn unnamed_pending(pending: &[DeferredEntry], schema: &str, skip: (&str, i32)) -
     pending.iter().any(|entry| {
         entry.target_schema == schema
             && entry.object_name.is_none()
-            && (entry.kind.is_index() || entry.kind == DeferredKind::ForeignKey)
+            && (entry.kind.is_build() || entry.kind == DeferredKind::ForeignKey)
             && !(entry.script == skip.0 && entry.statement_ordinal == skip.1)
     })
 }
@@ -1262,6 +1257,8 @@ fn explicit_name_taken(entries: &[NewEntry], namespace: &Namespace) -> bool {
         entry.object_name.as_deref().is_some_and(|name| {
             if entry.kind.is_index() {
                 namespace.has_relation(name)
+            } else if entry.kind.is_key_constraint() {
+                namespace.has_relation(name) || namespace.has_constraint(&entry.relation_name, name)
             } else {
                 entry.kind == DeferredKind::ForeignKey
                     && namespace.has_constraint(&entry.relation_name, name)
@@ -1274,10 +1271,16 @@ fn reserve_entry(namespace: &mut Namespace, entry: &NewEntry) {
     let Some(name) = entry.object_name.as_deref() else {
         return;
     };
-    if entry.kind.is_index() {
+    reserve_name(namespace, entry.kind, &entry.relation_name, name);
+}
+
+/// A key's backing index is a relation, and the key is a constraint of its table.
+fn reserve_name(namespace: &mut Namespace, kind: DeferredKind, relation: &str, name: &str) {
+    if kind.is_index() || kind.is_key_constraint() {
         namespace.reserve_relation(name);
-    } else if entry.kind == DeferredKind::ForeignKey {
-        namespace.reserve_constraint(Some(&entry.relation_name), name);
+    }
+    if kind == DeferredKind::ForeignKey || kind.is_key_constraint() {
+        namespace.reserve_constraint(Some(relation), name);
     }
 }
 
@@ -1335,11 +1338,7 @@ fn reserve_pending_names(
         let Some(name) = entry.created_name() else {
             continue;
         };
-        if entry.kind.is_index() {
-            namespace.reserve_relation(name);
-        } else if entry.kind == DeferredKind::ForeignKey {
-            namespace.reserve_constraint(Some(&entry.relation_name), name);
-        }
+        reserve_name(namespace, entry.kind, &entry.relation_name, name);
     }
 }
 
@@ -1411,6 +1410,8 @@ async fn name_entry(
             namespace.claim_relation(&name)
         } else if entry.kind == DeferredKind::ForeignKey {
             namespace.claim_constraint(&entry.relation_name, &name)
+        } else if entry.kind.is_key_constraint() {
+            namespace.claim_key(&entry.relation_name, &name)
         } else {
             NameDecision::Unknown
         };
@@ -1437,7 +1438,7 @@ async fn name_entry(
             entry,
         ));
     }
-    if entry.kind != DeferredKind::ForeignKey {
+    if entry.kind != DeferredKind::ForeignKey && !entry.kind.is_key_constraint() {
         return Ok(NameOutcome::Unknown);
     }
     let ordinary = client
@@ -1451,6 +1452,30 @@ async fn name_entry(
         .await?;
     if !ordinary.is_some_and(|row| row.get::<_, bool>(0)) {
         return Ok(NameOutcome::Unknown);
+    }
+    if entry.kind.is_key_constraint() {
+        // PostgreSQL names a key from the table and its columns, INCLUDE columns last.
+        // A primary key ignores the column list.
+        let primary = entry.kind == DeferredKind::PrimaryKey;
+        let columns = if primary {
+            Vec::new()
+        } else {
+            let constraint = constraint_of(&entry.sql)?;
+            let Some(columns) = constraint
+                .keys
+                .iter()
+                .chain(&constraint.including)
+                .map(|node| key_name(node).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(NameOutcome::Unknown);
+            };
+            columns
+        };
+        return Ok(assign(
+            namespace.allocate_key(&entry.relation_name, primary, &columns),
+            entry,
+        ));
     }
     let Some(columns) = fk_columns(&entry.sql)? else {
         return Ok(NameOutcome::Unknown);
@@ -2284,11 +2309,8 @@ pub(crate) fn key_index_sql(
     })))
 }
 
-pub(crate) fn key_promote_sql(
-    sql: &str,
-    name: &str,
-    index_name: &str,
-) -> Result<String, SchemalaneError> {
+/// The constraint is added with `USING INDEX`; the index carries the constraint's name.
+pub(crate) fn key_promote_sql(sql: &str, name: &str) -> Result<String, SchemalaneError> {
     let NodeEnum::AlterTableStmt(mut alter) = parse_statement(sql)? else {
         return Err(SchemalaneError::Internal(
             "deferred key entry is not ALTER TABLE".to_owned(),
@@ -2304,7 +2326,7 @@ pub(crate) fn key_promote_sql(
             continue;
         };
         name.clone_into(&mut constraint.conname);
-        index_name.clone_into(&mut constraint.indexname);
+        name.clone_into(&mut constraint.indexname);
         constraint.keys.clear();
         constraint.including.clear();
         // The unique index already carries NULLS NOT DISTINCT. Repeating it
@@ -2312,92 +2334,6 @@ pub(crate) fn key_promote_sql(
         constraint.nulls_not_distinct = false;
     }
     deparse(&NodeEnum::AlterTableStmt(alter))
-}
-
-fn make_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
-    let mut overhead = label.len() + 1;
-    if name2.is_some() {
-        overhead += 1;
-    }
-    let avail = 63usize.saturating_sub(overhead);
-    let mut n1 = name1.len();
-    let mut n2 = name2.map_or(0, str::len);
-    while n1 + n2 > avail {
-        if n1 > n2 {
-            n1 = n1.saturating_sub(1);
-        } else {
-            n2 = n2.saturating_sub(1);
-        }
-    }
-    while n1 > 0 && !name1.is_char_boundary(n1) {
-        n1 -= 1;
-    }
-    let name2 = name2.unwrap_or("");
-    while n2 > 0 && !name2.is_char_boundary(n2) {
-        n2 -= 1;
-    }
-    if name2.is_empty() {
-        format!("{}_{label}", &name1[..n1])
-    } else {
-        format!("{}_{}_{label}", &name1[..n1], &name2[..n2])
-    }
-}
-
-pub(crate) async fn choose_constraint_name(
-    client: &impl GenericClient,
-    entry: &DeferredEntry,
-) -> Result<String, SchemalaneError> {
-    if let Some(name) = &entry.object_name {
-        return Ok(name.clone());
-    }
-    let constraint = constraint_of(&entry.sql)?;
-    // PostgreSQL's implicit unique names include INCLUDE columns: t(a) INCLUDE (b)
-    // becomes t_a_b_key. Primary keys ignore the column list and use table_pkey.
-    let columns: Vec<&str> = constraint
-        .keys
-        .iter()
-        .chain(&constraint.including)
-        .filter_map(key_name)
-        .collect();
-    let addition = if entry.kind == super::DeferredKind::PrimaryKey {
-        None
-    } else {
-        Some(columns.join("_"))
-    };
-    let label = if entry.kind == super::DeferredKind::PrimaryKey {
-        "pkey"
-    } else {
-        "key"
-    };
-    lock_relation(client, entry).await?;
-    for pass in 0..1000 {
-        let modified = if pass == 0 {
-            label.to_owned()
-        } else {
-            format!("{label}{pass}")
-        };
-        let candidate = make_object_name(&entry.relation_name, addition.as_deref(), &modified);
-        let taken: bool = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relname = $2) \
-                 OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-                 JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
-                 WHERE n.nspname = $1 AND k.conname = $2)",
-                &[&entry.target_schema, &candidate],
-            )
-            .await?
-            .get(0);
-        if !taken {
-            return Ok(candidate);
-        }
-    }
-    Err(SchemalaneError::Internal(format!(
-        "could not choose a constraint name for deferred entry {}",
-        entry.seq
-    )))
 }
 
 async fn server_version_num(client: &impl GenericClient) -> Result<u32, SchemalaneError> {
@@ -2408,41 +2344,7 @@ async fn server_version_num(client: &impl GenericClient) -> Result<u32, Schemala
     Ok(version.parse().unwrap_or(0))
 }
 
-async fn index_name_taken(
-    client: &impl GenericClient,
-    index: &IndexStmt,
-) -> Result<bool, SchemalaneError> {
-    if index.idxname.is_empty() {
-        return Ok(false);
-    }
-    let Some(relation) = index.relation.as_ref() else {
-        return Ok(false);
-    };
-    let table = if relation.schemaname.is_empty() {
-        quote_ident(&relation.relname)
-    } else {
-        crate::ident::qualified_table(&relation.schemaname, &relation.relname)
-    };
-    // The index is created in the table's schema. A pending key flushed ahead of
-    // this statement already owns that name, so plain PostgreSQL rejects it.
-    let taken: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class existing \
-             WHERE existing.relname = $2 AND existing.relnamespace = ( \
-               SELECT c.relnamespace FROM pg_catalog.pg_class c \
-               WHERE c.oid = pg_catalog.to_regclass($1))) \
-             OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-             JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
-             WHERE k.conname = $2 AND r.relnamespace = ( \
-               SELECT c.relnamespace FROM pg_catalog.pg_class c \
-               WHERE c.oid = pg_catalog.to_regclass($1)))",
-            &[&table, &index.idxname],
-        )
-        .await?
-        .get(0);
-    Ok(taken)
-}
-
+/// A second primary key fails in plain PostgreSQL. Run it now so it fails inside its migration.
 async fn key_conflicts_with_catalog(
     client: &impl GenericClient,
     classified: &super::classify::Classified,
@@ -2451,40 +2353,20 @@ async fn key_conflicts_with_catalog(
     for entry in classified
         .deferred
         .iter()
-        .filter(|entry| entry.kind.is_key_constraint())
+        .filter(|entry| entry.kind == super::DeferredKind::PrimaryKey)
     {
         let relation = crate::ident::qualified_table(schema, &entry.relation_name);
-        if entry.kind == super::DeferredKind::PrimaryKey {
-            let exists: bool = client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-                     WHERE k.conrelid = pg_catalog.to_regclass($1) \
-                       AND k.contype = 'p' AND k.conparentid = 0)",
-                    &[&relation],
-                )
-                .await?
-                .get(0);
-            if exists {
-                return Ok(true);
-            }
-        }
-        let Some(name) = entry.object_name.as_deref() else {
-            continue;
-        };
-        let taken: bool = client
+        let exists: bool = client
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relname = $2) \
-                 OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-                 JOIN pg_catalog.pg_class r ON r.oid = k.conrelid \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace \
-                 WHERE n.nspname = $1 AND k.conname = $2)",
-                &[&schema, &name],
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+                 WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+                   AND k.contype OPERATOR(pg_catalog.=) 'p' \
+                   AND k.conparentid OPERATOR(pg_catalog.=) 0)",
+                &[&relation],
             )
             .await?
             .get(0);
-        if taken {
+        if exists {
             return Ok(true);
         }
     }
@@ -2532,20 +2414,28 @@ async fn ordinary_key_columns(
     Ok(client
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-             WHERE c.oid = pg_catalog.to_regclass($1) AND c.relkind = 'r' \
-             AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::text[]) AS k(name) \
+             WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+             AND c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::pg_catalog.text[]) AS k(name) \
              WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
-             WHERE a.attrelid = c.oid AND a.attname = k.name AND a.attnum > 0 \
-             AND NOT a.attisdropped AND a.attcollation = 0 \
-             AND COALESCE(pg_catalog.to_jsonb(a)->>'attgenerated', '') = '' \
-             AND a.atttypid IN ('pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, \
-             'pg_catalog.int8'::pg_catalog.regtype, 'pg_catalog.bool'::pg_catalog.regtype, \
-             'pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype) \
+             WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid \
+             AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) k.name \
+             AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+             AND a.attcollation OPERATOR(pg_catalog.=) 0 \
+             AND COALESCE(pg_catalog.to_jsonb(a) OPERATOR(pg_catalog.->>) 'attgenerated', '') \
+                 OPERATOR(pg_catalog.=) '' \
+             AND a.atttypid OPERATOR(pg_catalog.=) ANY (ARRAY[\
+                 'pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, \
+                 'pg_catalog.int8'::pg_catalog.regtype, 'pg_catalog.bool'::pg_catalog.regtype, \
+                 'pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype]) \
              AND EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc \
-             JOIN pg_catalog.pg_namespace ns ON ns.oid = oc.opcnamespace \
-             JOIN pg_catalog.pg_am am ON am.oid = oc.opcmethod \
-             WHERE ns.nspname = 'pg_catalog' AND am.amname = 'btree' AND oc.opcdefault \
-             AND oc.opcintype = a.atttypid AND oc.opcname = CASE a.atttypid \
+             JOIN pg_catalog.pg_namespace ns ON ns.oid OPERATOR(pg_catalog.=) oc.opcnamespace \
+             JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod \
+             WHERE ns.nspname OPERATOR(pg_catalog.=) 'pg_catalog' \
+             AND am.amname::pg_catalog.text OPERATOR(pg_catalog.=) 'btree' AND oc.opcdefault \
+             AND oc.oid OPERATOR(pg_catalog.<) 16384 \
+             AND oc.opcintype OPERATOR(pg_catalog.=) a.atttypid \
+             AND oc.opcname::pg_catalog.text OPERATOR(pg_catalog.=) CASE a.atttypid \
              WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_ops' \
              WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_ops' \
              WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_ops' \
@@ -2617,14 +2507,15 @@ pub(crate) async fn promote_key(
     client: &impl GenericClient,
     entry: &DeferredEntry,
     name: &str,
-    index_name: &str,
 ) -> Result<(), SchemalaneError> {
     let contype = entry.kind.constraint_type().unwrap_or('p').to_string();
     let exists: bool = client
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint \
-             WHERE conrelid = pg_catalog.to_regclass($1) AND conname = $2 \
-             AND contype::text = $3 AND conparentid = 0)",
+             WHERE conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+             AND conname OPERATOR(pg_catalog.=) $2 \
+             AND contype::pg_catalog.text OPERATOR(pg_catalog.=) $3 \
+             AND conparentid OPERATOR(pg_catalog.=) 0)",
             &[&relation_expression(entry), &name, &contype],
         )
         .await?
@@ -2633,9 +2524,19 @@ pub(crate) async fn promote_key(
         return Ok(());
     }
     client
-        .batch_execute(&key_promote_sql(&entry.sql, name, index_name)?)
+        .batch_execute(&key_promote_sql(&entry.sql, name)?)
         .await?;
     Ok(())
+}
+
+/// The name PostgreSQL gave the constraint, and its backing index, when it was deferred.
+pub(crate) fn recorded_key_name(entry: &DeferredEntry) -> Result<&str, SchemalaneError> {
+    entry.object_name.as_deref().ok_or_else(|| {
+        SchemalaneError::Validation(format!(
+            "deferred constraint {} has no recorded name",
+            entry.seq
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -2671,7 +2572,7 @@ mod tests {
         assert!(!index.contains("CONCURRENTLY"), "{index}");
         let concurrent = key_index_sql(sql, "ledger_pk", true).expect("concurrent");
         assert!(concurrent.contains("CONCURRENTLY"), "{concurrent}");
-        let promote = key_promote_sql(sql, "ledger_pk", "ledger_pk").expect("promote");
+        let promote = key_promote_sql(sql, "ledger_pk").expect("promote");
         assert!(promote.contains("USING INDEX"), "{promote}");
         assert!(promote.contains("PRIMARY KEY"), "{promote}");
         assert!(promote.contains("ledger_pk"), "{promote}");
@@ -2680,27 +2581,16 @@ mod tests {
     #[test]
     fn promote_omits_nulls_not_distinct_already_stored_on_the_index() {
         let sql = "ALTER TABLE t ADD CONSTRAINT t_a_key UNIQUE NULLS NOT DISTINCT (a)";
-        let index = key_index_sql(sql, "__schemalane_key_abc", false).expect("index");
+        let index = key_index_sql(sql, "t_a_key", false).expect("index");
         assert!(index.contains("NULLS NOT DISTINCT"), "{index}");
-        assert!(index.contains("__schemalane_key_abc"), "{index}");
-        let promote = key_promote_sql(sql, "t_a_key", "__schemalane_key_abc").expect("promote");
+        assert!(index.contains("t_a_key"), "{index}");
+        let promote = key_promote_sql(sql, "t_a_key").expect("promote");
         assert!(promote.contains("USING INDEX"), "{promote}");
         assert!(promote.contains("t_a_key"), "{promote}");
-        assert!(promote.contains("__schemalane_key_abc"), "{promote}");
         assert!(
             !promote.to_ascii_uppercase().contains("NULLS NOT DISTINCT"),
             "{promote}"
         );
-    }
-
-    #[test]
-    fn generated_constraint_names_follow_table_and_columns() {
-        assert_eq!(make_object_name("ledger", None, "pkey"), "ledger_pkey");
-        assert_eq!(
-            make_object_name("ledger", Some("code"), "key"),
-            "ledger_code_key"
-        );
-        assert_eq!(make_object_name("ledger", None, "pkey1"), "ledger_pkey1");
     }
 
     #[test]

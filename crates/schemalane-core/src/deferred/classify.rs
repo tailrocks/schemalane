@@ -1149,52 +1149,12 @@ fn comment_target(node: &NodeEnum) -> Option<(ObjectType, Vec<&str>)> {
     Some((ObjectType::try_from(comment.objtype).ok()?, parts))
 }
 
-fn implicit_key_label(name: &str) -> Option<&'static str> {
-    let base = name.trim_end_matches(|character: char| character.is_ascii_digit());
-    if base.ends_with("_pkey") {
-        Some("pkey")
-    } else if base.ends_with("_key") {
-        Some("key")
-    } else {
-        None
-    }
-}
-
-/// Whether `name` is the constraint or index name PostgreSQL would give `entry`.
+/// Whether `name` is the constraint or backing-index name `entry` will take.
 ///
-/// Named keys match only their written name. Implicit keys follow PostgreSQL's
-/// label (`table_pkey`, `table_cols_key`) including the numeric suffix used after
-/// a collision. A later `CREATE INDEX` of that name fails in a plain migration
-/// and must do the same here.
+/// Every key is named when it is recorded, so a later statement that reuses the name
+/// must see the key first and fail as it does in a plain migration.
 fn may_claim_key_name(entry: &DeferredEntry, name: &str) -> bool {
-    if !entry.kind.is_key_constraint() {
-        return false;
-    }
-    if let Some(object) = entry.object_name.as_deref() {
-        return object == name;
-    }
-    if entry.resolved_name.as_deref() == Some(name) {
-        return true;
-    }
-    matches!(
-        (entry.kind, implicit_key_label(name)),
-        (DeferredKind::PrimaryKey, Some("pkey")) | (DeferredKind::UniqueConstraint, Some("key"))
-    )
-}
-
-fn names_a_key_object(node: &NodeEnum) -> bool {
-    let index = ObjectType::ObjectIndex as i32;
-    let constraint = ObjectType::ObjectTabconstraint as i32;
-    match node {
-        NodeEnum::AlterObjectSchemaStmt(stmt) => {
-            stmt.object_type == index || stmt.object_type == constraint
-        }
-        NodeEnum::AlterTableStmt(stmt) => stmt.objtype == index || stmt.objtype == constraint,
-        NodeEnum::CommentStmt(stmt) => stmt.objtype == index || stmt.objtype == constraint,
-        NodeEnum::DropStmt(stmt) => stmt.remove_type == index || stmt.remove_type == constraint,
-        NodeEnum::RenameStmt(stmt) => stmt.rename_type == index || stmt.rename_type == constraint,
-        _ => false,
-    }
+    entry.kind.is_key_constraint() && entry.created_name() == Some(name)
 }
 
 fn flush_for_named_objects<'a>(
@@ -1202,13 +1162,11 @@ fn flush_for_named_objects<'a>(
     pending: &'a [DeferredEntry],
 ) -> Vec<&'a DeferredEntry> {
     let names = idents_in(node);
-    let targets_key_name = names_a_key_object(node);
     pending
         .iter()
         .filter(|entry| {
             entry_names(entry).any(|name| names.iter().any(|n| n == name))
                 || (entry.created_name().is_none() && entry.kind.is_index())
-                || (targets_key_name && names.iter().any(|name| may_claim_key_name(entry, name)))
         })
         .collect()
 }
@@ -1303,8 +1261,8 @@ mod tests {
     }
 
     #[test]
-    fn table_changes_flush_implicit_keys_by_relation() {
-        let key = pending_entry(DeferredKind::PrimaryKey, "t", None);
+    fn table_changes_flush_recorded_keys() {
+        let key = pending_entry(DeferredKind::PrimaryKey, "t", Some("t_pkey"));
         let pending = std::slice::from_ref(&key);
         for sql in [
             "ALTER TABLE t DROP CONSTRAINT t_pkey",
@@ -1328,7 +1286,7 @@ mod tests {
             "ALTER INDEX t_pkey RENAME TO renamed",
             "COMMENT ON INDEX t_pkey IS 'backing index'",
             "DROP INDEX IF EXISTS t_pkey",
-            "CREATE INDEX t_pkey1 ON other(a)",
+            "CREATE INDEX t_pkey ON other(a)",
             "CREATE TABLE t_pkey(a int)",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), pending).len(), 1, "{sql}");
@@ -1342,10 +1300,9 @@ mod tests {
     }
 
     #[test]
-    fn later_create_index_claims_pending_implicit_key_name() {
-        for (object, name) in [(None, "t_pkey1"), (Some("key_name"), "key_name")] {
-            let mut key = pending_entry(DeferredKind::PrimaryKey, "t", object);
-            key.resolved_name = Some("__schemalane_key_build".into());
+    fn later_statements_claim_a_pending_key_name() {
+        for name in ["t_pkey", "key_name"] {
+            let key = pending_entry(DeferredKind::PrimaryKey, "t", Some(name));
             for sql in [
                 format!("CREATE TABLE {name}(a int)"),
                 format!("CREATE INDEX {name} ON other(a)"),

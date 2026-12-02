@@ -308,32 +308,18 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
-    pub(crate) async fn record_resolved_name(
-        &self,
-        client: &impl GenericClient,
-        seq: i64,
-        name: &str,
-    ) -> Result<(), SchemalaneError> {
-        let sql = format!(
-            "UPDATE {} SET \"resolved_name\" = $2 WHERE \"seq\" = $1 AND \"resolved_name\" IS NULL",
-            self.qualified
-        );
-        client.execute(&sql, &[&seq, &name]).await?;
-        Ok(())
-    }
-
     pub(crate) async fn record_constraint_build(
         &self,
         client: &impl GenericClient,
         seq: i64,
-        name: &str,
+
         index_oid: u32,
     ) -> Result<(), SchemalaneError> {
         let sql = format!(
-            "UPDATE {} SET \"resolved_name\" = $2, \"index_started\" = TRUE, \"index_oid\" = $3 WHERE \"seq\" = $1",
+            "UPDATE {} SET \"index_started\" = TRUE, \"index_oid\" = $2 WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
             self.qualified
         );
-        client.execute(&sql, &[&seq, &name, &index_oid]).await?;
+        client.execute(&sql, &[&seq, &index_oid]).await?;
         Ok(())
     }
 
