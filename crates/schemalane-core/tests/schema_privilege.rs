@@ -125,6 +125,25 @@ fn delegated_history_write_failure_names_the_applied_migration() -> Result<(), B
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn history_commit_can_succeed_without_an_acknowledgment() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        start_postgres(
+            version,
+            "commit-unconfirmed",
+            &[
+                "-c",
+                "synchronous_standby_names=schemalane_absent_standby",
+                "-c",
+                "synchronous_commit=local",
+            ],
+            &unconfirmed_history_commit,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn delegated_history_with_lock_timeout_is_refused_with_defer() -> Result<(), Box<dyn Error>> {
     for version in ["14", "19"] {
         with_postgres(
@@ -3259,6 +3278,103 @@ async fn applied_but_unrecorded(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let again = delegated_history(dir.path(), "300ms").up(&runner).await?;
     assert!(again.applied.is_empty(), "{:?}", again.applied);
     assert!(history_all_succeeded(&admin, "hist_lock").await?);
+    Ok(())
+}
+
+async fn unconfirmed_history_commit(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    let script = "V2__commit_without_ack.rs";
+    fs::write(
+        dir.path().join(script),
+        "// executor registered in the test",
+    )?;
+    let mut migrator = delegated_history(dir.path(), "3s");
+    migrator.register_rust_migration(
+        script,
+        RustMigrationExecutor::new(|client| {
+            Box::pin(async {
+                client
+                    .batch_execute("CREATE TABLE hist_lock.committed_effect (id int)")
+                    .await?;
+                client
+                    .batch_execute(
+                        "SET application_name = 'schemalane_unconfirmed_history';
+                         SET synchronous_commit = on",
+                    )
+                    .await
+            })
+        }),
+    );
+    let migrate = tokio::spawn(async move { migrator.up(&runner).await });
+    let monitor = admin.get().await?;
+    // Synchronous replication waits after the local commit. Terminating that
+    // backend while it waits suppresses the reply without rolling back the row.
+    let terminated = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let row = monitor
+                .query_opt(
+                    "SELECT pg_catalog.pg_terminate_backend(pid)
+                     FROM pg_catalog.pg_stat_activity
+                     WHERE application_name = 'schemalane_unconfirmed_history'
+                       AND query = 'COMMIT' AND wait_event = 'SyncRep'",
+                    &[],
+                )
+                .await?;
+            if let Some(row) = row {
+                break Ok::<bool, tokio_postgres::Error>(row.get(0));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the history COMMIT should wait for the absent standby")?;
+    assert!(terminated);
+    let error = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("terminating the waiting backend should end the run")?
+        .expect_err("the client did not receive a history COMMIT acknowledgment");
+    let SchemalaneError::HistoryCommitUnknown {
+        relation, expected, ..
+    } = &error
+    else {
+        panic!("expected unconfirmed history COMMIT, got {error}");
+    };
+    assert_eq!(expected.installed_rank, 2);
+    assert_eq!(expected.version, "2");
+    assert_eq!(expected.script, script);
+    assert_eq!(expected.migration_type, "RUST");
+    assert_eq!(relation.relation, HISTORY_RELATION);
+    let message = error.to_string();
+    assert!(message.contains("revalidate"), "{message}");
+    assert!(!message.contains("INSERT INTO"), "{message}");
+
+    let fresh = pool(admin_url, 1)?;
+    let row = fresh
+        .get()
+        .await?
+        .query_one(
+            "SELECT c.oid, c.relnamespace, pg_catalog.pg_get_userbyid(c.relowner)::pg_catalog.text,
+                    h.installed_rank, h.version, h.description, h.type, h.script,
+                    h.checksum, h.installed_by, h.execution_time, h.success
+             FROM pg_catalog.pg_class c CROSS JOIN hist_lock.flyway_schema_history h
+             WHERE c.oid = 'hist_lock.flyway_schema_history'::pg_catalog.regclass
+               AND h.installed_rank = 2",
+            &[],
+        )
+        .await?;
+    assert_eq!(row.get::<_, u32>(0), relation.oid);
+    assert_eq!(row.get::<_, u32>(1), relation.namespace);
+    assert_eq!(row.get::<_, String>(2), relation.owner);
+    assert_eq!(row.get::<_, i32>(3), expected.installed_rank);
+    assert_eq!(row.get::<_, String>(4), expected.version);
+    assert_eq!(row.get::<_, String>(5), expected.description);
+    assert_eq!(row.get::<_, String>(6), expected.migration_type);
+    assert_eq!(row.get::<_, String>(7), expected.script);
+    assert_eq!(row.get::<_, Option<i32>>(8), expected.checksum);
+    assert_eq!(row.get::<_, String>(9), expected.installed_by);
+    assert_eq!(row.get::<_, i32>(10), expected.execution_time);
+    assert!(row.get::<_, bool>(11));
+    assert!(relation_present(&fresh, "hist_lock.committed_effect").await?);
     Ok(())
 }
 
