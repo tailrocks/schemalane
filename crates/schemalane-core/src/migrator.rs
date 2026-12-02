@@ -828,6 +828,7 @@ impl SchemalaneMigrator {
             &self.config.history_table,
             self.config.allow_delegated_history_owner,
         )
+        .with_history_lock_timeout(self.config.history_lock_timeout.clone())
     }
 
     /// Deletes failed history rows so a later `up` can retry them.

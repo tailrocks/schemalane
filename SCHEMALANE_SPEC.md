@@ -417,7 +417,13 @@ History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 History may grant table and column privileges only to its owner and the
 effective role. Delegated operations hold an `ACCESS EXCLUSIVE` relation lock
-through validation and use. PostgreSQL 17 and newer accept `MAINTAIN` for this
+through validation and use. That lock conflicts with `ACCESS SHARE`, so an open
+`SELECT` on the history table delays the migration until the reader finishes
+unless `history_lock_timeout` is set. The value is a PostgreSQL `lock_timeout`
+interval. On expiry Schemalane returns an error naming the blocking backend pid,
+rolls the history transaction back, and leaves history unchanged. It restores
+the previous `lock_timeout` before later statements in the same transaction.
+PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
 delegated role. The role also needs `USAGE` on the schema and the privileges for
 its history operation.

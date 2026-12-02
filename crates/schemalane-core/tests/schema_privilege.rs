@@ -46,6 +46,15 @@ fn unprivileged_start_checks_catalogs_before_create() -> Result<(), Box<dyn Erro
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn delegated_history_lock_timeout_names_blocking_pid() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(version, "sch051b", &history_lock_timeout_names_blocking_pid)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_trust_postgres_18() -> Result<(), Box<dyn Error>> {
     with_postgres("18", "history-trust", &history_trust)
 }
@@ -2195,6 +2204,92 @@ fn configured(schema: &str, dir: &Path) -> SchemalaneMigrator {
             .with_schema(schema)
             .with_migrations_dir(dir),
     )
+}
+
+async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 4)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema("hist_lock")
+            .with_allow_delegated_history_owner(true)
+            .with_history_lock_timeout(Some("400ms".to_owned()))
+            .with_migrations_dir(dir.path()),
+    );
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "REVOKE CREATE ON SCHEMA hist_lock FROM PUBLIC;
+             GRANT USAGE ON SCHEMA hist_lock TO app_runner;
+             GRANT SELECT, UPDATE ON TABLE hist_lock.flyway_schema_history TO app_runner;",
+        )
+        .await?;
+
+    let mut holder_client = admin.get().await?;
+    let holder = holder_client.transaction().await?;
+    let pid: i32 = holder
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    holder
+        .batch_execute("LOCK TABLE hist_lock.flyway_schema_history IN ACCESS SHARE MODE")
+        .await?;
+
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(15), migrator.up(&runner))
+        .await
+        .expect("delegated history lock should stop waiting")
+        .expect_err("ACCESS SHARE must block the delegated history lock");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "wait lasted {:?}",
+        started.elapsed()
+    );
+    match error {
+        SchemalaneError::HistoryLockTimeout {
+            ref relation,
+            mode,
+            ref timeout,
+            ref blocked_by,
+            ..
+        } => {
+            assert!(relation.contains("flyway_schema_history"), "{relation}");
+            assert_eq!(mode, "ACCESS EXCLUSIVE");
+            assert_eq!(timeout, "400ms");
+            assert!(
+                blocked_by.contains(&format!("pid {pid}")),
+                "blocked_by {blocked_by} should name {pid}"
+            );
+        }
+        other => panic!("expected history lock timeout, got {other}"),
+    }
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 1);
+
+    let lock_timeout: String = runner
+        .get()
+        .await?
+        .query_one("SHOW lock_timeout", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        lock_timeout, "0",
+        "history lock timeout must stay on the history transaction"
+    );
+
+    holder.commit().await?;
+    let report = tokio::time::timeout(Duration::from_secs(15), migrator.up(&runner))
+        .await
+        .expect("uncontended delegated migration should finish")?;
+    assert!(report.applied.is_empty(), "{:?}", report.applied);
+    assert_eq!(report.skipped, 1);
+    Ok(())
 }
 
 fn with_delegated_history(schema: &str, dir: &Path) -> SchemalaneMigrator {

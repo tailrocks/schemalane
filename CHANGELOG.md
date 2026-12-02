@@ -4,6 +4,16 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+## [0.5.1]
+
+### Fixed
+
+- Delegated history ownership takes `ACCESS EXCLUSIVE` on the history table.
+  An open `SELECT` holds `ACCESS SHARE` and can delay that lock without a bound.
+  `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
+  bound the wait. The error names the blocking backend pid. The attempt leaves
+  history unchanged, and later statements keep the previous `lock_timeout`.
+
 ## [0.5.0] - 2026-12-02
 
 ### Security

@@ -62,6 +62,12 @@ pub(crate) struct CommonDbArgs {
     /// Allow a different PostgreSQL role to own an exact Schemalane history table.
     #[arg(long)]
     pub(crate) allow_delegated_history_owner: bool,
+    /// Bound the delegated history ACCESS EXCLUSIVE lock.
+    ///
+    /// A PostgreSQL `lock_timeout` value, for example `5s`. When the wait expires,
+    /// the error names the blocking backend pid.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) history_lock_timeout: Option<String>,
     #[arg(long)]
     pub(crate) installed_by: Option<String>,
     /// Override the advisory lock key (default: derived from schema and history table).

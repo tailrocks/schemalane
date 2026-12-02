@@ -28,6 +28,7 @@ pub(crate) struct HistoryRepository {
     qualified: String,
     history_table: String,
     allow_delegated_owner: bool,
+    history_lock_timeout: Option<String>,
     deferred: bool,
 }
 
@@ -55,8 +56,14 @@ impl HistoryRepository {
             qualified: qualified_table(schema, history_table),
             history_table: history_table.to_owned(),
             allow_delegated_owner,
+            history_lock_timeout: None,
             deferred: false,
         }
+    }
+
+    pub(crate) fn with_history_lock_timeout(mut self, value: Option<String>) -> Self {
+        self.history_lock_timeout = value.filter(|timeout| !timeout.is_empty());
+        self
     }
 
     pub(crate) fn for_deferred(mut self, deferred: bool) -> Self {
@@ -411,11 +418,32 @@ impl HistoryRepository {
             .await
     }
 
+    fn bounded_exclusive_timeout(&self, mode: &str) -> Option<&str> {
+        if mode == "ACCESS EXCLUSIVE" {
+            self.history_lock_timeout.as_deref()
+        } else {
+            None
+        }
+    }
+
     async fn acquire_lock(
         &self,
         transaction: &Transaction<'_>,
         mode: &str,
     ) -> Result<(), SchemalaneError> {
+        // A lock timeout aborts the transaction, so the blocking pid has to be
+        // read before LOCK. Later statements keep the previous lock_timeout.
+        let timeout = self.bounded_exclusive_timeout(mode).map(str::to_owned);
+        let blocking_pids = if timeout.is_some() {
+            self.blocking_pids(transaction).await?
+        } else {
+            Vec::new()
+        };
+        let previous_timeout = if let Some(timeout) = &timeout {
+            Some(set_local_lock_timeout(transaction, timeout).await?)
+        } else {
+            None
+        };
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
@@ -426,9 +454,46 @@ impl HistoryRepository {
                     source: error,
                 });
             }
+            if let Some(timeout) = timeout
+                && error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
+            {
+                return Err(SchemalaneError::HistoryLockTimeout {
+                    relation: self.qualified.clone(),
+                    mode: "ACCESS EXCLUSIVE",
+                    timeout,
+                    blocked_by: format_blocked_by(&blocking_pids),
+                    source: error,
+                });
+            }
             return Err(error.into());
         }
+        if let Some(previous) = previous_timeout {
+            set_local_lock_timeout(transaction, &previous).await?;
+        }
         Ok(())
+    }
+
+    async fn blocking_pids(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<Vec<i32>, SchemalaneError> {
+        let rows = transaction
+            .query(
+                "SELECT DISTINCT l.pid
+                 FROM pg_catalog.pg_locks l
+                 WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
+                   AND l.database OPERATOR(pg_catalog.=) (
+                       SELECT d.oid FROM pg_catalog.pg_database d
+                       WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+                   )
+                   AND l.relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)
+                   AND l.granted
+                   AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
+                 ORDER BY l.pid",
+                &[&self.qualified],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
     }
 
     async fn lock_and_validate(
@@ -781,6 +846,47 @@ use std::collections::HashMap;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
+
+async fn set_local_lock_timeout(
+    transaction: &Transaction<'_>,
+    value: &str,
+) -> Result<String, SchemalaneError> {
+    let previous: String = transaction
+        .query_one("SELECT pg_catalog.current_setting('lock_timeout')", &[])
+        .await?
+        .get(0);
+    transaction
+        .query_one(
+            "SELECT pg_catalog.set_config('lock_timeout', $1, true)",
+            &[&value],
+        )
+        .await
+        .map_err(|error| {
+            if error.code() == Some(&SqlState::INVALID_PARAMETER_VALUE) {
+                SchemalaneError::Config(format!(
+                    "history lock timeout {value} is not a PostgreSQL lock_timeout value: {error}"
+                ))
+            } else {
+                SchemalaneError::Db(error)
+            }
+        })?;
+    Ok(previous)
+}
+
+fn format_blocked_by(pids: &[i32]) -> String {
+    match pids {
+        [] => "an unknown session".to_owned(),
+        [pid] => format!("pid {pid}"),
+        many => {
+            let list = many
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("pids {list}")
+        }
+    }
+}
 
 fn schema_trust_sql(predicate: &str, check_create_grants: &str) -> String {
     // Startup calls this outside the pinned history transaction.

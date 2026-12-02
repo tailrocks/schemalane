@@ -23,6 +23,21 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
+    /// The delegated history `ACCESS EXCLUSIVE` lock was not granted in time.
+    #[error("timed out after {timeout} waiting for {mode} on {relation}; blocked by {blocked_by}")]
+    HistoryLockTimeout {
+        /// History relation that could not be locked.
+        relation: String,
+        /// Lock mode requested for that relation.
+        mode: &'static str,
+        /// Configured `lock_timeout` value.
+        timeout: String,
+        /// Blocking backend pid, or a note that none was visible.
+        blocked_by: String,
+        /// `PostgreSQL` error that reported the timeout.
+        #[source]
+        source: tokio_postgres::Error,
+    },
     /// A connection could not be acquired from the configured pool.
     #[error("Pool error: {0}")]
     Pool(#[from] deadpool_postgres::PoolError),
@@ -94,7 +109,10 @@ impl SchemalaneError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Validation(_) => 2,
-            Self::Config(_) | Self::Internal(_) | Self::InsufficientPrivilege { .. } => 1,
+            Self::Config(_)
+            | Self::Internal(_)
+            | Self::InsufficientPrivilege { .. }
+            | Self::HistoryLockTimeout { .. } => 1,
             Self::Drift(_) => 3,
             Self::FailedHistory(_) => 4,
             Self::PendingMigrations(_) => 5,

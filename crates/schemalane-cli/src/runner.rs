@@ -65,6 +65,7 @@ impl EmbeddedRunner {
             .with_schema(cli.common.schema)
             .with_history_table(cli.common.history_table)
             .with_allow_delegated_history_owner(cli.common.allow_delegated_history_owner)
+            .with_history_lock_timeout(cli.common.history_lock_timeout)
             .with_migrations_dir(migrations_dir)
             .with_installed_by(cli.common.installed_by)
             .with_advisory_lock_id(cli.common.advisory_lock_id);
@@ -189,6 +190,7 @@ mod tests {
             schema: "public",
             history_table: "flyway_schema_history",
             allow_delegated_history_owner: false,
+            history_lock_timeout: None,
             installed_by: None,
             advisory_lock_id: None,
             command: &MigrateCommand::Up {
@@ -215,6 +217,7 @@ mod tests {
             schema: "tenant",
             history_table: "history",
             allow_delegated_history_owner: true,
+            history_lock_timeout: Some("5s"),
             installed_by: Some("tester"),
             advisory_lock_id: Some(42),
             command,
@@ -248,6 +251,8 @@ mod tests {
                 "--history-table",
                 "history",
                 "--allow-delegated-history-owner",
+                "--history-lock-timeout",
+                "5s",
                 "--installed-by",
                 "tester",
                 "--advisory-lock-id",
