@@ -182,8 +182,11 @@ Retried statements must match their recorded definitions.
 Deferred commands require a schema owned by the migration role, with no `CREATE`
 grant to other roles. The PostgreSQL `pg_database_owner` schema owner is accepted
 when the migration role owns the database. History and sidecar tables must be
-ordinary tables owned by the migration role, without grants to other roles, row
-security, user triggers, rewrite rules, or inherited children. Roles that can assume the migration
+ordinary tables owned by the migration role, without row security, user
+triggers, rewrite rules, or inherited children. Another role, including
+`PUBLIC`, may have table or column `SELECT` on the history table without a
+grant option. Every other history privilege, and every sidecar grant to
+another role, is rejected. Roles that can assume the migration
 role, database superusers, and roles with `pg_write_all_data` remain trusted;
 `pg_write_all_data` bypasses table ACLs. Pending entries must match their
 migration statement and contain exactly one SQL statement.
