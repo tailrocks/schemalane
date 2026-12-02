@@ -1,10 +1,10 @@
 use testcontainers::{
-    Container, ContainerRequest, GenericImage, ImageExt,
     core::{
-        WaitFor,
         error::{ClientError, TestcontainersError},
+        WaitFor,
     },
     runners::SyncRunner,
+    Container, ContainerRequest, GenericImage, ImageExt,
 };
 
 pub struct Postgres<'a> {

@@ -1871,6 +1871,114 @@ mod review_thread_repros {
         Ok(name)
     }
 
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn copied_generated_index_name_postgres_14() -> TestResult {
+        copied_generated_index_name("14")
+    }
+
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn copied_generated_index_name_postgres_18() -> TestResult {
+        copied_generated_index_name("18")
+    }
+
+    fn copied_generated_index_name(version: &str) -> TestResult {
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!(
+            "schemalane-copied-index-pg{version}-{}",
+            std::process::id()
+        ));
+        let node = fixture.start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 2)?;
+            reject_copied_generated_index_name(&pool, version).await
+        })
+    }
+
+    /// A generated index name used to be copied into the stored statement.
+    /// When that name equals another identifier, replay treated it as explicit
+    /// and kept it in an untrusted schema. Current rows omit the name. A stored
+    /// statement that still contains it must not replay.
+    async fn reject_copied_generated_index_name(pool: &Pool, version: &str) -> TestResult {
+        let history = format!("copy_hist_{version}");
+        let sql = "CREATE SCHEMA t_a_idx; \
+                   CREATE TABLE t_a_idx.t(a int); \
+                   CREATE INDEX ON t_a_idx.t(a);";
+        let (_dir, path) = migrations(&[("V1__name.sql", sql)])?;
+        let deferred = migrator(&path, &history);
+        deferred
+            .up_deferred(pool, &DeferPolicy::default())
+            .await
+            .map_err(|error| format!("defer: {}", error_chain(&error)))?;
+        let client = pool.get().await?;
+        let row = client
+            .query_one(
+                &format!(
+                    "SELECT sql, object_name::pg_catalog.text, idents \
+                     FROM {history}.flyway_schema_history_deferred \
+                     WHERE status = 'pending'"
+                ),
+                &[],
+            )
+            .await?;
+        let stored: String = row.get(0);
+        let object_name: Option<String> = row.get(1);
+        let idents: Vec<String> = row.get(2);
+        let object_name = object_name.unwrap_or_default();
+        ensure_eq!(object_name.as_str(), "t_a_idx", "generated index name");
+        ensure!(
+            !stored.contains("t_a_idx ON") && !stored.contains("INDEX t_a_idx"),
+            "current recording put the generated name in SQL: {stored}"
+        );
+        ensure!(
+            idents.iter().any(|ident| ident == "t_a_idx"),
+            "schema ident missing from {idents:?}"
+        );
+        let copied = stored.replacen("CREATE INDEX ", "CREATE INDEX t_a_idx ", 1);
+        ensure!(copied != stored, "could not copy the name into {stored}");
+        client
+            .execute(
+                &format!(
+                    "UPDATE {history}.flyway_schema_history_deferred \
+                     SET sql = $1 WHERE status = 'pending'"
+                ),
+                &[&copied],
+            )
+            .await?;
+        drop(client);
+        let role = format!("copy_squatter_{version}");
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "CREATE ROLE {role} NOLOGIN; \
+                 GRANT USAGE, CREATE ON SCHEMA t_a_idx TO {role}; \
+                 SET ROLE {role}; \
+                 CREATE TABLE t_a_idx.t_a_idx(id int); \
+                 RESET ROLE;"
+            ))
+            .await?;
+        let error = deferred
+            .apply_deferred(pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("a copied generated index name must not replay");
+        let message = error_chain(&error);
+        ensure!(
+            message.contains("does not match its migration statement"),
+            "replay used the copied name instead of rejecting it: {message}"
+        );
+        ensure!(
+            index_on(pool, "t_a_idx", "t").await.is_err(),
+            "replay created an index on t"
+        );
+        ensure!(
+            regclass(pool, "t_a_idx.t_a_idx").await?,
+            "squatter table disappeared"
+        );
+        Ok(())
+    }
+
     fn caller_transaction_flush(version: &str) -> TestResult {
         let mut fixture = postgres(version);
         fixture.container_name = Some(format!(
