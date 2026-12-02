@@ -28,17 +28,23 @@ The CLI and the deferred mode do not use them.
 API does not depend on a `tokio-util` version) is checked while the run waits
 for the history advisory lock, before each pending migration, after
 `before_migration` returns, before every statement of a SQL migration and
-before the commit. When it fires while a migration runs, the run calls
-`pg_cancel_backend(pid)` and repeats the request every 250 ms until the
-migration ends, keeps driving the migration to its own rollback, and returns
-`SchemalaneError::Cancelled { applied }`. A single request is not enough: the
-server drops a cancel that reaches an idle session between two statements.
-The repeats cover a statement that starts after the first request, and the
-check before each statement covers the rest, so a fired token cannot be lost
-and a run never reports success for a file it did not finish. Every request is
-awaited to its end before the run issues its next statement, so a late request
-cannot hit a statement the run sends afterwards. A cancel that interrupts a
-statement of `before_commit` is reported as `Cancelled`, not as `HookRefused`.
+before the commit. When it fires while a migration statement runs, the run calls
+`pg_cancel_backend(pid)`, keeps driving the migration to its own rollback, and
+returns `SchemalaneError::Cancelled { applied }`. The request is sent only
+while a migration statement (or the `before_commit` hook) is in flight, and
+repeats every 250 ms while it is, because the server drops a cancel that
+reaches the session before the statement does. Between statements nothing is
+sent: the check before each statement stops the run, so a fired token cannot be
+lost and a run never reports success for a file it did not finish. The run
+never cancels its own bookkeeping (history rows, the rollback probe, `BEGIN`,
+`COMMIT`), because a cancel that landed there could turn a rollback into a
+failed history row. Two rules keep that true. The in-flight flag is set before a
+statement is sent and cleared after it returns, and the clear waits for a
+request in progress, so no request outlives its statement. And a stop that the
+run's own token caused in a transactional file is recorded from local
+knowledge (rolled back, nothing recorded) without asking the server; a probe
+that is cancelled anyway runs once more. A cancel that interrupts a statement
+of `before_commit` is reported as `Cancelled`, not as `HookRefused`.
 A token that fires after the last commit does not change the result: `Ok`
 means every pending migration committed.
 
@@ -88,8 +94,11 @@ a refused commit leaves no object and no row, and the hook saw its own history
 row inside the transaction; the pid in the hook and events equals
 `pg_backend_pid()` as the migration SQL saw it; a token fired between entries,
 before the run, between the statements of a file (transactional and not), and
-during a `pg_sleep` statement each stop the run, with the statement rolled back
-and no backend left in `pg_stat_activity`; a cancel that interrupts
+during a `pg_sleep` statement each stop the run, with the statement rolled back,
+no history row of any kind, no backend left in `pg_stat_activity`, and a
+following plain `up` that succeeds; a token fired at 300 random points of a
+multi-statement transactional file (SQL and Rust) upholds that invariant every
+time; a cancel that interrupts
 `before_commit` returns `Cancelled`; a cancelled `CREATE INDEX CONCURRENTLY`
 leaves an invalid index; a cancel that cannot be sent reaches the observer; a
 pool of one is refused; the commit guard refuses non-transactional and

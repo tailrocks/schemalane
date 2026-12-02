@@ -172,8 +172,10 @@ impl SchemalaneMigrator {
     /// that has fired the token never applies another statement, so the cancel cannot be
     /// lost between statements. While a statement runs, the token also asks the server to
     /// cancel it with `pg_cancel_backend` and repeats the request until the statement
-    /// ends. The request is sent on a second pool connection that the run reserves for
-    /// its whole length (the migration session keeps its own), so a pool that cannot hold
+    /// ends; nothing is sent while the run does its own bookkeeping, so a cancelled
+    /// transactional file leaves no history row. The request is sent on a second pool
+    /// connection that the run reserves for its
+    /// whole length (the migration session keeps its own), so a pool that cannot hold
     /// two connections is refused with [`SchemalaneError::Validation`]. The role needs to
     /// be the session's own or a member of `pg_signal_backend`; when a request cannot be
     /// sent the observer receives [`CancelFailed`](crate::CancelFailed) and the token
@@ -628,9 +630,14 @@ impl SchemalaneMigrator {
             match run_result {
                 Ok(applied) => {
                     if applied == Applied::NeedsHistoryRow {
-                        history_repository
-                            .insert_client(client, &history_write, execution_time_ms, true)
-                            .await?;
+                        Self::insert_row_retrying(
+                            history_repository,
+                            client,
+                            &history_write,
+                            execution_time_ms,
+                            true,
+                        )
+                        .await?;
                     }
                     if let Some(deferral) = deferral.as_deref_mut() {
                         deferral.release_script(client, &migration.script).await?;
@@ -661,7 +668,7 @@ impl SchemalaneMigrator {
                         },
                         other => other,
                     };
-                    if run.cancel.is_cancelled() && is_cancel_error(&error) {
+                    if run.stopped_by_cancel(&error) {
                         error = SchemalaneError::Cancelled {
                             applied: report.applied.len(),
                         };
@@ -670,9 +677,14 @@ impl SchemalaneMigrator {
                     // A rollback, a failure before BEGIN, and a client-side parse error leave
                     // no row, matching the retry Flyway performs for those failures.
                     if records_failed_row
-                        && let Err(history) = history_repository
-                            .insert_client(client, &history_write, execution_time_ms, false)
-                            .await
+                        && let Err(history) = Self::insert_row_retrying(
+                            history_repository,
+                            client,
+                            &history_write,
+                            execution_time_ms,
+                            false,
+                        )
+                        .await
                     {
                         error = SchemalaneError::FailedHistoryWrite {
                             migration: Box::new(error),
@@ -692,6 +704,28 @@ impl SchemalaneMigrator {
             }
         }
         Ok(report)
+    }
+
+    /// Writes a history row; a write that a late cancel request hit (`query_canceled`) wrote
+    /// nothing, so it runs once more.
+    async fn insert_row_retrying(
+        repository: &HistoryRepository,
+        client: &mut Client,
+        write: &HistoryWrite<'_>,
+        execution_time_ms: i32,
+        success: bool,
+    ) -> Result<(), SchemalaneError> {
+        match repository
+            .insert_client(client, write, execution_time_ms, success)
+            .await
+        {
+            Err(error) if is_cancel_error(&error) => {
+                repository
+                    .insert_client(client, write, execution_time_ms, success)
+                    .await
+            }
+            other => other,
+        }
     }
 
     pub(crate) async fn acquire_locked_session(

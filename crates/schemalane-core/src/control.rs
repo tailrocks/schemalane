@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use deadpool_postgres::{Object, Pool};
 use futures_util::future::{Either, select};
+use tokio::sync::Mutex;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Transaction};
 
 use crate::{CancelFailed, MigrationInfo, MigrationObserver, SchemalaneError};
 
-/// How often a fired token repeats its cancel request while the migration still runs.
+/// How often a fired token repeats its cancel request while a migration statement runs.
 const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Error type a [`MigrationHooks`] implementation returns to refuse a migration.
@@ -119,6 +120,10 @@ pub(crate) struct RunControl<'a, H> {
     pub(crate) backend: BackendInfo,
     /// Pool connection reserved for the whole run, so a cancel never waits for a pool slot.
     canceller: Option<Object>,
+    /// True while a migration statement (or the commit hook) is in flight on the session.
+    /// The canceller holds the lock for the whole of one request, so clearing the flag
+    /// waits out a request that was sent while the flag was set.
+    in_flight: Mutex<bool>,
 }
 
 /// Reserves the connection that sends the cancel request of one `up_with_hooks` run.
@@ -151,7 +156,26 @@ impl<'a, H: MigrationHooks> RunControl<'a, H> {
             cancel,
             backend: BackendInfo { pid },
             canceller,
+            in_flight: Mutex::new(false),
         })
+    }
+
+    /// Runs `statement`, a migration statement or the commit hook, as the only work a cancel
+    /// request may interrupt. The flag is set before the statement is sent and cleared after
+    /// it returns, and the clear waits for a request in progress, so no request is sent for a
+    /// bookkeeping query that follows (history rows, rollback probes, the next `BEGIN`).
+    pub(crate) async fn interruptible<T>(&self, statement: impl Future<Output = T>) -> T {
+        *self.in_flight.lock().await = true;
+        let out = statement.await;
+        *self.in_flight.lock().await = false;
+        out
+    }
+
+    /// True when the run's own token fired and `error` is what it produces, so the work
+    /// stopped because of the cancel and the caller knows the outcome without asking the
+    /// server.
+    pub(crate) fn stopped_by_cancel(&self, error: &SchemalaneError) -> bool {
+        self.cancel.is_cancelled() && is_cancel_error(error)
     }
 
     /// Fails with [`SchemalaneError::Cancelled`] once the token has fired. Called before
@@ -169,12 +193,14 @@ impl<'a, H: MigrationHooks> RunControl<'a, H> {
     /// statement the migration session is running and keeps driving `work`: it fails with
     /// `query_canceled` and rolls back on its own path.
     ///
-    /// A cancel that reaches the session between two statements is dropped by the server,
-    /// so the request repeats until `work` ends; the statement loops also check the token.
-    /// Every request is awaited to its end, even when `work` finishes first, so none can
-    /// land on a statement the caller runs after this returns. When a request cannot be
-    /// sent, the observer gets one [`CancelFailed`] event and the run goes on; the token
-    /// still stops it at the next statement.
+    /// A request is sent only while a migration statement is in flight (see
+    /// [`RunControl::interruptible`]); between statements nothing is sent, and the check
+    /// before each statement stops the run. The request repeats every 250 ms because the
+    /// server drops one that reaches the session before the statement does. Every request
+    /// is awaited to its end, and the end of a statement waits for it, so none can land on a
+    /// bookkeeping query the run sends afterwards. When a request cannot be sent, the
+    /// observer gets one [`CancelFailed`] event and the run goes on; the token still stops
+    /// it at the next statement.
     /// The caller boxes `work` so that this future holds a pointer, not a second copy.
     pub(crate) async fn until_cancelled<F, O>(
         &self,
@@ -232,6 +258,10 @@ impl<'a, H: MigrationHooks> RunControl<'a, H> {
     }
 
     async fn send_cancel(&self) -> Result<(), String> {
+        let in_flight = self.in_flight.lock().await;
+        if !*in_flight {
+            return Ok(());
+        }
         let Some(canceller) = &self.canceller else {
             return Err("the run holds no cancel connection".to_owned());
         };

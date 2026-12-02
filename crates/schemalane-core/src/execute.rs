@@ -191,7 +191,11 @@ where
             }
         },
         Err(error) => {
-            let kind = if !may_have_committed && transaction_is_open(&transaction).await {
+            // A stop the run's own token caused needs no server probe: the transaction
+            // never ended before this point, so the rollback below undoes the whole file.
+            let kind = if !may_have_committed
+                && (run.stopped_by_cancel(&error) || transaction_is_open(&transaction).await)
+            {
                 FailureKind::RolledBack
             } else {
                 FailureKind::NonTransactional
@@ -304,6 +308,7 @@ where
             (index, total_statements),
             migration,
             observer,
+            run,
             deferral.as_deref_mut(),
             caller_transaction(in_transaction),
         )
@@ -351,8 +356,7 @@ where
             true,
         )
         .await?;
-    run.hooks
-        .before_commit(migration, transaction)
+    run.interruptible(run.hooks.before_commit(migration, transaction))
         .await
         .map_err(|source| SchemalaneError::HookRefused {
             script: migration.script.clone(),
@@ -460,6 +464,7 @@ where
             (index, total_statements),
             migration,
             observer,
+            run,
             deferral.as_deref_mut(),
             CallerTransaction::None,
         )
@@ -536,18 +541,21 @@ fn harmless_ddl(statement: &ParsedSqlStatement) -> bool {
 }
 
 /// Executes one statement, or records it in the deferred set when a deferral is active.
-async fn run_statement<E, O>(
+#[allow(clippy::too_many_arguments)] // Statement, position, run context and deferral.
+async fn run_statement<E, O, H>(
     executor: &E,
     statement: &ParsedSqlStatement,
     position: (usize, usize),
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     mut deferral: Option<&mut Deferral<'_>>,
     transaction: CallerTransaction,
 ) -> Result<bool, SchemalaneError>
 where
     E: BatchExec + GenericClient,
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let (index, total_statements) = position;
     let sql = if let Some(deferral) = deferral.as_mut() {
@@ -564,7 +572,7 @@ where
     } else {
         statement.sql.clone()
     };
-    execute_statement(
+    run.interruptible(execute_statement(
         executor,
         &sql,
         statement.source_line,
@@ -572,7 +580,7 @@ where
         total_statements,
         migration,
         observer,
-    )
+    ))
     .await
     .map_err(SchemalaneError::Db)?;
     if let Some(deferral) = deferral {
@@ -692,8 +700,8 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
             .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     }
     if migration.transaction_mode() == RustTransactionMode::NoTransaction {
-        return migration
-            .up(client)
+        return run
+            .interruptible(migration.up(client))
             .await
             .map_err(|error| execution_failed(FailureKind::NonTransactional, error));
     }
@@ -701,7 +709,9 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
         .batch_execute("BEGIN")
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-    if let Err(error) = migration.up(client).await {
+    if let Err(error) = run.interruptible(migration.up(client)).await {
+        // The migration's own code may have ended the transaction, so ask the server;
+        // `transaction_is_open` repeats a probe that a cancel hit.
         let kind = if transaction_is_open(&*client).await {
             FailureKind::RolledBack
         } else {

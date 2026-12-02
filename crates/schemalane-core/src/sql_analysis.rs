@@ -4,22 +4,26 @@ use crate::SchemalaneError;
 
 /// Check after executing the migration body. Checking earlier can take the
 /// migration's first snapshot before a leading SET TRANSACTION statement.
+///
+/// A probe that a cancel request hit (`query_canceled`) did nothing, so it runs once more:
+/// the cancelled probe aborted an open transaction, which the second probe reports as open.
 pub(crate) async fn transaction_is_open(client: &impl tokio_postgres::GenericClient) -> bool {
+    use tokio_postgres::error::SqlState;
     // A single simple-protocol statement gets equal timestamps when it starts
     // its own transaction. An already aborted transaction returns 25P02.
-    match client
-        .simple_query("SELECT pg_catalog.transaction_timestamp() OPERATOR(pg_catalog.<>) pg_catalog.statement_timestamp()")
-        .await
-    {
+    const PROBE: &str = "SELECT pg_catalog.transaction_timestamp() OPERATOR(pg_catalog.<>) pg_catalog.statement_timestamp()";
+    let mut result = client.simple_query(PROBE).await;
+    if matches!(&result, Err(error) if error.code() == Some(&SqlState::QUERY_CANCELED)) {
+        result = client.simple_query(PROBE).await;
+    }
+    match result {
         Ok(messages) => messages.iter().any(|message| {
             matches!(
                 message,
                 tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")
             )
         }),
-        Err(error) => {
-            error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
-        }
+        Err(error) => error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION),
     }
 }
 

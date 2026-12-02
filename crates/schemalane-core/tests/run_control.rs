@@ -9,8 +9,8 @@ use std::time::Duration;
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
     BackendInfo, CancelFailed, CancelToken, HookError, MigrationFinished, MigrationHooks,
-    MigrationInfo, MigrationObserver, MigrationStarted, NoopMigrationHooks, SchemalaneConfig,
-    SchemalaneError, SchemalaneMigrator, SqlStatementFinished,
+    MigrationInfo, MigrationObserver, MigrationStarted, NoopMigrationHooks, RustMigrationExecutor,
+    SchemalaneConfig, SchemalaneError, SchemalaneMigrator, SqlStatementFinished,
 };
 use tempfile::TempDir;
 use tokio_postgres::{Client, NoTls, Transaction};
@@ -56,6 +56,7 @@ fn with_postgres(version: &str) -> TestResult {
         cancelled_index_build_leaves_an_invalid_index(&runner, &admin).await?;
         unsendable_cancel_is_reported(&runner, &admin).await?;
         a_pool_of_one_is_refused(&url, &admin).await?;
+        random_cancels_never_leave_a_row(&runner, &admin).await?;
         Ok(())
     })
 }
@@ -108,6 +109,50 @@ async fn history_scripts(admin: &Pool, schema: &str) -> Result<Vec<String>, Box<
         )
         .await?;
     Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Every history row, successful or failed, in installed order.
+async fn history_rows(admin: &Pool, schema: &str) -> Result<Vec<(String, bool)>, Box<dyn Error>> {
+    let client = admin.get().await?;
+    let exists: bool = client
+        .query_one(
+            "SELECT to_regclass($1) IS NOT NULL",
+            &[&format!("{schema}.flyway_schema_history")],
+        )
+        .await?
+        .get(0);
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let rows = client
+        .query(
+            &format!(
+                "SELECT script, success FROM {schema}.flyway_schema_history ORDER BY installed_rank"
+            ),
+            &[],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+fn applied(scripts: &[&str]) -> Vec<(String, bool)> {
+    scripts
+        .iter()
+        .map(|script| ((*script).to_owned(), true))
+        .collect()
+}
+
+/// A rolled-back run left no row of any kind, so a plain `up` applies what is left.
+async fn plain_up_succeeds(
+    runner: &Pool,
+    admin: &Pool,
+    migrator: &SchemalaneMigrator,
+    schema: &str,
+    expected: &[&str],
+) -> TestResult {
+    migrator.up(runner).await?;
+    assert_eq!(history_rows(admin, schema).await?, applied(expected));
+    Ok(())
 }
 
 async fn table_exists(admin: &Pool, qualified: &str) -> Result<bool, Box<dyn Error>> {
@@ -386,7 +431,8 @@ async fn cancel_between_entries_stops_before_the_next(runner: &Pool, admin: &Poo
         cancel_before: Some(("V2__b.sql", token.clone())),
         ..Script::default()
     };
-    let error = target("between", dir.path())
+    let migrator = target("between", dir.path());
+    let error = migrator
         .up_with_hooks(runner, &Events::default(), &hooks, &token)
         .await
         .expect_err("the token fired before V2");
@@ -394,9 +440,19 @@ async fn cancel_between_entries_stops_before_the_next(runner: &Pool, admin: &Poo
         matches!(error, SchemalaneError::Cancelled { applied: 1 }),
         "{error}"
     );
-    assert_eq!(history_scripts(admin, "between").await?, ["V1__a.sql"]);
+    assert_eq!(
+        history_rows(admin, "between").await?,
+        applied(&["V1__a.sql"])
+    );
     assert!(!table_exists(admin, "between.b").await?);
-    Ok(())
+    plain_up_succeeds(
+        runner,
+        admin,
+        &migrator,
+        "between",
+        &["V1__a.sql", "V2__b.sql"],
+    )
+    .await
 }
 
 async fn cancel_during_a_statement_rolls_back(runner: &Pool, admin: &Pool) -> TestResult {
@@ -444,11 +500,26 @@ async fn cancel_during_a_statement_rolls_back(runner: &Pool, admin: &Pool) -> Te
         matches!(error, SchemalaneError::Cancelled { applied: 1 }),
         "{error}"
     );
-    assert_eq!(history_scripts(admin, "midway").await?, ["V1__a.sql"]);
+    assert_eq!(
+        history_rows(admin, "midway").await?,
+        applied(&["V1__a.sql"])
+    );
     assert!(
         !table_exists(admin, "midway.slow").await?,
         "the cancelled migration must roll back"
     );
+    fs::write(
+        dir.path().join("V2__slow.sql"),
+        "CREATE TABLE midway.slow(id int); INSERT INTO midway.slow VALUES (1)",
+    )?;
+    plain_up_succeeds(
+        runner,
+        admin,
+        &target("midway", dir.path()),
+        "midway",
+        &["V1__a.sql", "V2__slow.sql"],
+    )
+    .await?;
     let pid = *hooks.pids.lock().unwrap().last().unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -474,7 +545,8 @@ async fn cancelled_token_never_starts_a_migration(runner: &Pool, admin: &Pool) -
     let dir = migrations(&[("V1__a.sql", "CREATE TABLE precancelled.a(id int)")])?;
     let token = CancelToken::new();
     token.cancel();
-    let error = target("precancelled", dir.path())
+    let migrator = target("precancelled", dir.path());
+    let error = migrator
         .up_with_hooks(runner, &Events::default(), &NoopMigrationHooks, &token)
         .await
         .expect_err("a cancelled token stops the run");
@@ -482,12 +554,9 @@ async fn cancelled_token_never_starts_a_migration(runner: &Pool, admin: &Pool) -
         matches!(error, SchemalaneError::Cancelled { applied: 0 }),
         "{error}"
     );
-    assert_eq!(
-        history_scripts(admin, "precancelled").await?,
-        Vec::<String>::new()
-    );
+    assert_eq!(history_rows(admin, "precancelled").await?, []);
     assert!(!table_exists(admin, "precancelled.a").await?);
-    Ok(())
+    plain_up_succeeds(runner, admin, &migrator, "precancelled", &["V1__a.sql"]).await
 }
 
 async fn commit_guard_refuses_files_it_cannot_guard(runner: &Pool, admin: &Pool) -> TestResult {
@@ -591,7 +660,8 @@ async fn token_fired_between_statements_stops_the_file(runner: &Pool, admin: &Po
         ..Events::default()
     };
     let started = std::time::Instant::now();
-    let error = target("sticky", dir.path())
+    let migrator = target("sticky", dir.path());
+    let error = migrator
         .up_with_hooks(runner, &events, &Script::default(), &token)
         .await
         .expect_err("a fired token must not report success");
@@ -604,12 +674,13 @@ async fn token_fired_between_statements_stops_the_file(runner: &Pool, admin: &Po
         "the sleeping statement must not start: {:?}",
         started.elapsed()
     );
-    assert_eq!(
-        history_scripts(admin, "sticky").await?,
-        Vec::<String>::new()
-    );
+    assert_eq!(history_rows(admin, "sticky").await?, []);
     assert!(!table_exists(admin, "sticky.a").await?);
-    Ok(())
+    fs::write(
+        dir.path().join("V1__a.sql"),
+        "CREATE TABLE sticky.a(id int); SELECT 1",
+    )?;
+    plain_up_succeeds(runner, admin, &migrator, "sticky", &["V1__a.sql"]).await
 }
 
 /// A non-transactional file stops before its next statement; the statements that already
@@ -680,7 +751,8 @@ async fn cancel_inside_before_commit_is_cancelled_not_refused(
         guards: true,
         ..Script::default()
     };
-    let error = target("hook_cancel", dir.path())
+    let migrator = target("hook_cancel", dir.path());
+    let error = migrator
         .up_with_hooks(runner, &Events::default(), &hooks, &token)
         .await
         .expect_err("the hook statement is cancelled");
@@ -688,12 +760,9 @@ async fn cancel_inside_before_commit_is_cancelled_not_refused(
         matches!(error, SchemalaneError::Cancelled { applied: 0 }),
         "{error}"
     );
-    assert_eq!(
-        history_scripts(admin, "hook_cancel").await?,
-        Vec::<String>::new()
-    );
+    assert_eq!(history_rows(admin, "hook_cancel").await?, []);
     assert!(!table_exists(admin, "hook_cancel.a").await?);
-    Ok(())
+    plain_up_succeeds(runner, admin, &migrator, "hook_cancel", &["V1__a.sql"]).await
 }
 
 /// Cancelling `CREATE INDEX CONCURRENTLY` leaves an INVALID index behind and a failed
@@ -827,4 +896,118 @@ async fn a_pool_of_one_is_refused(url: &str, admin: &Pool) -> TestResult {
     );
     assert!(!table_exists(admin, "single.a").await?);
     Ok(())
+}
+
+/// Fires the token at an unpredictable point of a transactional file, many times, and checks
+/// the same invariant every time: the run either completes with its success row, or returns
+/// `Cancelled` with no table and no history row of any kind, and a plain `up` then applies the
+/// file. The cancel request must never land on a bookkeeping query and turn a rollback into a
+/// failed row.
+async fn random_cancels_never_leave_a_row(runner: &Pool, admin: &Pool) -> TestResult {
+    const SQL_RUNS: usize = 200;
+    const RUST_RUNS: usize = 100;
+    let seed = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+            % u128::from(u64::MAX),
+    )? | 1;
+    let mut rng = Rng(seed);
+    let (mut cancelled, mut completed) = (0usize, 0usize);
+    for run in 0..SQL_RUNS + RUST_RUNS {
+        let rust = run >= SQL_RUNS;
+        let schema = format!("stress_{run}");
+        let context = format!("seed {seed}, run {run}, rust {rust}");
+        let dir = if rust {
+            migrations(&[("V1__s.rs", "// the body is registered in the test")])?
+        } else {
+            let sql = format!(
+                "CREATE TABLE {schema}.a(id int); SELECT pg_sleep(0.003); SELECT 1; SELECT pg_sleep(0.003); SELECT 2"
+            );
+            migrations(&[("V1__s.sql", &sql)])?
+        };
+        let mut migrator = target(&schema, dir.path());
+        let script = if rust { "V1__s.rs" } else { "V1__s.sql" };
+        if rust {
+            let schema = schema.clone();
+            migrator.register_rust_migration(
+                script,
+                RustMigrationExecutor::transactional(move |client| {
+                    let schema = schema.clone();
+                    Box::pin(async move {
+                        client
+                            .batch_execute(&format!("CREATE TABLE {schema}.a(id int)"))
+                            .await?;
+                        client.batch_execute("SELECT pg_sleep(0.003)").await?;
+                        client.batch_execute("SELECT 1").await?;
+                        client.batch_execute("SELECT pg_sleep(0.003)").await?;
+                        client.batch_execute("SELECT 2").await
+                    })
+                }),
+            );
+        }
+        let token = CancelToken::new();
+        // Even runs fire on a timer, odd runs right after one chosen statement; the timer
+        // covers every other point, the statement hook covers the gaps between statements.
+        let mut events = Events::default();
+        let timer = if run % 2 == 0 || rust {
+            let (token, delay) = (token.clone(), Duration::from_micros(rng.next() % 30_000));
+            Some(tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                token.cancel();
+            }))
+        } else {
+            let index = usize::try_from(rng.next() % 5)? + 1;
+            events.fire_after_statement = Some(("V1__s.sql", index, token.clone()));
+            None
+        };
+        let result = migrator
+            .up_with_hooks(runner, &events, &NoopMigrationHooks, &token)
+            .await;
+        if let Some(timer) = timer {
+            timer.abort();
+        }
+        match result {
+            Ok(report) => {
+                completed += 1;
+                assert_eq!(report.applied.len(), 1, "{context}");
+                assert_eq!(
+                    history_rows(admin, &schema).await?,
+                    applied(&[script]),
+                    "{context}"
+                );
+                assert!(
+                    table_exists(admin, &format!("{schema}.a")).await?,
+                    "{context}"
+                );
+            }
+            Err(SchemalaneError::Cancelled { applied: 0 }) => {
+                cancelled += 1;
+                assert_eq!(history_rows(admin, &schema).await?, [], "{context}");
+                assert!(
+                    !table_exists(admin, &format!("{schema}.a")).await?,
+                    "{context}"
+                );
+                plain_up_succeeds(runner, admin, &migrator, &schema, &[script]).await?;
+            }
+            Err(error) => panic!("{context}: {error}"),
+        }
+    }
+    assert!(
+        cancelled >= (SQL_RUNS + RUST_RUNS) / 4,
+        "the cancel points must reach the migration (seed {seed}): {cancelled} cancelled, {completed} completed"
+    );
+    Ok(())
+}
+
+/// xorshift64: enough randomness to pick cancel points, reproducible from the printed seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
 }
