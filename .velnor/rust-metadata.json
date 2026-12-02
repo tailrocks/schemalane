@@ -463,7 +463,7 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "da8a35ca35b39928555d998a3573ad1851f5a4380cf24a6e8b0455e924b71d99",
+    "Cargo.toml": "fd85de3b748127d10e17febc18f2760e673273418584e2cb4f1218a850e58ce9",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
     "crates/schemalane-cli/Cargo.toml": "236c4f32ae1c2e8cb4053f0dec2f6b8285a9ca491ff350357b7eba741a515c35",
     "crates/schemalane-core/Cargo.toml": "de59c85ee7c9109896bc80bc06ac66f95f5256d4b19afb8c019bc01a3aaf82b7",
