@@ -402,8 +402,6 @@ async fn interrupt_apply(
     let options = ApplyDeferredOptions::new().with_concurrently(concurrently);
     let pattern = if concurrently {
         "CREATE UNIQUE INDEX CONCURRENTLY %"
-    } else if name == "t_pkey" {
-        "LOCK TABLE %"
     } else {
         "CREATE UNIQUE INDEX %"
     };
@@ -429,7 +427,7 @@ async fn interrupt_apply(
             }
             Ok::<(), tokio_postgres::Error>(())
         })
-        .await??;
+        .await.map_err(|_| format!("timed out waiting for a backend running {pattern} (concurrently={concurrently}, key {name})"))??;
         gate.rollback().await?;
         Ok::<(), Box<dyn Error>>(())
     };
@@ -447,7 +445,7 @@ async fn interrupt_promote(
     // Non-concurrent builds can take a lock queued behind CREATE UNIQUE INDEX.
     // Concurrent builds deadlock with that lock, so the table has to be large
     // enough that ADD CONSTRAINT stays visible to a poll.
-    let rows: i64 = if concurrently { 8_000_000 } else { 100_000 };
+    let rows: i64 = if concurrently { 8_000_000 } else { 2_000_000 };
     pool.get()
         .await?
         .batch_execute(&format!(
@@ -530,12 +528,13 @@ async fn active_backend(
     query: &str,
 ) -> Result<Option<i32>, tokio_postgres::Error> {
     Ok(client
-        .query_opt(
+        .query(
             "SELECT pid FROM pg_catalog.pg_stat_activity \
              WHERE state = 'active' AND query ILIKE $1 AND pid <> pg_catalog.pg_backend_pid()",
             &[&query],
         )
         .await?
+        .first()
         .map(|row| row.get(0)))
 }
 
