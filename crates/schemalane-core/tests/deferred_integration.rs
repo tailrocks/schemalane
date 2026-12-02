@@ -4205,15 +4205,18 @@ fn second_primary_key_in_one_statement_is_rejected_up_front() -> TestResult {
                     .up_deferred(&pool, &key_policy())
                     .await
                     .expect_err("the deferred run must reject two primary keys too");
-                let (plain, error) = (plain.to_string(), error.to_string());
-                assert!(
-                    plain.contains("multiple primary keys"),
-                    "{tag} {sql}: {plain}"
-                );
-                assert!(
-                    error.contains("multiple primary keys"),
-                    "{tag} {sql}: {error}"
-                );
+                for failure in [&plain, &error] {
+                    let SchemalaneError::MigrationExecution { source, .. } = failure else {
+                        panic!("{tag} {sql}: expected an execution error, got {failure}");
+                    };
+                    let message = source
+                        .as_db_error()
+                        .map(tokio_postgres::error::DbError::message);
+                    assert!(
+                        message.is_some_and(|message| message.contains("multiple primary keys")),
+                        "{tag} {sql}: {source:?}"
+                    );
+                }
                 assert_eq!(
                     deferred.deferred_status(&pool).await?.pending,
                     0,

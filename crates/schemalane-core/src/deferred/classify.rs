@@ -29,7 +29,8 @@ pub(crate) struct NewEntry {
 pub(crate) struct Classified {
     /// SQL still to execute now, or `None` when the whole statement is deferred.
     pub(crate) run: Option<String>,
-    /// Statements moved into the deferred set, in execution order.
+    /// Statements moved into the deferred set, in dependency order: every key
+    /// precedes every foreign key, whatever their order in the statement text.
     pub(crate) deferred: Vec<NewEntry>,
 }
 
@@ -65,16 +66,33 @@ fn non_empty(value: &str) -> Option<String> {
 }
 
 /// Classifies one parsed migration statement under `policy`.
+///
+/// Two primary keys in one statement stay in the statement, so PostgreSQL rejects it
+/// inside its migration. PostgreSQL builds a statement's keys before its foreign keys,
+/// and a foreign key may reference a key of the same statement. Replay follows record
+/// order, so the keys are recorded first.
 pub(crate) fn classify(
     statement: &ParsedSqlStatement,
     policy: DeferPolicy,
 ) -> Result<Classified, SchemalaneError> {
-    match statement.node.as_ref().and_then(|node| node.node.as_ref()) {
+    let mut classified = match statement.node.as_ref().and_then(|node| node.node.as_ref()) {
         Some(NodeEnum::IndexStmt(index)) => Ok(classify_index(statement, index, policy)),
         Some(NodeEnum::AlterTableStmt(alter)) => classify_alter_table(statement, alter, policy),
         Some(NodeEnum::CreateStmt(create)) => classify_create_table(statement, create, policy),
         _ => Ok(Classified::passthrough(statement)),
+    }?;
+    let primary_keys = classified
+        .deferred
+        .iter()
+        .filter(|entry| entry.kind == DeferredKind::PrimaryKey)
+        .count();
+    if primary_keys > 1 {
+        return Ok(Classified::passthrough(statement));
     }
+    classified
+        .deferred
+        .sort_by_key(|entry| !entry.kind.is_key_constraint());
+    Ok(classified)
 }
 
 fn classify_index(
@@ -1533,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn column_and_table_keys_keep_definition_order_with_foreign_keys() {
+    fn keys_come_before_foreign_keys_and_keep_definition_order_within_each() {
         let policy = default_policy()
             .with_primary_keys(true)
             .with_unique_constraints(true);
@@ -1551,8 +1569,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 DeferredKind::PrimaryKey,
-                DeferredKind::ForeignKey,
                 DeferredKind::UniqueConstraint,
+                DeferredKind::ForeignKey,
             ]
         );
         assert!(classified.deferred[0].object_name.is_none());
