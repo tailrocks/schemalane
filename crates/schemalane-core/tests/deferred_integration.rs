@@ -4176,6 +4176,204 @@ fn key_policy() -> DeferPolicy {
         .with_unique_constraints(true)
 }
 
+async fn key_constraint_names(
+    pool: &Pool,
+    schema: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error + 'static>> {
+    strings(
+        pool,
+        "SELECT k.conname::text FROM pg_constraint k \
+         JOIN pg_class r ON r.oid = k.conrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         WHERE n.nspname = $1 AND r.relname NOT LIKE 'flyway_schema_history%' \
+         AND k.contype IN ('p', 'u')",
+        &[&schema],
+    )
+    .await
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn coalesced_keys_keep_native_constraint_and_index_definitions() -> TestResult {
+    let sql = "\
+CREATE TABLE create_keys (id int CONSTRAINT create_pk PRIMARY KEY, CONSTRAINT create_uq UNIQUE (id));\
+CREATE TABLE alter_keys (id int);\
+ALTER TABLE alter_keys ADD CONSTRAINT alter_pk PRIMARY KEY (id), ADD CONSTRAINT alter_uq UNIQUE (id);";
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 4)?;
+            let plain = migrator(&dir, "plain");
+            plain.up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 0, "{tag}");
+            assert_eq!(
+                key_constraint_names(&pool, "plain").await?,
+                BTreeSet::from(["alter_pk".to_owned(), "create_pk".to_owned()]),
+                "{tag}"
+            );
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?
+            );
+            let committed_history = history_rows(&pool, "plain").await?;
+            assert_eq!(history_rows(&pool, "bulk").await?, committed_history);
+
+            for (sql, expected) in [
+                (
+                    "COMMENT ON CONSTRAINT create_uq ON create_keys IS 'discarded key';",
+                    tokio_postgres::error::SqlState::UNDEFINED_OBJECT,
+                ),
+                (
+                    "CREATE TABLE copied_keys (LIKE create_keys INCLUDING INDEXES, \
+                     CONSTRAINT copied_pk PRIMARY KEY (id));",
+                    tokio_postgres::error::SqlState::INVALID_TABLE_DEFINITION,
+                ),
+            ] {
+                fs::write(dir.join("V2__invalid_keys.sql"), sql)?;
+                let native_error = plain
+                    .up(&pool)
+                    .await
+                    .expect_err("native PostgreSQL rejects the migration");
+                let deferred_error = deferred
+                    .up_deferred(&pool, &key_policy())
+                    .await
+                    .expect_err("deferral must reject the same migration");
+                for error in [native_error, deferred_error] {
+                    let SchemalaneError::MigrationExecution { script, source } = error else {
+                        panic!("{tag}: expected migration execution error, got {error}");
+                    };
+                    assert_eq!(script, "V2__invalid_keys.sql", "{tag}");
+                    assert_eq!(source.code(), Some(&expected), "{tag}: {source:?}");
+                }
+            }
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 0, "{tag}");
+            for schema in ["plain", "bulk"] {
+                assert_eq!(history_rows(&pool, schema).await?, committed_history);
+            }
+            assert!(
+                strings(
+                    &pool,
+                    "SELECT relname::text FROM pg_class WHERE relname = 'copied_keys'",
+                    &[],
+                )
+                .await?
+                .is_empty(),
+                "{tag}: a rejected CREATE TABLE must not commit"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn new_key_columns_use_resolved_postgresql_type_identity() -> TestResult {
+    let sql = r#"
+CREATE DOMAIN "UUID" AS pg_catalog.uuid;
+CREATE TABLE quoted_key (id "UUID" CONSTRAINT quoted_pk PRIMARY KEY);
+CREATE TABLE quoted_include (
+    id pg_catalog.uuid,
+    payload "UUID",
+    CONSTRAINT include_uq UNIQUE (id) INCLUDE (payload)
+);
+CREATE TABLE path_key (id uuid CONSTRAINT path_pk PRIMARY KEY);
+CREATE TABLE eligible (
+    id pg_catalog.uuid CONSTRAINT eligible_pk PRIMARY KEY,
+    seq serial CONSTRAINT eligible_seq_uq UNIQUE
+);
+"#;
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[("V1__types.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let admin = create_pool(&db_url, 1)?;
+            admin
+                .get()
+                .await?
+                .batch_execute(
+                    "CREATE SCHEMA key_types; CREATE DOMAIN key_types.uuid AS pg_catalog.uuid;",
+                )
+                .await?;
+            let mut config: tokio_postgres::Config = db_url.parse()?;
+            config.options("-c search_path=key_types,pg_catalog");
+            let pool = pool_from_config(config, 4)?;
+            migrator(&dir, "plain").up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            let status = deferred.deferred_status(&pool).await?;
+            assert_eq!(status.pending, 2, "{tag}");
+            assert!(
+                status.entries.iter().all(|entry| {
+                    entry.status == DeferredStatus::Pending && entry.relation_name == "eligible"
+                }),
+                "{tag}: {:?}",
+                status.entries
+            );
+            let checked_types = strings(
+                &pool,
+                "SELECT c.relname::text FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'bulk' AND (\
+                   (c.relname = 'quoted_key' AND a.attname = 'id' \
+                    AND a.atttypid = pg_catalog.to_regtype('bulk.\"UUID\"')) OR \
+                   (c.relname = 'quoted_include' AND a.attname = 'payload' \
+                    AND a.atttypid = pg_catalog.to_regtype('bulk.\"UUID\"')) OR \
+                   (c.relname = 'path_key' AND a.attname = 'id' \
+                    AND a.atttypid = pg_catalog.to_regtype('key_types.uuid')))",
+                &[],
+            )
+            .await?;
+            assert_eq!(
+                checked_types,
+                BTreeSet::from([
+                    "path_key".to_owned(),
+                    "quoted_include".to_owned(),
+                    "quoted_key".to_owned()
+                ]),
+                "{tag}"
+            );
+            assert_eq!(
+                key_constraint_names(&pool, "bulk").await?,
+                BTreeSet::from([
+                    "include_uq".to_owned(),
+                    "path_pk".to_owned(),
+                    "quoted_pk".to_owned()
+                ]),
+                "{tag}"
+            );
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert!(deferred.verify_deferred(&pool).await?.ok, "{tag}");
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                history_rows(&pool, "bulk").await?,
+                history_rows(&pool, "plain").await?
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Two primary keys in one statement fail in plain PostgreSQL. The deferred run
 /// must fail the same way, inside its migration, with nothing recorded.
 #[test]

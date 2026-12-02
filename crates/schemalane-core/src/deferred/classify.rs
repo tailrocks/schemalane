@@ -7,9 +7,11 @@ use pg_query::protobuf::{
     DropBehavior, IndexElem, IndexStmt, Node, ObjectType, RangeVar, SortByDir, SortByNulls,
     TypeName,
 };
+use std::collections::HashSet;
 
 use super::{DeferPolicy, DeferredEntry, DeferredKind};
 use crate::SchemalaneError;
+use crate::ident::{qualified_table, quote_ident};
 use crate::sql_analysis::ParsedSqlStatement;
 
 /// One statement to store in the deferred set.
@@ -288,44 +290,37 @@ fn key_form_ok(constraint: &Constraint) -> bool {
             .all(|node| plain_key_item(node).is_some())
 }
 
-fn plain_key_type(type_name: &TypeName) -> bool {
+fn key_type_name(type_name: &TypeName) -> Option<String> {
     if type_name.setof
         || type_name.pct_type
         || !type_name.typmods.is_empty()
         || !type_name.array_bounds.is_empty()
     {
-        return false;
+        return None;
     }
-    let names: Vec<String> = type_name
+    let names: Vec<&str> = type_name
         .names
         .iter()
-        .filter_map(|node| match node.node.as_ref() {
-            Some(NodeEnum::String(value)) => Some(value.sval.to_ascii_lowercase()),
+        .map(|node| match node.node.as_ref() {
+            Some(NodeEnum::String(value)) => Some(value.sval.as_str()),
             _ => None,
         })
-        .collect();
-    let name = match names.as_slice() {
-        [name] => name.as_str(),
-        [schema, name] if schema == "pg_catalog" => name.as_str(),
-        _ => return false,
-    };
-    matches!(
-        name,
-        "int2"
-            | "int4"
-            | "int8"
-            | "int"
-            | "integer"
-            | "bigint"
-            | "smallint"
-            | "bool"
-            | "boolean"
-            | "uuid"
-            | "bytea"
-            | "serial"
-            | "bigserial"
-            | "smallserial"
-    )
+        .collect::<Option<_>>()?;
+    match names.as_slice() {
+        // PostgreSQL's column grammar treats these unqualified names as pseudo-types.
+        ["smallserial" | "serial2"] => Some(qualified_table("pg_catalog", "int2")),
+        ["serial" | "serial4"] => Some(qualified_table("pg_catalog", "int4")),
+        ["bigserial" | "serial8"] => Some(qualified_table("pg_catalog", "int8")),
+        [name] if supported_key_type(name) => Some(quote_ident(name)),
+        ["pg_catalog", name] if supported_key_type(name) => {
+            Some(qualified_table("pg_catalog", name))
+        }
+        _ => None,
+    }
+}
+
+fn supported_key_type(name: &str) -> bool {
+    matches!(name, "int2" | "int4" | "int8" | "bool" | "uuid" | "bytea")
 }
 
 fn column_key_blocked(column: &ColumnDef) -> bool {
@@ -341,16 +336,17 @@ fn column_key_blocked(column: &ColumnDef) -> bool {
     })
 }
 
-fn column_type_ok(column: &ColumnDef) -> bool {
-    column.generated.is_empty()
-        && column.coll_clause.is_none()
-        && column.type_name.as_ref().is_some_and(plain_key_type)
+fn column_key_type(column: &ColumnDef) -> Option<String> {
+    if !column.generated.is_empty() || column.coll_clause.is_some() {
+        return None;
+    }
+    key_type_name(column.type_name.as_ref()?)
 }
 
 fn column_key_ok(column: &ColumnDef, constraint: &Constraint) -> bool {
     key_form_ok(constraint)
         && constraint.keys.is_empty()
-        && column_type_ok(column)
+        && column_key_type(column).is_some()
         && !column_key_blocked(column)
 }
 
@@ -364,42 +360,36 @@ fn named_column<'a>(create: &'a CreateStmt, name: &str) -> Option<&'a ColumnDef>
         })
 }
 
-fn create_table_key_ok(create: &CreateStmt, constraint: &Constraint) -> bool {
-    key_form_ok(constraint)
-        && !constraint.keys.is_empty()
-        && constraint.keys.iter().all(|node| {
-            plain_key_item(node).is_some_and(|name| {
-                named_column(create, name)
-                    .is_some_and(|column| column_type_ok(column) && !column_key_blocked(column))
-            })
-        })
+pub(super) fn create_key_column_type(create: &CreateStmt, name: &str) -> Option<String> {
+    let column = named_column(create, name)?;
+    if column_key_blocked(column) {
+        return None;
+    }
+    column_key_type(column)
 }
 
-fn alter_key_syntax_ok(constraint: &Constraint) -> bool {
-    key_form_ok(constraint)
-        && !constraint.keys.is_empty()
-        && constraint
-            .keys
-            .iter()
-            .all(|node| plain_key_item(node).is_some())
+fn explicit_key_columns(constraint: &Constraint) -> Option<Vec<&str>> {
+    if !key_form_ok(constraint) || constraint.keys.is_empty() {
+        return None;
+    }
+    constraint.keys.iter().map(plain_key_item).collect()
 }
 
-/// Every primary key and unique constraint in the statement is eligible, or there are none
-/// and this returns false. One ineligible key keeps every key in the statement.
+/// Keep all keys inline if one is ineligible or PostgreSQL could coalesce the keys.
 fn create_keys_deferrable(create: &CreateStmt, policy: DeferPolicy) -> bool {
     if create.partspec.is_some() {
         return false;
     }
-    let mut saw = false;
+    let mut keys = HashSet::new();
     for element in &create.table_elts {
         match element.node.as_ref() {
             Some(NodeEnum::ColumnDef(column)) => {
                 for node in &column.constraints {
                     if let Some(constraint) = key_constraint(node) {
-                        saw = true;
                         if key_kind(constraint).is_none_or(|kind| {
                             !policy_wants_key(kind, policy) || !column_key_ok(column, constraint)
-                        }) {
+                        }) || !keys.insert(vec![column.colname.as_str()])
+                        {
                             return false;
                         }
                     }
@@ -407,20 +397,32 @@ fn create_keys_deferrable(create: &CreateStmt, policy: DeferPolicy) -> bool {
             }
             Some(NodeEnum::Constraint(constraint)) => {
                 if let Some(kind) = key_kind(constraint) {
-                    saw = true;
-                    if !policy_wants_key(kind, policy) || !create_table_key_ok(create, constraint) {
+                    let Some(columns) = explicit_key_columns(constraint) else {
+                        return false;
+                    };
+                    if !policy_wants_key(kind, policy)
+                        || !columns
+                            .iter()
+                            .all(|name| create_key_column_type(create, name).is_some())
+                        || !keys.insert(columns)
+                    {
                         return false;
                     }
                 }
             }
+            // Copied indexes can interact with explicit primary and unique constraints.
+            // CREATE_TABLE_LIKE_INDEXES is bit 6 in PostgreSQL's TableLikeClause.options.
+            Some(NodeEnum::TableLikeClause(like)) if like.options & (1 << 6) != 0 => {
+                return false;
+            }
             _ => {}
         }
     }
-    saw
+    !keys.is_empty()
 }
 
 fn alter_keys_deferrable(alter: &AlterTableStmt, policy: DeferPolicy) -> bool {
-    let mut saw = false;
+    let mut keys = HashSet::new();
     for cmd_node in &alter.cmds {
         let Some(NodeEnum::AlterTableCmd(cmd)) = cmd_node.node.as_ref() else {
             return false;
@@ -430,8 +432,10 @@ fn alter_keys_deferrable(alter: &AlterTableStmt, policy: DeferPolicy) -> bool {
             && let Some(NodeEnum::Constraint(constraint)) = def
             && let Some(kind) = key_kind(constraint)
         {
-            saw = true;
-            if !policy_wants_key(kind, policy) || !alter_key_syntax_ok(constraint) {
+            let Some(columns) = explicit_key_columns(constraint) else {
+                return false;
+            };
+            if !policy_wants_key(kind, policy) || !keys.insert(columns) {
                 return false;
             }
         } else if cmd.subtype == AlterTableType::AtAddColumn as i32
@@ -439,17 +443,17 @@ fn alter_keys_deferrable(alter: &AlterTableStmt, policy: DeferPolicy) -> bool {
         {
             for node in &column.constraints {
                 if let Some(constraint) = key_constraint(node) {
-                    saw = true;
                     if key_kind(constraint).is_none_or(|kind| {
                         !policy_wants_key(kind, policy) || !column_key_ok(column, constraint)
-                    }) {
+                    }) || !keys.insert(vec![column.colname.as_str()])
+                    {
                         return false;
                     }
                 }
             }
         }
     }
-    saw
+    !keys.is_empty()
 }
 
 fn key_entry(
