@@ -72,9 +72,10 @@ use `=0.5.0`. Three behaviours differ:
   function validation, role changes, and statements it cannot classify, and it
   fixes generated index and key names when it records them.
 - The row of a non-transactional or Rust migration, written after it ran,
-  waits for the history lock whatever `lock_timeout`, `statement_timeout` or
-  `transaction_timeout` is set. If that write still fails, the error says the
-  migration is applied but unrecorded and holds the `INSERT` that records it.
+  waits for the history lock without a timeout once transaction setup succeeds.
+  If the write fails before COMMIT, the error supplies an `INSERT` for the
+  missing row. If COMMIT is unconfirmed, verify the expected row on a new
+  connection before attempting recovery.
 
 ### Upgrading from 0.4.0 to 0.5.0
 
@@ -116,12 +117,15 @@ until that reader finishes. Set `--history-lock-timeout 5s` or
 the wait. Schemalane reports the backend pid that still holds the lock, or the
 prepared transaction gid, and does not record a history row. The bound applies
 only to that history lock. A non-transactional SQL migration or a Rust migration
-records its row after it ran, so the bound stops it before it runs, and the row
-written afterwards waits for the lock without a bound, whatever `lock_timeout`,
-`statement_timeout` or `transaction_timeout` the role, database or session
-sets, instead of being lost. A write that still fails, such as one an operator
-cancels, returns an error that names the applied migration and holds the
-`INSERT` that records its row. Run it before the next `up`.
+records its row after it ran, so the bound stops it before it runs. The history
+write waits without a lock timeout after it starts its own transaction and
+clears the applicable timeouts. Existing timeouts can still interrupt that
+setup. If a history write fails before COMMIT, use the `INSERT` in the error to
+record the applied migration before the next `up`. If COMMIT is unconfirmed,
+stop other migration runners and verify the expected row on a fresh trusted
+connection before running the conditional recovery statement. If the executor
+left a transaction open or its final state could not be determined, reconcile
+the migration's effects and history before rerunning it or inserting a row.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.

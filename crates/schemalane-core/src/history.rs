@@ -3,10 +3,9 @@
 /// A write that runs before the migration commits can give up: its transaction
 /// rolls back and nothing is lost. A write that runs after the migration
 /// committed must not, or the database changes while history does not say so.
-/// `Unbounded` therefore opens a transaction that no server-side timeout can
-/// cancel: `transaction()` sets every such timeout to 0 with `SET LOCAL` before
-/// anything else runs. Only a transaction that exists for the history write may
-/// request it, because the settings last until the transaction ends.
+/// `Unbounded` disables server-side timeouts for the lock wait after transaction
+/// setup succeeds. Only a standalone history write may request it because the
+/// local settings last until the transaction ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LockWait {
     Bounded,
@@ -805,56 +804,98 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        // The migration already ran, so this write waits for the lock however long
-        // a reader holds it. Giving up would leave applied changes unrecorded.
-        // A migration that left a transaction open has committed nothing, so that
-        // error stays as it is. Past this point the migration's effects are committed.
         self.ensure_no_open_transaction(client, Some(history.script))
-            .await?;
-        let written = async {
-            let transaction = self.begin(client, LockWait::Unbounded).await?;
-            self.insert_transaction(
-                &transaction,
-                history,
-                execution_time,
-                success,
-                LockWait::Unbounded,
-            )
-            .await?;
-            transaction.commit().await?;
-            Ok(())
-        }
-        .await;
-        match written {
-            // A failed row has its own error, which also carries the migration's.
-            Err(error) if success => Err(SchemalaneError::AppliedNotRecorded {
-                version: history.version.to_owned(),
-                script: history.script.to_owned(),
-                recovery: self.recovery_sql(history, execution_time),
-                source: Box::new(error),
-            }),
-            other => other,
+            .await
+            .map_err(|error| {
+                if success {
+                    SchemalaneError::MigrationEffectsUnknown {
+                        version: history.version.to_owned(),
+                        script: history.script.to_owned(),
+                        source: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })?;
+        let not_recorded = |error: SchemalaneError| {
+            if success {
+                SchemalaneError::AppliedNotRecorded {
+                    version: history.version.to_owned(),
+                    script: history.script.to_owned(),
+                    recovery: self.recovery_sql(history, execution_time),
+                    source: Box::new(error),
+                }
+            } else {
+                error
+            }
+        };
+        let transaction = self
+            .begin(client, LockWait::Unbounded)
+            .await
+            .map_err(not_recorded)?;
+        self.insert_transaction(
+            &transaction,
+            history,
+            execution_time,
+            success,
+            LockWait::Unbounded,
+        )
+        .await
+        .map_err(not_recorded)?;
+        match transaction.commit().await {
+            Ok(()) => Ok(()),
+            Err(source) if success => {
+                let candidates = format!(
+                    "FROM ONLY {} WHERE \"installed_rank\" OPERATOR(pg_catalog.>=) {} OR \"version\" OPERATOR(pg_catalog.=) {}",
+                    self.qualified,
+                    history.installed_rank,
+                    quote_text(history.version),
+                );
+                Err(SchemalaneError::HistoryCommitUnknown {
+                    version: history.version.to_owned(),
+                    script: history.script.to_owned(),
+                    verification: format!(
+                        "SELECT {} {candidates} ORDER BY \"installed_rank\" ASC",
+                        Self::INSERT_COLUMNS,
+                    ),
+                    recovery: format!(
+                        "INSERT INTO {} ({}) SELECT {} WHERE NOT EXISTS (SELECT 1 {candidates})",
+                        self.qualified,
+                        Self::INSERT_COLUMNS,
+                        Self::recovery_values(history, execution_time),
+                    ),
+                    source,
+                })
+            }
+            Err(error) => Err(error.into()),
         }
     }
 
     /// The statement that records a migration whose effects are applied. The row
     /// matches what `insert_transaction` would have written.
     fn recovery_sql(&self, history: &HistoryWrite<'_>, execution_time: i32) -> String {
-        let text = |value: &str| format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"));
-        let checksum = history
-            .checksum
-            .map_or_else(|| "NULL".to_owned(), |checksum| checksum.to_string());
         format!(
-            "INSERT INTO {} ({}) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, TRUE)",
+            "INSERT INTO {} ({}) VALUES ({})",
             self.qualified,
             Self::INSERT_COLUMNS,
+            Self::recovery_values(history, execution_time),
+        )
+    }
+
+    fn recovery_values(history: &HistoryWrite<'_>, execution_time: i32) -> String {
+        let checksum = history.checksum.map_or_else(
+            || "NULL::pg_catalog.int4".to_owned(),
+            |checksum| checksum.to_string(),
+        );
+        format!(
+            "{}, {}, {}, {}, {}, {}, {}, {}, TRUE",
             history.installed_rank,
-            text(history.version),
-            text(history.description),
-            text(history.migration_type),
-            text(history.script),
+            quote_text(history.version),
+            quote_text(history.description),
+            quote_text(history.migration_type),
+            quote_text(history.script),
             checksum,
-            text(history.installed_by),
+            quote_text(history.installed_by),
             execution_time,
         )
     }
@@ -954,14 +995,14 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
     ) -> Result<(), SchemalaneError> {
         // PostgreSQL ignores a nested BEGIN, which could keep an old catalog
         // snapshot. Every standalone history operation needs a fresh one.
-        if crate::sql_analysis::transaction_is_open(client).await {
+        if crate::sql_analysis::transaction_is_open(client).await? {
             let reason = if let Some(script) = migration {
                 format!("after {script} left a transaction open")
             } else {
-                "while the connection already has an open transaction".to_owned()
+                "while the connection already has an open transaction. Finish the transaction before using history".to_owned()
             };
             return Err(SchemalaneError::Validation(format!(
-                "cannot use {} {reason}. Finish the transaction before using history",
+                "cannot use {} {reason}",
                 self.qualified
             )));
         }
@@ -993,13 +1034,17 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 
+fn quote_text(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 /// Switches off every server-side timeout that can cancel the rest of the transaction.
 ///
 /// A role, database or session can set these, and any of them would cancel the
 /// history write of a migration that already committed. `transaction_timeout`
-/// exists from PostgreSQL 17, so `pg_settings` says whether to set it. `idle_session_timeout`
-/// applies only outside a transaction. SET and SHOW run first so no timer can end the
-/// transaction before they take effect.
+/// exists from PostgreSQL 17, so `pg_settings` says whether to set it.
+/// `idle_session_timeout` applies only outside a transaction. Inherited
+/// timeouts can still fire before these settings take effect.
 async fn suspend_timeouts(transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
     transaction
         .batch_execute(

@@ -20,15 +20,13 @@ All notable changes to Schemalane are documented here.
   history unchanged, and later statements keep the previous `lock_timeout`.
   A non-transactional SQL migration or a Rust migration records its history row
   after it ran. Schemalane takes and releases the lock before the migration, so a
-  holder stops the run before any effect. The row written after the run waits
-  without a bound. Its transaction sets `lock_timeout`, `statement_timeout`,
-  `idle_in_transaction_session_timeout` and, on servers that have it,
-  `transaction_timeout` to 0, so no role, database or session setting cancels
-  it; a timeout there would leave applied changes unrecorded. If that write
-  still fails, for example when an operator cancels it, the error says the
-  migration is applied but unrecorded, names its version and script, and holds
-  the `INSERT` that records the row. Run it before the next `up`; `repair`
-  does not restore a missing row.
+  holder stops the run before any effect. The subsequent history write waits
+  without a lock timeout after it starts a transaction and clears the applicable
+  timeouts with `SET LOCAL`. A failure before COMMIT supplies an `INSERT` for
+  the missing row. An unconfirmed COMMIT requires checking the expected rank and
+  row on a fresh connection before running the conditional recovery statement.
+  If the executor leaves an open transaction or its final state cannot be
+  determined, reconcile its effects and history before retrying.
 
 ### Changed
 
@@ -181,6 +179,12 @@ All notable changes to Schemalane are documented here.
 - Deferred secondary index and foreign-key creation for bulk loads, with CLI
   and library operations to apply, inspect, and verify the deferred set. Unique
   indexes can be deferred explicitly.
+
+### Fixed
+
+- Deferred indexes and foreign keys whose migrations omit a name are recorded
+  and created under the name PostgreSQL would assign, so later comments and
+  in-place indexes see the same catalog as a plain migration.
 
 ### Changed
 

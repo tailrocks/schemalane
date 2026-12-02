@@ -1011,7 +1011,13 @@ async fn failed_migration_reports_history_rejection(admin: &Pool) -> Result<(), 
         RustMigrationExecutor::new(|client| {
             Box::pin(async {
                 client
-                    .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1")
+                    .batch_execute("CREATE TABLE history_trust_open.committed_effect (id int)")
+                    .await?;
+                client
+                    .batch_execute(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ;
+                         CREATE TABLE history_trust_open.pending_effect (id int)",
+                    )
                     .await
             })
         }),
@@ -1021,10 +1027,13 @@ async fn failed_migration_reports_history_rejection(admin: &Pool) -> Result<(), 
         .await
         .expect_err("history needs its own transaction");
     assert!(
-        matches!(error, SchemalaneError::Validation(ref message)
-        if message.contains("left a transaction open")),
+        matches!(&error, SchemalaneError::MigrationEffectsUnknown { version, script: name, source }
+        if version == "1" && name == script && source.to_string().contains("left a transaction open")),
         "{error}"
     );
+    assert!(error.to_string().contains("before rerunning"), "{error}");
+    assert!(relation_present(admin, "history_trust_open.committed_effect").await?);
+    assert!(!relation_present(admin, "history_trust_open.pending_effect").await?);
     assert_eq!(history_rows(admin, "history_trust_open").await?, 0);
     Ok(())
 }

@@ -447,16 +447,26 @@ holds it, rolls the history transaction back, and leaves history unchanged. It
 restores the previous `lock_timeout` before later statements in the same
 transaction. A non-transactional SQL migration and a Rust migration write their
 history row after they ran. Schemalane takes and releases the lock before such a
-migration, so a holder stops the run before any effect. The row written after
-the run waits for the lock without a bound, whatever role, database or session
-timeout is in force, because applied changes without a history row would make the
-next `up` run them again. The transaction of that write sets `lock_timeout`,
-`statement_timeout`, `idle_in_transaction_session_timeout` and, when
-`pg_settings` lists it, `transaction_timeout` to 0 with `SET LOCAL`, before any
-other statement, so the settings end with it. A failure of that write returns
-`AppliedNotRecorded`: it names the version and script, says the effects are
-applied, and holds the `INSERT` that records the row. Run that statement before
-the next `up`.
+migration, so a holder stops the run before any effect. After setup succeeds,
+the history write waits for the lock without a timeout. During setup,
+Schemalane checks the connection's transaction state, starts a transaction,
+and sets `lock_timeout`, `statement_timeout`,
+`idle_in_transaction_session_timeout`, and `transaction_timeout` when
+available, to 0 with `SET LOCAL`. Inherited timeouts can interrupt setup before
+the resets take effect.
+
+If a successful executor leaves an open transaction or the state check fails,
+`MigrationEffectsUnknown` identifies the migration and requires reconciliation
+of its effects and history before a retry or a history insert. If writing
+history fails before COMMIT after the state check succeeds,
+`AppliedNotRecorded` supplies an `INSERT` for the missing row. If Schemalane
+cannot confirm the outcome of history COMMIT, `HistoryCommitUnknown` supplies
+verification and conditional recovery SQL. Stop other migration runners and use
+a fresh trusted connection for verification. Keep an exact matching row at the
+expected rank. Run the conditional recovery only when verification finds no
+rows. A conflicting row or later rank requires reconciliation before the next
+`up`.
+
 PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
 delegated role. The role also needs `USAGE` on the schema and the privileges for

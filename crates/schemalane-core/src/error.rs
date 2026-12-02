@@ -65,6 +65,19 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
+    /// A successful executor returned without a confirmed final transaction state.
+    #[error(
+        "migration {script} (version {version}) may have committed changes: {source}. Reconcile its database effects and history on a new connection before rerunning it or recording success."
+    )]
+    MigrationEffectsUnknown {
+        /// Version reported by the migration.
+        version: String,
+        /// Filename of the migration that ran.
+        script: String,
+        /// Open transaction diagnosis or transaction-state probe failure.
+        #[source]
+        source: Box<SchemalaneError>,
+    },
     /// A migration ran and committed, but writing its history row failed.
     #[error(
         "migration {script} (version {version}) was applied but its history row was not recorded: {source}. Do not run it again. Record it with: {recovery}"
@@ -80,8 +93,25 @@ pub enum SchemalaneError {
         #[source]
         source: Box<SchemalaneError>,
     },
+    /// The migration ran, but the result of committing its history row is unknown.
+    #[error(
+        "migration {script} (version {version}) was applied, but its history COMMIT was not confirmed: {source}. Do not run the migration again. Stop other migration runners. On a fresh trusted connection, run {verification} and compare the result with the expected values in {recovery}. Keep an exact matching row. If no rows are returned, run the recovery statement. If any row differs or a later rank exists, reconcile history before proceeding."
+    )]
+    HistoryCommitUnknown {
+        /// Version of the applied migration.
+        version: String,
+        /// Filename of the applied migration.
+        script: String,
+        /// SQL that reads the expected rank, any later ranks, and rows of this version.
+        verification: String,
+        /// SQL that writes the expected row only while those rows are absent.
+        recovery: String,
+        /// Error received while awaiting the history COMMIT result.
+        #[source]
+        source: tokio_postgres::Error,
+    },
     /// A nontransactional migration failed and its failure could not be recorded.
-    #[error("{migration} (failed to record failed history row: {history})")]
+    #[error("{migration} (could not confirm the failed history row: {history})")]
     FailedHistoryWrite {
         /// The error from executing the migration.
         #[source]

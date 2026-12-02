@@ -182,7 +182,9 @@ where
             }
         },
         Err(error) => {
-            let kind = if !may_have_committed && transaction_is_open(&transaction).await {
+            let kind = if !may_have_committed
+                && matches!(transaction_is_open(&transaction).await, Ok(true))
+            {
                 FailureKind::RolledBack
             } else {
                 FailureKind::NonTransactional
@@ -664,7 +666,7 @@ pub(crate) async fn execute_rust_migration(
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if let Err(error) = migration.up(client).await {
-        let kind = if transaction_is_open(&*client).await {
+        let kind = if matches!(transaction_is_open(&*client).await, Ok(true)) {
             FailureKind::RolledBack
         } else {
             FailureKind::NonTransactional
