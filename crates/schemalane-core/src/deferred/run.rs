@@ -1746,9 +1746,13 @@ pub(crate) fn matches_origin(
     }
     let actual_sql = deparse(&actual_node)?;
     let unnamed = deparse(&expected_node)?;
+    // A generated index name stays in `object_name`. The stored statement keeps
+    // the migration's own name, so a copied generated name does not match.
+    if matches!(actual_node, NodeEnum::IndexStmt(_)) {
+        return Ok(actual_sql == unnamed);
+    }
     apply_recorded_name(&mut expected_node, generated.as_deref());
     let named = deparse(&expected_node)?;
-    // New rows leave a generated index unnamed. Older rows stored that name in SQL.
     Ok(actual_sql == named || actual_sql == unnamed)
 }
 
@@ -1784,22 +1788,20 @@ fn pins_generated_name(entry: &DeferredEntry) -> bool {
 
 /// Whether replay must treat `entry`'s index name as generated.
 ///
-/// A stored statement with an empty index name was generated. The name lives in
-/// `object_name`. Older rows copied that name into SQL, and those still use the
-/// identifier list because the original spelling was not kept.
+/// An empty index name was generated. The name lives in `object_name` and is
+/// written back only while the target schema is trusted. A name in the stored
+/// statement is the name the migration wrote.
 fn generated_index_pin(entry: &DeferredEntry) -> Result<bool, SchemalaneError> {
-    if entry.kind.is_index() {
-        let NodeEnum::IndexStmt(index) = parse_statement(&entry.sql)? else {
-            return Err(SchemalaneError::Internal(format!(
-                "deferred index entry {} is not CREATE INDEX",
-                entry.seq
-            )));
-        };
-        if index.idxname.is_empty() {
-            return Ok(entry.object_name.is_some());
-        }
+    let NodeEnum::IndexStmt(index) = parse_statement(&entry.sql)? else {
+        return Err(SchemalaneError::Internal(format!(
+            "deferred index entry {} is not CREATE INDEX",
+            entry.seq
+        )));
+    };
+    if !index.idxname.is_empty() {
+        return Ok(false);
     }
-    Ok(pins_generated_name(entry))
+    Ok(entry.object_name.is_some())
 }
 
 pub(crate) struct IndexReplay {
