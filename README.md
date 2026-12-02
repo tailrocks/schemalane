@@ -58,6 +58,22 @@ the target schema on `search_path` for migration SQL. `fresh` checks the
 existing schema and history before dropping the schema. If other roles have
 `CREATE`, initialize runner-owned history with `up` before using `fresh`.
 
+### Upgrading from 0.5.0 to 0.5.1
+
+Cargo requirements such as `0.5` and `^0.5.0` select 0.5.1. To stay on 0.5.0,
+use `=0.5.0`. Three behaviours differ:
+
+- Another role, including `PUBLIC`, may now hold table or column `SELECT` on the
+  history table. 0.5.0 rejected that grant. Such readers can hold `ACCESS SHARE`
+  and delay a delegated-owner migration without a bound, so set
+  `--history-lock-timeout` there. The flag requires
+  `--allow-delegated-history-owner`.
+- `up --defer` flushes pending deferred work earlier, before row writes,
+  function validation, role changes, and statements it cannot classify, and it
+  fixes generated index and key names when it records them.
+- The row of a non-transactional or Rust migration, written after it ran,
+  waits for the history lock whatever `lock_timeout` is set.
+
 ### Upgrading from 0.4.0 to 0.5.0
 
 Schemalane 0.4.0 remains available. Cargo requirements such as `^0.4` do not

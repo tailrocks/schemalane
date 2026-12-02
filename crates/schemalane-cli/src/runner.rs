@@ -233,6 +233,44 @@ mod tests {
     }
 
     #[test]
+    fn history_lock_timeout_needs_delegated_ownership_and_a_postgres_interval() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["schemalane", "--database-url", "postgres://h/db"];
+            args.extend_from_slice(extra);
+            args.push("up");
+            EmbeddedCli::try_parse_from(args)
+        };
+        for valid in ["5s", "500ms", "1min", "250", "1.5s", "2 s"] {
+            let cli = parse(&[
+                "--allow-delegated-history-owner",
+                "--history-lock-timeout",
+                valid,
+            ])
+            .unwrap_or_else(|error| panic!("{valid}: {error}"));
+            assert_eq!(cli.common.history_lock_timeout.as_deref(), Some(valid));
+        }
+        for invalid in ["banana", "", "s", "5 parsecs", "-1s", "1..5s"] {
+            assert!(
+                parse(&[
+                    "--allow-delegated-history-owner",
+                    "--history-lock-timeout",
+                    invalid,
+                ])
+                .is_err(),
+                "{invalid:?} must be rejected at parse time"
+            );
+        }
+        let error = parse(&["--history-lock-timeout", "5s"])
+            .expect_err("the bound applies only to delegated history ownership");
+        assert!(
+            error
+                .to_string()
+                .contains("--allow-delegated-history-owner"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn delegation_up_forwards_all_options_in_order() {
         let (args, envs) = delegated_args(&MigrateCommand::Up {
             dry_run: false,

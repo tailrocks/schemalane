@@ -6,24 +6,51 @@ All notable changes to Schemalane are documented here.
 
 ## [0.5.1] - 2026-12-02
 
+### Added
+
+- `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
+  bound the wait for the `ACCESS EXCLUSIVE` lock that delegated history
+  ownership takes on the history table. An open `SELECT` holds `ACCESS SHARE`
+  and can delay that lock without a bound. The flag requires
+  `--allow-delegated-history-owner` and rejects a value that is not a
+  PostgreSQL `lock_timeout` when the arguments are parsed. Deferred commands
+  refuse delegated ownership, so the bound never applies to them. When the wait
+  expires, the error names the backend pid that still holds the lock, or the
+  prepared transaction gid when that transaction holds it. The attempt leaves
+  history unchanged, and later statements keep the previous `lock_timeout`.
+  A non-transactional SQL migration or a Rust migration records its history row
+  after it ran. Schemalane takes and releases the lock before the migration, so a
+  holder stops the run before any effect. The row written after the run waits
+  without a bound, even under a role, database or session `lock_timeout`,
+  because a timeout there would leave applied changes unrecorded. A run stopped
+  while that row waits leaves the migration applied and unrecorded, as a
+  non-transactional failure did in 0.4.0; `repair` does not remove it.
+
+### Changed
+
+- `up --defer` decides what to flush from the caller's transaction state and
+  applies pending deferred work before row writes, function validation, role
+  changes, and statements whose catalog effects cannot be established. A
+  migration that starts with `LOCK` materializes pending work before its
+  transaction opens.
+- Deferred indexes and foreign keys whose migrations omit a name are recorded
+  and created under the name PostgreSQL would assign, so later comments and
+  in-place indexes see the same catalog as a plain migration. The recorded
+  name is fixed when the statement is recorded, and a name in the stored
+  statement has to be the name written in the migration. Explicit constraint
+  names are reserved per table; generated names avoid every constraint name in
+  the schema.
+- History and deferred catalog SQL that Schemalane sends schema-qualifies its
+  operators and functions.
+
 ### Fixed
 
 - Accept a table or column `SELECT` grant on migration history for another
   role, including `PUBLIC` and a grant created by default privileges.
   Schemalane rejects `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`,
   `TRIGGER`, `MAINTAIN`, and a grant option on any privilege. Schema `CREATE`
-  checks are the same as in 0.5.0.
-- Delegated history ownership takes `ACCESS EXCLUSIVE` on the history table.
-  An open `SELECT` holds `ACCESS SHARE` and can delay that lock without a bound.
-  `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
-  bound the wait. The error names the backend pid that still holds the lock, or
-  the prepared transaction gid when that transaction holds it. The attempt leaves
-  history unchanged, and later statements keep the previous `lock_timeout`.
-  A non-transactional SQL migration or a Rust migration records its history row
-  after it ran. Schemalane takes and releases the lock before the migration, so a
-  holder stops the run before any effect. The row written after the run waits
-  without a bound, even under a role, database or session `lock_timeout`, because
-  a timeout there would leave applied changes unrecorded.
+  checks are the same as in 0.5.0. This relaxes the 0.5.0 rule that revoked
+  table and column grants from roles other than the history owner and runner.
 
 ## [0.5.0] - 2026-12-02
 
@@ -150,12 +177,6 @@ All notable changes to Schemalane are documented here.
 - Deferred secondary index and foreign-key creation for bulk loads, with CLI
   and library operations to apply, inspect, and verify the deferred set. Unique
   indexes can be deferred explicitly.
-
-### Fixed
-
-- Deferred indexes and foreign keys whose migrations omit a name are recorded
-  and created under the name PostgreSQL would assign, so later comments and
-  in-place indexes see the same catalog as a plain migration.
 
 ### Changed
 

@@ -53,6 +53,26 @@ pub(crate) struct MigrateArgs {
     pub(crate) command: Option<MigrateCommand>,
 }
 
+/// Accepts the forms of a PostgreSQL `lock_timeout`: a number with an optional unit.
+fn parse_lock_timeout(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let digits = number.chars().filter(char::is_ascii_digit).count();
+    let well_formed = digits > 0
+        && number.matches('.').count() <= 1
+        && matches!(unit.trim(), "" | "us" | "ms" | "s" | "min" | "h" | "d");
+    if well_formed {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "{value:?} is not a PostgreSQL lock_timeout; use a number with an optional unit (us, ms, s, min, h, d), for example 5s"
+        ))
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct CommonDbArgs {
     #[arg(long, default_value = "public")]
@@ -64,10 +84,17 @@ pub(crate) struct CommonDbArgs {
     pub(crate) allow_delegated_history_owner: bool,
     /// Bound the delegated history ACCESS EXCLUSIVE lock.
     ///
-    /// A PostgreSQL `lock_timeout` value, for example `5s`. When the wait expires,
-    /// the error names the backend that still holds the lock, or the prepared
-    /// transaction gid when that transaction holds it.
-    #[arg(long, value_name = "DURATION")]
+    /// Only delegated history ownership takes that lock, so this requires
+    /// `--allow-delegated-history-owner`, and `--defer` commands refuse delegated
+    /// ownership. A PostgreSQL `lock_timeout` value, for example `5s`. When the
+    /// wait expires, the error names the backend that still holds the lock, or the
+    /// prepared transaction gid when that transaction holds it.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        requires = "allow_delegated_history_owner",
+        value_parser = parse_lock_timeout
+    )]
     pub(crate) history_lock_timeout: Option<String>,
     #[arg(long)]
     pub(crate) installed_by: Option<String>,

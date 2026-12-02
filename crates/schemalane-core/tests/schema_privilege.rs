@@ -104,6 +104,19 @@ fn delegated_failed_history_row_survives_lock_timeout() -> Result<(), Box<dyn Er
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn delegated_history_with_lock_timeout_is_refused_with_defer() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(
+            version,
+            "sch69e-defer",
+            &delegated_history_refused_with_defer,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn delegated_history_lock_blocks_nontransactional_run_before_effect() -> Result<(), Box<dyn Error>>
 {
     for version in ["14", "19"] {
@@ -3079,6 +3092,33 @@ async fn successful_row_after_short_lock_timeout(
         i64::try_from(1 + expected)?
     );
     assert!(history_all_succeeded(&fixture.admin, "hist_lock").await?);
+    Ok(())
+}
+
+async fn delegated_history_refused_with_defer(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    // Deferred commands need the history owner itself, so delegation, and with it
+    // the history lock timeout, never applies to them.
+    let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    fs::write(
+        dir.path().join("V2__index.sql"),
+        "CREATE INDEX items_id_idx ON items (id);\n",
+    )?;
+    let error = delegated_history(dir.path(), "300ms")
+        .up_deferred(&runner, &DeferPolicy::default())
+        .await
+        .expect_err("a delegated owner must not run deferred migrations");
+    match &error {
+        SchemalaneError::Validation(message) => {
+            assert!(
+                message.contains("not trusted for deferred metadata")
+                    || message.contains("differs from the effective role"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a history validation error, got {other}"),
+    }
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 1);
+    assert!(!relation_present(&admin, "hist_lock.items_id_idx").await?);
     Ok(())
 }
 
