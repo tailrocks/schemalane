@@ -20,6 +20,9 @@ use support::postgres;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+/// Server version for tests that do not depend on it.
+const DEFAULT_VERSION: &str = "18";
+
 #[test]
 fn pending_gate_trips_on_a_single_pending_migration() {
     let report = |pending| {
@@ -47,8 +50,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        let node = postgres("11-alpine").start()?;
+    fn new(version: &str) -> Result<Self, Box<dyn Error>> {
+        let node = postgres(version).start()?;
         let config: tokio_postgres::Config = format!(
             "postgres://postgres:postgres@{}:{}/postgres",
             node.get_host()?,
@@ -133,7 +136,7 @@ fn state_of(report: &StatusReport, script: &str) -> Option<MigrationState> {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn latest_history_row_is_chosen_by_rank_not_by_physical_order() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write("V1__one.sql", "CREATE TABLE one (id int);\n")?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
@@ -184,7 +187,7 @@ fn latest_history_row_is_chosen_by_rank_not_by_physical_order() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn applied_row_without_a_checksum_is_drift() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write("V1__one.sql", "CREATE TABLE one (id int);\n")?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
@@ -212,7 +215,7 @@ fn applied_row_without_a_checksum_is_drift() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn trailing_whitespace_edit_is_drift() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write(
         "V1__one.sql",
         "CREATE TABLE one (note text DEFAULT 'a\nb');\n",
@@ -238,7 +241,7 @@ fn trailing_whitespace_edit_is_drift() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn edited_rust_migration_is_drift() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write("V1__seed.rs", "// first body\n")?;
     let mut migrator = fixture.migrator();
     migrator.register_rust_migration(
@@ -266,7 +269,7 @@ fn edited_rust_migration_is_drift() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn baseline_without_a_usable_version_stops_the_run() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
         migrator.up(&fixture.pool).await?;
@@ -298,7 +301,7 @@ fn baseline_without_a_usable_version_stops_the_run() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn baseline_covered_files_stay_out_of_a_run_with_a_future_row() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
         migrator.up(&fixture.pool).await?;
@@ -325,7 +328,7 @@ fn baseline_covered_files_stay_out_of_a_run_with_a_future_row() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn newer_rows_of_every_migration_type_are_future() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write("V1__one.sql", "CREATE TABLE one (id int);\n")?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
@@ -354,7 +357,7 @@ fn newer_rows_of_every_migration_type_are_future() -> TestResult {
 #[ignore = "requires Docker daemon"]
 fn failed_row_without_a_local_file_stays_failed_and_does_not_raise_the_applied_version()
 -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write("V1__one.sql", "CREATE TABLE one (id int);\n")?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
@@ -383,7 +386,7 @@ fn failed_row_without_a_local_file_stays_failed_and_does_not_raise_the_applied_v
 #[test]
 #[ignore = "requires Docker daemon"]
 fn migrations_are_planned_and_applied_in_numeric_version_order() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     // V10 depends on V2, and sorts before it as text.
     fixture.write("V2__create.sql", "CREATE TABLE ordered (id int);\n")?;
     fixture.write("V10__alter.sql", "ALTER TABLE ordered ADD note text;\n")?;
@@ -403,7 +406,7 @@ fn migrations_are_planned_and_applied_in_numeric_version_order() -> TestResult {
 #[test]
 #[ignore = "requires Docker daemon"]
 fn uppercase_extensions_are_discovered() -> TestResult {
-    let fixture = Fixture::new()?;
+    let fixture = Fixture::new(DEFAULT_VERSION)?;
     fixture.write("V1__upper.SQL", "CREATE TABLE upper_sql (id int);\n")?;
     fixture.write("V2__upper.RS", "// rust body\n")?;
     let mut migrator = fixture.migrator();
@@ -456,10 +459,22 @@ const SHAPE_CHANGES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+// PostgreSQL 18 also records NOT NULL as a constraint, which makes the
+// column check redundant there. Version 16 exercises that check alone.
 #[test]
 #[ignore = "requires Docker daemon"]
-fn altered_history_table_is_refused_before_it_is_read() -> TestResult {
-    let fixture = Fixture::new()?;
+fn altered_history_table_is_refused_on_postgresql_16() -> TestResult {
+    altered_history_table_is_refused("16")
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn altered_history_table_is_refused_on_postgresql_18() -> TestResult {
+    altered_history_table_is_refused("18")
+}
+
+fn altered_history_table_is_refused(version: &str) -> TestResult {
+    let fixture = Fixture::new(version)?;
     fixture.write("V1__one.sql", "CREATE TABLE one (id int);\n")?;
     let migrator = fixture.migrator();
     fixture.runtime.block_on(async {
