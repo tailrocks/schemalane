@@ -1428,7 +1428,9 @@ async fn postgres_rejects(admin: &Pool, sql: &str, detail: &str) -> Result<(), B
         .as_db_error()
         .map_or_else(|| error.to_string(), |db| db.message().to_owned());
     assert!(
-        message.to_ascii_lowercase().contains(&detail.to_ascii_lowercase()),
+        message
+            .to_ascii_lowercase()
+            .contains(&detail.to_ascii_lowercase()),
         "{sql}: {message}"
     );
     Ok(())
