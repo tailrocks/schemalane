@@ -417,10 +417,19 @@ meet all of these requirements:
    trigger and its dependencies, including dependencies outside the search path;
    trust their owners and every role that can replace them.
 
-Remove untrusted schemas from the migration connection's `search_path` where
-possible. Schema-qualify a reference only when you trust the referenced schema,
-its existing objects, and their owners. Qualification does not make an
-untrusted schema safe, and it does not cover triggers or other dependencies.
+An entry that currently resolves to no schema, including `$user` when that
+schema is absent, is not harmless: it can resolve if the schema is created
+while migrations run. Remove unresolved and untrusted entries from the effective
+`search_path` before running migrations where possible. If an unresolved entry
+must remain, ensure no untrusted role has effective `CREATE` privilege on the
+database to create its schema. Trust any role that can create the schema, and
+ensure the schema, its objects, and their dependencies remain trusted throughout
+the migration run.
+
+For references that remain, schema-qualify a name only when you trust the
+referenced schema, its existing objects, and their owners. Qualification does
+not make an untrusted schema safe, and it does not cover triggers or other
+dependencies.
 
 Deferred execution already requires each recorded search-path schema to satisfy
 §2.4. Schemalane trusts the database owner as a target schema owner, including
