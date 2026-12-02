@@ -8,6 +8,7 @@ use crate::deferred::{
     supersede_comment,
 };
 
+use crate::control::{MigrationHooks, RunControl};
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
@@ -63,17 +64,20 @@ fn execution_failed(kind: FailureKind, error: impl Into<SchemalaneError>) -> Exe
     }
 }
 
-pub(crate) async fn execute_sql_migration<O>(
+#[allow(clippy::too_many_arguments)] // Same run context as the transactional body.
+pub(crate) async fn execute_sql_migration<O, H>(
     client: &mut Client,
     sql: &str,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let started = Instant::now();
     ensure_lexical_settings(client)
@@ -92,6 +96,7 @@ where
                 total_statements,
                 migration,
                 observer,
+                run,
                 history_write,
                 deferred_repository,
                 deferral,
@@ -100,6 +105,8 @@ where
             .await
         }
         SqlTransactionMode::NonTransactional => {
+            run.refuse_unguarded_commit(&migration.script)
+                .map_err(ExecutionFailure::before_begin)?;
             execute_nontransactional(
                 client,
                 &statements,
@@ -114,12 +121,13 @@ where
 }
 
 #[allow(clippy::too_many_arguments)] // The transaction body needs the same context the caller already holds.
-async fn execute_transactional<O>(
+async fn execute_transactional<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
@@ -127,6 +135,7 @@ async fn execute_transactional<O>(
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     // Entries here belong to earlier migrations. Materialize objects needed
     // by leading utility statements before opening this migration's transaction,
@@ -160,6 +169,7 @@ where
         total_statements,
         migration,
         observer,
+        run,
         history_write,
         deferred_repository,
         deferral,
@@ -217,12 +227,13 @@ where
 }
 
 #[allow(clippy::too_many_arguments)] // Same run context as the transactional body, minus the client owner.
-async fn run_open_transaction<O>(
+async fn run_open_transaction<O, H>(
     transaction: &Transaction<'_>,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
@@ -231,6 +242,7 @@ async fn run_open_transaction<O>(
 ) -> Result<Applied, SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let mut may_have_queued_triggers = false;
     let mut history_locked = false;
@@ -242,6 +254,9 @@ where
             Some(pg_query::NodeEnum::TransactionStmt(control)) if ends_transaction(control.kind()))
         })
         .map_or(0, |index| index + 1);
+    if history_segment != 0 {
+        run.refuse_unguarded_commit(&migration.script)?;
+    }
     for (index, statement) in statements.iter().enumerate() {
         ensure_lexical_settings(transaction).await?;
         let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
@@ -341,6 +356,13 @@ where
             true,
         )
         .await?;
+    run.hooks
+        .before_commit(migration, transaction)
+        .await
+        .map_err(|source| SchemalaneError::HookRefused {
+            script: migration.script.clone(),
+            source,
+        })?;
     Ok(Applied::HistoryRecorded)
 }
 

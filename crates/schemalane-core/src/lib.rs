@@ -27,6 +27,7 @@
 
 mod checksum;
 mod config;
+mod control;
 mod deferred;
 mod discovery;
 mod error;
@@ -42,6 +43,7 @@ mod rust_migration;
 mod sql_analysis;
 
 pub use config::SchemalaneConfig;
+pub use control::{BackendInfo, HookError, MigrationHooks, NoopMigrationHooks};
 pub use deferred::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredKind,
     DeferredReport, DeferredStatus, DeferredVerification, FkMode, VerifiedEntry,
@@ -61,3 +63,4 @@ pub use report::{
 };
 pub use rust_migration::{RustMigrationExecutor, RustMigrationFuture, RustTransactionMode};
 pub use schemalane_macros::embed_migrations;
+pub use tokio_util::sync::CancellationToken;

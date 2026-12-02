@@ -595,5 +595,13 @@ record a failed history row after execution and therefore have at-least-once
 semantics; those migrations must be idempotent. `repair` removes failed history
 rows without changing application objects.
 
+`up_with_hooks` adds caller control to one run: `MigrationHooks::before_migration`
+runs before a migration starts and `before_commit` runs inside its transaction
+after the history row, immediately before `COMMIT`; an error from either refuses
+the migration and rolls it back. The hooks and the migration events carry the
+backend pid of the migration session. A `CancellationToken` stops the run
+before the next migration and, through `pg_cancel_backend` on a second pool
+connection, cancels a running statement. See `plans/designs/run-control.md`.
+
 All four usage modes (crate, embedded, CLI, and programmatic) share this core
 engine. Rustdoc owns exact signatures; this specification owns behavior.

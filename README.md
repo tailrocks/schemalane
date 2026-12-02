@@ -96,6 +96,20 @@ history through Schemalane on those versions.
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.
 
+### Run control for embedding callers
+
+`SchemalaneMigrator::up_with_hooks` runs `up` with caller hooks and a `CancellationToken`.
+`MigrationHooks::before_migration` runs on the migration session before each pending
+migration; `before_commit` runs inside a transactional SQL migration after its history
+row, immediately before `COMMIT`, so a caller can prove it still holds a lease in the same
+transaction. An error from either hook refuses the migration, rolls it back (history row
+included) and returns `SchemalaneError::HookRefused`. Set `MigrationHooks::guards_commit`
+to make the run refuse files with no single commit point instead of running them unguarded.
+The hooks and the migration events carry the migration session's backend pid. The token is
+checked between migrations; a running statement is cancelled with `pg_cancel_backend` from a
+second pool connection, so the pool needs at least two connections. See
+[run control](plans/designs/run-control.md).
+
 ### Deferred objects
 
 For bulk loads, `schemalane migrate up --defer` postpones eligible secondary indexes and

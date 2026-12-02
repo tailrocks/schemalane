@@ -75,6 +75,21 @@ pub enum SchemalaneError {
     /// A pending-migration gate was enabled and pending migrations exist.
     #[error("Pending migrations found ({0})")]
     PendingMigrations(usize),
+    /// A caller hook refused the migration; its transaction, if any, was rolled back.
+    #[error("Migration {script} refused by a hook: {source}")]
+    HookRefused {
+        /// Migration filename the hook refused.
+        script: String,
+        /// Error the hook returned.
+        #[source]
+        source: crate::HookError,
+    },
+    /// The run's cancellation token fired; the running migration, if any, was rolled back.
+    #[error("Cancelled after applying {applied} migration(s)")]
+    Cancelled {
+        /// Migrations this run had already committed.
+        applied: usize,
+    },
     /// A plain run was requested while deferred statements are still pending.
     #[error(
         "{0} deferred statement(s) are pending; run `migrate apply-deferred` first or keep using `migrate up --defer`"

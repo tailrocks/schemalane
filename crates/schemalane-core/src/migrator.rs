@@ -49,6 +49,7 @@ pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
     (ADVISORY_LOCK_NAMESPACE & !0xFFFF_FFFFi64) | low
 }
 
+use crate::control::{MigrationHooks, NoopMigrationHooks, RunControl, is_query_canceled};
 use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
 use crate::execute::{
     Applied, ExecutionFailure, execute_rust_migration, execute_sql_migration, millis_i32,
@@ -62,7 +63,9 @@ use crate::report::{
     is_history_marker, is_out_of_order, row_is_future, version_is_covered_by_baseline,
 };
 use crate::sql_analysis::{SqlTransactionMode, parse_sql_migration, resolve_sql_transaction_mode};
-use crate::{SchemalaneConfig, SchemalaneError};
+use crate::{CancellationToken, SchemalaneConfig, SchemalaneError};
+use futures_util::future::{Either, select};
+use std::pin::pin;
 
 use crate::{
     AppliedMigration, MigrationFailed, MigrationFinished, MigrationObserver, MigrationStarted,
@@ -144,24 +147,71 @@ impl SchemalaneMigrator {
     where
         O: MigrationObserver + ?Sized,
     {
-        self.run_up(pool, observer, None).await
+        self.run_up(
+            pool,
+            observer,
+            None,
+            &NoopMigrationHooks,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Applies pending migrations with caller hooks and a cancellation token.
+    ///
+    /// `hooks` run on the migration session around each pending migration; see
+    /// [`MigrationHooks`]. A hook error stops the run with [`SchemalaneError::HookRefused`]
+    /// and leaves nothing of that migration behind: a transactional migration, its history
+    /// row and the work of `before_commit` commit together or not at all.
+    ///
+    /// `cancel` is checked before each pending migration and while waiting for the history
+    /// lock. When it fires during a migration, the server is asked to cancel the running
+    /// statement with `pg_cancel_backend` from a second pool connection (the migration session keeps
+    /// its own slot, so the pool needs at least two; with one, the running statement is not
+    /// cancelled and the token takes effect before the next migration). The role needs to be
+    /// the session's own or a member of `pg_signal_backend`. The transaction rolls back and the run
+    /// returns [`SchemalaneError::Cancelled`]. A non-transactional migration cancelled midway
+    /// records a failed history row, like any other non-transactional failure.
+    ///
+    /// Every migration event carries the backend pid of the migration session, which the
+    /// hooks receive as well, so a caller can watch that session from outside.
+    pub async fn up_with_hooks<O, H>(
+        &self,
+        pool: &Pool,
+        observer: &O,
+        hooks: &H,
+        cancel: &CancellationToken,
+    ) -> Result<RunReport, SchemalaneError>
+    where
+        O: MigrationObserver + ?Sized,
+        H: MigrationHooks,
+    {
+        self.run_up(pool, observer, None, hooks, cancel).await
     }
 
     /// Shared body of `up` and `up_deferred`; `defer` selects the deferred path.
-    pub(crate) async fn run_up<O>(
+    pub(crate) async fn run_up<O, H>(
         &self,
         pool: &Pool,
         observer: &O,
         defer: Option<&DeferPolicy>,
+        hooks: &H,
+        cancel: &CancellationToken,
     ) -> Result<RunReport, SchemalaneError>
     where
         O: MigrationObserver + ?Sized,
+        H: MigrationHooks,
     {
         let migrations = self.discover_migrations()?;
         self.ensure_rust_executors_registered(&migrations)?;
-        let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
+        let acquire = Box::pin(self.acquire_locked_session(pool));
+        let (mut session, lock_id) = match select(acquire, pin!(cancel.cancelled())).await {
+            Either::Left((locked, _)) => locked?,
+            Either::Right(((), _)) => return Err(SchemalaneError::Cancelled { applied: 0 }),
+        };
         let result = async {
             let client: &mut Client = &mut session;
+            let run = RunControl::new(pool, client, hooks, cancel).await?;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
@@ -249,6 +299,7 @@ impl SchemalaneMigrator {
                     &mut next_rank,
                     &history_repository,
                     observer,
+                    &run,
                     ApplyOptions { skip_applied: true },
                     deferral.as_mut(),
                 )
@@ -404,6 +455,8 @@ impl SchemalaneMigrator {
         let (mut session, lock_id) = self.acquire_locked_session(pool).await?;
         let result = async {
             let client: &mut Client = &mut session;
+            let cancel = CancellationToken::new();
+            let run = RunControl::new(pool, client, &NoopMigrationHooks, &cancel).await?;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
             let history_repository = self.history_repository().for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
@@ -447,6 +500,7 @@ impl SchemalaneMigrator {
                 &mut next_rank,
                 &history_repository,
                 observer,
+                &run,
                 ApplyOptions {
                     skip_applied: false,
                 },
@@ -459,7 +513,7 @@ impl SchemalaneMigrator {
     }
 
     #[allow(clippy::too_many_arguments)] // Explicit run context keeps orchestration state visible.
-    async fn apply_all<O>(
+    async fn apply_all<O, H>(
         &self,
         client: &mut Client,
         migrations: &[DiscoveredMigration],
@@ -468,11 +522,13 @@ impl SchemalaneMigrator {
         next_rank: &mut i32,
         history_repository: &HistoryRepository,
         observer: &O,
+        run: &RunControl<'_, H>,
         options: ApplyOptions,
         mut deferral: Option<&mut Deferral<'_>>,
     ) -> Result<RunReport, SchemalaneError>
     where
         O: MigrationObserver + ?Sized,
+        H: MigrationHooks,
     {
         let mut report = RunReport::default();
         let total_to_apply = migrations
@@ -487,6 +543,12 @@ impl SchemalaneMigrator {
                 continue;
             }
 
+            if run.cancel.is_cancelled() {
+                return Err(SchemalaneError::Cancelled {
+                    applied: report.applied.len(),
+                });
+            }
+
             if let Some(deferral) = deferral.as_deref_mut() {
                 deferral
                     .repository
@@ -495,10 +557,24 @@ impl SchemalaneMigrator {
                 deferral.checksum = migration.checksum;
             }
 
-            applied_index += 1;
             let migration_info = migration.info();
+            run.hooks
+                .before_migration(&migration_info, &run.backend, &*client)
+                .await
+                .map_err(|source| SchemalaneError::HookRefused {
+                    script: migration.script.clone(),
+                    source,
+                })?;
+            if run.cancel.is_cancelled() {
+                return Err(SchemalaneError::Cancelled {
+                    applied: report.applied.len(),
+                });
+            }
+
+            applied_index += 1;
             observer.on_migration_start(&MigrationStarted {
                 migration: migration_info.clone(),
+                backend_pid: run.backend.pid,
                 index: applied_index,
                 total: total_to_apply,
             });
@@ -506,14 +582,15 @@ impl SchemalaneMigrator {
             let started = Instant::now();
             let history_write =
                 Self::history_write(history_repository, migration, installed_by, *next_rank);
-            let run_result = self
-                .apply_migration(
+            let run_result = run
+                .until_cancelled(Box::pin(self.apply_migration(
                     client,
                     migration,
                     observer,
+                    run,
                     &history_write,
                     deferral.as_deref_mut(),
-                )
+                )))
                 .await;
             let execution_time_ms = millis_i32(started.elapsed().as_millis());
 
@@ -538,6 +615,7 @@ impl SchemalaneMigrator {
 
                     observer.on_migration_finish(&MigrationFinished {
                         migration: migration_info,
+                        backend_pid: run.backend.pid,
                         index: applied_index,
                         total: total_to_apply,
                         execution_time_ms,
@@ -552,6 +630,11 @@ impl SchemalaneMigrator {
                         },
                         other => other,
                     };
+                    if run.cancel.is_cancelled() && is_query_canceled(&error) {
+                        error = SchemalaneError::Cancelled {
+                            applied: report.applied.len(),
+                        };
+                    }
                     // Only a non-transactional run may have committed part of the migration.
                     // A rollback, a failure before BEGIN, and a client-side parse error leave
                     // no row, matching the retry Flyway performs for those failures.
@@ -567,6 +650,7 @@ impl SchemalaneMigrator {
                     }
                     observer.on_migration_failed(&MigrationFailed {
                         migration: migration_info,
+                        backend_pid: run.backend.pid,
                         index: applied_index,
                         total: total_to_apply,
                         execution_time_ms,
@@ -762,16 +846,18 @@ impl SchemalaneMigrator {
         Ok(())
     }
 
-    async fn apply_migration<O>(
+    async fn apply_migration<O, H>(
         &self,
         client: &mut Client,
         migration: &DiscoveredMigration,
         observer: &O,
+        run: &RunControl<'_, H>,
         history_write: &HistoryWrite<'_>,
         deferral: Option<&mut Deferral<'_>>,
     ) -> Result<Applied, ExecutionFailure>
     where
         O: MigrationObserver + ?Sized,
+        H: MigrationHooks,
     {
         let migration_info = migration.info();
 
@@ -785,6 +871,7 @@ impl SchemalaneMigrator {
                     content,
                     &migration_info,
                     observer,
+                    run,
                     history_write,
                     &self.deferred_repository(),
                     deferral,
@@ -792,6 +879,8 @@ impl SchemalaneMigrator {
                 .await
             }
             MigrationSource::RustFile(path) => {
+                run.refuse_unguarded_commit(&migration.script)
+                    .map_err(ExecutionFailure::before_begin)?;
                 let executor = self
                     .rust_migrations
                     .get(migration.script.as_str())

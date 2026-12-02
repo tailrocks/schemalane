@@ -19,6 +19,8 @@ pub struct MigrationInfo {
 pub struct MigrationStarted {
     /// Identity of the migration being started.
     pub migration: MigrationInfo,
+    /// Server process id of the session running this migration.
+    pub backend_pid: i32,
     /// One-based position among migrations applied by this run.
     pub index: usize,
     /// Total migrations scheduled for this run.
@@ -30,6 +32,8 @@ pub struct MigrationStarted {
 pub struct MigrationFinished {
     /// Identity of the migration that completed.
     pub migration: MigrationInfo,
+    /// Server process id of the session that ran this migration.
+    pub backend_pid: i32,
     /// One-based position among migrations applied by this run.
     pub index: usize,
     /// Total migrations scheduled for this run.
@@ -43,6 +47,8 @@ pub struct MigrationFinished {
 pub struct MigrationFailed {
     /// Identity of the migration that failed.
     pub migration: MigrationInfo,
+    /// Server process id of the session that ran this migration.
+    pub backend_pid: i32,
     /// One-based position among migrations applied by this run.
     pub index: usize,
     /// Total migrations scheduled for this run.

@@ -4,6 +4,17 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `SchemalaneMigrator::up_with_hooks` with `MigrationHooks` (`before_migration`,
+  and `before_commit` inside the migration transaction after the history row),
+  a `CancellationToken` that stops the run between migrations and cancels a
+  running statement with `pg_cancel_backend`, and the migration session's
+  `BackendInfo` pid. A hook error refuses the migration and rolls it back.
+  `MigrationStarted`, `MigrationFinished` and `MigrationFailed` carry
+  `backend_pid`. `SchemalaneError` gains `HookRefused` and `Cancelled`. See
+  `plans/designs/run-control.md`.
+
 ## [0.5.1] - 2026-12-02
 
 ### Fixed
