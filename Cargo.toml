@@ -22,7 +22,7 @@ repository = "https://github.com/tailrocks/schemalane"
 rust-version = "1.100"
 
 [workspace.dependencies]
-deadpool-postgres = "0.14.1"
+deadpool-postgres = "0.15.0"
 owo-colors = "4.3.0"
 pg_query = "18.1"
 tokio = "1.52"
