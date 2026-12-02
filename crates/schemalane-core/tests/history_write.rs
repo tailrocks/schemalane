@@ -42,9 +42,8 @@ fn failure_in_a_new_transaction_after_commit_records_a_failed_row() -> TestResul
 fn failed_final_commit_after_an_earlier_commit_records_a_failed_row() -> TestResult {
     on_database(async |pool| {
         let script = "V1__deferred_after_commit.sql";
-        let sql = format!(
-            "{DEFERRED_PARENT_CHECK}\nCOMMIT;\nBEGIN;\nINSERT INTO child VALUES (1);\n"
-        );
+        let sql =
+            format!("{DEFERRED_PARENT_CHECK}\nCOMMIT;\nBEGIN;\nINSERT INTO child VALUES (1);\n");
         let dir = migrations(&[(script, &sql)])?;
         let migrator = migrator(&dir);
         expect_execution_failure(&pool, &migrator).await?;
@@ -291,8 +290,8 @@ fn history_rows_record_the_installer_and_the_execution_time() -> TestResult {
             .iter()
             .map(|row| (row.get(0), row.get(1), row.get(2)))
             .collect();
-        let expected = [sql, rust, failing]
-            .map(|script| (script.to_owned(), "release-bot".to_owned(), true));
+        let expected =
+            [sql, rust, failing].map(|script| (script.to_owned(), "release-bot".to_owned(), true));
         assert_eq!(recorded, expected);
         Ok(())
     })
