@@ -32,7 +32,7 @@ pub enum SchemalaneError {
         mode: &'static str,
         /// Configured `lock_timeout` value.
         timeout: String,
-        /// Blocking backend pid, or a note that none was visible.
+        /// Blocking backend pid, or the prepared transaction gid when it has no pid.
         blocked_by: String,
         /// `PostgreSQL` error that reported the timeout.
         #[source]

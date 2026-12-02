@@ -434,14 +434,15 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
         mode: &str,
     ) -> Result<(), SchemalaneError> {
-        // A lock timeout aborts the transaction, so the blocking pid has to be
-        // read before LOCK. Later statements keep the previous lock_timeout.
+        // A lock timeout aborts the transaction. The savepoint keeps it usable
+        // so the holders can be read after the wait, then the caller rolls back.
+        // SET LOCAL applies only inside that savepoint and is restored afterward.
         let timeout = self.bounded_exclusive_timeout(mode).map(str::to_owned);
-        let blocking_pids = if timeout.is_some() {
-            self.blocking_pids(transaction).await?
-        } else {
-            Vec::new()
-        };
+        if timeout.is_some() {
+            transaction
+                .batch_execute("SAVEPOINT schemalane_history_lock")
+                .await?;
+        }
         let previous_timeout = if let Some(timeout) = &timeout {
             Some(set_local_lock_timeout(transaction, timeout).await?)
         } else {
@@ -460,15 +461,24 @@ impl HistoryRepository {
             if let Some(timeout) = timeout
                 && error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
             {
+                transaction
+                    .batch_execute("ROLLBACK TO SAVEPOINT schemalane_history_lock")
+                    .await?;
+                let blockers = self.blocking_sessions(transaction).await?;
                 return Err(SchemalaneError::HistoryLockTimeout {
                     relation: self.qualified.clone(),
                     mode: "ACCESS EXCLUSIVE",
                     timeout,
-                    blocked_by: format_blocked_by(&blocking_pids),
+                    blocked_by: format_blocked_by(&blockers),
                     source: error,
                 });
             }
             return Err(error.into());
+        }
+        if timeout.is_some() {
+            transaction
+                .batch_execute("RELEASE SAVEPOINT schemalane_history_lock")
+                .await?;
         }
         if let Some(previous) = previous_timeout {
             set_local_lock_timeout(transaction, &previous).await?;
@@ -476,14 +486,18 @@ impl HistoryRepository {
         Ok(())
     }
 
-    async fn blocking_pids(
+    async fn blocking_sessions(
         &self,
         transaction: &Transaction<'_>,
-    ) -> Result<Vec<i32>, SchemalaneError> {
+    ) -> Result<Vec<HistoryBlocker>, SchemalaneError> {
+        // pid is null when a prepared transaction holds the lock. Its gid is
+        // visible when the current role can see that prepared transaction.
         let rows = transaction
             .query(
-                "SELECT DISTINCT l.pid
+                "SELECT DISTINCT l.pid, px.gid
                  FROM pg_catalog.pg_locks l
+                 LEFT JOIN pg_catalog.pg_prepared_xacts px
+                   ON l.virtualtransaction OPERATOR(pg_catalog.=) pg_catalog.concat('-1/', px.transaction)
                  WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
                    AND l.database OPERATOR(pg_catalog.=) (
                        SELECT d.oid FROM pg_catalog.pg_database d
@@ -492,11 +506,17 @@ impl HistoryRepository {
                    AND l.relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)
                    AND l.granted
                    AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
-                 ORDER BY l.pid",
+                 ORDER BY l.pid, px.gid",
                 &[&self.qualified],
             )
             .await?;
-        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| HistoryBlocker {
+                pid: row.get(0),
+                prepared_gid: row.get(1),
+            })
+            .collect())
     }
 
     async fn lock_and_validate(
@@ -876,19 +896,66 @@ async fn set_local_lock_timeout(
     Ok(previous)
 }
 
-fn format_blocked_by(pids: &[i32]) -> String {
+struct HistoryBlocker {
+    pid: Option<i32>,
+    prepared_gid: Option<String>,
+}
+
+fn format_blocked_by(blockers: &[HistoryBlocker]) -> String {
+    let mut pids = Vec::new();
+    let mut prepared = Vec::new();
+    let mut unnamed_prepared = false;
+    for blocker in blockers {
+        match (blocker.pid, blocker.prepared_gid.as_deref()) {
+            (Some(pid), _) => pids.push(pid),
+            (None, Some(gid)) => prepared.push(gid),
+            (None, None) => unnamed_prepared = true,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(pids) = format_pids(&pids) {
+        parts.push(pids);
+    }
+    if !prepared.is_empty() {
+        let label = if prepared.len() == 1 {
+            "prepared transaction"
+        } else {
+            "prepared transactions"
+        };
+        let list = prepared
+            .iter()
+            .map(|gid| quote_sql_literal(gid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("{label} {list}"));
+    }
+    if unnamed_prepared {
+        parts.push("a prepared transaction".to_owned());
+    }
+    if parts.is_empty() {
+        "an unknown session".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn format_pids(pids: &[i32]) -> Option<String> {
     match pids {
-        [] => "an unknown session".to_owned(),
-        [pid] => format!("pid {pid}"),
+        [] => None,
+        [pid] => Some(format!("pid {pid}")),
         many => {
             let list = many
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("pids {list}")
+            Some(format!("pids {list}"))
         }
     }
+}
+
+fn quote_sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn schema_trust_sql(predicate: &str, check_create_grants: &str) -> String {

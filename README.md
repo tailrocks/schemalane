@@ -95,8 +95,9 @@ history through Schemalane on those versions. `ACCESS EXCLUSIVE` conflicts
 with `ACCESS SHARE`. An open `SELECT` on the history table holds the migration
 until that reader finishes. Set `--history-lock-timeout 5s` or
 `SchemalaneConfig::with_history_lock_timeout(Some("5s".to_owned()))` to bound
-the wait. Schemalane reports the blocking backend pid and does not record a
-history row. The bound applies only to that history lock.
+the wait. Schemalane reports the backend pid that still holds the lock, or the
+prepared transaction gid, and does not record a history row. The bound applies
+only to that history lock.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.

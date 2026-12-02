@@ -65,7 +65,8 @@ impl SchemalaneConfig {
     ///
     /// `value` is a PostgreSQL `lock_timeout` interval, for example `500ms`.
     /// An empty string clears the bound. PostgreSQL treats `0` as no timeout.
-    /// When the wait expires, the error names the blocking backend pid.
+    /// When the wait expires, the error names the backend that still holds the
+    /// lock, or the prepared transaction gid when that transaction holds it.
     #[must_use]
     pub fn with_history_lock_timeout(mut self, value: Option<String>) -> Self {
         self.history_lock_timeout = value.and_then(|timeout| {

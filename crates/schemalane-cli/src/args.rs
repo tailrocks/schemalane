@@ -65,7 +65,8 @@ pub(crate) struct CommonDbArgs {
     /// Bound the delegated history ACCESS EXCLUSIVE lock.
     ///
     /// A PostgreSQL `lock_timeout` value, for example `5s`. When the wait expires,
-    /// the error names the blocking backend pid.
+    /// the error names the backend that still holds the lock, or the prepared
+    /// transaction gid when that transaction holds it.
     #[arg(long, value_name = "DURATION")]
     pub(crate) history_lock_timeout: Option<String>,
     #[arg(long)]
