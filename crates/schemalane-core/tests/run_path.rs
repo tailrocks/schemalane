@@ -253,7 +253,10 @@ fn missing_rust_executor_stops_before_any_migration() -> TestResult {
     tokio::runtime::Runtime::new()?.block_on(async {
         let pool = database.pool()?;
         let migrator = migrator(dir.path());
-        let planned = migrator.plan_up(&pool).await.map(|plan| plan.migrations.len());
+        let planned = migrator
+            .plan_up(&pool)
+            .await
+            .map(|plan| plan.migrations.len());
         assert!(
             matches!(planned, Err(SchemalaneError::Validation(_))),
             "{planned:?}"
@@ -272,7 +275,10 @@ fn unusable_migration_source_is_refused_not_skipped() -> TestResult {
     let database = Database::start()?;
     let dir = migrations(&[
         ("V1__first.sql", "CREATE TABLE first_step (id int);"),
-        ("v2__lowercase_prefix.sql", "CREATE TABLE second_step (id int);"),
+        (
+            "v2__lowercase_prefix.sql",
+            "CREATE TABLE second_step (id int);",
+        ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let pool = database.pool()?;
@@ -299,7 +305,10 @@ fn pending_migrations_run_in_numeric_version_order() -> TestResult {
     let dir = migrations(&[
         ("V10__fill.sql", "INSERT INTO ordered (added) VALUES (1);"),
         ("V2__create.SQL", "CREATE TABLE ordered (id int);"),
-        ("V9_1__widen.sql", "ALTER TABLE ordered ADD COLUMN added int;"),
+        (
+            "V9_1__widen.sql",
+            "ALTER TABLE ordered ADD COLUMN added int;",
+        ),
     ])?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let pool = database.pool()?;
@@ -431,7 +440,10 @@ fn failed_commit_fails_the_migration_and_stops_the_run() -> TestResult {
                 matches!(result, Err(SchemalaneError::MigrationExecution { .. })),
                 "{schema}: {result:?}"
             );
-            assert!(!exists(&pool, &format!("{schema}.after_it")).await?, "{schema}");
+            assert!(
+                !exists(&pool, &format!("{schema}.after_it")).await?,
+                "{schema}"
+            );
             let history = format!("{schema}.flyway_schema_history");
             assert_eq!(count(&pool, &history).await?, 1, "{schema}");
         }
