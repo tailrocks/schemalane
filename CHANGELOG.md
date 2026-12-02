@@ -28,8 +28,9 @@ All notable changes to Schemalane are documented here.
   on a fresh trusted connection.
   If the executor leaves an open transaction or its final state cannot be
   determined, reconcile its effects and history before retrying.
-  After a SQL script commits a prefix, the final history lock wait temporarily
-  disables `lock_timeout` and restores it before the script continues.
+  After a SQL script commits possible database effects, the final history lock
+  wait temporarily disables `lock_timeout` and restores it before the script
+  continues.
 
 ### Changed
 

@@ -138,6 +138,15 @@ fn split_sql_history_lock_waits_after_committed_prefix() -> Result<(), Box<dyn E
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn split_sql_history_lock_bounds_empty_or_session_only_prefixes() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(version, "empty-prefix", &history_wait_after_empty_prefix)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_commit_can_succeed_without_an_acknowledgment() -> Result<(), Box<dyn Error>> {
     for version in ["14", "19"] {
         start_postgres(
@@ -3208,8 +3217,8 @@ async fn history_wait_after_committed_prefix(admin_url: &str) -> Result<(), Box<
     fs::write(
         dir.path().join("V2__split.sql"),
         "CREATE TABLE committed_prefix (id int);
-         COMMIT;
          SELECT pg_catalog.pg_advisory_xact_lock(69013);
+         COMMIT;
          BEGIN;
          SET LOCAL lock_timeout = '200ms';
          CREATE TABLE final_effect AS
@@ -3218,12 +3227,13 @@ async fn history_wait_after_committed_prefix(admin_url: &str) -> Result<(), Box<
     let migrator = delegated_history(dir.path(), "300ms");
     let migrate = tokio::spawn(async move { migrator.up(&runner).await });
     wait_for_active_query(&admin, "%pg_advisory_xact_lock(69013)%").await?;
-    assert!(relation_present(&admin, "hist_lock.committed_prefix").await?);
+    assert!(!relation_present(&admin, "hist_lock.committed_prefix").await?);
     let reader = HistoryReader::start(&admin, HISTORY_RELATION).await?;
     barrier
         .batch_execute("SELECT pg_catalog.pg_advisory_unlock(69013)")
         .await?;
     wait_for_history_waiter(&admin, HISTORY_RELATION).await?;
+    assert!(relation_present(&admin, "hist_lock.committed_prefix").await?);
     tokio::time::sleep(Duration::from_millis(750)).await;
     reader.release().await?;
     let report = tokio::time::timeout(Duration::from_secs(15), migrate)
@@ -3239,6 +3249,42 @@ async fn history_wait_after_committed_prefix(admin_url: &str) -> Result<(), Box<
         .await?
         .get(0);
     assert_eq!(value, "200ms", "the script's timeout must be restored");
+    Ok(())
+}
+
+async fn history_wait_after_empty_prefix(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    for prefix in ["", "SET LOCAL statement_timeout = 0; SHOW lock_timeout;"] {
+        fs::write(
+            dir.path().join("V2__split.sql"),
+            format!("{prefix}\nCOMMIT; BEGIN; CREATE TABLE final_effect (id int);"),
+        )?;
+        let migrator = delegated_history(dir.path(), "300ms");
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        let observer = PauseBeforeMigration {
+            ready: Mutex::new(Some(ready)),
+            resume: Mutex::new(paused),
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let runner = runner.clone();
+        let migrate = tokio::task::spawn_blocking(move || {
+            runtime.block_on(migrator.up_with_observer(&runner, &observer))
+        });
+        tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+        let reader = HistoryReader::start(&admin, HISTORY_RELATION).await?;
+        let reader_pid = reader.pid;
+        resume.send(())?;
+        let result = tokio::time::timeout(Duration::from_secs(5), migrate).await;
+        reader.release().await?;
+        let error = result
+            .expect("the final history lock should time out while the reader holds it")?
+            .expect_err("a prefix without persisted effects must keep the history lock bound");
+        let (_, blocked_by) = expect_history_lock_timeout(error);
+        assert!(names_pid(&blocked_by, reader_pid), "{blocked_by}");
+        assert_eq!(history_rows(&admin, "hist_lock").await?, 1);
+        assert!(!relation_present(&admin, "hist_lock.final_effect").await?);
+    }
     Ok(())
 }
 

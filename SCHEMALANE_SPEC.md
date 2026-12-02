@@ -455,8 +455,9 @@ and sets `lock_timeout`, `statement_timeout`,
 available, to 0 with `SET LOCAL`. Inherited timeouts can interrupt setup before
 the resets take effect.
 
-If a SQL script commits before its final transaction, the final history lock
-wait ignores both the delegated bound and the active `lock_timeout`.
+If a SQL script commits possible database effects before its final
+transaction, the final history lock wait ignores both the delegated bound and
+the active `lock_timeout`. An empty or session-only prefix keeps the bound.
 Schemalane restores `lock_timeout` after acquiring the lock. Other timeouts
 still apply, and the final script transaction contains the history row.
 
