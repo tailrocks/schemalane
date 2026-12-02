@@ -306,6 +306,23 @@ async fn harmless_update_trigger(
     ).await?.get(0))
 }
 
+/// Whether the caller already owns a transaction on this session.
+///
+/// A flush must not start or finish a transaction the caller owns. A
+/// transaction id is not this fact: PostgreSQL assigns one only after the
+/// transaction writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallerTransaction {
+    Open,
+    None,
+}
+
+impl CallerTransaction {
+    const fn local_settings(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
 /// Deferral state of one `up_deferred` run.
 pub(crate) struct Deferral<'a> {
     pub(crate) policy: DeferPolicy,
@@ -336,7 +353,7 @@ pub(crate) struct Awaiting {
 struct RecordSite<'a> {
     migration: &'a crate::observer::MigrationInfo,
     statement_sql: &'a str,
-    local: bool,
+    transaction: CallerTransaction,
     held_here: bool,
     statement_ordinal: i32,
     creating_table: bool,
@@ -459,6 +476,7 @@ impl Deferral<'_> {
         &mut self,
         client: &Transaction<'_>,
         node: Option<&NodeEnum>,
+        transaction: CallerTransaction,
     ) -> Result<(), SchemalaneError> {
         let due = self.entries_due(client, node).await?;
         // Event triggers can run SQL during migration DDL even if that DDL does
@@ -480,7 +498,8 @@ impl Deferral<'_> {
                     | NodeEnum::DropStmt(_)
             )
         );
-        self.apply_due(client, due, migration_ddl).await
+        self.apply_due_with_transaction(client, due, migration_ddl, transaction)
+            .await
     }
 
     async fn apply_due(
@@ -669,7 +688,7 @@ impl Deferral<'_> {
         migration: &MigrationInfo,
         statement_index: usize,
         statement: &ParsedSqlStatement,
-        local: bool,
+        transaction: CallerTransaction,
     ) -> Result<Prepared, SchemalaneError> {
         self.awaiting = None;
         let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
@@ -720,7 +739,7 @@ impl Deferral<'_> {
             || quote_ident(&first.relation_name),
             |schema| crate::ident::qualified_table(schema, &first.relation_name),
         );
-        validate_search_path(client, None, local).await?;
+        validate_search_path(client, None, transaction.local_settings()).await?;
         let context = client
             .query_one(
                 "SELECT CASE WHEN $3 THEN COALESCE($2, pg_catalog.current_schema()::text) ELSE \
@@ -761,7 +780,7 @@ impl Deferral<'_> {
             return Ok(Prepared::Run(statement.sql.clone()));
         };
         let search_path: String = context.get(1);
-        validate_search_path(client, Some(&search_path), local).await?;
+        validate_search_path(client, Some(&search_path), transaction.local_settings()).await?;
         let settings = semantic_settings(client).await?;
         self.record_deferred(
             client,
@@ -769,7 +788,7 @@ impl Deferral<'_> {
             RecordSite {
                 migration,
                 statement_sql: &statement.sql,
-                local,
+                transaction,
                 held_here,
                 statement_ordinal,
                 creating_table: is_create_table,
@@ -789,7 +808,7 @@ impl Deferral<'_> {
     ) -> Result<Prepared, SchemalaneError> {
         let skip = (site.migration.script.as_str(), site.statement_ordinal);
         if classified.run.is_some() {
-            if !site.local {
+            if site.transaction == CallerTransaction::None {
                 if site.held_here {
                     return Err(interrupted(site.migration));
                 }
@@ -837,6 +856,7 @@ impl Deferral<'_> {
                 skip,
                 site.held_here,
                 site.migration,
+                site.transaction,
             )
             .await?
         {
@@ -864,6 +884,7 @@ impl Deferral<'_> {
     /// Names deferred entries, then binds relations and writes the name into SQL.
     ///
     /// Returns false when the statement must run unchanged.
+    #[allow(clippy::too_many_arguments)] // Transaction ownership travels with the naming arguments.
     async fn name_and_bind(
         &mut self,
         client: &impl GenericClient,
@@ -872,12 +893,14 @@ impl Deferral<'_> {
         skip: (&str, i32),
         held_here: bool,
         migration: &crate::observer::MigrationInfo,
+        transaction: CallerTransaction,
     ) -> Result<bool, SchemalaneError> {
         if unnamed_pending(&self.pending, target_schema, skip) {
             if held_here {
                 return Err(interrupted(migration));
             }
-            self.flush_schema(client, target_schema).await?;
+            self.flush_schema(client, target_schema, transaction)
+                .await?;
             return Ok(false);
         }
         let mut namespace =
@@ -895,7 +918,8 @@ impl Deferral<'_> {
                     if held_here {
                         return Err(interrupted(migration));
                     }
-                    self.flush_schema(client, target_schema).await?;
+                    self.flush_schema(client, target_schema, transaction)
+                        .await?;
                     return Ok(false);
                 }
             }
@@ -915,6 +939,7 @@ impl Deferral<'_> {
         &mut self,
         client: &impl GenericClient,
         schema: &str,
+        transaction: CallerTransaction,
     ) -> Result<(), SchemalaneError> {
         let due = self
             .pending
@@ -925,9 +950,10 @@ impl Deferral<'_> {
             })
             .cloned()
             .collect();
-        // `apply_due` restores each entry with transaction-local settings. A
-        // nontransactional statement has no transaction, so open one for the flush.
-        self.apply_due_with_transaction(client, due, true).await
+        // Restoring an entry uses transaction-local settings. When the caller
+        // owns no transaction, open one for that restore and for the flush.
+        self.apply_due_with_transaction(client, due, true, transaction)
+            .await
     }
 
     async fn apply_due_with_transaction(
@@ -935,15 +961,9 @@ impl Deferral<'_> {
         client: &impl GenericClient,
         due: Vec<DeferredEntry>,
         migration_ddl: bool,
+        transaction: CallerTransaction,
     ) -> Result<(), SchemalaneError> {
-        let open: bool = client
-            .query_one(
-                "SELECT pg_catalog.txid_current_if_assigned() IS NOT NULL",
-                &[],
-            )
-            .await?
-            .get(0);
-        if open {
+        if transaction == CallerTransaction::Open || due.is_empty() {
             return self.apply_due(client, due, migration_ddl).await;
         }
         client.batch_execute("BEGIN").await?;
@@ -959,13 +979,15 @@ impl Deferral<'_> {
     pub(crate) async fn commit_awaiting(
         &mut self,
         client: &impl GenericClient,
+        transaction: CallerTransaction,
     ) -> Result<(), SchemalaneError> {
         let Some(awaiting) = self.awaiting.take() else {
             return Ok(());
         };
         let skip = (awaiting.script.as_str(), awaiting.statement_ordinal);
         if unnamed_pending(&self.pending, &awaiting.target_schema, skip) {
-            self.flush_schema(client, &awaiting.target_schema).await?;
+            self.flush_schema(client, &awaiting.target_schema, transaction)
+                .await?;
         }
         let mut namespace =
             load_namespace(client, &awaiting.target_schema, &self.pending, Some(skip)).await?;
@@ -988,7 +1010,8 @@ impl Deferral<'_> {
                         })
                         .cloned()
                         .collect();
-                    self.apply_due_with_transaction(client, due, true).await?;
+                    self.apply_due_with_transaction(client, due, true, transaction)
+                        .await?;
                     recorded.clear();
                 }
                 let sql = entry.sql.clone();

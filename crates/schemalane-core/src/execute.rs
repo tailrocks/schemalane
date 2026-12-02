@@ -4,7 +4,8 @@ use pg_query::protobuf::TransactionStmtKind;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::deferred::{
-    Deferral, DeferredRepository, Prepared, has_event_triggers, set_must_flush, supersede_comment,
+    CallerTransaction, Deferral, DeferredRepository, Prepared, has_event_triggers, set_must_flush,
+    supersede_comment,
 };
 
 use crate::history::HistoryWrite;
@@ -265,7 +266,9 @@ where
         if let Some(deferral) = deferral.as_deref_mut()
             && let Some(node) = node
         {
-            deferral.flush_for(transaction, Some(node)).await?;
+            deferral
+                .flush_for(transaction, Some(node), caller_transaction(in_transaction))
+                .await?;
         }
         ensure_lexical_settings(transaction).await?;
         let harmless_ddl = harmless_ddl(statement);
@@ -291,7 +294,7 @@ where
             migration,
             observer,
             deferral.as_deref_mut(),
-            in_transaction,
+            caller_transaction(in_transaction),
         )
         .await?;
         if let Some(pg_query::NodeEnum::TransactionStmt(control)) = node {
@@ -338,6 +341,14 @@ where
         )
         .await?;
     Ok(Applied::HistoryRecorded)
+}
+
+fn caller_transaction(open: bool) -> CallerTransaction {
+    if open {
+        CallerTransaction::Open
+    } else {
+        CallerTransaction::None
+    }
 }
 
 fn ends_transaction(kind: TransactionStmtKind) -> bool {
@@ -397,7 +408,7 @@ where
             migration,
             observer,
             deferral.as_deref_mut(),
-            false,
+            CallerTransaction::None,
         )
         .await?;
         ensure_lexical_settings(&*client).await?;
@@ -479,7 +490,7 @@ async fn run_statement<E, O>(
     migration: &MigrationInfo,
     observer: &O,
     mut deferral: Option<&mut Deferral<'_>>,
-    local: bool,
+    transaction: CallerTransaction,
 ) -> Result<bool, SchemalaneError>
 where
     E: BatchExec + GenericClient,
@@ -488,7 +499,7 @@ where
     let (index, total_statements) = position;
     let sql = if let Some(deferral) = deferral.as_mut() {
         match deferral
-            .prepare(executor, migration, index, statement, local)
+            .prepare(executor, migration, index, statement, transaction)
             .await?
         {
             Prepared::Run(sql) => sql,
@@ -512,7 +523,7 @@ where
     .await
     .map_err(SchemalaneError::Db)?;
     if let Some(deferral) = deferral {
-        deferral.commit_awaiting(executor).await?;
+        deferral.commit_awaiting(executor, transaction).await?;
     }
     Ok(true)
 }
@@ -666,7 +677,10 @@ async fn flush_pending_in_transaction(
     } else {
         client.transaction().await?
     };
-    if let Err(error) = deferral.flush_for(&transaction, node).await {
+    if let Err(error) = deferral
+        .flush_for(&transaction, node, CallerTransaction::Open)
+        .await
+    {
         let _ = transaction.rollback().await;
         return Err(error);
     }

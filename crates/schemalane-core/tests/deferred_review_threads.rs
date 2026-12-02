@@ -1879,7 +1879,7 @@ mod review_thread_repros {
         );
         fs::write(
             path.join("V2__fail.sql"),
-            "SELECT 1; CREATE INDEX ON t(b); CREATE TABLE y(a int); SELECT 1/0;",
+            "CREATE INDEX ON t(b); CREATE TABLE y(a int); SELECT 1/0;",
         )?;
         ensure!(
             migrator
@@ -1905,7 +1905,7 @@ mod review_thread_repros {
         );
         fs::write(
             path.join("V2__fail.sql"),
-            "SELECT 1; CREATE INDEX ON t(b); CREATE TABLE y(a int);",
+            "CREATE INDEX ON t(b); CREATE TABLE y(a int);",
         )?;
         migrator.up_deferred(pool, &DeferPolicy::default()).await?;
         ensure!(
