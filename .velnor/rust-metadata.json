@@ -185,6 +185,26 @@
               "requires_features": false
             },
             {
+              "name": "history_validation",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_validation.rs",
+              "requires_features": false
+            },
+            {
+              "name": "history_write",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_write.rs",
+              "requires_features": false
+            },
+            {
               "name": "postgres_integration",
               "kinds": [
                 "test"
@@ -481,5 +501,5 @@
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "2ab2d568769468206bd622ce1b2f64218fbf7d87bb2c050497cee36db5d48539"
+  "layout": "c5048af56e7eaad2d031781b8491569ba65fd172cad4711ee5ad4d3c384060b4"
 }

@@ -1,13 +1,13 @@
 //! Execution of deferred statements and the per-migration deferral state.
 
 use pg_query::NodeEnum;
-use pg_query::protobuf::{ConstrType, Constraint, IndexElem, IndexStmt, Node};
+use pg_query::protobuf::{ConstrType, Constraint, CreateStmt, IndexElem, IndexStmt, Node};
 use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{
-    Classified, NewEntry, classify, defers_index, generated_table_key, plain_create_table,
-    simple_index_syntax,
+    Classified, NewEntry, classify, create_key_column_type, defers_index, generated_table_key,
+    plain_create_table, simple_index_syntax,
 };
 use super::comments::{
     Work, attached_comments, classify_comment, finish_work, is_existing_unrelated_constraint,
@@ -724,13 +724,16 @@ impl Deferral<'_> {
             .iter()
             .any(|entry| entry.kind.is_key_constraint())
         {
-            let creating = matches!(node, Some(NodeEnum::CreateStmt(_)));
             let first = &classified.deferred[0];
             let relation = first.relation_schema.as_ref().map_or_else(
                 || quote_ident(&first.relation_name),
                 |schema| crate::ident::qualified_table(schema, &first.relation_name),
             );
-            if !keys_still_eligible(client, &classified, creating, &relation).await? {
+            let target = match node {
+                Some(NodeEnum::CreateStmt(create)) => KeyTarget::Creating(create),
+                _ => KeyTarget::Existing(&relation),
+            };
+            if !keys_still_eligible(client, &classified, target).await? {
                 let mut policy = self.policy;
                 policy.primary_keys = false;
                 policy.unique_constraints = false;
@@ -2372,14 +2375,18 @@ async fn key_conflicts_with_catalog(
     Ok(false)
 }
 
+enum KeyTarget<'a> {
+    Existing(&'a str),
+    Creating(&'a CreateStmt),
+}
+
 async fn keys_still_eligible(
     client: &impl GenericClient,
     classified: &super::classify::Classified,
-    creating: bool,
-    relation: &str,
+    target: KeyTarget<'_>,
 ) -> Result<bool, SchemalaneError> {
     let version = server_version_num(client).await?;
-    let mut columns = Vec::new();
+    let mut column_or_type_names = Vec::new();
     for entry in classified
         .deferred
         .iter()
@@ -2393,55 +2400,60 @@ async fn keys_still_eligible(
             let Some(name) = key_name(node) else {
                 return Ok(false);
             };
-            columns.push(name.to_owned());
+            column_or_type_names.push(match target {
+                KeyTarget::Existing(_) => name.to_owned(),
+                KeyTarget::Creating(create) => {
+                    let Some(type_name) = create_key_column_type(create, name) else {
+                        return Ok(false);
+                    };
+                    type_name
+                }
+            });
         }
     }
-    if creating {
-        return Ok(true);
-    }
-    ordinary_key_columns(client, relation, &columns).await
+    let relation = match target {
+        KeyTarget::Existing(relation) => Some(relation),
+        KeyTarget::Creating(_) => None,
+    };
+    ordinary_key_columns(client, relation, &column_or_type_names).await
 }
 
 async fn ordinary_key_columns(
     client: &impl GenericClient,
-    relation: &str,
-    columns: &[String],
+    relation: Option<&str>,
+    column_or_type_names: &[String],
 ) -> Result<bool, SchemalaneError> {
-    if columns.is_empty() {
+    if column_or_type_names.is_empty() {
         return Ok(false);
     }
     Ok(client
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-             WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
-             AND c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition \
-             AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::pg_catalog.text[]) AS k(name) \
-             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
-             WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid \
-             AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) k.name \
-             AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
-             AND a.attcollation OPERATOR(pg_catalog.=) 0 \
-             AND COALESCE(pg_catalog.to_jsonb(a) OPERATOR(pg_catalog.->>) 'attgenerated', '') \
-                 OPERATOR(pg_catalog.=) '' \
-             AND a.atttypid OPERATOR(pg_catalog.=) ANY (ARRAY[\
-                 'pg_catalog.int2'::pg_catalog.regtype, 'pg_catalog.int4'::pg_catalog.regtype, \
-                 'pg_catalog.int8'::pg_catalog.regtype, 'pg_catalog.bool'::pg_catalog.regtype, \
-                 'pg_catalog.uuid'::pg_catalog.regtype, 'pg_catalog.bytea'::pg_catalog.regtype]) \
-             AND EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc \
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::pg_catalog.text[]) AS k(name) \
+             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_opclass oc \
              JOIN pg_catalog.pg_namespace ns ON ns.oid OPERATOR(pg_catalog.=) oc.opcnamespace \
              JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod \
              WHERE ns.nspname OPERATOR(pg_catalog.=) 'pg_catalog' \
              AND am.amname::pg_catalog.text OPERATOR(pg_catalog.=) 'btree' AND oc.opcdefault \
              AND oc.oid OPERATOR(pg_catalog.<) 16384 \
-             AND oc.opcintype OPERATOR(pg_catalog.=) a.atttypid \
-             AND oc.opcname::pg_catalog.text OPERATOR(pg_catalog.=) CASE a.atttypid \
+             AND oc.opcintype OPERATOR(pg_catalog.=) CASE WHEN $1::pg_catalog.text IS NULL \
+                 THEN pg_catalog.to_regtype(k.name)::pg_catalog.oid \
+                 ELSE (SELECT a.atttypid FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid \
+                     WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+                     AND c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition \
+                     AND a.attname::pg_catalog.text OPERATOR(pg_catalog.=) k.name \
+                     AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+                     AND a.attcollation OPERATOR(pg_catalog.=) 0 \
+                     AND COALESCE(pg_catalog.to_jsonb(a) OPERATOR(pg_catalog.->>) 'attgenerated', '') \
+                         OPERATOR(pg_catalog.=) '') END \
+             AND oc.opcname::pg_catalog.text OPERATOR(pg_catalog.=) CASE oc.opcintype \
              WHEN 'pg_catalog.int2'::pg_catalog.regtype THEN 'int2_ops' \
              WHEN 'pg_catalog.int4'::pg_catalog.regtype THEN 'int4_ops' \
              WHEN 'pg_catalog.int8'::pg_catalog.regtype THEN 'int8_ops' \
              WHEN 'pg_catalog.bool'::pg_catalog.regtype THEN 'bool_ops' \
              WHEN 'pg_catalog.uuid'::pg_catalog.regtype THEN 'uuid_ops' \
-             WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END))))",
-            &[&relation, &columns],
+             WHEN 'pg_catalog.bytea'::pg_catalog.regtype THEN 'bytea_ops' END))",
+            &[&relation, &column_or_type_names],
         )
         .await?
         .get(0))
@@ -2479,7 +2491,12 @@ pub(crate) async fn validate_key_replay(
         }],
     };
     if !matches_target
-        || !keys_still_eligible(client, &classified, false, &relation_expression(entry)).await?
+        || !keys_still_eligible(
+            client,
+            &classified,
+            KeyTarget::Existing(&relation_expression(entry)),
+        )
+        .await?
     {
         return Err(SchemalaneError::Validation(format!(
             "deferred constraint {} is no longer eligible for deferred execution",
