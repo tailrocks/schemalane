@@ -40,6 +40,12 @@ const KEY_FORMS: &[(&str, &str)] = &[
         "named_key",
     ),
     ("a int PRIMARY KEY, b int", "t_pkey1"),
+    // Two primary keys in one statement: PostgreSQL rejects it, so must a deferred run.
+    ("a int PRIMARY KEY, b int PRIMARY KEY", "t_pkey"),
+    ("a int PRIMARY KEY, b int, PRIMARY KEY (b)", "t_pkey"),
+    // A foreign key written before, or on the same column as, the key it references.
+    ("b int REFERENCES t (a), a int PRIMARY KEY", "t_pkey"),
+    ("a int REFERENCES t (a) PRIMARY KEY, b int", "t_pkey"),
 ];
 
 const LATER_KEY_STATEMENTS: &[&str] = &[
@@ -76,6 +82,9 @@ const LATER_KEY_STATEMENTS: &[&str] = &[
     "CREATE TABLE another (a text CONSTRAINT {key} UNIQUE)",
     "INSERT INTO t (a, b) VALUES (1, 2), (1, 2)",
     "INSERT INTO t (a, b) VALUES (NULL, 2), (NULL, 2)",
+    "ALTER TABLE t ADD PRIMARY KEY (a), ADD PRIMARY KEY (b)",
+    "ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES t (b), ADD UNIQUE (b)",
+    "CREATE INDEX unrelated_idx ON child (a); DROP INDEX unrelated_idx",
 ];
 
 fn all_key_policy() -> DeferPolicy {
@@ -129,8 +138,40 @@ fn deferred_key_catalog_regression(sql: &str, concurrently: bool, pending: usize
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn deferred_key_parallel_apply_keeps_plain_catalog() -> TestResult {
+    // Keys and indexes on several tables build on parallel workers. A key replays under
+    // its recorded name, so it must not take the generated-index-name path.
+    let sql = "CREATE TABLE a (id int PRIMARY KEY, code int UNIQUE, note int); \
+               CREATE TABLE b (id int PRIMARY KEY, note int); \
+               CREATE INDEX a_note_idx ON a (note); \
+               CREATE INDEX b_note_idx ON b (note);";
+    let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let pool = create_pool(&connection_string(&node)?, 6)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let runner = migrator(&dir, "key_matrix");
+        runtime.block_on(runner.up(&pool))?;
+        let plain = key_schema_dump(&node)?;
+        runtime.block_on(clear_key_matrix(&pool))?;
+        runtime.block_on(async {
+            runner.up_deferred(&pool, &all_key_policy()).await?;
+            assert_eq!(runner.deferred_status(&pool).await?.pending, 5);
+            runner
+                .apply_deferred(&pool, &ApplyDeferredOptions::new().with_parallelism(3))
+                .await?;
+            assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+        assert_eq!(plain, key_schema_dump(&node)?, "PostgreSQL {tag}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn deferred_key_schema_dump_matrix() -> TestResult {
-    assert_eq!(KEY_FORMS.len() * LATER_KEY_STATEMENTS.len(), 12 * 33);
+    assert_eq!(KEY_FORMS.len() * LATER_KEY_STATEMENTS.len(), 16 * 36);
     for tag in ["18", "19"] {
         let node = postgres(tag).start()?;
         let pool = create_pool(&connection_string(&node)?, 4)?;
