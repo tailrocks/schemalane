@@ -375,6 +375,21 @@ fn explicit_key_columns(constraint: &Constraint) -> Option<Vec<&str>> {
     constraint.keys.iter().map(plain_key_item).collect()
 }
 
+/// Every key constraint of one column definition is eligible and new to `keys`.
+fn column_keys_deferrable<'a>(
+    column: &'a ColumnDef,
+    policy: DeferPolicy,
+    keys: &mut HashSet<Vec<&'a str>>,
+) -> bool {
+    column.constraints.iter().all(|node| {
+        key_constraint(node).is_none_or(|constraint| {
+            key_kind(constraint).is_some_and(|kind| {
+                policy_wants_key(kind, policy) && column_key_ok(column, constraint)
+            }) && keys.insert(vec![column.colname.as_str()])
+        })
+    })
+}
+
 /// Keep all keys inline if one is ineligible or PostgreSQL could coalesce the keys.
 fn create_keys_deferrable(create: &CreateStmt, policy: DeferPolicy) -> bool {
     if create.partspec.is_some() {
@@ -384,15 +399,8 @@ fn create_keys_deferrable(create: &CreateStmt, policy: DeferPolicy) -> bool {
     for element in &create.table_elts {
         match element.node.as_ref() {
             Some(NodeEnum::ColumnDef(column)) => {
-                for node in &column.constraints {
-                    if let Some(constraint) = key_constraint(node) {
-                        if key_kind(constraint).is_none_or(|kind| {
-                            !policy_wants_key(kind, policy) || !column_key_ok(column, constraint)
-                        }) || !keys.insert(vec![column.colname.as_str()])
-                        {
-                            return false;
-                        }
-                    }
+                if !column_keys_deferrable(column, policy, &mut keys) {
+                    return false;
                 }
             }
             Some(NodeEnum::Constraint(constraint)) => {
@@ -440,17 +448,9 @@ fn alter_keys_deferrable(alter: &AlterTableStmt, policy: DeferPolicy) -> bool {
             }
         } else if cmd.subtype == AlterTableType::AtAddColumn as i32
             && let Some(NodeEnum::ColumnDef(column)) = def
+            && !column_keys_deferrable(column, policy, &mut keys)
         {
-            for node in &column.constraints {
-                if let Some(constraint) = key_constraint(node) {
-                    if key_kind(constraint).is_none_or(|kind| {
-                        !policy_wants_key(kind, policy) || !column_key_ok(column, constraint)
-                    }) || !keys.insert(vec![column.colname.as_str()])
-                    {
-                        return false;
-                    }
-                }
-            }
+            return false;
         }
     }
     !keys.is_empty()

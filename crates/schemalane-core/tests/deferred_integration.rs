@@ -4212,7 +4212,13 @@ ALTER TABLE alter_keys ADD CONSTRAINT alter_pk PRIMARY KEY (id), ADD CONSTRAINT 
             assert_eq!(deferred.deferred_status(&pool).await?.pending, 0, "{tag}");
             assert_eq!(
                 key_constraint_names(&pool, "plain").await?,
-                BTreeSet::from(["alter_pk".to_owned(), "create_pk".to_owned()]),
+                // CREATE TABLE merges the equivalent UNIQUE into the primary key, while
+                // ALTER TABLE keeps both. Deferral keeps the statements inline either way.
+                BTreeSet::from([
+                    "alter_pk".to_owned(),
+                    "alter_uq".to_owned(),
+                    "create_pk".to_owned()
+                ]),
                 "{tag}"
             );
             assert_eq!(

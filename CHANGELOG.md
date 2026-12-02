@@ -10,7 +10,10 @@ All notable changes to Schemalane are documented here.
   indexes. Apply builds each key with `CREATE UNIQUE INDEX`, then promotes it
   with `ADD CONSTRAINT ... USING INDEX`. The flag is off unless requested.
   Two primary keys in one statement are not deferred, so PostgreSQL rejects the
-  statement inside its migration. A key is recorded before the foreign keys of
+  statement inside its migration. Keys that PostgreSQL could merge into one
+  constraint (the same columns listed twice, or `LIKE ... INCLUDING INDEXES`)
+  stay inline, and a key column is deferred only when its resolved type is one
+  of the supported built-in types. A key is recorded before the foreign keys of
   its statement. The deferred set gains the kinds `PRIMARY_KEY`,
   `UNIQUE_CONSTRAINT`, `PK_COMMENT` and `UQ_COMMENT`. A Schemalane release
   that predates them fails on `deferred-status`, `apply-deferred` and
