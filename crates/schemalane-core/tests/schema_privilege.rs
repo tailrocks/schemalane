@@ -1191,13 +1191,12 @@ async fn reject_other_table_privileges(
         "MAINTAIN",
     ] {
         if privilege == "MAINTAIN" && version < 170_000 {
-            let error = admin
-                .get()
-                .await?
-                .batch_execute("GRANT MAINTAIN ON read_grants.flyway_schema_history TO writer")
-                .await
-                .expect_err("PostgreSQL 14 cannot grant MAINTAIN");
-            assert!(error.to_string().contains("MAINTAIN"), "{error}");
+            postgres_rejects(
+                admin,
+                "GRANT MAINTAIN ON read_grants.flyway_schema_history TO writer",
+                "MAINTAIN",
+            )
+            .await?;
             continue;
         }
         let table = "read_grants.flyway_schema_history";
@@ -1218,12 +1217,10 @@ async fn reject_other_table_privileges(
         )
         .await?;
     }
-    history_grant(
+    postgres_rejects(
         admin,
-        migrator,
         "GRANT SELECT ON read_grants.flyway_schema_history TO PUBLIC WITH GRANT OPTION",
-        "REVOKE SELECT ON read_grants.flyway_schema_history FROM PUBLIC",
-        false,
+        "grant option",
     )
     .await?;
     Ok(())
@@ -1257,12 +1254,10 @@ async fn reject_other_column_privileges(
         )
         .await?;
     }
-    history_grant(
+    postgres_rejects(
         admin,
-        migrator,
         "GRANT SELECT (installed_rank) ON read_grants.flyway_schema_history TO PUBLIC WITH GRANT OPTION",
-        "REVOKE SELECT (installed_rank) ON read_grants.flyway_schema_history FROM PUBLIC",
-        false,
+        "grant option",
     )
     .await?;
     Ok(())
@@ -1425,6 +1420,15 @@ fn assert_schema_change_rejected(error: SchemalaneError) {
         }
         other => panic!("expected a schema validation error, got {other}"),
     }
+}
+
+async fn postgres_rejects(admin: &Pool, sql: &str, detail: &str) -> Result<(), Box<dyn Error>> {
+    let error = admin.get().await?.batch_execute(sql).await.expect_err(sql);
+    let message = error
+        .as_db_error()
+        .map_or_else(|| error.to_string(), |db| db.message().to_owned());
+    assert!(message.contains(detail), "{sql}: {message}");
+    Ok(())
 }
 
 async fn apply_sql(admin: &Pool, sql: &str) -> Result<(), Box<dyn Error>> {
