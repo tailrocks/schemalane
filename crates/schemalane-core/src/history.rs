@@ -196,13 +196,16 @@ impl HistoryRepository {
                          WHERE r.ev_class OPERATOR(pg_catalog.=) c.oid ORDER BY r.rulename LIMIT 1) AS rule,
                         EXISTS (
                             SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
-                            WHERE a.grantee OPERATOR(pg_catalog.<>) c.relowner AND a.grantee OPERATOR(pg_catalog.<>) actor.oid
+                            WHERE a.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND a.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (a.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR a.is_grantable)
                             UNION ALL
                             SELECT 1 FROM pg_catalog.pg_attribute a
                             CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
                             WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
                               AND x.grantee OPERATOR(pg_catalog.<>) c.relowner
                               AND x.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (x.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR x.is_grantable)
                         ) AS extra_grants
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
@@ -359,7 +362,7 @@ impl HistoryRepository {
         }
         if row.get::<_, bool>("extra_grants") {
             return Some(
-                "revoke table and column grants to roles other than the owner and effective role"
+                "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role"
                     .to_owned(),
             );
         }

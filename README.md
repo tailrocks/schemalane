@@ -46,8 +46,9 @@ partitions, triggers, rules, or enabled row-level security. The schema owner
 must be the effective PostgreSQL role (`current_user`), a superuser, or the
 database owner, including through `pg_database_owner`. Every history table
 must have Schemalane's canonical columns, default, constraints, and indexes.
-Table and column privileges may be granted only to the history owner and the
-effective role.
+Another role, including `PUBLIC`, may have table or column `SELECT` on the
+history table. Schemalane rejects `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`,
+`REFERENCES`, `TRIGGER`, `MAINTAIN`, and a grant option on any privilege.
 
 When the effective role owns the canonical history table, ordinary migrations
 allow other roles to have `CREATE` on the schema. This includes the `PUBLIC`
