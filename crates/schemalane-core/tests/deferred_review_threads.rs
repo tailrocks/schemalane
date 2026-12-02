@@ -1685,25 +1685,25 @@ mod review_thread_repros {
             collect(
                 &mut failures,
                 "reviewer_repro",
-                reviewer_repro(&pool, &format!("repro_{version}")),
+                reviewer_repro(pool, &format!("repro_{version}")),
             )
             .await;
             collect(
                 &mut failures,
                 "pending_flush_schema",
-                pending_flush_schema(&pool, &format!("pending_{version}")),
+                pending_flush_schema(pool, &format!("pending_{version}")),
             )
             .await;
             collect(
                 &mut failures,
                 "commit_awaiting",
-                commit_awaiting_failure_rolls_back(&pool, &format!("await_{version}")),
+                commit_awaiting_failure_rolls_back(pool, &format!("await_{version}")),
             )
             .await;
             collect(
                 &mut failures,
                 "nontransactional_flush_schema",
-                nontransactional_flush_schema(&pool, &format!("ntschema_{version}")),
+                nontransactional_flush_schema(pool, &format!("ntschema_{version}")),
             )
             .await;
         }
@@ -1711,13 +1711,13 @@ mod review_thread_repros {
             collect(
                 &mut failures,
                 "flush_for",
-                flush_for_failure_rolls_back(&pool, &format!("flushfor_{version}")),
+                flush_for_failure_rolls_back(pool, &format!("flushfor_{version}")),
             )
             .await;
             collect(
                 &mut failures,
                 "nontransactional_flush_for",
-                nontransactional_flush_for(&pool, &format!("ntflush_{version}")),
+                nontransactional_flush_for(pool, &format!("ntflush_{version}")),
             )
             .await;
         }
