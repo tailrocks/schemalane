@@ -611,6 +611,64 @@ fn rust_migration_success_and_history_type() -> Result<(), Box<dyn Error + 'stat
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn swallowed_transactional_rust_error_does_not_record_success_pg14() -> Result<(), Box<dyn Error>> {
+    swallowed_transactional_rust_error_does_not_record_success("14")
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn swallowed_transactional_rust_error_does_not_record_success_pg19() -> Result<(), Box<dyn Error>> {
+    swallowed_transactional_rust_error_does_not_record_success("19")
+}
+
+fn swallowed_transactional_rust_error_does_not_record_success(
+    version: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut fixture = postgres(version);
+    fixture.container_name = Some(format!("codex-schemalane-swallowed-error-pg{version}"));
+    let node = fixture.start()?;
+    let db_url = connection_string(&node)?;
+    let temp = TempDir::new()?;
+    write_rust_migration(temp.path(), "V1__swallowed_error.rs")?;
+
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url)?;
+        let mut migrator =
+            SchemalaneMigrator::new(SchemalaneConfig::new().with_migrations_dir(temp.path()));
+        migrator.register_rust_migration(
+            "V1__swallowed_error.rs",
+            RustMigrationExecutor::transactional(|client| {
+                Box::pin(async move {
+                    client.batch_execute("CREATE TABLE swallowed_error_items (id integer)").await?;
+                    let error = client.batch_execute("INSERT INTO missing_table VALUES (1)").await;
+                    assert!(error.is_err(), "fixture must trigger a SQL error");
+                    Ok(())
+                })
+            }),
+        );
+
+        let result = migrator.up(&pool).await;
+        let table_exists = table_exists(&pool, "swallowed_error_items").await?;
+        let successes = scalar_i64(
+            &pool,
+            "SELECT count(*) FROM public.flyway_schema_history WHERE success",
+        )
+        .await?;
+        let failures = scalar_i64(
+            &pool,
+            "SELECT count(*) FROM public.flyway_schema_history WHERE NOT success",
+        )
+        .await?;
+        assert!(
+            result.is_err() && !table_exists && successes == 0 && failures == 0,
+            "expected migration error, absent table and no history; got result {result:?}, table_exists={table_exists}, success_rows={successes}, failed_rows={failures}"
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn rust_migration_transaction_mode_rolls_back_on_failure() -> Result<(), Box<dyn Error + 'static>> {
     let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
