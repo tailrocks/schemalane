@@ -542,6 +542,11 @@ async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dy
         .up(admin)
         .await
         .expect_err("substituted history must be rejected");
+    // The Rust migration swapped the table and committed, so its row is unrecorded.
+    let error = match error {
+        SchemalaneError::AppliedNotRecorded { source, .. } => *source,
+        other => other,
+    };
     assert!(
         matches!(error, SchemalaneError::Validation(ref message)
             if message.contains("does not match the Schemalane history table structure")),

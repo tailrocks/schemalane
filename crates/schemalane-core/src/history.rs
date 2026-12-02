@@ -807,10 +807,12 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
     ) -> Result<(), SchemalaneError> {
         // The migration already ran, so this write waits for the lock however long
         // a reader holds it. Giving up would leave applied changes unrecorded.
+        // A migration that left a transaction open has committed nothing, so that
+        // error stays as it is. Past this point the migration's effects are committed.
+        self.ensure_no_open_transaction(client, Some(history.script))
+            .await?;
         let written = async {
-            let transaction = self
-                .transaction(client, Some(history.script), LockWait::Unbounded)
-                .await?;
+            let transaction = self.begin(client, LockWait::Unbounded).await?;
             self.insert_transaction(
                 &transaction,
                 history,
@@ -941,9 +943,18 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         migration: Option<&str>,
         wait: LockWait,
     ) -> Result<Transaction<'a>, SchemalaneError> {
+        self.ensure_no_open_transaction(client, migration).await?;
+        self.begin(client, wait).await
+    }
+
+    async fn ensure_no_open_transaction(
+        &self,
+        client: &Client,
+        migration: Option<&str>,
+    ) -> Result<(), SchemalaneError> {
         // PostgreSQL ignores a nested BEGIN, which could keep an old catalog
         // snapshot. Every standalone history operation needs a fresh one.
-        if crate::sql_analysis::transaction_is_open(&*client).await {
+        if crate::sql_analysis::transaction_is_open(client).await {
             let reason = if let Some(script) = migration {
                 format!("after {script} left a transaction open")
             } else {
@@ -954,6 +965,14 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 self.qualified
             )));
         }
+        Ok(())
+    }
+
+    async fn begin<'a>(
+        &self,
+        client: &'a mut Client,
+        wait: LockWait,
+    ) -> Result<Transaction<'a>, SchemalaneError> {
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
