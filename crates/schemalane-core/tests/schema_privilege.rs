@@ -104,6 +104,18 @@ fn runner_owned_public_history_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "public-history", &runner_owned_public_history)
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_read_grants_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres("14", "read-grants", &history_read_grants)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_read_grants_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "read-grants", &history_read_grants)
+}
+
 const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
     (
         "default",
@@ -1088,6 +1100,346 @@ fn concurrent_spellings_keep_one_success_index_postgres_19() -> Result<(), Box<d
         "index-lock",
         &concurrent_spellings_keep_one_success_index,
     )
+}
+
+async fn history_read_grants(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("read_grants", dir.path());
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    apply_sql(
+        &admin,
+        "CREATE ROLE reporter NOLOGIN; CREATE ROLE writer NOLOGIN",
+    )
+    .await?;
+    let version = server_version(&admin).await?;
+    select_grants_allow_history_use(&admin, &migrator).await?;
+    reject_other_table_privileges(&admin, &migrator, version).await?;
+    reject_other_column_privileges(&admin, &migrator).await?;
+    apply_sql(&admin, "GRANT CREATE ON SCHEMA read_grants TO writer").await?;
+    migrator.status(&admin).await?;
+    apply_sql(&admin, "REVOKE CREATE ON SCHEMA read_grants FROM writer").await?;
+    default_select_grant_is_readable(&admin).await?;
+    default_insert_grant_is_rejected(&admin).await?;
+    let delegated = with_delegated_history("read_grants", dir.path());
+    delegated_reader_allows_select(&admin, &runner, &delegated, version).await?;
+    Ok(())
+}
+
+async fn select_grants_allow_history_use(
+    admin: &Pool,
+    migrator: &SchemalaneMigrator,
+) -> Result<(), Box<dyn Error>> {
+    apply_sql(
+        admin,
+        "GRANT SELECT ON read_grants.flyway_schema_history TO reporter, PUBLIC",
+    )
+    .await?;
+    migrator.status(admin).await?;
+    migrator.validate(admin).await?;
+    assert!(migrator.plan_up(admin).await?.migrations.is_empty());
+    assert_eq!(migrator.repair(admin).await?.failed_rows_removed, []);
+    assert_eq!(migrator.up(admin).await?.skipped, 1);
+    apply_sql(
+        admin,
+        "REVOKE SELECT ON read_grants.flyway_schema_history FROM reporter, PUBLIC",
+    )
+    .await?;
+    apply_sql(
+        admin,
+        "GRANT SELECT (installed_rank, version) ON read_grants.flyway_schema_history TO reporter",
+    )
+    .await?;
+    apply_sql(
+        admin,
+        "GRANT SELECT (description) ON read_grants.flyway_schema_history TO PUBLIC",
+    )
+    .await?;
+    migrator.status(admin).await?;
+    migrator.validate(admin).await?;
+    apply_sql(
+        admin,
+        "REVOKE SELECT (installed_rank, version) ON read_grants.flyway_schema_history FROM reporter",
+    )
+    .await?;
+    apply_sql(
+        admin,
+        "REVOKE SELECT (description) ON read_grants.flyway_schema_history FROM PUBLIC",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn reject_other_table_privileges(
+    admin: &Pool,
+    migrator: &SchemalaneMigrator,
+    version: i32,
+) -> Result<(), Box<dyn Error>> {
+    for privilege in [
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
+        "MAINTAIN",
+    ] {
+        if privilege == "MAINTAIN" && version < 170_000 {
+            let error = admin
+                .get()
+                .await?
+                .batch_execute("GRANT MAINTAIN ON read_grants.flyway_schema_history TO writer")
+                .await
+                .expect_err("PostgreSQL 14 cannot grant MAINTAIN");
+            assert!(error.to_string().contains("MAINTAIN"), "{error}");
+            continue;
+        }
+        let table = "read_grants.flyway_schema_history";
+        history_grant(
+            admin,
+            migrator,
+            &format!("GRANT {privilege} ON {table} TO writer"),
+            &format!("REVOKE {privilege} ON {table} FROM writer"),
+            privilege == "SELECT",
+        )
+        .await?;
+        history_grant(
+            admin,
+            migrator,
+            &format!("GRANT {privilege} ON {table} TO writer WITH GRANT OPTION"),
+            &format!("REVOKE {privilege} ON {table} FROM writer"),
+            false,
+        )
+        .await?;
+    }
+    history_grant(
+        admin,
+        migrator,
+        "GRANT SELECT ON read_grants.flyway_schema_history TO PUBLIC WITH GRANT OPTION",
+        "REVOKE SELECT ON read_grants.flyway_schema_history FROM PUBLIC",
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn reject_other_column_privileges(
+    admin: &Pool,
+    migrator: &SchemalaneMigrator,
+) -> Result<(), Box<dyn Error>> {
+    for (privilege, column) in [
+        ("SELECT", "installed_rank"),
+        ("INSERT", "installed_rank"),
+        ("UPDATE", "success"),
+        ("REFERENCES", "installed_rank"),
+    ] {
+        let table = "read_grants.flyway_schema_history";
+        history_grant(
+            admin,
+            migrator,
+            &format!("GRANT {privilege} ({column}) ON {table} TO writer"),
+            &format!("REVOKE {privilege} ({column}) ON {table} FROM writer"),
+            privilege == "SELECT",
+        )
+        .await?;
+        history_grant(
+            admin,
+            migrator,
+            &format!("GRANT {privilege} ({column}) ON {table} TO writer WITH GRANT OPTION"),
+            &format!("REVOKE {privilege} ({column}) ON {table} FROM writer"),
+            false,
+        )
+        .await?;
+    }
+    history_grant(
+        admin,
+        migrator,
+        "GRANT SELECT (installed_rank) ON read_grants.flyway_schema_history TO PUBLIC WITH GRANT OPTION",
+        "REVOKE SELECT (installed_rank) ON read_grants.flyway_schema_history FROM PUBLIC",
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn default_select_grant_is_readable(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    apply_sql(
+        admin,
+        "CREATE SCHEMA default_select;
+         ALTER DEFAULT PRIVILEGES IN SCHEMA default_select GRANT SELECT ON TABLES TO reporter",
+    )
+    .await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("default_select", dir.path());
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    let granted: bool = admin
+        .get()
+        .await?
+        .query_one(
+            "SELECT pg_catalog.has_table_privilege('reporter', 'default_select.flyway_schema_history', 'SELECT')",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(granted);
+    migrator.status(admin).await?;
+    Ok(())
+}
+
+async fn default_insert_grant_is_rejected(admin: &Pool) -> Result<(), Box<dyn Error>> {
+    apply_sql(
+        admin,
+        "CREATE SCHEMA default_insert;
+         ALTER DEFAULT PRIVILEGES IN SCHEMA default_insert GRANT INSERT ON TABLES TO writer",
+    )
+    .await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("default_insert", dir.path());
+    assert_grant_rejected(
+        "default INSERT",
+        migrator
+            .up(admin)
+            .await
+            .expect_err("default INSERT on history"),
+    );
+    Ok(())
+}
+
+async fn delegated_reader_allows_select(
+    admin: &Pool,
+    runner: &Pool,
+    migrator: &SchemalaneMigrator,
+    version: i32,
+) -> Result<(), Box<dyn Error>> {
+    let lock_privilege = if version >= 170_000 {
+        "MAINTAIN"
+    } else {
+        "UPDATE"
+    };
+    apply_sql(
+        admin,
+        &format!(
+            "CREATE ROLE history_owner NOLOGIN;
+             GRANT USAGE ON SCHEMA read_grants TO app_runner;
+             GRANT SELECT, {lock_privilege} ON read_grants.flyway_schema_history TO app_runner;
+             ALTER TABLE read_grants.flyway_schema_history OWNER TO history_owner;
+             GRANT SELECT ON read_grants.flyway_schema_history TO reporter"
+        ),
+    )
+    .await?;
+    migrator.status(runner).await?;
+    migrator.validate(runner).await?;
+    apply_sql(admin, "GRANT USAGE ON SCHEMA read_grants TO reporter").await?;
+    migrator.status(runner).await?;
+    apply_sql(
+        admin,
+        "GRANT INSERT ON read_grants.flyway_schema_history TO writer",
+    )
+    .await?;
+    assert_grant_rejected(
+        "delegated INSERT",
+        migrator.status(runner).await.expect_err("delegated INSERT"),
+    );
+    apply_sql(
+        admin,
+        "REVOKE INSERT ON read_grants.flyway_schema_history FROM writer",
+    )
+    .await?;
+    migrator.status(runner).await?;
+    apply_sql(admin, "GRANT CREATE ON SCHEMA read_grants TO writer").await?;
+    assert_schema_change_rejected(
+        migrator
+            .status(runner)
+            .await
+            .expect_err("delegated schema CREATE"),
+    );
+    apply_sql(admin, "REVOKE CREATE ON SCHEMA read_grants FROM writer").await?;
+    apply_sql(
+        admin,
+        "GRANT CREATE ON SCHEMA read_grants TO writer WITH GRANT OPTION",
+    )
+    .await?;
+    assert_schema_change_rejected(
+        migrator
+            .status(runner)
+            .await
+            .expect_err("delegated schema CREATE WITH GRANT OPTION"),
+    );
+    Ok(())
+}
+
+async fn history_grant(
+    admin: &Pool,
+    migrator: &SchemalaneMigrator,
+    grant: &str,
+    revoke: &str,
+    accept: bool,
+) -> Result<(), Box<dyn Error>> {
+    apply_sql(admin, grant).await?;
+    let result = migrator.status(admin).await;
+    if accept {
+        result?;
+    } else {
+        assert_grant_rejected(grant, result.expect_err(grant));
+    }
+    apply_sql(admin, revoke).await?;
+    migrator.status(admin).await?;
+    Ok(())
+}
+
+fn assert_grant_rejected(grant: &str, error: SchemalaneError) {
+    match error {
+        SchemalaneError::Validation(message) => {
+            assert!(
+                message.contains("flyway_schema_history")
+                    && message.contains("revoke")
+                    && message.contains("SELECT"),
+                "{grant}: {message}"
+            );
+        }
+        other => panic!("{grant}: expected a history validation error, got {other}"),
+    }
+}
+
+fn assert_schema_change_rejected(error: SchemalaneError) {
+    match error {
+        SchemalaneError::Validation(message) => {
+            assert!(
+                message.contains("CREATE") && message.contains("schema"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a schema validation error, got {other}"),
+    }
+}
+
+async fn apply_sql(admin: &Pool, sql: &str) -> Result<(), Box<dyn Error>> {
+    admin.get().await?.batch_execute(sql).await?;
+    Ok(())
+}
+
+async fn server_version(admin: &Pool) -> Result<i32, Box<dyn Error>> {
+    let version = admin
+        .get()
+        .await?
+        .query_one("SELECT current_setting('server_version_num')::integer", &[])
+        .await?
+        .get(0);
+    Ok(version)
 }
 
 fn with_postgres(
