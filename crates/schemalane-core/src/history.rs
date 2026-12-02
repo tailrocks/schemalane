@@ -1,3 +1,14 @@
+/// Whether a history lock request honours `history_lock_timeout`.
+///
+/// A write that runs before the migration commits can give up: its transaction
+/// rolls back and nothing is lost. A write that runs after the migration
+/// committed must not, or the database changes while history does not say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockWait {
+    Bounded,
+    Unbounded,
+}
+
 pub(crate) struct HistoryWrite<'a> {
     pub(crate) repository: &'a HistoryRepository,
     pub(crate) installed_rank: i32,
@@ -416,13 +427,37 @@ impl HistoryRepository {
         }
     }
 
-    pub(crate) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
-        self.acquire_lock(transaction, self.write_lock_mode().0)
+    pub(crate) async fn lock(
+        &self,
+        transaction: &Transaction<'_>,
+        wait: LockWait,
+    ) -> Result<(), SchemalaneError> {
+        self.acquire_lock(transaction, self.write_lock_mode().0, wait)
             .await
     }
 
-    fn bounded_exclusive_timeout(&self, mode: &str) -> Option<&str> {
-        if mode == "ACCESS EXCLUSIVE" {
+    /// Takes and releases the history write lock before a migration whose history
+    /// row is written after it ran. A holder that already blocks the lock stops the
+    /// run here, before any effect, with the bounded wait and the holder named.
+    pub(crate) async fn check_lock_before_run(
+        &self,
+        client: &mut Client,
+        script: &str,
+    ) -> Result<(), SchemalaneError> {
+        if self
+            .bounded_exclusive_timeout(self.write_lock_mode().0, LockWait::Bounded)
+            .is_none()
+        {
+            return Ok(());
+        }
+        let transaction = self.transaction(client, Some(script)).await?;
+        self.lock(&transaction, LockWait::Bounded).await?;
+        transaction.rollback().await?;
+        Ok(())
+    }
+
+    fn bounded_exclusive_timeout(&self, mode: &str, wait: LockWait) -> Option<&str> {
+        if wait == LockWait::Bounded && mode == "ACCESS EXCLUSIVE" {
             self.history_lock_timeout.as_deref()
         } else {
             None
@@ -433,11 +468,14 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
         mode: &str,
+        wait: LockWait,
     ) -> Result<(), SchemalaneError> {
         // A lock timeout aborts the transaction. The savepoint keeps it usable
         // so the holders can be read after the wait, then the caller rolls back.
         // SET LOCAL applies only inside that savepoint and is restored afterward.
-        let timeout = self.bounded_exclusive_timeout(mode).map(str::to_owned);
+        let timeout = self
+            .bounded_exclusive_timeout(mode, wait)
+            .map(str::to_owned);
         if timeout.is_some() {
             transaction
                 .batch_execute("SAVEPOINT schemalane_history_lock")
@@ -529,7 +567,7 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
     ) -> Result<LockedHistory, SchemalaneError> {
-        self.lock(transaction).await?;
+        self.lock(transaction, LockWait::Bounded).await?;
         self.require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
             .await
     }
@@ -598,7 +636,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // Only the owner may repair the index. Recheck ownership after locking.
         let mut transaction = self.transaction(client, None).await?;
         let (mode, catalog_mode) = Self::OWNER_WRITE_LOCK;
-        self.acquire_lock(&transaction, mode).await?;
+        self.acquire_lock(&transaction, mode, LockWait::Bounded)
+            .await?;
         let locked = self
             .require_valid_locked_relation(&transaction, catalog_mode, false)
             .await?;
@@ -711,7 +750,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             }
             Some(probe) => {
                 let locked = if probe.is_owner {
-                    self.acquire_lock(&transaction, "ACCESS SHARE").await?;
+                    self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
+                        .await?;
                     self.require_valid_locked_relation(&transaction, "AccessShareLock", true)
                         .await?
                 } else {
@@ -757,9 +797,17 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
+        // The migration already ran, so this write waits for the lock however long
+        // a reader holds it. Giving up would leave applied changes unrecorded.
         let transaction = self.transaction(client, Some(history.script)).await?;
-        self.insert_transaction(&transaction, history, execution_time, success)
-            .await?;
+        self.insert_transaction(
+            &transaction,
+            history,
+            execution_time,
+            success,
+            LockWait::Unbounded,
+        )
+        .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -770,6 +818,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         history: &HistoryWrite<'_>,
         execution_time: i32,
         success: bool,
+        wait: LockWait,
     ) -> Result<(), SchemalaneError> {
         let migration_path: String = transaction
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
@@ -779,7 +828,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         if let Some(probe) = self.probe(transaction).await? {
             self.reject_irregular(&probe)?;
         }
-        self.lock(transaction).await?;
+        self.lock(transaction, wait).await?;
         let locked = self
             .require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
             .await?;

@@ -429,7 +429,11 @@ interval. On expiry Schemalane returns an error naming each backend pid that
 still holds the lock, or the prepared transaction gid when that transaction
 holds it, rolls the history transaction back, and leaves history unchanged. It
 restores the previous `lock_timeout` before later statements in the same
-transaction.
+transaction. A non-transactional SQL migration and a Rust migration write their
+history row after they ran. Schemalane takes and releases the lock before such a
+migration, so a holder stops the run before any effect. The row written after
+the run waits for the lock without a bound, because applied changes without a
+history row would make the next `up` run them again.
 PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
 delegated role. The role also needs `USAGE` on the schema and the privileges for

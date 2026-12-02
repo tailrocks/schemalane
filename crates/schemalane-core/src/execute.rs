@@ -7,7 +7,7 @@ use crate::deferred::{
     Deferral, DeferredRepository, Prepared, has_event_triggers, supersede_comment,
 };
 
-use crate::history::HistoryWrite;
+use crate::history::{HistoryWrite, LockWait};
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
     resolve_sql_transaction_mode, transaction_is_open,
@@ -105,6 +105,7 @@ where
                 total_statements,
                 migration,
                 observer,
+                history_write,
                 deferral,
             )
             .await
@@ -195,11 +196,18 @@ async fn execute_nontransactional<O>(
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    history_write: &HistoryWrite<'_>,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
 {
+    // History is written after the run, so a blocked lock must stop it now.
+    history_write
+        .repository
+        .check_lock_before_run(client, history_write.script)
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     run_without_transaction(
         client,
         statements,
@@ -250,7 +258,10 @@ where
             && !history_locked
             && !node.is_some_and(is_snapshot_free)
         {
-            history_write.repository.lock(transaction).await?;
+            history_write
+                .repository
+                .lock(transaction, LockWait::Bounded)
+                .await?;
             history_locked = true;
         }
         if let Some(deferral) = deferral.as_deref_mut()
@@ -320,7 +331,10 @@ where
     if !history_locked {
         // A migration containing only utility statements can reach the history
         // write without taking a snapshot or locking the history relation.
-        history_write.repository.lock(transaction).await?;
+        history_write
+            .repository
+            .lock(transaction, LockWait::Bounded)
+            .await?;
     }
     if let Some(deferral) = deferral
         && may_have_queued_triggers
@@ -334,6 +348,7 @@ where
             history_write,
             millis_i32(started.elapsed().as_millis()),
             true,
+            LockWait::Bounded,
         )
         .await?;
     Ok(Applied::HistoryRecorded)

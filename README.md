@@ -97,7 +97,9 @@ until that reader finishes. Set `--history-lock-timeout 5s` or
 `SchemalaneConfig::with_history_lock_timeout(Some("5s".to_owned()))` to bound
 the wait. Schemalane reports the backend pid that still holds the lock, or the
 prepared transaction gid, and does not record a history row. The bound applies
-only to that history lock.
+only to that history lock. A non-transactional SQL migration or a Rust migration
+records its row after it ran, so the bound stops it before it runs, and the row
+written afterwards waits for the lock without a bound instead of being lost.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.

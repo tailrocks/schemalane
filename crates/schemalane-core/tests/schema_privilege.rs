@@ -60,6 +60,29 @@ fn delegated_history_lock_timeout_names_blocking_pid() -> Result<(), Box<dyn Err
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn delegated_history_row_survives_lock_wait_after_commit() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(version, "sch69c-after", &post_commit_history_lock_wait)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn delegated_history_lock_blocks_nontransactional_run_before_effect() -> Result<(), Box<dyn Error>>
+{
+    for version in ["14", "19"] {
+        with_postgres(
+            version,
+            "sch69c-before",
+            &blocked_history_lock_stops_before_effect,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_lock_wait_keeps_first_snapshot_after_lock() -> Result<(), Box<dyn Error>> {
     for version in ["14", "19"] {
         with_postgres(version, "sch69-snapshot", &history_lock_wait_snapshot)?;
@@ -2818,6 +2841,212 @@ async fn history_lock_wait_snapshot(admin_url: &str) -> Result<(), Box<dyn Error
     assert_eq!(
         seen, 1,
         "a commit made while the history lock waited must be visible after the lock"
+    );
+    Ok(())
+}
+
+struct LockFixture {
+    admin: Pool,
+    runner: Pool,
+    dir: TempDir,
+}
+
+async fn lock_fixture(admin_url: &str) -> Result<LockFixture, Box<dyn Error>> {
+    let admin = pool(admin_url, 4)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    assert_eq!(
+        delegated_history(dir.path(), "3s")
+            .up(&admin)
+            .await?
+            .applied
+            .len(),
+        1
+    );
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "REVOKE CREATE ON SCHEMA hist_lock FROM PUBLIC;
+             GRANT USAGE, CREATE ON SCHEMA hist_lock TO app_runner;
+             GRANT SELECT, INSERT, UPDATE ON TABLE hist_lock.flyway_schema_history TO app_runner;
+             ALTER TABLE hist_lock.items OWNER TO app_runner;",
+        )
+        .await?;
+    Ok(LockFixture { admin, runner, dir })
+}
+
+/// A session that holds `ACCESS SHARE` on the history table until released.
+struct HistoryReader {
+    pid: i32,
+    release: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), Box<dyn Error + Send + Sync>>>,
+}
+
+impl HistoryReader {
+    async fn start(admin: &Pool, relation: &str) -> Result<Self, Box<dyn Error>> {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (pid_sender, pid_receiver) = tokio::sync::oneshot::channel::<i32>();
+        let pool = admin.clone();
+        let relation = relation.to_owned();
+        let task = tokio::spawn(async move {
+            let mut client = pool.get().await?;
+            let transaction = client.transaction().await?;
+            let pid: i32 = transaction
+                .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+                .await?
+                .get(0);
+            transaction
+                .batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
+                .await?;
+            let _ = pid_sender.send(pid);
+            let _ = released.await;
+            transaction.commit().await?;
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+        Ok(Self {
+            pid: pid_receiver.await?,
+            release,
+            task,
+        })
+    }
+
+    async fn release(self) -> Result<(), Box<dyn Error>> {
+        self.release.send(()).expect("reader waits for its release");
+        self.task.await?.map_err(|error| error.to_string().into())
+    }
+}
+
+const SLOW_INDEX: &str = "\
+CREATE OR REPLACE FUNCTION slow_index_fn() RETURNS event_trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM pg_catalog.pg_sleep(2);
+END;
+$fn$;
+CREATE EVENT TRIGGER slow_index ON ddl_command_start
+WHEN TAG IN ('CREATE INDEX')
+EXECUTE FUNCTION slow_index_fn();";
+
+const DROP_SLOW_INDEX: &str = "\
+DROP EVENT TRIGGER IF EXISTS slow_index;
+DROP FUNCTION IF EXISTS slow_index_fn();";
+
+async fn post_commit_history_lock_wait(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    // A reader takes ACCESS SHARE after the non-transactional migration started.
+    // The index is already committed when the history row waits, so the wait must
+    // outlast history_lock_timeout instead of dropping the row.
+    let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    fs::write(dir.path().join("V2__index.sql"), CREATE_INDEX)?;
+    let relation = "hist_lock.flyway_schema_history";
+    admin.get().await?.batch_execute(SLOW_INDEX).await?;
+    let migrator = delegated_history(dir.path(), "300ms");
+    let runner_pool = runner.clone();
+    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
+    wait_for_active_query(&admin, "%CREATE INDEX CONCURRENTLY%").await?;
+    let reader = HistoryReader::start(&admin, relation).await?;
+    wait_for_history_waiter(&admin, relation).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !migrate.is_finished(),
+        "the history row of a committed migration must wait for the reader, not time out: {:?}",
+        migrate.await
+    );
+    // Reading the history table now would queue behind the waiting request.
+    assert!(relation_present(&admin, "hist_lock.items_id_idx").await?);
+    reader.release().await?;
+    let report = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("migration should finish once the reader commits")??;
+    assert_eq!(report.applied.len(), 1, "{:?}", report.applied);
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 2);
+    assert!(history_all_succeeded(&admin, "hist_lock").await?);
+    admin.get().await?.batch_execute(DROP_SLOW_INDEX).await?;
+    let again = delegated_history(dir.path(), "300ms").up(&runner).await?;
+    assert!(again.applied.is_empty(), "{:?}", again.applied);
+    Ok(())
+}
+
+const CREATE_INDEX: &str = "CREATE INDEX CONCURRENTLY items_id_idx ON items (id);\n";
+const HOLD_HISTORY: &str = "SELECT pg_catalog.pg_sleep(2);\n";
+const HISTORY_RELATION: &str = "hist_lock.flyway_schema_history";
+
+fn migrator_with_rust_table(dir: &Path) -> SchemalaneMigrator {
+    let mut migrator = delegated_history(dir, "400ms");
+    migrator.register_rust_migration(
+        "V5__table.rs",
+        RustMigrationExecutor::new(|client| {
+            Box::pin(async move {
+                client
+                    .batch_execute("CREATE TABLE rust_effect (id int)")
+                    .await
+            })
+        }),
+    );
+    migrator
+}
+
+/// Runs `migrator` while a reader queues behind the sleeping migration, so the
+/// reader holds the history lock once that migration commits and the next one starts.
+async fn run_behind_late_reader(
+    admin: &Pool,
+    runner: &Pool,
+    migrator: SchemalaneMigrator,
+) -> Result<(HistoryReader, SchemalaneError), Box<dyn Error>> {
+    let runner_pool = runner.clone();
+    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
+    wait_for_active_query(admin, "%pg_sleep(2)%").await?;
+    let reader = HistoryReader::start(admin, HISTORY_RELATION).await?;
+    let error = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("a blocked history lock should stop the run")?
+        .expect_err("ACCESS SHARE must block the delegated history lock");
+    Ok((reader, error))
+}
+
+async fn blocked_history_lock_stops_before_effect(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    // A reader arrives while an earlier migration of the same run commits. The next
+    // migration records its history afterwards, so it must stop before it runs, with
+    // the holder named and no history row.
+    let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    fs::write(dir.path().join("V2__hold.sql"), HOLD_HISTORY)?;
+    fs::write(dir.path().join("V3__index.sql"), CREATE_INDEX)?;
+    let (reader, error) =
+        run_behind_late_reader(&admin, &runner, migrator_with_rust_table(dir.path())).await?;
+    let (timeout, blocked_by) = expect_history_lock_timeout(error);
+    assert_eq!(timeout, "400ms");
+    assert!(
+        names_pid(&blocked_by, reader.pid),
+        "blocked_by {blocked_by} should name the holder {}",
+        reader.pid
+    );
+    assert!(!relation_present(&admin, "hist_lock.items_id_idx").await?);
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 2);
+    reader.release().await?;
+    let report = migrator_with_rust_table(dir.path()).up(&runner).await?;
+    assert_eq!(report.applied.len(), 1, "{:?}", report.applied);
+
+    // The same stop applies to a Rust migration, whatever its transaction mode.
+    fs::write(dir.path().join("V4__hold.sql"), HOLD_HISTORY)?;
+    fs::write(dir.path().join("V5__table.rs"), "// creates a table\n")?;
+    let (reader, error) =
+        run_behind_late_reader(&admin, &runner, migrator_with_rust_table(dir.path())).await?;
+    let (_timeout, blocked_by) = expect_history_lock_timeout(error);
+    assert!(names_pid(&blocked_by, reader.pid), "{blocked_by}");
+    assert!(!relation_present(&admin, "hist_lock.rust_effect").await?);
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 4);
+    reader.release().await?;
+    assert_eq!(
+        migrator_with_rust_table(dir.path())
+            .up(&runner)
+            .await?
+            .applied
+            .len(),
+        1
     );
     Ok(())
 }
