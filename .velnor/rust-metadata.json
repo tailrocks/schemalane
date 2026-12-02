@@ -5,7 +5,7 @@
       "members": [
         {
           "name": "schemalane-core",
-          "version": "0.4.1",
+          "version": "0.5.1",
           "manifest": "crates/schemalane-core/Cargo.toml",
           "dependencies": [
             {
@@ -145,6 +145,16 @@
               "requires_features": false
             },
             {
+              "name": "deferred_review_threads",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/deferred_review_threads.rs",
+              "requires_features": false
+            },
+            {
               "name": "documentation_examples",
               "kinds": [
                 "test"
@@ -273,7 +283,7 @@
         },
         {
           "name": "schemalane-cli",
-          "version": "0.4.1",
+          "version": "0.5.1",
           "manifest": "crates/schemalane-cli/Cargo.toml",
           "dependencies": [
             {
@@ -453,13 +463,13 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "2ed924aabac1481b6b6386dcd7a0b665225c7b35944dac97ac1d9ad8f55b712f",
+    "Cargo.toml": "da8a35ca35b39928555d998a3573ad1851f5a4380cf24a6e8b0455e924b71d99",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "ed1e93366d2de26b9ca88b11bc85d7a1bef89836d7fe566f7683ad75014f91fe",
-    "crates/schemalane-core/Cargo.toml": "cb24ed7f9e9251d38869edeb5893576d68abeb2eda539f1118caaf5938191ea8",
+    "crates/schemalane-cli/Cargo.toml": "236c4f32ae1c2e8cb4053f0dec2f6b8285a9ca491ff350357b7eba741a515c35",
+    "crates/schemalane-core/Cargo.toml": "de59c85ee7c9109896bc80bc06ac66f95f5256d4b19afb8c019bc01a3aaf82b7",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "7b3590546245210c702e47046521f05e4f1c3398253956574ff678213c65f58d"
+  "layout": "3ce401793b9cfca3341c0837346ae590b88652b14a28b74ff77a867b48a6e0c5"
 }

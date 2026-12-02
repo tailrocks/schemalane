@@ -7,7 +7,6 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use testcontainers::runners::SyncRunner;
 
 use tokio_postgres::NoTls;
 

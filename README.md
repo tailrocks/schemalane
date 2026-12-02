@@ -46,8 +46,9 @@ partitions, triggers, rules, or enabled row-level security. The schema owner
 must be the effective PostgreSQL role (`current_user`), a superuser, or the
 database owner, including through `pg_database_owner`. Every history table
 must have Schemalane's canonical columns, default, constraints, and indexes.
-Table and column privileges may be granted only to the history owner and the
-effective role.
+Another role, including `PUBLIC`, may have table or column `SELECT` on the
+history table. Schemalane rejects `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`,
+`REFERENCES`, `TRIGGER`, `MAINTAIN`, and a grant option on any privilege.
 
 When the effective role owns the canonical history table, ordinary migrations
 allow other roles to have `CREATE` on the schema. This includes the `PUBLIC`
@@ -74,9 +75,13 @@ target schema owner, including through `pg_database_owner`. Run migrations
 only in databases whose owner you trust. That owner can create functions in
 schemas it owns, and unqualified migration SQL can resolve and execute them.
 
-### Upgrading from 0.4.0
+### Upgrading from 0.4.0 to 0.5.0
 
-Schemalane 0.4.1 can reuse canonical 0.4.0 migration history in place. Upgrade
+Schemalane 0.4.0 remains available. Cargo requirements such as `^0.4` do not
+select 0.5.0. To stay on exactly 0.4.0, use `=0.4.0`. To upgrade, change your
+Schemalane dependency requirements to `0.5` and run `cargo update`.
+
+Schemalane 0.5.0 can reuse canonical 0.4.0 migration history in place. Upgrade
 tests cover PostgreSQL 14 through 19 with a 0.4.0 history fixture and check that
 the applied migration and its success index are preserved.
 
@@ -92,19 +97,20 @@ set `options=-c%20role%3Dhistory_owner`, substituting your role name. This works
 with a `NOINHERIT` login and keeps existing history rows. Deferred commands
 require the effective role to own the history table.
 
-Outside deferred mode, opt out of direct history ownership with
+For ordinary migrations, opt in to delegated history ownership with
 `schemalane migrate --allow-delegated-history-owner up` or
 `SchemalaneConfig::with_allow_delegated_history_owner(true)`. With delegated
 history, revoke `CREATE` from `PUBLIC` and from every role other than the schema
 owner and the effective role, including grants inherited through membership.
-Grant the runner `SELECT` to read history, plus `INSERT` to migrate or `DELETE`
-to repair. A delegated role with `SELECT` can add `MAINTAIN` on PostgreSQL 17
-and newer to hold the `ACCESS EXCLUSIVE` lock through validation and use. On
+Grant the runner `USAGE` on the schema and `SELECT` on the history table, plus
+`INSERT` to migrate or `DELETE` to repair. A delegated role with `SELECT` can add
+`MAINTAIN` on PostgreSQL 17 and newer to hold the `ACCESS EXCLUSIVE` lock through
+validation and use. On
 PostgreSQL 16 and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE`
 for that lock, so a role with only read privileges cannot read delegated
 history through Schemalane on those versions.
 
-See the [0.4.1 release notes](CHANGELOG.md#041---2026-12-02) for the complete
+See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.
 
 ### Deferred objects

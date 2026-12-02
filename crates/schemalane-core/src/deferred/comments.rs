@@ -165,6 +165,42 @@ impl<'a> Target<'a> {
     }
 }
 
+/// Existing primary, unique and check constraints are not pending foreign keys.
+pub(super) async fn is_existing_unrelated_constraint(
+    client: &impl GenericClient,
+    node: &NodeEnum,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let Some(target) = Target::parse(node) else {
+        return Ok(false);
+    };
+    let Some(table) = target.table else {
+        return Ok(false);
+    };
+    if pending.iter().any(|entry| {
+        (target.matches_parent_kind(entry)
+            && entry.relation_name == table
+            && entry.object_name.as_deref() == Some(target.name))
+            || (entry.kind.is_index() && entry.created_name() == Some(table))
+    }) {
+        return Ok(false);
+    }
+    let relation = target.schema.map_or_else(
+        || quote_ident(table),
+        |schema| qualified_table(schema, table),
+    );
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+             WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+             AND k.conname OPERATOR(pg_catalog.=) $2 \
+             AND k.contype::pg_catalog.text OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'c']))",
+            &[&relation, &target.name],
+        )
+        .await?
+        .get(0))
+}
+
 /// Classifies comments only after their exact target is known.
 pub(super) async fn classify_comment<'a>(
     client: &impl GenericClient,
@@ -179,6 +215,13 @@ pub(super) async fn classify_comment<'a>(
     let Some(target) = Target::parse(node) else {
         return Ok(None);
     };
+    if target.table.is_some_and(|table| {
+        pending.iter().any(|entry| {
+            entry.kind.is_index() && entry.created_name().is_none_or(|name| name == table)
+        })
+    }) {
+        return Ok(None);
+    }
     let schemas = target.binding_schemas(client).await?;
     let mut candidates = pending.iter().filter(|entry| {
         target.matches_parent_kind(entry)
@@ -307,13 +350,6 @@ pub(super) fn attached_comments<'a>(
     entries.iter().filter(|comment| is_child(parent, comment))
 }
 
-pub(super) fn commented_parents(entries: &[DeferredEntry]) -> impl Iterator<Item = &DeferredEntry> {
-    entries
-        .iter()
-        .filter(|entry| entry.kind.is_comment())
-        .filter_map(|comment| entries.iter().find(|parent| is_child(parent, comment)))
-}
-
 pub(super) fn validate_links(entries: &[DeferredEntry]) -> Result<(), SchemalaneError> {
     let mut origins = HashSet::new();
     for comment in entries.iter().filter(|entry| entry.kind.is_comment()) {
@@ -366,7 +402,7 @@ fn value(entry: &DeferredEntry) -> Result<Option<String>, SchemalaneError> {
 
 /// The caller must keep finalizing the parent and its comments in one transaction.
 pub(super) async fn finish_work(
-    client: &Transaction<'_>,
+    client: &impl GenericClient,
     repository: &DeferredRepository,
     work: &Work,
     name: &str,

@@ -4,7 +4,17 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
-## [0.4.1] - 2026-12-02
+## [0.5.1] - 2026-12-02
+
+### Fixed
+
+- Accept a table or column `SELECT` grant on migration history for another
+  role, including `PUBLIC` and a grant created by default privileges.
+  Schemalane rejects `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`,
+  `TRIGGER`, `MAINTAIN`, and a grant option on any privilege. Schema `CREATE`
+  checks are the same as in 0.5.0.
+
+## [0.5.0] - 2026-12-02
 
 ### Security
 
@@ -12,6 +22,9 @@ All notable changes to Schemalane are documented here.
   before reading or writing it. Hold a PostgreSQL relation lock through
   validation and use. Delegated history ownership now requires explicit opt-in
   and a schema with restricted `CREATE` grants (#62).
+- A migration role with `CREATE` on the target schema can shadow functions
+  resolved through that schema in migration SQL. Restrict `CREATE` grants on
+  schemas used by migrations.
 
 ### Breaking changes
 
@@ -26,8 +39,9 @@ All notable changes to Schemalane are documented here.
   the history table against the effective PostgreSQL role. Inherited ownership
   alone no longer qualifies. Existing 0.4.0 connections can `SET ROLE` to the
   history owner on every connection and keep their history rows. Deferred
-  commands require that ownership.
-- Outside deferred mode, opt out of direct ownership with
+  commands require that ownership. When a connection URL sets this role,
+  `installed_by` defaults to the history owner.
+- For ordinary migrations, opt in to delegated history ownership with
   `--allow-delegated-history-owner` or
   `SchemalaneConfig::with_allow_delegated_history_owner(true)`. Revoke schema
   `CREATE` from `PUBLIC` and from roles other than the schema owner and runner,
@@ -38,8 +52,10 @@ All notable changes to Schemalane are documented here.
   modes, revoke table and column grants to roles other than the history owner
   and runner.
 - Deferred operations also validate the canonical sidecar structure and its
-  identity sequence. Pending SQL migrations that import a transaction snapshot
-  with `SET TRANSACTION SNAPSHOT` now fail validation.
+  identity sequence. On PostgreSQL 14, `up --defer` in `public` requires
+  revoking `CREATE` on `public` from `PUBLIC`. Pending SQL migrations that
+  import a transaction snapshot with `SET TRANSACTION SNAPSHOT` now fail
+  validation.
 - Rust callers constructing `SchemalaneConfig` with struct literals must supply
   `allow_delegated_history_owner`. The constructor defaults to `false`.
 
@@ -50,16 +66,30 @@ All notable changes to Schemalane are documented here.
   missing objects only, matching Flyway's schema existence check. The runner
   still needs the privileges for any objects it creates, its history operations,
   and the SQL in pending migrations (#60).
+- Print a migration execution error once on stderr while retaining its causes
+  and exit code.
 
 ### Upgrade from 0.4.0
 
+- Schemalane 0.4.0 remains available. A Cargo requirement of `^0.4` does not
+  select 0.5.0. Change the requirement to `0.5` and run `cargo update` to opt in.
 - Existing canonical 0.4.0 migration history can be reused in place. The
   upgrade tests cover PostgreSQL 14, 15, 16, 17, 18, and 19, using a 0.4.0
   history fixture with an applied migration and the release's success index.
-  They verify that the migration stays applied and the index is preserved.
+  They verify that the migration stays applied and the index is preserved (#65).
 - Review the ownership and privilege changes above before upgrading. For a
   separate login, configure `SET ROLE` to the history owner on every connection
-  or use the documented delegation option for ordinary migrations.
+  or follow the [delegated ownership setup](README.md#upgrading-from-040-to-050)
+  for ordinary migrations. Startup can reuse an existing schema, history table,
+  and success index without `CREATE` privileges.
+
+### Tests
+
+- Add generated migration sets on PostgreSQL 18 and 19 to check Flyway-compatible
+  migration behavior, including no-op reruns, rejection of checksum drift and
+  missing older migrations, and application of a newer local migration (#63).
+- Pull PostgreSQL images for integration tests through a public registry mirror
+  (#64), with Docker Hub as a fallback if the mirror pull fails.
 
 ## [0.4.0] - 2026-12-01
 
@@ -109,6 +139,12 @@ All notable changes to Schemalane are documented here.
 - Deferred secondary index and foreign-key creation for bulk loads, with CLI
   and library operations to apply, inspect, and verify the deferred set. Unique
   indexes can be deferred explicitly.
+
+### Fixed
+
+- Deferred indexes and foreign keys whose migrations omit a name are recorded
+  and created under the name PostgreSQL would assign, so later comments and
+  in-place indexes see the same catalog as a plain migration.
 
 ### Changed
 

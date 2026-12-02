@@ -136,16 +136,16 @@ impl HistoryRepository {
     ) -> Result<Option<RelationProbe>, SchemalaneError> {
         let row = client
             .query_opt(
-                "SELECT owner.rolname::text AS owner,
-                        owner.oid = actor.oid AS is_owner,
-                        c.relkind = 'r' AND NOT c.relispartition AND NOT EXISTS (
+                "SELECT owner.rolname::pg_catalog.text AS owner,
+                        owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
+                        c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
                             SELECT 1 FROM pg_catalog.pg_inherits i
-                            WHERE i.inhparent = c.oid OR i.inhrelid = c.oid
+                            WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid
                         ) AS ordinary
                  FROM pg_catalog.pg_class c
-                 JOIN pg_catalog.pg_roles owner ON owner.oid = c.relowner
-                 JOIN pg_catalog.pg_roles actor ON actor.rolname = current_user
-                 WHERE c.oid = pg_catalog.to_regclass($1::text)",
+                 JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
+                 JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
                 &[&self.qualified],
             )
             .await?;
@@ -168,44 +168,49 @@ impl HistoryRepository {
         let row = transaction
             .query_opt(
                 "SELECT c.oid, c.relnamespace AS namespace,
-                        current_setting('server_version_num')::integer AS server_version,
-                        c.relkind = 'r' AND NOT c.relispartition AND NOT EXISTS (
-                            SELECT 1 FROM pg_inherits i
-                            WHERE i.inhparent = c.oid OR i.inhrelid = c.oid
+                        pg_catalog.current_setting('server_version_num')::pg_catalog.int4 AS server_version,
+                        c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_inherits i
+                            WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid
                         ) AS ordinary,
-                        owner.rolname::text AS owner,
-                        owner.oid = actor.oid AS is_owner,
+                        owner.rolname::pg_catalog.text AS owner,
+                        owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
                         EXISTS (
-                            SELECT 1 FROM pg_locks l
-                            WHERE l.pid = pg_backend_pid() AND l.relation = c.oid
-                              AND l.mode = $2 AND l.granted
+                            SELECT 1 FROM pg_catalog.pg_locks l
+                            WHERE l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND l.relation OPERATOR(pg_catalog.=) c.oid
+                              AND l.mode OPERATOR(pg_catalog.=) $2 AND l.granted
                         ) AS locked,
                         c.relrowsecurity OR c.relforcerowsecurity AS row_security,
-                        (SELECT t.tgname::text FROM pg_trigger t
-                         WHERE t.tgrelid = c.oid
+                        (SELECT t.tgname::pg_catalog.text FROM pg_catalog.pg_trigger t
+                         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
                          ORDER BY t.tgisinternal, t.tgname LIMIT 1) AS trigger_name,
-                        (SELECT t.tgisinternal FROM pg_trigger t
-                         WHERE t.tgrelid = c.oid
+                        (SELECT t.tgisinternal FROM pg_catalog.pg_trigger t
+                         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
                          ORDER BY t.tgisinternal, t.tgname LIMIT 1) AS trigger_internal,
                         EXISTS (
-                            SELECT 1 FROM pg_constraint fk
-                            WHERE fk.confrelid = c.oid
-                               OR (fk.conrelid = c.oid AND fk.contype = 'f')
+                            SELECT 1 FROM pg_catalog.pg_constraint fk
+                            WHERE fk.confrelid OPERATOR(pg_catalog.=) c.oid
+                               OR (fk.conrelid OPERATOR(pg_catalog.=) c.oid AND fk.contype OPERATOR(pg_catalog.=) 'f')
                         ) AS foreign_key,
-                        (SELECT r.rulename::text FROM pg_rewrite r
-                         WHERE r.ev_class = c.oid ORDER BY r.rulename LIMIT 1) AS rule,
+                        (SELECT r.rulename::pg_catalog.text FROM pg_catalog.pg_rewrite r
+                         WHERE r.ev_class OPERATOR(pg_catalog.=) c.oid ORDER BY r.rulename LIMIT 1) AS rule,
                         EXISTS (
-                            SELECT 1 FROM aclexplode(c.relacl) a
-                            WHERE a.grantee NOT IN (c.relowner, actor.oid)
+                            SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
+                            WHERE a.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND a.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (a.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR a.is_grantable)
                             UNION ALL
-                            SELECT 1 FROM pg_attribute a
-                            CROSS JOIN LATERAL aclexplode(a.attacl) x
-                            WHERE a.attrelid = c.oid AND x.grantee NOT IN (c.relowner, actor.oid)
+                            SELECT 1 FROM pg_catalog.pg_attribute a
+                            CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
+                            WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+                              AND x.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND x.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (x.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR x.is_grantable)
                         ) AS extra_grants
-                 FROM pg_class c
-                 JOIN pg_roles owner ON owner.oid = c.relowner
-                 JOIN pg_roles actor ON actor.rolname = current_user
-                 WHERE c.oid = to_regclass($1::text)",
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
+                 JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
                 &[&self.qualified, &lock_mode],
             )
             .await?;
@@ -224,10 +229,10 @@ impl HistoryRepository {
         let pinned = transaction
             .query_one(
                 "SELECT pg_catalog.format('%I.%I', n.nspname, c.relname) AS relation,
-                        c.oid = pg_catalog.to_regclass($2::text) AS same_name
-                 FROM pg_class c
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE c.oid = $1",
+                        c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2::pg_catalog.text) AS same_name
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+                 WHERE c.oid OPERATOR(pg_catalog.=) $1",
                 &[&oid, &self.qualified],
             )
             .await?;
@@ -236,7 +241,7 @@ impl HistoryRepository {
                 "the relation changed while acquiring its lock. Restore the history table and retry",
             ));
         }
-        let trust_sql = schema_trust_sql("n.oid = $1", "$2");
+        let trust_sql = schema_trust_sql("n.oid OPERATOR(pg_catalog.=) $1", "$2");
         let require_private_schema = self.deferred || !is_owner;
         self.reject_untrusted_schema(
             &transaction
@@ -278,9 +283,9 @@ impl HistoryRepository {
                             'schema',
                             ARRAY[n.nspname]::pg_catalog.text[],
                             ARRAY[]::pg_catalog.text[]
-                        )).objid = n.oid
+                        )).objid OPERATOR(pg_catalog.=) n.oid
                  FROM pg_catalog.pg_namespace n
-                 WHERE n.oid = $1 AND n.nspname = $2::pg_catalog.text::pg_catalog.name",
+                 WHERE n.oid OPERATOR(pg_catalog.=) $1 AND n.nspname OPERATOR(pg_catalog.=) $2::pg_catalog.text::pg_catalog.name",
                 &[&namespace, &self.schema],
             )
             .await?;
@@ -357,7 +362,7 @@ impl HistoryRepository {
         }
         if row.get::<_, bool>("extra_grants") {
             return Some(
-                "revoke table and column grants to roles other than the owner and effective role"
+                "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role"
                     .to_owned(),
             );
         }
@@ -836,7 +841,7 @@ fn history_shape_query(server_version: i32) -> Cow<'static, str> {
         query = query.replace("i.indnullsnotdistinct", "false");
     }
     if server_version < 120_000 {
-        query = query.replace("a.attgenerated = ''", "true");
+        query = query.replace("a.attgenerated OPERATOR(pg_catalog.=) ''", "true");
     }
     Cow::Owned(query)
 }
@@ -961,7 +966,7 @@ async fn table_privilege_denial(
 ) -> Option<(&'static str, String)> {
     let schema_create: bool = client
         .query_one(
-            "SELECT pg_catalog.has_schema_privilege(current_user, $1::text::name, 'CREATE')",
+            "SELECT pg_catalog.has_schema_privilege(current_user, $1::pg_catalog.text::pg_catalog.name, 'CREATE')",
             &[&schema],
         )
         .await
@@ -978,21 +983,21 @@ async fn table_privilege_denial(
     let row = client
         .query_opt(
             "SELECT ts.spcname,
-                    ts.oid <> d.dattablespace AS other_tablespace,
+                    ts.oid OPERATOR(pg_catalog.<>) d.dattablespace AS other_tablespace,
                     pg_catalog.has_tablespace_privilege(current_user, ts.oid, 'CREATE')
              FROM pg_catalog.pg_database d
-             JOIN pg_catalog.pg_tablespace ts ON ts.spcname = CASE
+             JOIN pg_catalog.pg_tablespace ts ON ts.spcname OPERATOR(pg_catalog.=) CASE
                  WHEN EXISTS (
                      SELECT 1 FROM pg_catalog.pg_tablespace
-                     WHERE spcname = pg_catalog.current_setting('default_tablespace')
+                     WHERE spcname OPERATOR(pg_catalog.=) pg_catalog.current_setting('default_tablespace')
                  )
                  THEN pg_catalog.current_setting('default_tablespace')
                  ELSE (
                      SELECT t.spcname FROM pg_catalog.pg_tablespace t
-                     WHERE t.oid = d.dattablespace
+                     WHERE t.oid OPERATOR(pg_catalog.=) d.dattablespace
                  )
              END
-             WHERE d.datname = pg_catalog.current_database()",
+             WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()",
             &[],
         )
         .await
@@ -1023,7 +1028,7 @@ async fn index_privilege_denial(
             "SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE'),
                     pg_catalog.has_schema_privilege(c.relnamespace, 'CREATE')
              FROM pg_catalog.pg_class c
-             WHERE c.oid = pg_catalog.to_regclass($1::text)",
+             WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
             &[&qualified],
         )
         .await
@@ -1065,9 +1070,10 @@ pub(crate) async fn intended_present(
                     "SELECT EXISTS (
                         SELECT 1
                         FROM pg_catalog.pg_class c
-                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                        WHERE n.nspname = $1::text::name AND c.relname = $2::text::name
-                          AND c.relkind = 'r'
+                        JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+                        WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name
+                          AND c.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text::pg_catalog.name
+                          AND c.relkind OPERATOR(pg_catalog.=) 'r'
                     ) AS present",
                     &[&schema, &name],
                 )
@@ -1083,13 +1089,15 @@ pub(crate) async fn intended_present(
                     "SELECT EXISTS (
                         SELECT 1
                         FROM pg_catalog.pg_class c
-                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                        JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
-                        JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
-                        JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
-                        WHERE n.nspname = $1::text::name AND c.relname = $2::text::name
-                          AND c.relkind = 'i'
-                          AND tn.nspname = $1::text::name AND t.relname = $3::text::name
+                        JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+                        JOIN pg_catalog.pg_index i ON i.indexrelid OPERATOR(pg_catalog.=) c.oid
+                        JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) i.indrelid
+                        JOIN pg_catalog.pg_namespace tn ON tn.oid OPERATOR(pg_catalog.=) t.relnamespace
+                        WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name
+                          AND c.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text::pg_catalog.name
+                          AND c.relkind OPERATOR(pg_catalog.=) 'i'
+                          AND tn.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name
+                          AND t.relname OPERATOR(pg_catalog.=) $3::pg_catalog.text::pg_catalog.name
                     ) AS present",
                     &[&schema, &name, &table],
                 )
@@ -1109,12 +1117,13 @@ async fn success_column_indexed(
             "SELECT EXISTS (
                 SELECT 1
                 FROM pg_catalog.pg_class t
-                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-                JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
-                JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
-                WHERE n.nspname = $1::text::name
-                  AND t.relname = $2::text::name
-                  AND a.attname = 'success' AND NOT a.attisdropped
+                JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+                JOIN pg_catalog.pg_index i ON i.indrelid OPERATOR(pg_catalog.=) t.oid
+                JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) t.oid
+                  AND a.attnum OPERATOR(pg_catalog.=) i.indkey[0]
+                WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name
+                  AND t.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text::pg_catalog.name
+                  AND a.attname OPERATOR(pg_catalog.=) 'success' AND NOT a.attisdropped
             )",
             &[&schema, &table],
         )
