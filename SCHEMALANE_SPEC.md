@@ -383,29 +383,41 @@ Before running migrations, schemalane:
 
 Both behaviors mirror Flyway's handling of `-schemas=<name>`. They ensure unqualified DDL in user migrations (e.g. `CREATE TABLE foo (...)`) lands in the target schema rather than `public`.
 
-**Warning:** The runner prepends the configured schema to the session
-`search_path` and keeps the original entries after it. Ordinary migrations
-validate the history schema (§6.2). They do not validate the other schemas that
-remain on the path. PostgreSQL resolves an unqualified function call across
-every schema on the path by argument types. Path order breaks a tie only between
-functions with the same argument types, so a function in an earlier schema,
-including the target schema, does not protect a call: a later schema can supply
-an overload that matches the arguments better. With
-`search_path = target, public`, an existing `target.f(bigint)` does not stop
-`public.f(integer)` from handling `f(1)`. A role that can create objects in
-any remaining schema can therefore make migration SQL run its function with the
-migration role's privileges. Revoking `CREATE` stops new objects only. It does
-not remove functions that role already installed, and the schema owner can
-grant `CREATE` again. For each remaining schema, require an owner you trust,
-audit its existing functions and drop or recreate those you do not trust, and
-revoke `CREATE` from every other role you do not trust, including `PUBLIC`
-where that grant exists. You can instead remove those schemas from the
-connection `search_path` before migration, or schema-qualify names in
-migration SQL. Deferred execution already requires each recorded search-path
-schema to satisfy §2.4. Schemalane trusts the database owner as a target schema
-owner, including through `pg_database_owner` (see §6.2). Run migrations only in
-databases whose owner you trust. That owner can create functions in schemas it
-owns, and unqualified migration SQL can resolve and execute them.
+**Warning:** Schemalane prepends the target schema to the session `search_path`
+for user migration SQL and keeps the connection's original entries after it.
+Ordinary migrations check none of those retained schemas. With runner-owned
+history they also accept other roles that have `CREATE` on the target schema.
+PostgreSQL resolves unqualified names across every schema on the path.
+Functions, procedures, aggregates, and operators resolve by argument types, so
+a later schema can supply an overload that matches better than an earlier one.
+With `search_path = target, public`, an existing `target.f(bigint)` does not
+stop `public.f(integer)` from handling `f(1)`. These kinds resolve by name, and
+the first schema that has the name wins: relations (tables, views, materialized
+views, sequences, indexes, foreign tables), types, collations, conversions,
+operator classes, operator families, statistics objects, and text search
+configurations, dictionaries, parsers, and templates. Casts have no schema, but
+they run functions and use types that do. A role that can create any of these
+objects in a schema on the path can make migration SQL run its code with the
+migration role's privileges.
+
+Every schema on the migration `search_path`, including the target schema, must
+meet all of these requirements:
+
+1. It has an owner you trust.
+2. No role you do not trust has `CREATE` on it, including `PUBLIC` where that
+   grant exists. Revoking `CREATE` stops new objects only, and the schema owner
+   can grant it again.
+3. You have audited its existing objects of every kind listed above and dropped
+   or recreated each one you do not trust.
+
+Instead, you can remove a schema from the connection `search_path` before
+migration, or schema-qualify every name in migration SQL.
+
+Deferred execution already requires each recorded search-path schema to satisfy
+§2.4. Schemalane trusts the database owner as a target schema owner, including
+through `pg_database_owner` (see §6.2). Run migrations only in databases whose
+owner you trust. That owner can create objects in schemas it owns, and
+unqualified migration SQL can resolve and execute them.
 
 ## 5. PostgreSQL Locking
 
