@@ -298,12 +298,23 @@ A local version below the highest successfully applied version is `Ignored`.
 (`resolved migration not applied`) and do not apply it. This matches Flyway's
 default `outOfOrder=false`. Schemalane has no switch that applies that version.
 
-A transactional migration that rolls back, including a lock timeout, leaves no
-failed history row. The next `up` retries it. A non-transactional failure records
-`success = false` and blocks until `migrate repair` deletes that row. Repair
-does not drop objects created before the failure, does not renumber history,
-and does not realign checksums or mark missing migrations deleted. A failed row
-already present from an older run still blocks `up` until repair removes it.
+Schemalane intentionally records no failed history row when a transactional
+migration rolls back, including a lock timeout. It leaves the migration pending,
+so the next `up` retries it. Flyway also rolls back failed migrations when the
+database supports it. If Flyway cannot roll back a failed migration cleanly, such as when DDL commits
+implicitly, it marks that migration as failed. [Flyway documents this
+database-dependent behavior](https://documentation.red-gate.com/fd/schema-model-273973399.html).
+On PostgreSQL, the [pinned Flyway comparison](crates/schemalane-core/tests/flyway_comparison.rs#L194)
+also finds no failed row for a failed transactional SQL migration. The
+[SQL rollback regression test](crates/schemalane-core/tests/postgres_integration.rs#L832)
+checks that the failed attempt leaves no history row and the next `up` applies
+the migration.
+
+A non-transactional failure records `success = false` and blocks until
+`migrate repair` deletes that row. Repair does not drop objects created before
+the failure, does not renumber history, and does not realign checksums or mark
+missing migrations deleted. A failed row already present from an older run
+still blocks `up` until repair removes it.
 
 `--format table|json` controls output; JSON wraps the status report with
 `"validation": { "valid": ... }`.
