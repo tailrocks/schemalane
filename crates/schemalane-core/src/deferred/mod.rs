@@ -2,8 +2,9 @@
 //!
 //! [`SchemalaneMigrator::up_deferred`](crate::SchemalaneMigrator::up_deferred) applies the
 //! migrations like `up`, except that statements matching a [`DeferPolicy`] (secondary
-//! indexes, foreign keys) are recorded in a sidecar table instead of executed. After the
-//! bulk load, [`SchemalaneMigrator::apply_deferred`](crate::SchemalaneMigrator::apply_deferred)
+//! indexes, foreign keys, and, when asked, primary keys, unique constraints, and unique
+//! indexes) are recorded in a sidecar table instead of executed. After the bulk load,
+//! [`SchemalaneMigrator::apply_deferred`](crate::SchemalaneMigrator::apply_deferred)
 //! executes them. Migration files and their Flyway checksums are unchanged, and the
 //! `flyway_schema_history` rows are identical to those of a plain `up`.
 
@@ -25,12 +26,14 @@ use crate::SchemalaneError;
 
 /// Which statements of a migration are deferred.
 ///
-/// A comment on a deferred index or foreign key can also be deferred when both
-/// statements appear in the same migration. Omitted index and foreign-key names
-/// are chosen with PostgreSQL's rules when the statement is recorded. Primary
-/// keys, `UNIQUE`, `CHECK`, and exclusion constraints run in migration order.
+/// A comment on a deferred index, foreign key, primary key, or unique constraint can
+/// also be deferred when both statements appear in the same migration. Omitted index and
+/// foreign-key names are chosen with PostgreSQL's rules when the statement is recorded.
+/// Primary keys and `UNIQUE` constraints run in migration order unless their flags are
+/// set. `CHECK` and exclusion constraints always run in migration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)] // Each field is one independent deferral flag.
 pub struct DeferPolicy {
     /// Defer `CREATE INDEX` (non-unique).
     pub secondary_indexes: bool,
@@ -40,6 +43,11 @@ pub struct DeferPolicy {
     /// Defer `ALTER TABLE ... ADD FOREIGN KEY` and the inline foreign keys of
     /// `CREATE TABLE` and `ALTER TABLE ... ADD COLUMN`.
     pub foreign_keys: bool,
+    /// Defer `PRIMARY KEY` constraints. Off by default. Apply builds a unique index
+    /// for the whole table, then adds the constraint with `USING INDEX`.
+    pub primary_keys: bool,
+    /// Defer `UNIQUE` constraints. Off by default. Applied the same way as primary keys.
+    pub unique_constraints: bool,
 }
 
 impl DeferPolicy {
@@ -50,6 +58,8 @@ impl DeferPolicy {
             secondary_indexes: true,
             unique_indexes: false,
             foreign_keys: true,
+            primary_keys: false,
+            unique_constraints: false,
         }
     }
 
@@ -60,6 +70,8 @@ impl DeferPolicy {
             secondary_indexes: false,
             unique_indexes: false,
             foreign_keys: false,
+            primary_keys: false,
+            unique_constraints: false,
         }
     }
 
@@ -83,6 +95,20 @@ impl DeferPolicy {
         self.foreign_keys = value;
         self
     }
+
+    /// Sets whether `PRIMARY KEY` constraints are deferred.
+    #[must_use]
+    pub const fn with_primary_keys(mut self, value: bool) -> Self {
+        self.primary_keys = value;
+        self
+    }
+
+    /// Sets whether `UNIQUE` constraints are deferred.
+    #[must_use]
+    pub const fn with_unique_constraints(mut self, value: bool) -> Self {
+        self.unique_constraints = value;
+        self
+    }
 }
 
 impl Default for DeferPolicy {
@@ -102,10 +128,18 @@ pub enum DeferredKind {
     UniqueIndex,
     /// A foreign-key constraint.
     ForeignKey,
+    /// A primary-key constraint, built as a unique index and then promoted.
+    PrimaryKey,
+    /// A unique constraint, built as a unique index and then promoted.
+    UniqueConstraint,
     /// A comment on a deferred index.
     IndexComment,
     /// A comment on a deferred foreign key.
     ForeignKeyComment,
+    /// A comment on a deferred primary key.
+    PrimaryKeyComment,
+    /// A comment on a deferred unique constraint.
+    UniqueConstraintComment,
 }
 
 impl DeferredKind {
@@ -114,8 +148,12 @@ impl DeferredKind {
             Self::Index => "INDEX",
             Self::UniqueIndex => "UNIQUE_INDEX",
             Self::ForeignKey => "FOREIGN_KEY",
+            Self::PrimaryKey => "PRIMARY_KEY",
+            Self::UniqueConstraint => "UNIQUE_CONSTRAINT",
             Self::IndexComment => "INDEX_COMMENT",
             Self::ForeignKeyComment => "FK_COMMENT",
+            Self::PrimaryKeyComment => "PK_COMMENT",
+            Self::UniqueConstraintComment => "UQ_COMMENT",
         }
     }
 
@@ -124,8 +162,12 @@ impl DeferredKind {
             "INDEX" => Ok(Self::Index),
             "UNIQUE_INDEX" => Ok(Self::UniqueIndex),
             "FOREIGN_KEY" => Ok(Self::ForeignKey),
+            "PRIMARY_KEY" => Ok(Self::PrimaryKey),
+            "UNIQUE_CONSTRAINT" => Ok(Self::UniqueConstraint),
             "INDEX_COMMENT" => Ok(Self::IndexComment),
             "FK_COMMENT" => Ok(Self::ForeignKeyComment),
+            "PK_COMMENT" => Ok(Self::PrimaryKeyComment),
+            "UQ_COMMENT" => Ok(Self::UniqueConstraintComment),
             other => Err(SchemalaneError::Internal(format!(
                 "unknown deferred kind '{other}'"
             ))),
@@ -136,8 +178,33 @@ impl DeferredKind {
         matches!(self, Self::Index | Self::UniqueIndex)
     }
 
+    /// Primary key or unique constraint. Apply builds a unique index, then promotes it.
+    pub(crate) const fn is_key_constraint(self) -> bool {
+        matches!(self, Self::PrimaryKey | Self::UniqueConstraint)
+    }
+
+    /// Index or key constraint: both are whole-table builds ordered before foreign keys.
+    pub(crate) const fn is_build(self) -> bool {
+        self.is_index() || self.is_key_constraint()
+    }
+
     pub(crate) const fn is_comment(self) -> bool {
-        matches!(self, Self::IndexComment | Self::ForeignKeyComment)
+        matches!(
+            self,
+            Self::IndexComment
+                | Self::ForeignKeyComment
+                | Self::PrimaryKeyComment
+                | Self::UniqueConstraintComment
+        )
+    }
+
+    pub(crate) const fn constraint_type(self) -> Option<char> {
+        match self {
+            Self::PrimaryKey => Some('p'),
+            Self::UniqueConstraint => Some('u'),
+            Self::ForeignKey => Some('f'),
+            _ => None,
+        }
     }
 }
 

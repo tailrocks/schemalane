@@ -84,9 +84,10 @@ certificate supports it.
   - `--format table|json` (dry-run output; default: `table`)
   - `--defer` (postpone secondary indexes and foreign keys)
   - `--defer-unique-indexes` (also postpone unique indexes; requires `--defer`)
+  - `--defer-constraints` (also postpone primary keys, unique constraints, and unique indexes; requires `--defer`)
 - `schemalane migrate fresh`
   - `--confirm yes` (required when non-interactive; interactive terminals prompt)
-  - `--defer` and `--defer-unique-indexes` (as for `up`)
+  - `--defer`, `--defer-unique-indexes`, and `--defer-constraints` (as for `up`)
 - `schemalane migrate repair`
   - `--format table|json` (default: `table`)
 - `schemalane migrate apply-deferred`
@@ -138,9 +139,11 @@ concurrently.
 `up --defer` and `fresh --defer` record deferred SQL in a sidecar table named
 `<history table>_deferred` in the target schema; long names are shortened with a
 stable hash to fit PostgreSQL's identifier limit. Migration files, checksums, and
-history rows retain their normal meaning. Primary keys and constraints other than
-foreign keys are not deferred. Unique indexes are opt-in because deferring them
-postpones uniqueness enforcement. Later migrations may force an object to be
+history rows retain their normal meaning. Primary keys and unique constraints
+run in migration order unless `--defer-constraints` is set. That flag also defers
+unique indexes. Unique indexes alone are opt-in with `--defer-unique-indexes`,
+because deferring them postpones uniqueness enforcement. `CHECK` and exclusion
+constraints always run in migration order. Later migrations may force an object to be
 created before the deferred set is applied when their statements depend on it.
 When a transactional migration starts with utility statements that set constraint
 mode or change roles, pending objects from earlier completed migrations may be
@@ -242,8 +245,20 @@ sidecar table before running this version: applying leaves the old table in plac
 and this version cannot read its old layout. Retiring it removes the deferred
 status and verification record; preserve any needed audit record first.
 
-After loading data, `apply-deferred` builds pending indexes before foreign keys.
-Its default foreign-key mode adds constraints without validating existing rows,
+After loading data, `apply-deferred` builds pending indexes and, when
+`--defer-constraints` recorded them, primary keys and unique constraints before
+foreign keys. Each deferred key is built with `CREATE UNIQUE INDEX` and then
+promoted with `ADD CONSTRAINT ... USING INDEX`, preserving `DEFERRABLE` and
+`NULLS NOT DISTINCT` when the server supports that form. Duplicate rows fail
+that build with SQLSTATE 23505. A build interrupted after the unique index is
+committed resumes at the promotion step. Keys that are not ordinary btree
+constraints on plain non-generated `smallint`, `integer`, `bigint`, `boolean`,
+`uuid`, or `bytea` columns, including descending keys, expressions, partitions,
+and `USING INDEX` forms already present in the statement, stay in migration order.
+If any primary key or unique constraint in one statement is ineligible, none of
+those keys in that statement are deferred. Foreign keys in the same statement
+keep their own rules.
+The default foreign-key mode adds constraints without validating existing rows,
 then validates them; foreign keys involving a partitioned table execute directly
 to preserve PostgreSQL's partition constraint state. `direct` executes the
 original statements. Failed work can

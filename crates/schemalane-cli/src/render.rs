@@ -259,7 +259,10 @@ pub(crate) fn verified_deferred_state(verified: &VerifiedEntry) -> (&DeferredEnt
     }
     let is_comment = matches!(
         entry.kind,
-        DeferredKind::IndexComment | DeferredKind::ForeignKeyComment
+        DeferredKind::IndexComment
+            | DeferredKind::ForeignKeyComment
+            | DeferredKind::PrimaryKeyComment
+            | DeferredKind::UniqueConstraintComment
     );
     if is_comment && !verified.expected_validation {
         return (entry, "superseded");
@@ -303,8 +306,12 @@ pub(crate) fn print_deferred_table<'a>(
             DeferredKind::Index => "Index",
             DeferredKind::UniqueIndex => "Unique index",
             DeferredKind::ForeignKey => "Foreign key",
+            DeferredKind::PrimaryKey => "Primary key",
+            DeferredKind::UniqueConstraint => "Unique constraint",
             DeferredKind::IndexComment => "Index comment",
             DeferredKind::ForeignKeyComment => "Foreign key comment",
+            DeferredKind::PrimaryKeyComment => "Primary key comment",
+            DeferredKind::UniqueConstraintComment => "Unique constraint comment",
             _ => "Unknown",
         };
         let relation = entry.relation_schema.as_ref().map_or_else(

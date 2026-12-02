@@ -308,6 +308,35 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
+    pub(crate) async fn record_resolved_name(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        name: &str,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"resolved_name\" = $2 WHERE \"seq\" = $1 AND \"resolved_name\" IS NULL",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &name]).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_constraint_build(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+        name: &str,
+        index_oid: u32,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"resolved_name\" = $2, \"index_started\" = TRUE, \"index_oid\" = $3 WHERE \"seq\" = $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &name, &index_oid]).await?;
+        Ok(())
+    }
+
     pub(crate) async fn record_index_start(
         &self,
         client: &impl GenericClient,
@@ -362,6 +391,12 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
                  SELECT k.oid FROM pg_catalog.pg_constraint k
                  WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\"))
                    AND k.conname OPERATOR(pg_catalog.=) $2 AND k.contype OPERATOR(pg_catalog.=) 'f'
+                   AND k.conparentid OPERATOR(pg_catalog.=) 0
+             ) WHEN d.\"kind\" OPERATOR(pg_catalog.=) ANY (ARRAY['PRIMARY_KEY', 'UNIQUE_CONSTRAINT']) THEN (
+                 SELECT k.oid FROM pg_catalog.pg_constraint k
+                 WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\"))
+                   AND k.conname OPERATOR(pg_catalog.=) $2
+                   AND k.contype OPERATOR(pg_catalog.=) CASE d.\"kind\" WHEN 'PRIMARY_KEY' THEN 'p' ELSE 'u' END
                    AND k.conparentid OPERATOR(pg_catalog.=) 0
              ) ELSE (
                  SELECT i.indexrelid FROM pg_catalog.pg_index i

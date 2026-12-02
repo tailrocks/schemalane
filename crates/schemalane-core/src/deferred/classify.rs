@@ -4,7 +4,8 @@
 use pg_query::NodeEnum;
 use pg_query::protobuf::{
     AlterTableCmd, AlterTableStmt, AlterTableType, ColumnDef, ConstrType, Constraint, CreateStmt,
-    DropBehavior, IndexStmt, Node, ObjectType, RangeVar, SortByDir, SortByNulls,
+    DropBehavior, IndexElem, IndexStmt, Node, ObjectType, RangeVar, SortByDir, SortByNulls,
+    TypeName,
 };
 
 use super::{DeferPolicy, DeferredEntry, DeferredKind};
@@ -201,6 +202,281 @@ fn alter_table_sql(
     }))
 }
 
+fn key_constraint(node: &Node) -> Option<&Constraint> {
+    match node.node.as_ref()? {
+        NodeEnum::Constraint(constraint) if key_kind(constraint).is_some() => Some(constraint),
+        _ => None,
+    }
+}
+
+fn key_kind(constraint: &Constraint) -> Option<DeferredKind> {
+    match ConstrType::try_from(constraint.contype) {
+        Ok(ConstrType::ConstrPrimary) => Some(DeferredKind::PrimaryKey),
+        Ok(ConstrType::ConstrUnique) => Some(DeferredKind::UniqueConstraint),
+        _ => None,
+    }
+}
+
+fn policy_wants_key(kind: DeferredKind, policy: DeferPolicy) -> bool {
+    match kind {
+        DeferredKind::PrimaryKey => policy.primary_keys,
+        DeferredKind::UniqueConstraint => policy.unique_constraints,
+        _ => false,
+    }
+}
+
+/// `USING INDEX` promotion keeps default btree sort. `DESC` and `NULLS FIRST` stay inline.
+fn plain_key_item(node: &Node) -> Option<&str> {
+    match node.node.as_ref()? {
+        NodeEnum::String(value) if !value.sval.is_empty() => Some(value.sval.as_str()),
+        NodeEnum::IndexElem(column) if default_sort_column(column) => Some(column.name.as_str()),
+        _ => None,
+    }
+}
+
+fn default_sort_column(column: &IndexElem) -> bool {
+    !column.name.is_empty()
+        && column.expr.is_none()
+        && column.indexcolname.is_empty()
+        && column.collation.is_empty()
+        && column.opclass.is_empty()
+        && column.opclassopts.is_empty()
+        && matches!(
+            SortByDir::try_from(column.ordering),
+            Ok(SortByDir::SortbyDefault | SortByDir::SortbyAsc)
+        )
+        && matches!(
+            SortByNulls::try_from(column.nulls_ordering),
+            Ok(SortByNulls::SortbyNullsDefault | SortByNulls::SortbyNullsLast)
+        )
+}
+
+fn key_form_ok(constraint: &Constraint) -> bool {
+    !constraint.skip_validation
+        && !constraint.is_no_inherit
+        && !constraint.without_overlaps
+        && constraint.exclusions.is_empty()
+        && constraint.options.is_empty()
+        && constraint.indexname.is_empty()
+        && constraint.indexspace.is_empty()
+        && constraint.where_clause.is_none()
+        && matches!(constraint.access_method.as_str(), "" | "btree")
+        && !constraint.reset_default_tblspc
+        && constraint.raw_expr.is_none()
+        && constraint.cooked_expr.is_empty()
+        && constraint
+            .including
+            .iter()
+            .all(|node| plain_key_item(node).is_some())
+}
+
+fn plain_key_type(type_name: &TypeName) -> bool {
+    if type_name.setof
+        || type_name.pct_type
+        || !type_name.typmods.is_empty()
+        || !type_name.array_bounds.is_empty()
+    {
+        return false;
+    }
+    let names: Vec<String> = type_name
+        .names
+        .iter()
+        .filter_map(|node| match node.node.as_ref() {
+            Some(NodeEnum::String(value)) => Some(value.sval.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let name = match names.as_slice() {
+        [name] => name.as_str(),
+        [schema, name] if schema == "pg_catalog" => name.as_str(),
+        _ => return false,
+    };
+    matches!(
+        name,
+        "int2"
+            | "int4"
+            | "int8"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "smallint"
+            | "bool"
+            | "boolean"
+            | "uuid"
+            | "bytea"
+            | "serial"
+            | "bigserial"
+            | "smallserial"
+    )
+}
+
+fn column_key_blocked(column: &ColumnDef) -> bool {
+    column.constraints.iter().any(|node| {
+        matches!(node.node.as_ref(), Some(NodeEnum::Constraint(constraint)) if matches!(
+            ConstrType::try_from(constraint.contype),
+            Ok(ConstrType::ConstrGenerated
+                | ConstrType::ConstrAttrDeferrable
+                | ConstrType::ConstrAttrNotDeferrable
+                | ConstrType::ConstrAttrDeferred
+                | ConstrType::ConstrAttrImmediate)
+        ))
+    })
+}
+
+fn column_type_ok(column: &ColumnDef) -> bool {
+    column.generated.is_empty()
+        && column.coll_clause.is_none()
+        && column.type_name.as_ref().is_some_and(plain_key_type)
+}
+
+fn column_key_ok(column: &ColumnDef, constraint: &Constraint) -> bool {
+    key_form_ok(constraint)
+        && constraint.keys.is_empty()
+        && column_type_ok(column)
+        && !column_key_blocked(column)
+}
+
+fn named_column<'a>(create: &'a CreateStmt, name: &str) -> Option<&'a ColumnDef> {
+    create
+        .table_elts
+        .iter()
+        .find_map(|element| match element.node.as_ref() {
+            Some(NodeEnum::ColumnDef(column)) if column.colname == name => Some(column.as_ref()),
+            _ => None,
+        })
+}
+
+fn create_table_key_ok(create: &CreateStmt, constraint: &Constraint) -> bool {
+    key_form_ok(constraint)
+        && !constraint.keys.is_empty()
+        && constraint.keys.iter().all(|node| {
+            plain_key_item(node).is_some_and(|name| {
+                named_column(create, name)
+                    .is_some_and(|column| column_type_ok(column) && !column_key_blocked(column))
+            })
+        })
+}
+
+fn alter_key_syntax_ok(constraint: &Constraint) -> bool {
+    key_form_ok(constraint)
+        && !constraint.keys.is_empty()
+        && constraint
+            .keys
+            .iter()
+            .all(|node| plain_key_item(node).is_some())
+}
+
+/// Every primary key and unique constraint in the statement is eligible, or there are none
+/// and this returns false. One ineligible key keeps every key in the statement.
+fn create_keys_deferrable(create: &CreateStmt, policy: DeferPolicy) -> bool {
+    if create.partspec.is_some() {
+        return false;
+    }
+    let mut saw = false;
+    for element in &create.table_elts {
+        match element.node.as_ref() {
+            Some(NodeEnum::ColumnDef(column)) => {
+                for node in &column.constraints {
+                    if let Some(constraint) = key_constraint(node) {
+                        saw = true;
+                        if key_kind(constraint).is_none_or(|kind| {
+                            !policy_wants_key(kind, policy) || !column_key_ok(column, constraint)
+                        }) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Some(NodeEnum::Constraint(constraint)) => {
+                if let Some(kind) = key_kind(constraint) {
+                    saw = true;
+                    if !policy_wants_key(kind, policy) || !create_table_key_ok(create, constraint) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    saw
+}
+
+fn alter_keys_deferrable(alter: &AlterTableStmt, policy: DeferPolicy) -> bool {
+    let mut saw = false;
+    for cmd_node in &alter.cmds {
+        let Some(NodeEnum::AlterTableCmd(cmd)) = cmd_node.node.as_ref() else {
+            return false;
+        };
+        let def = cmd.def.as_deref().and_then(|def| def.node.as_ref());
+        if cmd.subtype == AlterTableType::AtAddConstraint as i32
+            && let Some(NodeEnum::Constraint(constraint)) = def
+            && let Some(kind) = key_kind(constraint)
+        {
+            saw = true;
+            if !policy_wants_key(kind, policy) || !alter_key_syntax_ok(constraint) {
+                return false;
+            }
+        } else if cmd.subtype == AlterTableType::AtAddColumn as i32
+            && let Some(NodeEnum::ColumnDef(column)) = def
+        {
+            for node in &column.constraints {
+                if let Some(constraint) = key_constraint(node) {
+                    saw = true;
+                    if key_kind(constraint).is_none_or(|kind| {
+                        !policy_wants_key(kind, policy) || !column_key_ok(column, constraint)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    saw
+}
+
+fn key_entry(
+    relation: &RangeVar,
+    constraint: &Constraint,
+    cmd: Node,
+    missing_ok: bool,
+) -> Result<NewEntry, SchemalaneError> {
+    let Some(kind) = key_kind(constraint) else {
+        return Err(SchemalaneError::Internal(
+            "deferred key entry is not a primary key or unique constraint".to_owned(),
+        ));
+    };
+    let (relation_schema, relation_name) = relation_parts(relation);
+    Ok(NewEntry {
+        kind,
+        relation_schema,
+        relation_name,
+        referenced_relation: None,
+        object_name: non_empty(&constraint.conname),
+        idents: idents_in(&NodeEnum::Constraint(Box::new(constraint.clone()))),
+        sql: alter_table_sql(relation, vec![cmd], missing_ok)?,
+    })
+}
+
+fn take_column_keys(column: &mut ColumnDef) -> Vec<Constraint> {
+    let mut taken = Vec::new();
+    let mut kept = Vec::new();
+    for node in std::mem::take(&mut column.constraints) {
+        if let Some(constraint) = key_constraint(&node) {
+            let mut constraint = constraint.clone();
+            if constraint.keys.is_empty() {
+                constraint.keys = vec![wrap(NodeEnum::String(pg_query::protobuf::String {
+                    sval: column.colname.clone(),
+                }))];
+            }
+            taken.push(constraint);
+        } else {
+            kept.push(node);
+        }
+    }
+    column.constraints = kept;
+    taken
+}
+
 fn fk_entry(
     relation: &RangeVar,
     constraint: &Constraint,
@@ -265,14 +541,15 @@ fn classify_alter_table(
     let Some(relation) = alter.relation.as_ref() else {
         return Ok(Classified::passthrough(statement));
     };
-    if !policy.foreign_keys
-        || alter.objtype != ObjectType::ObjectTable as i32
+    let defer_keys = alter_keys_deferrable(alter, policy);
+    if alter.objtype != ObjectType::ObjectTable as i32
         || alter.missing_ok
         || relation.relpersistence == "t"
         || !alter.cmds.iter().all(|cmd| {
             matches!(cmd.node.as_ref(), Some(NodeEnum::AlterTableCmd(cmd))
                 if !cmd.missing_ok && is_additive_alter_cmd(cmd.subtype))
         })
+        || (!policy.foreign_keys && !defer_keys)
     {
         return Ok(Classified::passthrough(statement));
     }
@@ -287,7 +564,27 @@ fn classify_alter_table(
         if cmd.subtype == AlterTableType::AtAddConstraint as i32
             && let Some(constraint) = cmd.def.as_deref().and_then(foreign_key)
         {
-            deferred.push(fk_entry(
+            if policy.foreign_keys {
+                deferred.push(fk_entry(
+                    relation,
+                    constraint,
+                    cmd_node.clone(),
+                    alter.missing_ok,
+                )?);
+            } else {
+                kept.push(cmd_node.clone());
+            }
+        } else if cmd.subtype == AlterTableType::AtAddConstraint as i32
+            && defer_keys
+            && let Some(constraint) = cmd.def.as_deref().and_then(|def| {
+                def.node.as_ref().and_then(|node| match node {
+                    NodeEnum::Constraint(constraint) => Some(constraint.as_ref()),
+                    _ => None,
+                })
+            })
+            && key_kind(constraint).is_some()
+        {
+            deferred.push(key_entry(
                 relation,
                 constraint,
                 cmd_node.clone(),
@@ -297,15 +594,26 @@ fn classify_alter_table(
             && let Some(NodeEnum::ColumnDef(column)) = def
         {
             let mut column = (**column).clone();
-            let foreign_keys = take_column_foreign_keys(&mut column);
-            if foreign_keys.is_empty() {
-                if column
+            let foreign_keys = if policy.foreign_keys {
+                take_column_foreign_keys(&mut column)
+            } else {
+                Vec::new()
+            };
+            if policy.foreign_keys
+                && foreign_keys.is_empty()
+                && column
                     .constraints
                     .iter()
                     .any(|node| foreign_key(node).is_some())
-                {
-                    return Ok(Classified::passthrough(statement));
-                }
+            {
+                return Ok(Classified::passthrough(statement));
+            }
+            let keys = if defer_keys {
+                take_column_keys(&mut column)
+            } else {
+                Vec::new()
+            };
+            if foreign_keys.is_empty() && keys.is_empty() {
                 kept.push(cmd_node.clone());
                 continue;
             }
@@ -315,6 +623,10 @@ fn classify_alter_table(
             for constraint in foreign_keys {
                 let cmd = add_constraint_cmd(constraint.clone());
                 deferred.push(fk_entry(relation, &constraint, cmd, alter.missing_ok)?);
+            }
+            for constraint in keys {
+                let cmd = add_constraint_cmd(constraint.clone());
+                deferred.push(key_entry(relation, &constraint, cmd, alter.missing_ok)?);
             }
         } else {
             kept.push(cmd_node.clone());
@@ -341,49 +653,68 @@ fn classify_create_table(
     };
     // `IF NOT EXISTS` may skip the whole definition, temporary tables vanish with the session,
     // and partitions inherit their foreign keys from the parent.
-    if !policy.foreign_keys
-        || create.if_not_exists
+    let defer_keys = create_keys_deferrable(create, policy);
+    if create.if_not_exists
         || create.partbound.is_some()
         || relation.relpersistence == "t"
+        || (!policy.foreign_keys && !defer_keys)
     {
         return Ok(Classified::passthrough(statement));
     }
     let mut stripped = create.clone();
-    let mut constraints = Vec::new();
+    let mut deferred = Vec::new();
     let mut elements = Vec::with_capacity(stripped.table_elts.len());
     for element in std::mem::take(&mut stripped.table_elts) {
         match element.node.as_ref() {
             Some(NodeEnum::ColumnDef(column)) => {
                 let mut column = (**column).clone();
-                let foreign_keys = take_column_foreign_keys(&mut column);
-                if column
-                    .constraints
-                    .iter()
-                    .any(|node| foreign_key(node).is_some())
+                let foreign_keys = if policy.foreign_keys {
+                    take_column_foreign_keys(&mut column)
+                } else {
+                    Vec::new()
+                };
+                if policy.foreign_keys
+                    && column
+                        .constraints
+                        .iter()
+                        .any(|node| foreign_key(node).is_some())
                 {
                     return Ok(Classified::passthrough(statement));
                 }
-                constraints.extend(foreign_keys);
+                let keys = if defer_keys {
+                    take_column_keys(&mut column)
+                } else {
+                    Vec::new()
+                };
                 elements.push(wrap(NodeEnum::ColumnDef(Box::new(column))));
+                for constraint in foreign_keys {
+                    let cmd = add_constraint_cmd(constraint.clone());
+                    deferred.push(fk_entry(relation, &constraint, cmd, false)?);
+                }
+                for constraint in keys {
+                    let cmd = add_constraint_cmd(constraint.clone());
+                    deferred.push(key_entry(relation, &constraint, cmd, false)?);
+                }
             }
             _ => {
-                if let Some(constraint) = foreign_key(&element) {
-                    constraints.push(constraint.clone());
+                if policy.foreign_keys
+                    && let Some(constraint) = foreign_key(&element)
+                {
+                    let cmd = add_constraint_cmd(constraint.clone());
+                    deferred.push(fk_entry(relation, constraint, cmd, false)?);
+                } else if defer_keys && let Some(constraint) = key_constraint(&element) {
+                    let cmd = add_constraint_cmd(constraint.clone());
+                    deferred.push(key_entry(relation, constraint, cmd, false)?);
                 } else {
                     elements.push(element);
                 }
             }
         }
     }
-    if constraints.is_empty() {
+    if deferred.is_empty() {
         return Ok(Classified::passthrough(statement));
     }
     stripped.table_elts = elements;
-    let mut deferred = Vec::with_capacity(constraints.len());
-    for constraint in constraints {
-        let cmd = add_constraint_cmd(constraint.clone());
-        deferred.push(fk_entry(relation, &constraint, cmd, false)?);
-    }
     Ok(Classified {
         run: Some(deparse(&NodeEnum::CreateStmt(stripped))?),
         deferred,
@@ -494,7 +825,9 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
         NodeEnum::ConstraintsSetStmt(_) => Observed::Only(
             pending
                 .iter()
-                .filter(|entry| entry.kind == DeferredKind::ForeignKey)
+                .filter(|entry| {
+                    entry.kind == DeferredKind::ForeignKey || entry.kind.is_key_constraint()
+                })
                 .collect(),
         ),
         // The runner checks generated key names against the live and pending namespaces.
@@ -583,10 +916,11 @@ fn index_name_hits<'a>(index: &IndexStmt, pending: &'a [DeferredEntry]) -> Vec<&
     pending
         .iter()
         .filter(|entry| {
-            entry.kind.is_index()
+            (entry.kind.is_index()
                 && entry
                     .created_name()
-                    .is_some_and(|name| names.contains(&name))
+                    .is_some_and(|name| names.contains(&name)))
+                || names.iter().any(|name| may_claim_key_name(entry, name))
         })
         .collect()
 }
@@ -683,11 +1017,12 @@ fn plain_table_observations<'a>(
     pending
         .iter()
         .filter(|entry| {
-            table_name
-                .is_some_and(|name| entry.kind.is_index() && entry.created_name() == Some(name))
-                || constraint_names
-                    .iter()
-                    .any(|name| entry.created_name() == Some(name.as_str()))
+            table_name.is_some_and(|name| {
+                (entry.kind.is_index() && entry.created_name() == Some(name))
+                    || may_claim_key_name(entry, name)
+            }) || constraint_names.iter().any(|name| {
+                entry.created_name() == Some(name.as_str()) || may_claim_key_name(entry, name)
+            })
         })
         .collect()
 }
@@ -764,13 +1099,18 @@ fn flush_for_comment<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&
     match (kind, parts.as_slice()) {
         (ObjectType::ObjectIndex, [name] | [_, name]) => pending
             .iter()
-            .filter(|entry| entry.kind.is_index() && entry.created_name() == Some(*name))
+            .filter(|entry| {
+                (entry.kind.is_index() && entry.created_name() == Some(*name))
+                    || may_claim_key_name(entry, name)
+            })
             .collect(),
         (ObjectType::ObjectTabconstraint, [table, name] | [_, table, name]) => pending
             .iter()
             .filter(|entry| {
                 (entry.kind == DeferredKind::ForeignKey && entry.created_name() == Some(*name))
                     || (entry.kind.is_index() && entry.created_name() == Some(*table))
+                    || may_claim_key_name(entry, name)
+                    || may_claim_key_name(entry, table)
             })
             .collect(),
         (
@@ -782,7 +1122,10 @@ fn flush_for_comment<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&
         )
         | (ObjectType::ObjectColumn, [name, _] | [_, name, _]) => pending
             .iter()
-            .filter(|entry| entry.kind.is_index() && entry.created_name() == Some(*name))
+            .filter(|entry| {
+                (entry.kind.is_index() && entry.created_name() == Some(*name))
+                    || may_claim_key_name(entry, name)
+            })
             .collect(),
         _ => pending.iter().collect(),
     }
@@ -806,16 +1149,66 @@ fn comment_target(node: &NodeEnum) -> Option<(ObjectType, Vec<&str>)> {
     Some((ObjectType::try_from(comment.objtype).ok()?, parts))
 }
 
+fn implicit_key_label(name: &str) -> Option<&'static str> {
+    let base = name.trim_end_matches(|character: char| character.is_ascii_digit());
+    if base.ends_with("_pkey") {
+        Some("pkey")
+    } else if base.ends_with("_key") {
+        Some("key")
+    } else {
+        None
+    }
+}
+
+/// Whether `name` is the constraint or index name PostgreSQL would give `entry`.
+///
+/// Named keys match only their written name. Implicit keys follow PostgreSQL's
+/// label (`table_pkey`, `table_cols_key`) including the numeric suffix used after
+/// a collision. A later `CREATE INDEX` of that name fails in a plain migration
+/// and must do the same here.
+fn may_claim_key_name(entry: &DeferredEntry, name: &str) -> bool {
+    if !entry.kind.is_key_constraint() {
+        return false;
+    }
+    if let Some(object) = entry.object_name.as_deref() {
+        return object == name;
+    }
+    if entry.resolved_name.as_deref() == Some(name) {
+        return true;
+    }
+    matches!(
+        (entry.kind, implicit_key_label(name)),
+        (DeferredKind::PrimaryKey, Some("pkey")) | (DeferredKind::UniqueConstraint, Some("key"))
+    )
+}
+
+fn names_a_key_object(node: &NodeEnum) -> bool {
+    let index = ObjectType::ObjectIndex as i32;
+    let constraint = ObjectType::ObjectTabconstraint as i32;
+    match node {
+        NodeEnum::AlterObjectSchemaStmt(stmt) => {
+            stmt.object_type == index || stmt.object_type == constraint
+        }
+        NodeEnum::AlterTableStmt(stmt) => stmt.objtype == index || stmt.objtype == constraint,
+        NodeEnum::CommentStmt(stmt) => stmt.objtype == index || stmt.objtype == constraint,
+        NodeEnum::DropStmt(stmt) => stmt.remove_type == index || stmt.remove_type == constraint,
+        NodeEnum::RenameStmt(stmt) => stmt.rename_type == index || stmt.rename_type == constraint,
+        _ => false,
+    }
+}
+
 fn flush_for_named_objects<'a>(
     node: &NodeEnum,
     pending: &'a [DeferredEntry],
 ) -> Vec<&'a DeferredEntry> {
     let names = idents_in(node);
+    let targets_key_name = names_a_key_object(node);
     pending
         .iter()
         .filter(|entry| {
             entry_names(entry).any(|name| names.iter().any(|n| n == name))
                 || (entry.created_name().is_none() && entry.kind.is_index())
+                || (targets_key_name && names.iter().any(|name| may_claim_key_name(entry, name)))
         })
         .collect()
 }
@@ -860,9 +1253,10 @@ mod tests {
     use crate::sql_analysis::parse_sql_migration;
 
     fn classify_sql(sql: &str, policy: DeferPolicy) -> Classified {
-        let statements = parse_sql_migration(sql).expect("parse");
+        let statements =
+            parse_sql_migration(sql).unwrap_or_else(|error| panic!("parse {sql}: {error}"));
         assert_eq!(statements.len(), 1);
-        classify(&statements[0], policy).expect("classify")
+        classify(&statements[0], policy).unwrap_or_else(|error| panic!("classify {sql}: {error}"))
     }
 
     fn default_policy() -> DeferPolicy {
@@ -906,6 +1300,64 @@ mod tests {
             .as_ref()
             .and_then(|node| node.node.clone())
             .expect("node")
+    }
+
+    #[test]
+    fn table_changes_flush_implicit_keys_by_relation() {
+        let key = pending_entry(DeferredKind::PrimaryKey, "t", None);
+        let pending = std::slice::from_ref(&key);
+        for sql in [
+            "ALTER TABLE t DROP CONSTRAINT t_pkey",
+            "ALTER TABLE t ALTER CONSTRAINT t_pkey DEFERRABLE",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+            "ALTER TABLE t ALTER COLUMN a SET GENERATED ALWAYS",
+            "ALTER TABLE t ALTER COLUMN a DROP IDENTITY",
+            "ALTER TABLE t DROP COLUMN a",
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "ALTER TABLE t RENAME CONSTRAINT t_pkey TO renamed",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint",
+            "ALTER TABLE t ATTACH PARTITION child FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE t DETACH PARTITION child",
+            "ALTER TABLE t INHERIT parent",
+            "ALTER TABLE t SET SCHEMA extra",
+            "ALTER TABLE t OWNER TO someone",
+            "ALTER TABLE t ADD PRIMARY KEY (a)",
+            "ALTER TABLE t RENAME TO renamed",
+            "DROP TABLE t",
+            "SET CONSTRAINTS t_pkey IMMEDIATE",
+            "ALTER INDEX t_pkey RENAME TO renamed",
+            "COMMENT ON INDEX t_pkey IS 'backing index'",
+            "DROP INDEX IF EXISTS t_pkey",
+            "CREATE INDEX t_pkey1 ON other(a)",
+            "CREATE TABLE t_pkey(a int)",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), pending).len(), 1, "{sql}");
+        }
+        for sql in [
+            "SET CONSTRAINTS ALL DEFERRED",
+            "CREATE INDEX unrelated_idx ON t(a)",
+        ] {
+            assert!(entries_to_flush(&node_of(sql), pending).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn later_create_index_claims_pending_implicit_key_name() {
+        for (object, name) in [(None, "t_pkey1"), (Some("key_name"), "key_name")] {
+            let mut key = pending_entry(DeferredKind::PrimaryKey, "t", object);
+            key.resolved_name = Some("__schemalane_key_build".into());
+            for sql in [
+                format!("CREATE TABLE {name}(a int)"),
+                format!("CREATE INDEX {name} ON other(a)"),
+                format!("COMMENT ON INDEX {name} IS 'backing index'"),
+            ] {
+                assert_eq!(
+                    entries_to_flush(&node_of(&sql), std::slice::from_ref(&key)).len(),
+                    1,
+                    "{sql}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1025,6 +1477,85 @@ mod tests {
         let policy = default_policy().with_unique_indexes(true);
         let deferred = classify_sql(sql, policy);
         assert_eq!(deferred.deferred[0].kind, DeferredKind::UniqueIndex);
+    }
+
+    #[test]
+    fn primary_and_unique_keys_stay_until_asked() {
+        let sql = "CREATE TABLE ledger (id bigint NOT NULL, code int, CONSTRAINT ledger_pk PRIMARY KEY (id), CONSTRAINT ledger_code_uq UNIQUE (code))";
+        let kept = classify_sql(sql, default_policy());
+        assert_eq!(kept.run.as_deref(), Some(sql));
+        assert_eq!(kept.deferred.len(), 0);
+        let policy = default_policy()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        let deferred = classify_sql(sql, policy);
+        let run = deferred.run.expect("table still created");
+        assert!(!run.contains("PRIMARY KEY"), "{run}");
+        assert!(!run.contains("UNIQUE"), "{run}");
+        assert!(run.contains("NOT NULL"), "{run}");
+        assert_eq!(deferred.deferred.len(), 2);
+        assert_eq!(deferred.deferred[0].kind, DeferredKind::PrimaryKey);
+        assert_eq!(
+            deferred.deferred[0].object_name.as_deref(),
+            Some("ledger_pk")
+        );
+        assert_eq!(deferred.deferred[1].kind, DeferredKind::UniqueConstraint);
+        assert_eq!(
+            deferred.deferred[1].object_name.as_deref(),
+            Some("ledger_code_uq")
+        );
+        assert!(deferred.deferred[0].sql.contains("PRIMARY KEY"));
+        assert!(deferred.deferred[1].sql.contains("UNIQUE"));
+    }
+
+    #[test]
+    fn ineligible_key_keeps_every_key_in_the_statement() {
+        let policy = default_policy()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        for sql in [
+            "CREATE TABLE ledger (id int PRIMARY KEY, note text UNIQUE)",
+            "CREATE TABLE ledger (id int PRIMARY KEY, UNIQUE (id) WITH (fillfactor = 80))",
+            "CREATE TABLE ledger (n int, id int GENERATED ALWAYS AS (n) STORED PRIMARY KEY)",
+            "ALTER TABLE ledger ADD CONSTRAINT ledger_pk PRIMARY KEY USING INDEX ledger_id_idx",
+            "CREATE TABLE ledger (id int PRIMARY KEY) PARTITION BY RANGE (id)",
+            "CREATE TABLE ledger (id int[], PRIMARY KEY (id))",
+        ] {
+            let classified = classify_sql(sql, policy);
+            assert_eq!(classified.run.as_deref(), Some(sql), "{sql}");
+            assert!(classified.deferred.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn column_and_table_keys_keep_definition_order_with_foreign_keys() {
+        let policy = default_policy()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        let sql = "CREATE TABLE note (id bigint PRIMARY KEY, ledger_id bigint REFERENCES ledger (id), UNIQUE (ledger_id))";
+        let classified = classify_sql(sql, policy);
+        let run = classified.run.expect("table");
+        assert!(!run.contains("PRIMARY KEY"), "{run}");
+        assert!(!run.contains("REFERENCES"), "{run}");
+        assert!(!run.contains("UNIQUE"), "{run}");
+        assert_eq!(
+            classified
+                .deferred
+                .iter()
+                .map(|entry| entry.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                DeferredKind::PrimaryKey,
+                DeferredKind::ForeignKey,
+                DeferredKind::UniqueConstraint,
+            ]
+        );
+        assert!(classified.deferred[0].object_name.is_none());
+        assert!(
+            classified.deferred[0].sql.contains("(id)"),
+            "{}",
+            classified.deferred[0].sql
+        );
     }
 
     #[test]

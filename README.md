@@ -104,6 +104,10 @@ then `schemalane migrate verify-deferred` to check the resulting objects. Use
 `deferred-status` to inspect progress. `fresh --defer` offers the same workflow
 when recreating a schema. Unique indexes are deferred only with
 `--defer-unique-indexes`; doing so postpones uniqueness enforcement during the load.
+`--defer-constraints` also postpones primary keys and unique constraints, and unique
+indexes with them. Apply builds each deferred key as a unique index, then adds the
+constraint with `USING INDEX`. Without these flags, primary keys and unique
+constraints run in migration order.
 Eligible indexes use plain columns on ordinary tables with default btree operator
 classes. All key and included columns must be non-generated `smallint`, `integer`,
 `bigint`, `boolean`, `uuid`, or `bytea`. Indexes outside these rules run in migration
