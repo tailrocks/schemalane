@@ -1485,6 +1485,54 @@ mod tests {
     }
 
     #[test]
+    fn two_primary_keys_in_one_statement_are_not_deferred() {
+        let policy = default_policy()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        for sql in [
+            "CREATE TABLE t (a int PRIMARY KEY, b int PRIMARY KEY)",
+            "CREATE TABLE t (a int PRIMARY KEY, b int, PRIMARY KEY (b))",
+            "CREATE TABLE t (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b))",
+            "ALTER TABLE t ADD PRIMARY KEY (a), ADD PRIMARY KEY (b)",
+            "ALTER TABLE t ADD COLUMN c int PRIMARY KEY, ADD PRIMARY KEY (b)",
+        ] {
+            let classified = classify_sql(sql, policy);
+            assert_eq!(classified.run.as_deref(), Some(sql), "{sql}");
+            assert!(classified.deferred.is_empty(), "{sql}");
+        }
+        let one = classify_sql("CREATE TABLE t (a int PRIMARY KEY, b int UNIQUE)", policy);
+        assert_eq!(one.deferred.len(), 2);
+    }
+
+    #[test]
+    fn keys_precede_the_foreign_keys_that_may_need_them() {
+        let policy = default_policy()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        for sql in [
+            "CREATE TABLE t (manager_id int REFERENCES t (id), id int PRIMARY KEY)",
+            "CREATE TABLE t (id int REFERENCES t (id) PRIMARY KEY, other int)",
+            "CREATE TABLE t (manager_id int, id int, FOREIGN KEY (manager_id) REFERENCES t (id), PRIMARY KEY (id))",
+            "ALTER TABLE t ADD FOREIGN KEY (manager_id) REFERENCES t (id), ADD UNIQUE (id)",
+            "ALTER TABLE t ADD COLUMN id int REFERENCES t (id) UNIQUE",
+        ] {
+            let kinds: Vec<_> = classify_sql(sql, policy)
+                .deferred
+                .iter()
+                .map(|entry| entry.kind)
+                .collect();
+            let first_foreign_key = kinds
+                .iter()
+                .position(|kind| *kind == DeferredKind::ForeignKey);
+            let last_key = kinds.iter().rposition(|kind| kind.is_key_constraint());
+            assert!(
+                first_foreign_key > last_key,
+                "{sql}: foreign key at {first_foreign_key:?}, last key at {last_key:?}, {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
     fn column_and_table_keys_keep_definition_order_with_foreign_keys() {
         let policy = default_policy()
             .with_primary_keys(true)
