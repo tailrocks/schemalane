@@ -60,6 +60,15 @@ fn delegated_history_lock_timeout_names_blocking_pid() -> Result<(), Box<dyn Err
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn history_lock_wait_keeps_first_snapshot_after_lock() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(version, "sch69-snapshot", &history_lock_wait_snapshot)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_trust_postgres_18() -> Result<(), Box<dyn Error>> {
     with_postgres("18", "history-trust", &history_trust)
 }
@@ -2728,6 +2737,150 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
     Ok(())
 }
 
+async fn history_lock_wait_snapshot(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    // Under REPEATABLE READ the first query fixes the snapshot. A bounded wait
+    // must not take it before the history lock, or a commit made while the lock
+    // request waits stays invisible to the migration that then holds the lock.
+    let admin = pool(admin_url, 4)?;
+    let runner = create_runner(&admin, admin_url).await?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    assert_eq!(
+        delegated_history(dir.path(), "10s")
+            .up(&admin)
+            .await?
+            .applied
+            .len(),
+        1
+    );
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "REVOKE CREATE ON SCHEMA hist_lock FROM PUBLIC;
+             GRANT USAGE, CREATE ON SCHEMA hist_lock TO app_runner;
+             GRANT SELECT, INSERT, UPDATE ON TABLE hist_lock.flyway_schema_history TO app_runner;
+             CREATE TABLE hist_lock.snapshot_marker (id int);
+             GRANT SELECT ON hist_lock.snapshot_marker TO app_runner;",
+        )
+        .await?;
+    // V2 holds the history lock while it sleeps, so the share below queues
+    // behind it and is granted when V2 commits. V3 then waits on that share
+    // with its isolation level already set, which is the wait under test.
+    fs::write(
+        dir.path().join("V2__hold.sql"),
+        "SELECT pg_catalog.pg_sleep(3);\n",
+    )?;
+    fs::write(
+        dir.path().join("V3__repeatable_read.sql"),
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;\nCREATE TABLE snapshot_seen AS SELECT count(*)::int AS n FROM snapshot_marker;\n",
+    )?;
+    let relation = "hist_lock.flyway_schema_history";
+    let migrator = delegated_history(dir.path(), "20s");
+    let runner_pool = runner.clone();
+    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
+    wait_for_active_query(&admin, "%pg_sleep(3)%").await?;
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let holder_pool = admin.clone();
+    let holder = tokio::spawn(async move {
+        let mut client = holder_pool.get().await?;
+        let transaction = client.transaction().await?;
+        transaction
+            .batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
+            .await?;
+        let _ = released.await;
+        transaction.commit().await?;
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+    wait_for_lock(&admin, relation, "AccessShareLock", false).await?;
+    wait_for_lock(&admin, relation, "AccessShareLock", true).await?;
+    wait_for_lock(&admin, relation, "AccessExclusiveLock", false).await?;
+    admin
+        .get()
+        .await?
+        .batch_execute("INSERT INTO hist_lock.snapshot_marker VALUES (1)")
+        .await?;
+    release.send(()).expect("holder is waiting for its release");
+    holder.await?.map_err(|error| error.to_string())?;
+    let report = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("migration should finish once the holder commits")??;
+    assert_eq!(report.applied.len(), 2, "{:?}", report.applied);
+    let seen: i32 = admin
+        .get()
+        .await?
+        .query_one("SELECT n FROM hist_lock.snapshot_seen", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        seen, 1,
+        "a commit made while the history lock waited must be visible after the lock"
+    );
+    Ok(())
+}
+
+async fn wait_for_active_query(admin: &Pool, pattern: &str) -> Result<(), Box<dyn Error>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let running: bool = admin
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_stat_activity
+                     WHERE query LIKE $1
+                       AND state = 'active'
+                       AND pid <> pg_catalog.pg_backend_pid()
+                 )",
+                &[&pattern],
+            )
+            .await?
+            .get(0);
+        if running {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("timed out waiting for a query like {pattern}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_lock(
+    admin: &Pool,
+    relation: &str,
+    mode: &str,
+    granted: bool,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let present: bool = admin
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_locks
+                     WHERE relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+                       AND mode OPERATOR(pg_catalog.=) $2
+                       AND granted OPERATOR(pg_catalog.=) $3
+                 )",
+                &[&relation, &mode, &granted],
+            )
+            .await?
+            .get(0);
+        if present {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("timed out waiting for {mode} granted={granted}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn assert_late_holder_is_named(
     admin: &Pool,
     runner: &Pool,
@@ -2819,11 +2972,46 @@ async fn assert_prepared_transaction_is_named(
     session
         .batch_execute("ROLLBACK PREPARED 'hist_lock_wait'")
         .await?;
+    assert_prepared_gid_is_escaped(&session, migrator, runner).await?;
     let report = tokio::time::timeout(Duration::from_secs(15), migrator.up(runner))
         .await
         .expect("uncontended delegated migration should finish")?;
     assert!(report.applied.is_empty(), "{:?}", report.applied);
     assert_eq!(report.skipped, 2);
+    Ok(())
+}
+
+async fn assert_prepared_gid_is_escaped(
+    session: &deadpool_postgres::Client,
+    migrator: &SchemalaneMigrator,
+    runner: &Pool,
+) -> Result<(), Box<dyn Error>> {
+    // A role that can hold ACCESS SHARE chooses the gid. Control characters
+    // must not reach the operator's terminal as extra lines.
+    const GID: &str = r"E'gid\nforged: line\x1b[31m\\ it''s'";
+    session
+        .batch_execute(&format!(
+            "BEGIN;
+             LOCK TABLE hist_lock.flyway_schema_history IN ACCESS SHARE MODE;
+             PREPARE TRANSACTION {GID};"
+        ))
+        .await?;
+    let error = tokio::time::timeout(Duration::from_secs(15), migrator.up(runner))
+        .await
+        .expect("prepared transaction should stop the history lock")
+        .expect_err("a prepared transaction must block the delegated history lock");
+    let (_timeout, blocked_by) = expect_history_lock_timeout(error);
+    assert!(
+        !blocked_by.chars().any(char::is_control),
+        "blocked_by {blocked_by:?} must stay on one line without control characters"
+    );
+    assert!(
+        blocked_by.contains(r"'gid\nforged: line\u{1b}[31m\\ it''s'"),
+        "blocked_by {blocked_by:?}"
+    );
+    session
+        .batch_execute(&format!("ROLLBACK PREPARED {GID}"))
+        .await?;
     Ok(())
 }
 

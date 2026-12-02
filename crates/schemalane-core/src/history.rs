@@ -876,19 +876,29 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 
+/// Sets `lock_timeout` for the rest of the transaction and returns the old value.
+///
+/// SHOW and SET take no snapshot. A query here would fix a REPEATABLE READ or
+/// SERIALIZABLE snapshot before the history lock, and a commit made while the
+/// lock request waits would then stay invisible to the migration.
 async fn set_local_lock_timeout(
     transaction: &Transaction<'_>,
     value: &str,
 ) -> Result<String, SchemalaneError> {
-    let previous: String = transaction
-        .query_one("SELECT pg_catalog.current_setting('lock_timeout')", &[])
+    let previous = transaction
+        .simple_query("SHOW lock_timeout")
         .await?
-        .get(0);
+        .into_iter()
+        .find_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .ok_or_else(|| SchemalaneError::Internal("could not read lock_timeout".to_owned()))?;
+    // E'' with doubled backslashes and quotes is exact whatever
+    // standard_conforming_strings says.
+    let literal = format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"));
     transaction
-        .query_one(
-            "SELECT pg_catalog.set_config('lock_timeout', $1, true)",
-            &[&value],
-        )
+        .batch_execute(&format!("SET LOCAL lock_timeout = {literal}"))
         .await
         .map_err(|error| {
             if error.code() == Some(&SqlState::INVALID_PARAMETER_VALUE) {
@@ -930,7 +940,7 @@ fn format_blocked_by(blockers: &[HistoryBlocker]) -> String {
         };
         let list = prepared
             .iter()
-            .map(|gid| quote_sql_literal(gid))
+            .map(|gid| display_gid(gid))
             .collect::<Vec<_>>()
             .join(", ");
         parts.push(format!("{label} {list}"));
@@ -960,8 +970,20 @@ fn format_pids(pids: &[i32]) -> Option<String> {
     }
 }
 
-fn quote_sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// A prepared transaction's gid is chosen by the role that holds the lock, so
+/// control characters are escaped and the error stays on one line.
+fn display_gid(gid: &str) -> String {
+    let mut out = String::from("'");
+    for character in gid.chars() {
+        match character {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn schema_trust_sql(predicate: &str, check_create_grants: &str) -> String {
