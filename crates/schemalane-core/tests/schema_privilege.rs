@@ -2742,7 +2742,7 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
         "later statements in the history transaction must see the restored lock_timeout"
     );
 
-    let mut preparer = slow_runner.get().await?;
+    let preparer = slow_runner.get().await?;
     preparer
         .batch_execute(
             "BEGIN;

@@ -490,14 +490,20 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
     ) -> Result<Vec<HistoryBlocker>, SchemalaneError> {
-        // pid is null when a prepared transaction holds the lock. Its gid is
-        // visible when the current role can see that prepared transaction.
+        // pid is null when a prepared transaction holds the lock. The relation
+        // row keeps that transaction's virtual id; the xid, and therefore the
+        // gid, is on its transactionid lock.
         let rows = transaction
             .query(
                 "SELECT DISTINCT l.pid, px.gid
                  FROM pg_catalog.pg_locks l
+                 LEFT JOIN pg_catalog.pg_locks tx
+                   ON tx.locktype OPERATOR(pg_catalog.=) 'transactionid'
+                  AND tx.virtualtransaction OPERATOR(pg_catalog.=) l.virtualtransaction
+                  AND tx.pid IS NULL
+                  AND tx.granted
                  LEFT JOIN pg_catalog.pg_prepared_xacts px
-                   ON l.virtualtransaction OPERATOR(pg_catalog.=) pg_catalog.concat('-1/', px.transaction)
+                   ON px.transaction OPERATOR(pg_catalog.=) tx.transactionid
                  WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
                    AND l.database OPERATOR(pg_catalog.=) (
                        SELECT d.oid FROM pg_catalog.pg_database d
