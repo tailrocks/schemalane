@@ -10,23 +10,25 @@
 mod api;
 mod classify;
 mod comments;
+mod names;
 mod run;
 mod store;
 
 use serde::Serialize;
 
-pub(crate) use classify::entries_to_flush;
+pub(crate) use classify::{entries_to_flush, set_must_flush};
 pub(crate) use comments::supersede_comment;
-pub(crate) use run::{Deferral, Prepared, has_event_triggers, matches_origin};
+pub(crate) use run::{CallerTransaction, Deferral, Prepared, has_event_triggers, matches_origin};
 pub(crate) use store::DeferredRepository;
 
 use crate::SchemalaneError;
 
 /// Which statements of a migration are deferred.
 ///
-/// A comment on a named deferred index or foreign key can also be deferred when
-/// both statements appear in the same migration. Primary keys, `UNIQUE`, `CHECK`,
-/// and exclusion constraints run in migration order.
+/// A comment on a deferred index or foreign key can also be deferred when both
+/// statements appear in the same migration. Omitted index and foreign-key names
+/// are chosen with PostgreSQL's rules when the statement is recorded. Primary
+/// keys, `UNIQUE`, `CHECK`, and exclusion constraints run in migration order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeferPolicy {
@@ -188,7 +190,11 @@ pub struct DeferredEntry {
     pub relation_name: String,
     /// Table a foreign key references.
     pub referenced_relation: Option<String>,
-    /// Index or constraint name written in the migration, if any.
+    /// Index or constraint name.
+    ///
+    /// An explicit name comes from the migration. When the migration omits it,
+    /// this is the name PostgreSQL would assign, chosen when the statement is
+    /// recorded. `None` means that name was not recorded.
     pub object_name: Option<String>,
     /// Name of the created object, recorded when the entry is applied.
     pub resolved_name: Option<String>,

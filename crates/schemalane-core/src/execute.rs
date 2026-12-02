@@ -4,7 +4,8 @@ use pg_query::protobuf::TransactionStmtKind;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::deferred::{
-    Deferral, DeferredRepository, Prepared, has_event_triggers, supersede_comment,
+    CallerTransaction, Deferral, DeferredRepository, Prepared, has_event_triggers, set_must_flush,
+    supersede_comment,
 };
 
 use crate::history::{HistoryWrite, LockWait};
@@ -128,7 +129,7 @@ async fn execute_transactional<O>(
 where
     O: MigrationObserver + ?Sized,
 {
-    // Entries here belong to earlier migrations. Materialize constraints needed
+    // Entries here belong to earlier migrations. Materialize objects needed
     // by leading utility statements before opening this migration's transaction,
     // so their catalog work cannot take its first snapshot.
     if let Some(deferral) = deferral.as_deref_mut() {
@@ -136,14 +137,16 @@ where
             let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref()) else {
                 break;
             };
-            match node {
-                pg_query::NodeEnum::ConstraintsSetStmt(_) => {
-                    flush_pending_in_transaction(client, deferral, Some(node), true)
-                        .await
-                        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-                }
-                node if is_snapshot_free(node) => {}
-                _ => break,
+            if !is_snapshot_free(node) {
+                break;
+            }
+            if matches!(node, pg_query::NodeEnum::ConstraintsSetStmt(_))
+                || matches!(node, pg_query::NodeEnum::LockStmt(_))
+                || matches!(node, pg_query::NodeEnum::VariableSetStmt(stmt) if set_must_flush(stmt))
+            {
+                flush_pending_in_transaction(client, deferral, Some(node), true)
+                    .await
+                    .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
             }
         }
     }
@@ -275,7 +278,9 @@ where
         if let Some(deferral) = deferral.as_deref_mut()
             && let Some(node) = node
         {
-            deferral.flush_for(transaction, Some(node)).await?;
+            deferral
+                .flush_for(transaction, Some(node), caller_transaction(in_transaction))
+                .await?;
         }
         ensure_lexical_settings(transaction).await?;
         let harmless_ddl = harmless_ddl(statement);
@@ -286,7 +291,7 @@ where
                     Some(pg_query::NodeEnum::CreateStmt(_))
                 ) && !transaction
                     .query_one(
-                        "SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') = 'heap'",
+                        "SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') OPERATOR(pg_catalog.=) 'heap'",
                         &[],
                     )
                     .await?
@@ -301,7 +306,7 @@ where
             migration,
             observer,
             deferral.as_deref_mut(),
-            in_transaction,
+            caller_transaction(in_transaction),
         )
         .await?;
         if let Some(pg_query::NodeEnum::TransactionStmt(control)) = node {
@@ -352,6 +357,14 @@ where
         )
         .await?;
     Ok(Applied::HistoryRecorded)
+}
+
+fn caller_transaction(open: bool) -> CallerTransaction {
+    if open {
+        CallerTransaction::Open
+    } else {
+        CallerTransaction::None
+    }
 }
 
 fn ends_transaction(kind: TransactionStmtKind) -> bool {
@@ -411,7 +424,7 @@ where
             migration,
             observer,
             deferral.as_deref_mut(),
-            false,
+            CallerTransaction::None,
         )
         .await?;
         ensure_lexical_settings(&*client).await?;
@@ -492,17 +505,17 @@ async fn run_statement<E, O>(
     position: (usize, usize),
     migration: &MigrationInfo,
     observer: &O,
-    deferral: Option<&mut Deferral<'_>>,
-    local: bool,
+    mut deferral: Option<&mut Deferral<'_>>,
+    transaction: CallerTransaction,
 ) -> Result<bool, SchemalaneError>
 where
     E: BatchExec + GenericClient,
     O: MigrationObserver + ?Sized,
 {
     let (index, total_statements) = position;
-    let sql = match deferral {
-        Some(deferral) => match deferral
-            .prepare(executor, migration, index, statement, local)
+    let sql = if let Some(deferral) = deferral.as_mut() {
+        match deferral
+            .prepare(executor, migration, index, statement, transaction)
             .await?
         {
             Prepared::Run(sql) => sql,
@@ -510,8 +523,9 @@ where
                 observe_deferred(observer, migration, statement, index, total_statements);
                 return Ok(false);
             }
-        },
-        None => statement.sql.clone(),
+        }
+    } else {
+        statement.sql.clone()
     };
     execute_statement(
         executor,
@@ -523,8 +537,11 @@ where
         observer,
     )
     .await
-    .map(|()| true)
-    .map_err(SchemalaneError::Db)
+    .map_err(SchemalaneError::Db)?;
+    if let Some(deferral) = deferral {
+        deferral.commit_awaiting(executor, transaction).await?;
+    }
+    Ok(true)
 }
 
 // Only statements that cannot invoke user SQL or queue triggers are exempt.
@@ -676,7 +693,10 @@ async fn flush_pending_in_transaction(
     } else {
         client.transaction().await?
     };
-    if let Err(error) = deferral.flush_for(&transaction, node).await {
+    if let Err(error) = deferral
+        .flush_for(&transaction, node, CallerTransaction::Open)
+        .await
+    {
         let _ = transaction.rollback().await;
         return Err(error);
     }

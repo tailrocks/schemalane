@@ -143,8 +143,8 @@ foreign keys are not deferred. Unique indexes are opt-in because deferring them
 postpones uniqueness enforcement. Later migrations may force an object to be
 created before the deferred set is applied when their statements depend on it.
 When a transactional migration starts with utility statements that set constraint
-mode, pending foreign keys from earlier completed migrations may be installed in a
-separate transaction before the migration starts. That installation remains
+mode or change roles, pending objects from earlier completed migrations may be
+installed in a separate transaction before the migration starts. That installation remains
 committed if the later migration fails. Entries from incomplete migrations are not
 installed by this preflight.
 An index is eligible for deferral only on an ordinary table, with plain column keys
@@ -155,8 +155,20 @@ expected default operator class in `pg_catalog`. Expressions, predicates, explic
 collations or operator classes, storage options, tablespaces, and other access
 methods run in migration order. Indexes on partitioned tables, materialized views,
 or unsupported column types also run in migration order. `IF NOT EXISTS`,
-`NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. Schemalane may apply earlier pending
-indexes before an index that runs in migration order.
+`NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. A later
+statement flushes pending indexes and foreign keys when it can execute SQL or
+when Schemalane cannot establish which catalog names it resolves or creates.
+Row writes, function definitions, and `ALTER TABLE` flush pending work before
+execution. A basic heap table definition can retain pending work when its names
+are independent. For a single unnamed primary or unique key, Schemalane compares
+the PostgreSQL-generated name with and without the pending reservations and
+flushes if the result changes. Definitions with defaults, checks, inherited
+columns, or aspects of name generation that cannot be established flush first.
+An eligible index build, a basic built-in integer BRIN index with an independent
+name, a comment on an unrelated object, an enum type, and utilities such as
+`SET search_path`, `SHOW`, `LISTEN`, `NOTIFY`, and `CHECKPOINT` can retain pending
+work. Role changes flush first. Statements under a different effective role run
+immediately.
 Standalone unique indexes run in migration order on PostgreSQL 11 through 14.
 When any event trigger exists, Schemalane runs new statements in migration order
 instead of deferring them. If an event trigger appears while deferred work is
@@ -164,14 +176,18 @@ pending, Schemalane refuses to flush or apply that work. Remove the trigger befo
 continuing. A regular BEFORE UPDATE trigger on an ordinary non-inherited table can
 be created without flushing pending work when it has no column list, WHEN clause,
 transition relations, or constraint attributes. Other trigger forms flush pending
-work. Unrelated utility statements can still run without a flush.
+work.
 When a transactional migration executes SQL that may queue deferred triggers,
 pending comments and their objects are flushed before commit, even if no trigger
 was queued. This preserves what a trigger can observe at commit. For example, a
 table with a primary key and a deferred commented index in the same migration
 causes that index and its comment to be applied before commit; placing the table
 creation in an earlier migration allows the index and comment to remain pending.
-Schemalane can defer a comment on a named index or foreign key when it can
+Schemalane chooses an omitted index or foreign-key name with PostgreSQL's
+naming rules when it records the statement, including names already in the
+schema and names reserved by earlier pending objects, and creates the object
+under that name. A statement whose name cannot be computed is not deferred.
+Schemalane can defer a comment on a deferred index or foreign key when it can
 identify the pending object in the same migration. A comment on an object from
 an earlier migration or on an ambiguous target runs in migration order.
 Schemalane applies attached comments in statement order in the transaction that
