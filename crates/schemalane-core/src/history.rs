@@ -3,6 +3,10 @@
 /// A write that runs before the migration commits can give up: its transaction
 /// rolls back and nothing is lost. A write that runs after the migration
 /// committed must not, or the database changes while history does not say so.
+/// `Unbounded` therefore also overrides any role, database or session
+/// `lock_timeout` with `SET LOCAL lock_timeout = 0`. That setting lasts until
+/// the end of the transaction, so only a transaction that exists for the
+/// history write may request it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LockWait {
     Bounded,
@@ -486,6 +490,11 @@ impl HistoryRepository {
         } else {
             None
         };
+        if wait == LockWait::Unbounded {
+            transaction
+                .batch_execute("SET LOCAL lock_timeout = 0")
+                .await?;
+        }
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {

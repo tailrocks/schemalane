@@ -22,7 +22,8 @@ All notable changes to Schemalane are documented here.
   A non-transactional SQL migration or a Rust migration records its history row
   after it ran. Schemalane takes and releases the lock before the migration, so a
   holder stops the run before any effect. The row written after the run waits
-  without a bound, because a timeout there would leave applied changes unrecorded.
+  without a bound, even under a role, database or session `lock_timeout`, because
+  a timeout there would leave applied changes unrecorded.
 
 ## [0.5.0] - 2026-12-02
 
