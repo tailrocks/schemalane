@@ -10,7 +10,7 @@ use testcontainers::{
 pub struct Postgres<'a> {
     tag: &'a str,
     pub container_name: Option<String>,
-    server_args: Vec<String>,
+    pub server_args: Vec<String>,
 }
 
 pub fn postgres(tag: &str) -> Postgres<'_> {
@@ -29,11 +29,6 @@ pub fn postgres(tag: &str) -> Postgres<'_> {
 }
 
 impl Postgres<'_> {
-    pub fn with_server_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.server_args.extend(args.into_iter().map(Into::into));
-        self
-    }
-
     pub fn start(self) -> Result<Container<GenericImage>, TestcontainersError> {
         match self.request("mirror.gcr.io/library/postgres").start() {
             // A cold runner can exhaust the mirror quota. Keep the same tag and

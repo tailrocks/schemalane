@@ -1479,7 +1479,10 @@ fn start_postgres(
     server_args: &[&str],
     scenario: &impl AsyncFn(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut fixture = postgres(version).with_server_args(server_args.iter().copied());
+    let mut fixture = postgres(version);
+    fixture
+        .server_args
+        .extend(server_args.iter().map(|arg| (*arg).to_owned()));
     fixture.container_name = Some(format!("schemalane-schema-owner5-{case}-{version}"));
     let node = fixture.start()?;
     if case == "tablespace" {
@@ -2613,6 +2616,33 @@ async fn wait_for_history_waiter(admin: &Pool, relation: &str) -> Result<(), Box
     }
 }
 
+fn delegated_history(dir: &Path, timeout: &str) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema("hist_lock")
+            .with_allow_delegated_history_owner(true)
+            .with_history_lock_timeout(Some(timeout.to_owned()))
+            .with_migrations_dir(dir),
+    )
+}
+
+fn expect_history_lock_timeout(error: SchemalaneError) -> (String, String) {
+    match error {
+        SchemalaneError::HistoryLockTimeout {
+            relation,
+            mode,
+            timeout,
+            blocked_by,
+            ..
+        } => {
+            assert!(relation.contains("flyway_schema_history"), "{relation}");
+            assert_eq!(mode, "ACCESS EXCLUSIVE");
+            (timeout, blocked_by)
+        }
+        other => panic!("expected history lock timeout, got {other}"),
+    }
+}
+
 async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 4)?;
     let runner = create_runner(&admin, admin_url).await?;
@@ -2622,14 +2652,14 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
         "CREATE TABLE items (id int);\n",
     )?;
     let relation = "hist_lock.flyway_schema_history";
-    let migrator = SchemalaneMigrator::new(
-        SchemalaneConfig::new()
-            .with_schema("hist_lock")
-            .with_allow_delegated_history_owner(true)
-            .with_history_lock_timeout(Some("3s".to_owned()))
-            .with_migrations_dir(dir.path()),
+    assert_eq!(
+        delegated_history(dir.path(), "3s")
+            .up(&admin)
+            .await?
+            .applied
+            .len(),
+        1
     );
-    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
     admin
         .get()
         .await?
@@ -2639,65 +2669,7 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
              GRANT SELECT, INSERT, UPDATE ON TABLE hist_lock.flyway_schema_history TO app_runner;",
         )
         .await?;
-
-    let mut early_client = admin.get().await?;
-    let early = early_client.transaction().await?;
-    let early_pid: i32 = early
-        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
-        .await?
-        .get(0);
-    early
-        .batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
-        .await?;
-
-    let runner_pool = runner.clone();
-    let started = std::time::Instant::now();
-    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
-    wait_for_history_waiter(&admin, relation).await?;
-
-    let mut late_client = admin.get().await?;
-    let late = late_client.transaction().await?;
-    let late_pid: i32 = late
-        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
-        .await?
-        .get(0);
-    late.batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
-        .await?;
-    early.commit().await?;
-
-    let error = tokio::time::timeout(Duration::from_secs(15), migrate)
-        .await
-        .expect("delegated history lock should stop waiting")?
-        .expect_err("ACCESS SHARE must block the delegated history lock");
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "wait lasted {:?}",
-        started.elapsed()
-    );
-    match error {
-        SchemalaneError::HistoryLockTimeout {
-            ref relation,
-            mode,
-            ref timeout,
-            ref blocked_by,
-            ..
-        } => {
-            assert!(relation.contains("flyway_schema_history"), "{relation}");
-            assert_eq!(mode, "ACCESS EXCLUSIVE");
-            assert_eq!(timeout, "3s");
-            assert!(
-                names_pid(blocked_by, late_pid),
-                "blocked_by {blocked_by} should name the holder at timeout {late_pid}"
-            );
-            assert!(
-                !names_pid(blocked_by, early_pid),
-                "blocked_by {blocked_by} still names the released holder {early_pid}"
-            );
-        }
-        other => panic!("expected history lock timeout, got {other}"),
-    }
-    assert_eq!(history_rows(&admin, "hist_lock").await?, 1);
-    late.commit().await?;
+    assert_late_holder_is_named(&admin, &runner, dir.path(), relation).await?;
 
     let lock_timeout: String = runner
         .get()
@@ -2720,13 +2692,7 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
         dir.path().join("V2__show_lock_timeout.sql"),
         "CREATE TABLE lock_timeout_seen AS SELECT pg_catalog.current_setting('lock_timeout') AS value;\n",
     )?;
-    let short = SchemalaneMigrator::new(
-        SchemalaneConfig::new()
-            .with_schema("hist_lock")
-            .with_allow_delegated_history_owner(true)
-            .with_history_lock_timeout(Some("400ms".to_owned()))
-            .with_migrations_dir(dir.path()),
-    );
+    let short = delegated_history(dir.path(), "400ms");
     let report = tokio::time::timeout(Duration::from_secs(15), short.up(&slow_runner))
         .await
         .expect("uncontended delegated migration should finish")?;
@@ -2741,37 +2707,96 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
         seen, "2s",
         "later statements in the history transaction must see the restored lock_timeout"
     );
+    assert_prepared_transaction_is_named(&slow_runner, &short).await?;
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 2);
+    Ok(())
+}
 
-    let preparer = slow_runner.get().await?;
-    preparer
+async fn assert_late_holder_is_named(
+    admin: &Pool,
+    runner: &Pool,
+    dir: &Path,
+    relation: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut early_client = admin.get().await?;
+    let early = early_client.transaction().await?;
+    let early_pid: i32 = early
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    early
+        .batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
+        .await?;
+
+    let runner_pool = runner.clone();
+    let migrator = delegated_history(dir, "3s");
+    let started = std::time::Instant::now();
+    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
+    wait_for_history_waiter(admin, relation).await?;
+
+    let mut late_client = admin.get().await?;
+    let late = late_client.transaction().await?;
+    let late_pid: i32 = late
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    late.batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
+        .await?;
+    early.commit().await?;
+
+    let error = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("delegated history lock should stop waiting")?
+        .expect_err("ACCESS SHARE must block the delegated history lock");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "wait lasted {:?}",
+        started.elapsed()
+    );
+    let (timeout, blocked_by) = expect_history_lock_timeout(error);
+    assert_eq!(timeout, "3s");
+    assert!(
+        names_pid(&blocked_by, late_pid),
+        "blocked_by {blocked_by} should name the holder at timeout {late_pid}"
+    );
+    assert!(
+        !names_pid(&blocked_by, early_pid),
+        "blocked_by {blocked_by} still names the released holder {early_pid}"
+    );
+    assert_eq!(history_rows(admin, "hist_lock").await?, 1);
+    late.commit().await?;
+    Ok(())
+}
+
+async fn assert_prepared_transaction_is_named(
+    runner: &Pool,
+    migrator: &SchemalaneMigrator,
+) -> Result<(), Box<dyn Error>> {
+    let session = runner.get().await?;
+    session
         .batch_execute(
             "BEGIN;
              LOCK TABLE hist_lock.flyway_schema_history IN ACCESS SHARE MODE;
              PREPARE TRANSACTION 'hist_lock_wait';",
         )
         .await?;
-    let prepared = tokio::time::timeout(Duration::from_secs(15), short.up(&slow_runner))
+    let error = tokio::time::timeout(Duration::from_secs(15), migrator.up(runner))
         .await
         .expect("prepared transaction should stop the history lock")
         .expect_err("a prepared transaction must block the delegated history lock");
-    match prepared {
-        SchemalaneError::HistoryLockTimeout { ref blocked_by, .. } => {
-            assert!(
-                blocked_by.contains("prepared transaction 'hist_lock_wait'"),
-                "blocked_by {blocked_by}"
-            );
-            assert!(
-                !blocked_by.contains("pid "),
-                "blocked_by {blocked_by} should not invent a pid"
-            );
-        }
-        other => panic!("expected history lock timeout, got {other}"),
-    }
-    assert_eq!(history_rows(&admin, "hist_lock").await?, 2);
-    preparer
+    let (_timeout, blocked_by) = expect_history_lock_timeout(error);
+    assert!(
+        blocked_by.contains("prepared transaction 'hist_lock_wait'"),
+        "blocked_by {blocked_by}"
+    );
+    assert!(
+        !blocked_by.contains("pid "),
+        "blocked_by {blocked_by} should not invent a pid"
+    );
+    session
         .batch_execute("ROLLBACK PREPARED 'hist_lock_wait'")
         .await?;
-    let report = tokio::time::timeout(Duration::from_secs(15), short.up(&slow_runner))
+    let report = tokio::time::timeout(Duration::from_secs(15), migrator.up(runner))
         .await
         .expect("uncontended delegated migration should finish")?;
     assert!(report.applied.is_empty(), "{:?}", report.applied);
