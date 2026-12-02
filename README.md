@@ -92,12 +92,21 @@ meet all of these requirements:
    trigger and its dependencies, including dependencies outside the search path;
    trust their owners and every role that can replace them.
 
-An entry that currently resolves to no schema, including `$user` when that
-schema is absent, is not harmless: it can resolve if the schema is created
-while migrations run. Remove unresolved and untrusted entries from the effective
-`search_path` before running migrations where possible. If an unresolved entry
-must remain, ensure no untrusted role has effective `CREATE` privilege on the
-database to create its schema. Trust any role that can create the schema, and
+Inspect the migration connection's configured path with `SHOW search_path` and
+remove unresolved and untrusted entries from that setting before running
+migrations where possible. Separately inspect the resolved path with
+`SELECT current_schemas(true)` as the effective migration role. Account for
+that role's `$user` schema and its `USAGE` privilege: a configured entry absent
+from the resolved path may name a schema that does not exist or that the role
+cannot use. Neither case makes the entry harmless; it may become visible if the
+schema is created or effective roles or `USAGE` privileges change.
+
+If a configured entry for a missing schema must remain, ensure no untrusted
+role has effective `CREATE` privilege on the database to create that schema.
+For a retained entry that is hidden by missing `USAGE`, ensure only trusted
+roles can grant `USAGE` or change the effective role so the entry becomes
+visible.
+In either case, trust every role that can create or expose the schema, and
 ensure the schema, its objects, and their dependencies remain trusted throughout
 the migration run.
 
