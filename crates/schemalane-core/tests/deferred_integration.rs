@@ -4233,7 +4233,7 @@ ALTER TABLE alter_keys ADD CONSTRAINT alter_pk PRIMARY KEY (id), ADD CONSTRAINT 
                 ),
                 (
                     "CREATE TABLE copied_keys (LIKE create_keys INCLUDING INDEXES, \
-                     CONSTRAINT copied_pk PRIMARY KEY (id));",
+                     local_id int, CONSTRAINT copied_pk PRIMARY KEY (local_id));",
                     tokio_postgres::error::SqlState::INVALID_TABLE_DEFINITION,
                 ),
             ] {
