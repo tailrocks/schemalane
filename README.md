@@ -83,10 +83,15 @@ meet all of these requirements:
    grant exists. Revoking `CREATE` stops new objects only, and the schema owner
    can grant it again.
 3. You have audited its existing objects of every kind listed above and dropped
-   or recreated each one you do not trust.
+   or recreated each one you do not trust. Also audit triggers on tables the
+   migrations touch and the objects and routines those triggers depend on, even
+   when a dependency is outside the search path. Trust their owners and every
+   role that can replace them.
 
-Instead, you can remove a schema from the connection `search_path` before
-migration, or schema-qualify every name in migration SQL.
+Remove untrusted schemas from the migration connection's `search_path` where
+possible. Schema-qualify a reference only when you trust the referenced schema,
+its existing objects, and their owners. Qualification does not make an
+untrusted schema safe, and it does not cover triggers or other dependencies.
 
 Deferred execution checks each recorded search-path schema
 separately. Schemalane trusts the database owner as a target schema owner,
