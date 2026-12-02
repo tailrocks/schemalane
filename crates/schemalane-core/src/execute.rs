@@ -140,6 +140,7 @@ where
                 break;
             }
             if matches!(node, pg_query::NodeEnum::ConstraintsSetStmt(_))
+                || matches!(node, pg_query::NodeEnum::LockStmt(_))
                 || matches!(node, pg_query::NodeEnum::VariableSetStmt(stmt) if set_must_flush(stmt))
             {
                 flush_pending_in_transaction(client, deferral, Some(node), true)
@@ -279,7 +280,7 @@ where
                     Some(pg_query::NodeEnum::CreateStmt(_))
                 ) && !transaction
                     .query_one(
-                        "SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') = 'heap'",
+                        "SELECT COALESCE(pg_catalog.current_setting('default_table_access_method', true), 'heap') OPERATOR(pg_catalog.=) 'heap'",
                         &[],
                     )
                     .await?

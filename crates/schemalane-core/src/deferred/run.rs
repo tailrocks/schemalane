@@ -586,7 +586,7 @@ impl Deferral<'_> {
         let queued: bool = client
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
-                 WHERE tgdeferrable AND NOT tgisinternal AND tgenabled <> 'D')",
+                 WHERE tgdeferrable AND NOT tgisinternal AND tgenabled OPERATOR(pg_catalog.<>) 'D')",
                 &[],
             )
             .await?
@@ -742,13 +742,13 @@ impl Deferral<'_> {
         validate_search_path(client, None, transaction.local_settings()).await?;
         let context = client
             .query_one(
-                "SELECT CASE WHEN $3 THEN COALESCE($2, pg_catalog.current_schema()::text) ELSE \
-                 (SELECT n.nspname::text FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.oid = pg_catalog.to_regclass($1)) END, \
+                "SELECT CASE WHEN $3 THEN COALESCE($2, pg_catalog.current_schema()::pg_catalog.text) ELSE \
+                 (SELECT n.nspname::pg_catalog.text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)) END, \
                  pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(visible_schema) \
                  FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) AS visible_schema), ', '), \
-                 (SELECT c.relkind::text FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1))",
+                 (SELECT c.relkind::pg_catalog.text FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1))",
                 &[&relation, &first.relation_schema, &is_create_table],
             )
             .await?;
@@ -1101,7 +1101,7 @@ async fn bind_entry_relations(
                     && reference.relname == entry.relation_name
                     && (reference.schemaname.is_empty() || reference.schemaname == target_schema);
                 let row = client.query_opt(
-                    "SELECT n.nspname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = pg_catalog.to_regclass($1)",
+                    "SELECT n.nspname::pg_catalog.text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)",
                     &[&relation],
                 ).await?;
                 let resolved = row.map(|row| row.get::<_, String>(0));
@@ -1109,7 +1109,10 @@ async fn bind_entry_relations(
                     target_schema.to_owned()
                 } else if self_reference {
                     let path: Vec<String> = client
-                        .query_one("SELECT pg_catalog.current_schemas(true)::text[]", &[])
+                        .query_one(
+                            "SELECT pg_catalog.current_schemas(true)::pg_catalog.text[]",
+                            &[],
+                        )
                         .await?
                         .get(0);
                     let target_pos = path.iter().position(|schema| schema == target_schema);
@@ -1214,7 +1217,8 @@ fn explicit_name_taken(entries: &[NewEntry], namespace: &Namespace) -> bool {
             if entry.kind.is_index() {
                 namespace.has_relation(name)
             } else {
-                entry.kind == DeferredKind::ForeignKey && namespace.has_constraint(name)
+                entry.kind == DeferredKind::ForeignKey
+                    && namespace.has_constraint(&entry.relation_name, name)
             }
         })
     })
@@ -1227,7 +1231,7 @@ fn reserve_entry(namespace: &mut Namespace, entry: &NewEntry) {
     if entry.kind.is_index() {
         namespace.reserve_relation(name);
     } else if entry.kind == DeferredKind::ForeignKey {
-        namespace.reserve_constraint(name);
+        namespace.reserve_constraint(Some(&entry.relation_name), name);
     }
 }
 
@@ -1251,14 +1255,17 @@ async fn load_namespace(
     }
     for row in client
         .query(
-            "SELECT k.conname::pg_catalog.text FROM pg_catalog.pg_constraint k \
+            "SELECT k.conname::pg_catalog.text, c.relname::pg_catalog.text \
+             FROM pg_catalog.pg_constraint k \
              JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) k.connamespace \
+             LEFT JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) k.conrelid \
              WHERE n.nspname OPERATOR(pg_catalog.=) $1",
             &[&schema],
         )
         .await?
     {
-        namespace.reserve_constraint(&row.get::<_, String>(0));
+        let relation: Option<String> = row.get(1);
+        namespace.reserve_constraint(relation.as_deref(), &row.get::<_, String>(0));
     }
     reserve_pending_names(&mut namespace, schema, pending, skip);
     Ok(namespace)
@@ -1285,7 +1292,7 @@ fn reserve_pending_names(
         if entry.kind.is_index() {
             namespace.reserve_relation(name);
         } else if entry.kind == DeferredKind::ForeignKey {
-            namespace.reserve_constraint(name);
+            namespace.reserve_constraint(Some(&entry.relation_name), name);
         }
     }
 }
@@ -1357,7 +1364,7 @@ async fn name_entry(
         let decision = if entry.kind.is_index() {
             namespace.claim_relation(&name)
         } else if entry.kind == DeferredKind::ForeignKey {
-            namespace.claim_constraint(&name)
+            namespace.claim_constraint(&entry.relation_name, &name)
         } else {
             NameDecision::Unknown
         };
@@ -1389,10 +1396,10 @@ async fn name_entry(
     }
     let ordinary = client
         .query_opt(
-            "SELECT c.relkind::text = 'r' AND NOT c.relispartition \
+            "SELECT c.relkind::pg_catalog.text OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition \
              FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2",
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+             WHERE n.nspname OPERATOR(pg_catalog.=) $1 AND c.relname OPERATOR(pg_catalog.=) $2",
             &[&schema, &entry.relation_name],
         )
         .await?;
@@ -1546,9 +1553,8 @@ async fn validate_search_path(
     expected: Option<&str>,
     local: bool,
 ) -> Result<(), SchemalaneError> {
-    // These calls contain no candidate-resolved operators or types. Capture both
-    // visibility lists before switching paths; recomputing them afterwards would
-    // validate the catalog path instead of the candidate.
+    // Capture both visibility lists before switching paths; recomputing them
+    // afterwards would validate the catalog path instead of the candidate.
     let context = client.query_one(
         "SELECT pg_catalog.current_setting('search_path'), pg_catalog.current_schemas(false)::pg_catalog.text[], pg_catalog.current_schemas(true)::pg_catalog.text[]",
         &[],
@@ -1559,18 +1565,18 @@ async fn validate_search_path(
     set_search_path(client, "pg_catalog, pg_temp", local).await?;
     let result = client.query_one(
         "SELECT pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(s) FROM pg_catalog.unnest($1::pg_catalog.text[]) s), ', '), \
-         (SELECT n.nspname::text FROM pg_catalog.unnest($2::pg_catalog.text[]) p(name) \
-          JOIN pg_catalog.pg_namespace n ON n.nspname = p.name \
-          JOIN pg_catalog.pg_roles owner_role ON owner_role.oid = n.nspowner \
-          WHERE n.oid <> pg_catalog.pg_my_temp_schema() AND ( \
-            NOT (owner_role.rolsuper OR n.nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-              OR (owner_role.rolname = 'pg_database_owner' AND EXISTS (SELECT 1 FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles db_owner ON db_owner.oid = d.datdba WHERE d.datname = pg_catalog.current_database() AND (db_owner.rolname = current_user OR db_owner.rolsuper)))) \
+         (SELECT n.nspname::pg_catalog.text FROM pg_catalog.unnest($2::pg_catalog.text[]) p(name) \
+          JOIN pg_catalog.pg_namespace n ON n.nspname OPERATOR(pg_catalog.=) p.name \
+          JOIN pg_catalog.pg_roles owner_role ON owner_role.oid OPERATOR(pg_catalog.=) n.nspowner \
+          WHERE n.oid OPERATOR(pg_catalog.<>) pg_catalog.pg_my_temp_schema() AND ( \
+            NOT (owner_role.rolsuper OR n.nspowner OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user) \
+              OR (owner_role.rolname OPERATOR(pg_catalog.=) 'pg_database_owner' AND EXISTS (SELECT 1 FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles db_owner ON db_owner.oid OPERATOR(pg_catalog.=) d.datdba WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND (db_owner.rolname OPERATOR(pg_catalog.=) current_user OR db_owner.rolsuper)))) \
             OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a \
-              WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner \
-              AND a.grantee <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) \
-              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles grantee WHERE grantee.oid = a.grantee AND grantee.rolsuper)) \
-            OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper AND r.oid <> n.nspowner \
-              AND r.rolname <> current_user AND (pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') \
+              WHERE a.privilege_type OPERATOR(pg_catalog.=) 'CREATE' AND a.grantee OPERATOR(pg_catalog.<>) n.nspowner \
+              AND a.grantee OPERATOR(pg_catalog.<>) (SELECT oid FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user) \
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles grantee WHERE grantee.oid OPERATOR(pg_catalog.=) a.grantee AND grantee.rolsuper)) \
+            OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE NOT r.rolsuper AND r.oid OPERATOR(pg_catalog.<>) n.nspowner \
+              AND r.rolname OPERATOR(pg_catalog.<>) current_user AND (pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE') \
                 OR pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE WITH GRANT OPTION')))) LIMIT 1)",
         &[&explicit, &visible],
     ).await;
@@ -1911,10 +1917,10 @@ pub(crate) async fn index_catalog(
 ) -> Result<Vec<IndexState>, SchemalaneError> {
     let rows = client
         .query(
-            "SELECT c.oid, c.relname::text AS name, \
+            "SELECT c.oid, c.relname::pg_catalog.text AS name, \
              (i.indisvalid AND i.indisready) AS valid \
-             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
-             WHERE i.indrelid = pg_catalog.to_regclass($1)",
+             FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid \
+             WHERE i.indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)",
             &[&relation_expression(entry)],
         )
         .await?;
@@ -1995,8 +2001,8 @@ async fn foreign_key_catalog(
 ) -> Result<Vec<(u32, String)>, SchemalaneError> {
     let rows = client
         .query(
-            "SELECT oid, conname::text AS name FROM pg_catalog.pg_constraint \
-             WHERE conrelid = pg_catalog.to_regclass($1) AND contype = 'f' AND conparentid = 0",
+            "SELECT oid, conname::pg_catalog.text AS name FROM pg_catalog.pg_constraint \
+             WHERE conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) AND contype OPERATOR(pg_catalog.=) 'f' AND conparentid OPERATOR(pg_catalog.=) 0",
             &[&relation_expression(entry)],
         )
         .await?;
@@ -2086,7 +2092,7 @@ pub(crate) async fn foreign_key_oid(
     entry: &DeferredEntry,
     name: &str,
 ) -> Result<u32, SchemalaneError> {
-    let row = client.query_opt("SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND conname = $2 AND contype = 'f' AND conparentid = 0", &[&relation_expression(entry), &name]).await?;
+    let row = client.query_opt("SELECT oid FROM pg_catalog.pg_constraint WHERE conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) AND conname OPERATOR(pg_catalog.=) $2 AND contype OPERATOR(pg_catalog.=) 'f' AND conparentid OPERATOR(pg_catalog.=) 0", &[&relation_expression(entry), &name]).await?;
     row.map(|row| row.get(0))
         .ok_or_else(|| SchemalaneError::Validation(format!("staged foreign key {name} is missing")))
 }
