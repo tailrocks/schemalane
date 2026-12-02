@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::fs;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +18,7 @@ use schemalane_core::{
 use tempfile::TempDir;
 use testcontainers::{Container, GenericImage};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio_postgres::NoTls;
 
 mod support;
@@ -26,6 +28,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 /// How long a call is given to finish when it should instead be waiting for the lock.
 const BLOCKED_FOR: Duration = Duration::from_secs(2);
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[test]
 fn derived_lock_key_does_not_change_between_releases() {
@@ -60,16 +63,32 @@ fn second_runner_waits_and_then_applies_nothing() -> TestResult {
         );
         let first_pool = database.pool()?;
         let first = tokio::spawn(async move { first.up(&first_pool).await });
-        started.notified().await;
+        let mut first = first;
+        wait_for_task_signal(
+            &mut first,
+            started.notified(),
+            "first runner to start its gated migration",
+        )
+        .await;
 
         let mut second = migrator(dir.path());
         second.register_rust_migration("V2__gated.rs", counting(runs.clone()));
         let connections = Arc::new(AtomicUsize::new(0));
         let second_pool = database.counted_pool(connections.clone())?;
-        let second = tokio::spawn(async move { second.up(&second_pool).await });
-        while connections.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let mut second = tokio::spawn(async move { second.up(&second_pool).await });
+        wait_for_task_signal(
+            &mut second,
+            async {
+                loop {
+                    if connections.load(Ordering::SeqCst) > 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+            "second runner to acquire a connection",
+        )
+        .await;
         tokio::time::sleep(BLOCKED_FOR).await;
         assert!(!second.is_finished(), "second runner did not wait");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -105,8 +124,13 @@ fn cancelled_run_releases_the_lock_for_other_sessions() -> TestResult {
         // The pool outlives the cancelled run, as it does in a long-lived process.
         let pool = database.pool()?;
         let run_pool = pool.clone();
-        let run = tokio::spawn(async move { runner.up(&run_pool).await });
-        started.notified().await;
+        let mut run = tokio::spawn(async move { runner.up(&run_pool).await });
+        wait_for_task_signal(
+            &mut run,
+            started.notified(),
+            "runner to start its gated migration",
+        )
+        .await;
         run.abort();
         assert!(run.await.is_err_and(|error| error.is_cancelled()));
 
@@ -122,6 +146,40 @@ fn cancelled_run_releases_the_lock_for_other_sessions() -> TestResult {
         drop(pool);
         Ok(())
     })
+}
+
+async fn wait_for_task_signal<T, E>(
+    task: &mut JoinHandle<Result<T, E>>,
+    signal: impl Future<Output = ()>,
+    description: &str,
+) where
+    E: std::fmt::Display,
+{
+    let result = tokio::time::timeout(START_TIMEOUT, async {
+        tokio::select! {
+            biased;
+            result = &mut *task => Err(task_ended(result, description)),
+            _ = signal => Ok(()),
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => panic!("{message}"),
+        Err(_) => panic!("timed out waiting for {description}"),
+    }
+}
+
+fn task_ended<T, E: std::fmt::Display>(
+    result: Result<Result<T, E>, tokio::task::JoinError>,
+    description: &str,
+) -> String {
+    match result {
+        Ok(Ok(_)) => format!("task finished successfully before {description}"),
+        Ok(Err(error)) => format!("task failed before {description}: {error}"),
+        Err(error) => format!("task join failed before {description}: {error}"),
+    }
 }
 
 #[test]
