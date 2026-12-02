@@ -60,20 +60,26 @@ roles have `CREATE`, initialize runner-owned history with `up` before using
 
 **Warning:** Schemalane prepends the target schema to `search_path` for user
 migration SQL and keeps the connection's original entries after it. Ordinary
-migrations do not check `CREATE` on those retained schemas. PostgreSQL walks
-the path for an unqualified function and stops at the first schema that
-contains a function of that name. A role with `CREATE` on any remaining schema
-can install a function there. Migration SQL runs that function with the
-migration role's privileges when no earlier schema defines the name. A later
-schema does not replace a function that an earlier schema already defines.
-Revoke `CREATE` on every schema that remains on the path from roles you do not
-trust, including `PUBLIC` where that grant exists. You can instead remove
-those schemas from the connection `search_path` before migration, or
-schema-qualify names in migration SQL. Deferred execution checks each recorded
-search-path schema separately. Schemalane trusts the database owner as a
-target schema owner, including through `pg_database_owner`. Run migrations
-only in databases whose owner you trust. That owner can create functions in
-schemas it owns, and unqualified migration SQL can resolve and execute them.
+migrations do not check those retained schemas. PostgreSQL resolves an
+unqualified function call across every schema on the path by argument types.
+Path order breaks a tie only between functions with the same argument types, so
+a function in an earlier schema does not protect a call: a later schema can
+supply an overload that matches the arguments better. With
+`search_path = target, public`, an existing `target.f(bigint)` does not stop
+`public.f(integer)` from handling `f(1)`. A role that can create objects in
+any retained schema can therefore make migration SQL run its function with the
+migration role's privileges. Revoking `CREATE` stops new objects only. It does
+not remove functions that role already installed, and the schema owner can
+grant `CREATE` again. For each retained schema, require an owner you trust,
+audit its existing functions and drop or recreate those you do not trust, and
+revoke `CREATE` from every other role you do not trust, including `PUBLIC`
+where that grant exists. You can instead remove those schemas from the
+connection `search_path` before migration, or schema-qualify names in
+migration SQL. Deferred execution checks each recorded search-path schema
+separately. Schemalane trusts the database owner as a target schema owner,
+including through `pg_database_owner`. Run migrations only in databases whose
+owner you trust. That owner can create functions in schemas it owns, and
+unqualified migration SQL can resolve and execute them.
 
 ### Upgrading from 0.4.0 to 0.5.0
 
