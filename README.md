@@ -129,6 +129,10 @@ later rank are absent. If the executor left a transaction open or its final
 state could not be determined, reconcile the migration's effects and history
 before rerunning it or inserting a row.
 
+When a SQL script commits before its final transaction, the last transaction
+temporarily disables `lock_timeout` while taking the history lock. Later
+statements keep the script's timeout, and other timeout settings still apply.
+
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.
 

@@ -40,6 +40,7 @@ mod observer;
 mod report;
 mod rust_migration;
 mod sql_analysis;
+mod terminal;
 
 pub use config::SchemalaneConfig;
 pub use deferred::{
@@ -61,3 +62,4 @@ pub use report::{
 };
 pub use rust_migration::{RustMigrationExecutor, RustMigrationFuture, RustTransactionMode};
 pub use schemalane_macros::embed_migrations;
+pub use terminal::is_terminal_control;

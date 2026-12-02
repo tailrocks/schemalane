@@ -455,6 +455,11 @@ and sets `lock_timeout`, `statement_timeout`,
 available, to 0 with `SET LOCAL`. Inherited timeouts can interrupt setup before
 the resets take effect.
 
+If a SQL script commits before its final transaction, the final history lock
+wait ignores both the delegated bound and the active `lock_timeout`.
+Schemalane restores `lock_timeout` after acquiring the lock. Other timeouts
+still apply, and the final script transaction contains the history row.
+
 If a successful executor leaves an open transaction or the state check fails,
 `MigrationEffectsUnknown` identifies the migration and requires reconciliation
 of its effects and history before a retry or a history insert. If writing

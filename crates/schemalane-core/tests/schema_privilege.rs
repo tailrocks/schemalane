@@ -125,6 +125,19 @@ fn delegated_history_write_failure_names_the_applied_migration() -> Result<(), B
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn split_sql_history_lock_waits_after_committed_prefix() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(
+            version,
+            "committed-prefix",
+            &history_wait_after_committed_prefix,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_commit_can_succeed_without_an_acknowledgment() -> Result<(), Box<dyn Error>> {
     for version in ["14", "19"] {
         start_postgres(
@@ -3186,6 +3199,49 @@ async fn timeout_case(admin_url: &str, case: TimeoutCase) -> Result<(), Box<dyn 
     Ok(())
 }
 
+async fn history_wait_after_committed_prefix(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    let barrier = admin.get().await?;
+    barrier
+        .batch_execute("SELECT pg_catalog.pg_advisory_lock(69013)")
+        .await?;
+    fs::write(
+        dir.path().join("V2__split.sql"),
+        "CREATE TABLE committed_prefix (id int);
+         COMMIT;
+         SELECT pg_catalog.pg_advisory_xact_lock(69013);
+         BEGIN;
+         SET LOCAL lock_timeout = '200ms';
+         CREATE TABLE final_effect AS
+             SELECT pg_catalog.current_setting('lock_timeout') AS value;",
+    )?;
+    let migrator = delegated_history(dir.path(), "300ms");
+    let migrate = tokio::spawn(async move { migrator.up(&runner).await });
+    wait_for_active_query(&admin, "%pg_advisory_xact_lock(69013)%").await?;
+    assert!(relation_present(&admin, "hist_lock.committed_prefix").await?);
+    let reader = HistoryReader::start(&admin, HISTORY_RELATION).await?;
+    barrier
+        .batch_execute("SELECT pg_catalog.pg_advisory_unlock(69013)")
+        .await?;
+    wait_for_history_waiter(&admin, HISTORY_RELATION).await?;
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    reader.release().await?;
+    let report = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("the final history lock should finish after the reader releases")??;
+    assert_eq!(report.applied.len(), 1);
+    assert_eq!(history_rows(&admin, "hist_lock").await?, 2);
+    assert!(history_all_succeeded(&admin, "hist_lock").await?);
+    let value: String = admin
+        .get()
+        .await?
+        .query_one("SELECT value FROM hist_lock.final_effect", &[])
+        .await?
+        .get(0);
+    assert_eq!(value, "200ms", "the script's timeout must be restored");
+    Ok(())
+}
+
 async fn applied_but_unrecorded(admin_url: &str) -> Result<(), Box<dyn Error>> {
     // An operator cancels the history write after the migration committed. The error
     // says the migration is applied and reports the missing row's expected values.
@@ -3651,7 +3707,7 @@ async fn assert_prepared_gid_is_escaped(
 ) -> Result<(), Box<dyn Error>> {
     // A role that can hold ACCESS SHARE chooses the gid. Control characters
     // must not reach the operator's terminal as extra lines.
-    const GID: &str = r"E'gid\nforged: line\x1b[31m\\ it''s'";
+    const GID: &str = r"E'gid\nforged: line\x1b[31m\\ it''s\u2028\u2029\u202e\u2067\u2069'";
     session
         .batch_execute(&format!(
             "BEGIN;
@@ -3665,11 +3721,13 @@ async fn assert_prepared_gid_is_escaped(
         .expect_err("a prepared transaction must block the delegated history lock");
     let (_timeout, blocked_by) = expect_history_lock_timeout(error);
     assert!(
-        !blocked_by.chars().any(char::is_control),
+        !blocked_by.chars().any(schemalane_core::is_terminal_control),
         "blocked_by {blocked_by:?} must stay on one line without control characters"
     );
     assert!(
-        blocked_by.contains(r"'gid\nforged: line\u{1b}[31m\\ it''s'"),
+        blocked_by.contains(
+            r"'gid\nforged: line\u{1b}[31m\\ it''s\u{2028}\u{2029}\u{202e}\u{2067}\u{2069}'"
+        ),
         "blocked_by {blocked_by:?}"
     );
     session

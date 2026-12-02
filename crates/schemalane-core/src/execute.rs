@@ -244,6 +244,7 @@ where
 {
     let mut may_have_queued_triggers = false;
     let mut history_locked = false;
+    let mut history_wait = LockWait::Bounded;
     let mut in_transaction = true;
     let history_segment = statements
         .iter()
@@ -265,7 +266,7 @@ where
         {
             history_write
                 .repository
-                .lock(transaction, LockWait::Bounded)
+                .lock(transaction, history_wait)
                 .await?;
             history_locked = true;
         }
@@ -316,8 +317,14 @@ where
             if ends_transaction(kind) {
                 *may_have_committed |=
                     in_transaction && kind != TransactionStmtKind::TransStmtRollback;
+                if in_transaction && kind == TransactionStmtKind::TransStmtCommit {
+                    history_wait = LockWait::AfterCommittedPrefix;
+                }
                 in_transaction = control.chain;
                 may_have_queued_triggers = false;
+            } else if kind == TransactionStmtKind::TransStmtCommitPrepared {
+                *may_have_committed = true;
+                history_wait = LockWait::AfterCommittedPrefix;
             } else if matches!(
                 kind,
                 TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart
@@ -326,6 +333,18 @@ where
             }
         } else if ran && !in_transaction {
             *may_have_committed = true;
+            if !matches!(
+                node,
+                Some(
+                    pg_query::NodeEnum::VariableSetStmt(_)
+                        | pg_query::NodeEnum::VariableShowStmt(_)
+                        | pg_query::NodeEnum::ConstraintsSetStmt(_)
+                        | pg_query::NodeEnum::ListenStmt(_)
+                        | pg_query::NodeEnum::UnlistenStmt(_)
+                )
+            ) {
+                history_wait = LockWait::AfterCommittedPrefix;
+            }
         }
         may_have_queued_triggers |=
             ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
@@ -340,7 +359,7 @@ where
         // write without taking a snapshot or locking the history relation.
         history_write
             .repository
-            .lock(transaction, LockWait::Bounded)
+            .lock(transaction, history_wait)
             .await?;
     }
     if let Some(deferral) = deferral
@@ -355,7 +374,7 @@ where
             history_write,
             millis_i32(started.elapsed().as_millis()),
             true,
-            LockWait::Bounded,
+            history_wait,
         )
         .await?;
     Ok(Applied::HistoryRecorded)

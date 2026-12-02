@@ -10,6 +10,8 @@
 pub(crate) enum LockWait {
     Bounded,
     Unbounded,
+    /// The script committed a prefix. Disable only `lock_timeout` around LOCK.
+    AfterCommittedPrefix,
 }
 
 pub(crate) struct HistoryWrite<'a> {
@@ -487,7 +489,12 @@ impl HistoryRepository {
                 .batch_execute("SAVEPOINT schemalane_history_lock")
                 .await?;
         }
-        let previous_timeout = if let Some(timeout) = &timeout {
+        let timeout_override = if wait == LockWait::AfterCommittedPrefix {
+            Some("0")
+        } else {
+            timeout.as_deref()
+        };
+        let previous_timeout = if let Some(timeout) = timeout_override {
             Some(set_local_lock_timeout(transaction, timeout).await?)
         } else {
             None
@@ -1121,15 +1128,14 @@ fn format_pids(pids: &[i32]) -> Option<String> {
     }
 }
 
-/// A prepared transaction's gid is chosen by the role that holds the lock, so
-/// control characters are escaped and the error stays on one line.
+/// Escape a caller-supplied gid so the error stays on one line and reads in order.
 fn display_gid(gid: &str) -> String {
     let mut out = String::from("'");
     for character in gid.chars() {
         match character {
             '\'' => out.push_str("''"),
             '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.extend(c.escape_default()),
+            c if crate::is_terminal_control(c) => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
