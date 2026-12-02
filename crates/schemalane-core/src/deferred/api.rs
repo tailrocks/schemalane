@@ -283,6 +283,10 @@ impl SchemalaneMigrator {
         let mut ordered_schemas = BTreeSet::new();
         for work in &indexes {
             let entry = &work.entry;
+            // A key always replays under its recorded name, through its own path.
+            if entry.kind.is_key_constraint() {
+                continue;
+            }
             if entry.object_name.is_none()
                 || prepare_index_replay(session, entry, false)
                     .await?
