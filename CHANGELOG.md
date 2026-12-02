@@ -140,6 +140,12 @@ All notable changes to Schemalane are documented here.
   and library operations to apply, inspect, and verify the deferred set. Unique
   indexes can be deferred explicitly.
 
+### Fixed
+
+- Deferred indexes and foreign keys whose migrations omit a name are recorded
+  and created under the name PostgreSQL would assign, so later comments and
+  in-place indexes see the same catalog as a plain migration.
+
 ### Changed
 
 - Advisory-lock defaults are now derived from `(schema, history table)` instead of the

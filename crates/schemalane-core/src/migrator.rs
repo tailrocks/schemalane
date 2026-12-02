@@ -201,10 +201,12 @@ impl SchemalaneMigrator {
                     policy: *policy,
                     repository: &deferred_repository,
                     installed_by: &installed_by,
+                    recording_role: client.query_one("SELECT current_user", &[]).await?.get(0),
                     pending,
                     checksum: None,
                     held_scripts,
                     held_entries,
+                    awaiting: None,
                 })
             } else {
                 self.ensure_no_pending_deferred(client).await?;
@@ -426,10 +428,12 @@ impl SchemalaneMigrator {
                     policy: *policy,
                     repository: &deferred_repository,
                     installed_by: &installed_by,
+                    recording_role: client.query_one("SELECT current_user", &[]).await?.get(0),
                     pending: Vec::new(),
                     checksum: None,
                     held_scripts: HashSet::new(),
                     held_entries: Vec::new(),
+                    awaiting: None,
                 })
             } else {
                 None
