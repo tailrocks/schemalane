@@ -4,6 +4,16 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-02
+
+### Fixed
+
+- Accept a table or column `SELECT` grant on migration history for another
+  role, including `PUBLIC` and a grant created by default privileges.
+  Schemalane rejects `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`,
+  `TRIGGER`, `MAINTAIN`, and a grant option on any privilege. Schema `CREATE`
+  checks are the same as in 0.5.0.
+
 ## [0.5.0] - 2026-12-02
 
 ### Security
