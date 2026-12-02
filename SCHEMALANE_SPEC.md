@@ -408,10 +408,14 @@ meet all of these requirements:
    grant exists. Revoking `CREATE` stops new objects only, and the schema owner
    can grant it again.
 3. You have audited its existing objects of every kind listed above and dropped
-   or recreated each one you do not trust. Also audit triggers on tables the
-   migrations touch and the objects and routines those triggers depend on, even
-   when a dependency is outside the search path. Trust their owners and every
-   role that can replace them.
+   or recreated each one you do not trust. Audit dependencies of every object
+   the migrations use, including dependencies outside the search path, and trust
+   their owners and every role that can replace them.
+4. No untrusted role has effective `TRIGGER` privilege on any table or view the
+   migrations affect, even if it has no trigger now. Only trusted roles can
+   create or change triggers on those tables and views. Audit each existing
+   trigger and its dependencies, including dependencies outside the search path;
+   trust their owners and every role that can replace them.
 
 Remove untrusted schemas from the migration connection's `search_path` where
 possible. Schema-qualify a reference only when you trust the referenced schema,
