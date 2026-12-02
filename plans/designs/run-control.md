@@ -24,13 +24,23 @@ The CLI and the deferred mode do not use them.
    The hooks receive it and the started, finished and failed events carry it
    as `backend_pid`, so an external monitor can watch the session.
 
-`CancellationToken` (re-exported from `tokio-util`) is checked before each
-pending migration, after `before_migration` returns, and while the run waits
-for the history advisory lock. When it fires while a migration runs, the run
-calls `pg_cancel_backend(pid)` from a second pool connection, keeps driving the
-migration to its own rollback, and returns `SchemalaneError::Cancelled
-{ applied }`. A cancel that reaches an idle session does nothing; the check
-before the next migration still stops the run.
+`CancelToken` (schemalane's own type; it wraps `tokio-util` privately, so the
+API does not depend on a `tokio-util` version) is checked while the run waits
+for the history advisory lock, before each pending migration, after
+`before_migration` returns, before every statement of a SQL migration and
+before the commit. When it fires while a migration runs, the run calls
+`pg_cancel_backend(pid)` and repeats the request every 250 ms until the
+migration ends, keeps driving the migration to its own rollback, and returns
+`SchemalaneError::Cancelled { applied }`. A single request is not enough: the
+server drops a cancel that reaches an idle session between two statements.
+The repeats cover a statement that starts after the first request, and the
+check before each statement covers the rest, so a fired token cannot be lost
+and a run never reports success for a file it did not finish. Every request is
+awaited to its end before the run issues its next statement, so a late request
+cannot hit a statement the run sends afterwards. A cancel that interrupts a
+statement of `before_commit` is reported as `Cancelled`, not as `HookRefused`.
+A token that fires after the last commit does not change the result: `Ok`
+means every pending migration committed.
 
 ## Why these shapes
 
@@ -40,19 +50,29 @@ before the next migration still stops the run.
 - `before_commit` exists only where a single commit point exists: transactional
   SQL that does not end its own transaction. A hook that is a safety proof must
   not be skipped silently, so `MigrationHooks::guards_commit` makes the run
-  refuse (a validation error before the file starts) any non-transactional SQL
-  file, Rust migration, or file with its own `COMMIT`, instead of running it
-  unguarded. A hook that only paces or observes leaves it `false`.
+  refuse the whole run with a validation error, before any hook runs or any
+  migration applies, when a pending file is non-transactional SQL, a Rust
+  migration, or has its own `COMMIT`, instead of running it unguarded. A hook that only paces or observes leaves it `false`.
 - `cancel` is not passed to hooks. A hook that waits holds its own clone and
   returns early; the run checks the token again when the hook returns.
 - Cancellation uses a second connection from the caller's pool because the
   engine has no TLS connector of its own to build a cancel request. The
   migration session keeps its pool slot for the run, so the pool needs two
-  connections; with one, the wait for a slot is bounded and the running
-  statement is not cancelled (the next-entry check still applies). The role
-  must be the session's role or a member of `pg_signal_backend`.
+  connections. The run reserves the second one for its whole length, so the
+  cancel never waits for a free slot, and `up_with_hooks` refuses a pool whose
+  `max_size` is below two with a validation error. The role must be the
+  session's role or a member of `pg_signal_backend`. When a request cannot be
+  sent (the connection died, or the server denied it), the observer receives
+  `CancelFailed`; the run goes on and the per-statement check still stops it.
 - A cancelled non-transactional migration records a failed history row like any
   other non-transactional failure; its at-least-once rule is unchanged.
+  Cancelling `CREATE INDEX CONCURRENTLY` leaves an INVALID index next to that
+  failed row. Find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT
+  indisvalid`, drop it with `DROP INDEX CONCURRENTLY`, then run `repair` so the
+  next `up` can retry the file; without the drop the retry fails because the
+  index name exists.
+- `MigrationHooks` methods return `impl Future`, so the trait is not
+  dyn-compatible; callers pass a concrete type.
 
 ## Out of scope
 
@@ -67,6 +87,10 @@ a refused entry stops the run before the next file and a later run resumes;
 a refused commit leaves no object and no row, and the hook saw its own history
 row inside the transaction; the pid in the hook and events equals
 `pg_backend_pid()` as the migration SQL saw it; a token fired between entries,
-before the run, and during a `pg_sleep` statement each stop the run, the last
-one with the statement rolled back and no backend left in `pg_stat_activity`;
-the commit guard refuses non-transactional and self-committing files.
+before the run, between the statements of a file (transactional and not), and
+during a `pg_sleep` statement each stop the run, with the statement rolled back
+and no backend left in `pg_stat_activity`; a cancel that interrupts
+`before_commit` returns `Cancelled`; a cancelled `CREATE INDEX CONCURRENTLY`
+leaves an invalid index; a cancel that cannot be sent reaches the observer; a
+pool of one is refused; the commit guard refuses non-transactional and
+self-committing files before the first pending file applies.

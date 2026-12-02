@@ -8,9 +8,13 @@ All notable changes to Schemalane are documented here.
 
 - `SchemalaneMigrator::up_with_hooks` with `MigrationHooks` (`before_migration`,
   and `before_commit` inside the migration transaction after the history row),
-  a `CancellationToken` that stops the run between migrations and cancels a
-  running statement with `pg_cancel_backend`, and the migration session's
-  `BackendInfo` pid. A hook error refuses the migration and rolls it back.
+  a `CancelToken` that stops the run before every statement and cancels a
+  running statement with `pg_cancel_backend` until it ends, and the migration
+  session's `BackendInfo` pid. A hook error refuses the migration and rolls it
+  back. The run needs a pool of at least two connections; a cancel that cannot
+  be sent reaches `MigrationObserver::on_cancel_failed`. Cancelling a
+  non-transactional `CREATE INDEX CONCURRENTLY` leaves an invalid index that
+  needs a manual `DROP INDEX CONCURRENTLY` (see the design note).
   `MigrationStarted`, `MigrationFinished` and `MigrationFailed` carry
   `backend_pid`. `SchemalaneError` gains `HookRefused` and `Cancelled`. See
   `plans/designs/run-control.md`.

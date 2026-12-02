@@ -9,6 +9,7 @@ use crate::deferred::{
 };
 
 use crate::control::{MigrationHooks, RunControl};
+use crate::discovery::MigrationSource;
 use crate::history::HistoryWrite;
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
@@ -105,14 +106,13 @@ where
             .await
         }
         SqlTransactionMode::NonTransactional => {
-            run.refuse_unguarded_commit(&migration.script)
-                .map_err(ExecutionFailure::before_begin)?;
             execute_nontransactional(
                 client,
                 &statements,
                 total_statements,
                 migration,
                 observer,
+                run,
                 deferral,
             )
             .await
@@ -202,16 +202,18 @@ where
     }
 }
 
-async fn execute_nontransactional<O>(
+async fn execute_nontransactional<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     run_without_transaction(
         client,
@@ -219,6 +221,7 @@ where
         total_statements,
         migration,
         observer,
+        run,
         deferral,
     )
     .await
@@ -247,17 +250,9 @@ where
     let mut may_have_queued_triggers = false;
     let mut history_locked = false;
     let mut in_transaction = true;
-    let history_segment = statements
-        .iter()
-        .rposition(|statement| {
-            matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
-            Some(pg_query::NodeEnum::TransactionStmt(control)) if ends_transaction(control.kind()))
-        })
-        .map_or(0, |index| index + 1);
-    if history_segment != 0 {
-        run.refuse_unguarded_commit(&migration.script)?;
-    }
+    let history_segment = history_segment(statements);
     for (index, statement) in statements.iter().enumerate() {
+        run.ensure_not_cancelled()?;
         ensure_lexical_settings(transaction).await?;
         let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
         // Only the final transaction can contain the history write. Take its
@@ -363,7 +358,39 @@ where
             script: migration.script.clone(),
             source,
         })?;
+    // The last check before COMMIT: a token that fired during the final statement or the
+    // hook rolls the migration back instead of letting it commit.
+    run.ensure_not_cancelled()?;
     Ok(Applied::HistoryRecorded)
+}
+
+/// Index of the first statement after the last statement that ends a transaction, or 0
+/// when the file never does. Only that final segment can hold the history write.
+fn history_segment(statements: &[ParsedSqlStatement]) -> usize {
+    statements
+        .iter()
+        .rposition(|statement| {
+            matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(pg_query::NodeEnum::TransactionStmt(control)) if ends_transaction(control.kind()))
+        })
+        .map_or(0, |index| index + 1)
+}
+
+/// True when `before_commit` has a single commit to guard in this migration: transactional
+/// SQL that never ends its own transaction. A file that does not parse or resolve returns
+/// true; it fails when it runs, with its own error.
+pub(crate) fn has_single_commit_point(source: &MigrationSource, script: &str) -> bool {
+    let MigrationSource::SqlFile { content, .. } = source else {
+        return false;
+    };
+    let Ok(statements) = parse_sql_migration(content) else {
+        return true;
+    };
+    match resolve_sql_transaction_mode(&statements, script) {
+        Ok(SqlTransactionMode::NonTransactional) => false,
+        Ok(SqlTransactionMode::Transactional) => history_segment(&statements) == 0,
+        Err(_) => true,
+    }
 }
 
 fn caller_transaction(open: bool) -> CallerTransaction {
@@ -397,18 +424,21 @@ fn is_snapshot_free(node: &pg_query::NodeEnum) -> bool {
     )
 }
 
-async fn run_without_transaction<O>(
+async fn run_without_transaction<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     mut deferral: Option<&mut Deferral<'_>>,
 ) -> Result<(), SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     for (index, statement) in statements.iter().enumerate() {
+        run.ensure_not_cancelled()?;
         ensure_lexical_settings(&*client).await?;
         if let Some(deferral) = deferral.as_deref_mut()
             && deferral
@@ -650,9 +680,10 @@ where
 /// Rust migrations use raw BEGIN/COMMIT because their public executor future borrows `&Client`;
 /// the typed transaction API requires `&mut Client` for the same lifetime. Best-effort rollback
 /// is deliberate: if it fails, dropping the detached session aborts the transaction server-side.
-pub(crate) async fn execute_rust_migration(
+pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
     client: &mut Client,
     migration: &RustMigrationExecutor,
+    run: &RunControl<'_, H>,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<(), ExecutionFailure> {
     if let Some(deferral) = deferral {
@@ -683,6 +714,10 @@ pub(crate) async fn execute_rust_migration(
     // ROLLBACK command tag, which batch_execute does not expose. Check the
     // transaction before committing so a swallowed SQL error cannot be logged
     // as a successful migration.
+    if let Err(error) = run.ensure_not_cancelled() {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(execution_failed(FailureKind::RolledBack, error));
+    }
     if let Err(error) = client.batch_execute("SELECT 1").await {
         let _ = client.batch_execute("ROLLBACK").await;
         return Err(execution_failed(FailureKind::RolledBack, error));

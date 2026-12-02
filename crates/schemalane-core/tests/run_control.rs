@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
-    BackendInfo, CancellationToken, HookError, MigrationFinished, MigrationHooks, MigrationInfo,
-    MigrationObserver, MigrationStarted, NoopMigrationHooks, SchemalaneConfig, SchemalaneError,
-    SchemalaneMigrator,
+    BackendInfo, CancelFailed, CancelToken, HookError, MigrationFinished, MigrationHooks,
+    MigrationInfo, MigrationObserver, MigrationStarted, NoopMigrationHooks, SchemalaneConfig,
+    SchemalaneError, SchemalaneMigrator, SqlStatementFinished,
 };
 use tempfile::TempDir;
 use tokio_postgres::{Client, NoTls, Transaction};
@@ -41,8 +41,8 @@ fn with_postgres(version: &str) -> TestResult {
     );
     tokio::runtime::Runtime::new()?.block_on(async {
         // The migration session holds one slot; the cancelling connection needs another.
-        let runner = pool(&url, 2)?;
-        let admin = pool(&url, 4)?;
+        let runner = pool(&url, 2, "runner")?;
+        let admin = pool(&url, 4, "admin")?;
         refused_entry_stops_the_run_and_resumes(&runner, &admin).await?;
         refused_commit_leaves_no_object_and_no_row(&runner, &admin).await?;
         pid_is_the_session_that_ran_the_migration(&runner, &admin).await?;
@@ -50,12 +50,19 @@ fn with_postgres(version: &str) -> TestResult {
         cancel_during_a_statement_rolls_back(&runner, &admin).await?;
         cancelled_token_never_starts_a_migration(&runner, &admin).await?;
         commit_guard_refuses_files_it_cannot_guard(&runner, &admin).await?;
+        token_fired_between_statements_stops_the_file(&runner, &admin).await?;
+        token_fired_between_statements_of_a_non_transactional_file(&runner, &admin).await?;
+        cancel_inside_before_commit_is_cancelled_not_refused(&runner, &admin).await?;
+        cancelled_index_build_leaves_an_invalid_index(&runner, &admin).await?;
+        unsendable_cancel_is_reported(&runner, &admin).await?;
+        a_pool_of_one_is_refused(&url, &admin).await?;
         Ok(())
     })
 }
 
-fn pool(url: &str, max_size: usize) -> Result<Pool, Box<dyn Error>> {
-    let config: tokio_postgres::Config = url.parse()?;
+fn pool(url: &str, max_size: usize, name: &str) -> Result<Pool, Box<dyn Error>> {
+    let mut config: tokio_postgres::Config = url.parse()?;
+    config.application_name(name);
     let manager = deadpool_postgres::Manager::from_config(
         config,
         NoTls,
@@ -116,8 +123,9 @@ async fn table_exists(admin: &Pool, qualified: &str) -> Result<bool, Box<dyn Err
 struct Script {
     refuse_entry: Option<&'static str>,
     refuse_commit: Option<&'static str>,
+    sleep_in_commit: Option<(&'static str, CancelToken)>,
     guards: bool,
-    cancel_before: Option<(&'static str, CancellationToken)>,
+    cancel_before: Option<(&'static str, CancelToken)>,
     pids: Mutex<Vec<i32>>,
     commit_saw_history_row: Mutex<Vec<bool>>,
 }
@@ -165,6 +173,13 @@ impl MigrationHooks for Script {
             .lock()
             .unwrap()
             .push(matches!(row, Ok(ref row) if row.get::<_, i64>(0) == 1));
+        if let Some((script, token)) = &self.sleep_in_commit
+            && migration.script == *script
+        {
+            // The token fires while the hook runs its own statement.
+            token.cancel();
+            transaction.batch_execute("SELECT pg_sleep(30)").await?;
+        }
         if self.refuse_commit == Some(migration.script.as_str()) {
             return Err("lease proof failed".into());
         }
@@ -180,6 +195,9 @@ impl MigrationHooks for Script {
 struct Events {
     started: Mutex<Vec<(String, i32)>>,
     finished: Mutex<Vec<(String, i32)>>,
+    /// Fires the token when that statement (file, one-based index) finishes.
+    fire_after_statement: Option<(&'static str, usize, CancelToken)>,
+    cancel_failed: Mutex<Vec<String>>,
 }
 
 impl MigrationObserver for Events {
@@ -188,6 +206,17 @@ impl MigrationObserver for Events {
             .lock()
             .unwrap()
             .push((event.migration.script.clone(), event.backend_pid));
+    }
+    fn on_sql_statement_finish(&self, event: &SqlStatementFinished) {
+        if let Some((script, index, token)) = &self.fire_after_statement
+            && event.migration.script == *script
+            && event.statement_index == *index
+        {
+            token.cancel();
+        }
+    }
+    fn on_cancel_failed(&self, event: &CancelFailed) {
+        self.cancel_failed.lock().unwrap().push(event.error.clone());
     }
     fn on_migration_finish(&self, event: &MigrationFinished) {
         self.finished
@@ -210,7 +239,7 @@ async fn refused_entry_stops_the_run_and_resumes(runner: &Pool, admin: &Pool) ->
         ..Script::default()
     };
     let error = migrator
-        .up_with_hooks(runner, &events, &hooks, &CancellationToken::new())
+        .up_with_hooks(runner, &events, &hooks, &CancelToken::new())
         .await
         .expect_err("the hook refuses V2");
     assert!(
@@ -238,12 +267,7 @@ async fn refused_entry_stops_the_run_and_resumes(runner: &Pool, admin: &Pool) ->
 
     // The refusal is not recorded anywhere: an accepting run finishes the rest.
     let report = migrator
-        .up_with_hooks(
-            runner,
-            &events,
-            &NoopMigrationHooks,
-            &CancellationToken::new(),
-        )
+        .up_with_hooks(runner, &events, &NoopMigrationHooks, &CancelToken::new())
         .await?;
     assert_eq!(report.applied.len(), 2);
     assert_eq!(
@@ -268,12 +292,7 @@ async fn refused_commit_leaves_no_object_and_no_row(runner: &Pool, admin: &Pool)
         ..Script::default()
     };
     let error = migrator
-        .up_with_hooks(
-            runner,
-            &Events::default(),
-            &hooks,
-            &CancellationToken::new(),
-        )
+        .up_with_hooks(runner, &Events::default(), &hooks, &CancelToken::new())
         .await
         .expect_err("the commit hook refuses V2");
     assert!(
@@ -310,7 +329,7 @@ async fn refused_commit_leaves_no_object_and_no_row(runner: &Pool, admin: &Pool)
             runner,
             &Events::default(),
             &NoopMigrationHooks,
-            &CancellationToken::new(),
+            &CancelToken::new(),
         )
         .await?;
     assert_eq!(
@@ -334,7 +353,7 @@ async fn pid_is_the_session_that_ran_the_migration(runner: &Pool, admin: &Pool) 
     let events = Events::default();
     let hooks = Script::default();
     target("pid_check", dir.path())
-        .up_with_hooks(runner, &events, &hooks, &CancellationToken::new())
+        .up_with_hooks(runner, &events, &hooks, &CancelToken::new())
         .await?;
     let client = admin.get().await?;
     let seen: Vec<i32> = client
@@ -362,7 +381,7 @@ async fn cancel_between_entries_stops_before_the_next(runner: &Pool, admin: &Poo
         ("V1__a.sql", "CREATE TABLE between.a(id int)"),
         ("V2__b.sql", "CREATE TABLE between.b(id int)"),
     ])?;
-    let token = CancellationToken::new();
+    let token = CancelToken::new();
     let hooks = Script {
         cancel_before: Some(("V2__b.sql", token.clone())),
         ..Script::default()
@@ -388,7 +407,7 @@ async fn cancel_during_a_statement_rolls_back(runner: &Pool, admin: &Pool) -> Te
             "CREATE TABLE midway.slow(id int); INSERT INTO midway.slow VALUES (1); SELECT pg_sleep(120)",
         ),
     ])?;
-    let token = CancellationToken::new();
+    let token = CancelToken::new();
     let migrator = target("midway", dir.path());
     let hooks = std::sync::Arc::new(Script::default());
     let handle = {
@@ -453,7 +472,7 @@ async fn cancel_during_a_statement_rolls_back(runner: &Pool, admin: &Pool) -> Te
 
 async fn cancelled_token_never_starts_a_migration(runner: &Pool, admin: &Pool) -> TestResult {
     let dir = migrations(&[("V1__a.sql", "CREATE TABLE precancelled.a(id int)")])?;
-    let token = CancellationToken::new();
+    let token = CancelToken::new();
     token.cancel();
     let error = target("precancelled", dir.path())
         .up_with_hooks(runner, &Events::default(), &NoopMigrationHooks, &token)
@@ -485,32 +504,30 @@ async fn commit_guard_refuses_files_it_cannot_guard(runner: &Pool, admin: &Pool)
     ])?;
     let migrator = target("guard", dir.path());
     let error = migrator
-        .up_with_hooks(
-            runner,
-            &Events::default(),
-            &guarded,
-            &CancellationToken::new(),
-        )
+        .up_with_hooks(runner, &Events::default(), &guarded, &CancelToken::new())
         .await
         .expect_err("the commit hook cannot guard a non-transactional file");
     assert!(
         matches!(&error, SchemalaneError::Validation(message) if message.contains("V2__index.sql")),
         "{error}"
     );
-    assert_eq!(history_scripts(admin, "guard").await?, ["V1__t.sql"]);
-    assert_eq!(*guarded.commit_saw_history_row.lock().unwrap(), [true]);
+    assert_eq!(
+        history_scripts(admin, "guard").await?,
+        Vec::<String>::new(),
+        "the refusal comes before any pending file applies"
+    );
+    assert!(
+        guarded.pids.lock().unwrap().is_empty(),
+        "no hook ran for a refused run"
+    );
+    assert!(!table_exists(admin, "guard.t").await?);
 
     let dir = migrations(&[(
         "V1__commit.sql",
         "CREATE TABLE guard_commit.t(id int); COMMIT; CREATE TABLE guard_commit.u(id int)",
     )])?;
     let error = target("guard_commit", dir.path())
-        .up_with_hooks(
-            runner,
-            &Events::default(),
-            &guarded,
-            &CancellationToken::new(),
-        )
+        .up_with_hooks(runner, &Events::default(), &guarded, &CancelToken::new())
         .await
         .expect_err("a file that ends its own transaction has no single commit to guard");
     assert!(
@@ -528,12 +545,286 @@ async fn commit_guard_refuses_files_it_cannot_guard(runner: &Pool, admin: &Pool)
             runner,
             &Events::default(),
             &NoopMigrationHooks,
-            &CancellationToken::new(),
+            &CancelToken::new(),
         )
         .await?;
     assert_eq!(
         history_scripts(admin, "guard").await?,
         ["V1__t.sql", "V2__index.sql"]
     );
+    Ok(())
+}
+
+async fn wait_until_active(admin: &Pool, needle: &str) -> TestResult {
+    let client = admin.get().await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let running: bool = client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE query LIKE $1 AND pid <> pg_backend_pid() AND state = 'active')",
+                    &[&format!("%{needle}%")],
+                )
+                .await?
+                .get(0);
+            if running {
+                break Ok::<_, tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+/// A token that fires after the first statements of a file must not let the file finish:
+/// the cancel request reaches an idle session and is dropped, so only the check before
+/// each statement stops the run.
+async fn token_fired_between_statements_stops_the_file(runner: &Pool, admin: &Pool) -> TestResult {
+    let dir = migrations(&[(
+        "V1__a.sql",
+        "CREATE TABLE sticky.a(id int); SELECT 1; SELECT pg_sleep(30)",
+    )])?;
+    let token = CancelToken::new();
+    let events = Events {
+        fire_after_statement: Some(("V1__a.sql", 2, token.clone())),
+        ..Events::default()
+    };
+    let started = std::time::Instant::now();
+    let error = target("sticky", dir.path())
+        .up_with_hooks(runner, &events, &Script::default(), &token)
+        .await
+        .expect_err("a fired token must not report success");
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 0 }),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the sleeping statement must not start: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        history_scripts(admin, "sticky").await?,
+        Vec::<String>::new()
+    );
+    assert!(!table_exists(admin, "sticky.a").await?);
+    Ok(())
+}
+
+/// A non-transactional file stops before its next statement; the statements that already
+/// ran stay, and the failed history row marks the file for `repair`.
+async fn token_fired_between_statements_of_a_non_transactional_file(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    let dir = migrations(&[
+        ("V1__t.sql", "CREATE TABLE sticky_nt.t(id int)"),
+        (
+            "V2__indexes.sql",
+            "CREATE INDEX CONCURRENTLY first_idx ON sticky_nt.t(id); CREATE INDEX CONCURRENTLY second_idx ON sticky_nt.t(id)",
+        ),
+    ])?;
+    let token = CancelToken::new();
+    let events = Events {
+        fire_after_statement: Some(("V2__indexes.sql", 1, token.clone())),
+        ..Events::default()
+    };
+    let error = target("sticky_nt", dir.path())
+        .up_with_hooks(runner, &events, &Script::default(), &token)
+        .await
+        .expect_err("the token fired inside V2");
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 1 }),
+        "{error}"
+    );
+    assert_eq!(history_scripts(admin, "sticky_nt").await?, ["V1__t.sql"]);
+    let client = admin.get().await?;
+    let indexes: Vec<String> = client
+        .query(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'sticky_nt' AND indexname IN ('first_idx', 'second_idx') ORDER BY 1",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        indexes,
+        ["first_idx"],
+        "the second statement must not start"
+    );
+    let failed: i64 = client
+        .query_one(
+            "SELECT count(*) FROM sticky_nt.flyway_schema_history WHERE NOT success AND script = 'V2__indexes.sql'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        failed, 1,
+        "a cancelled non-transactional file records a failed row"
+    );
+    Ok(())
+}
+
+/// The hook's own statement is interrupted by the cancel: that is a cancel, not a refusal.
+async fn cancel_inside_before_commit_is_cancelled_not_refused(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    let dir = migrations(&[("V1__a.sql", "CREATE TABLE hook_cancel.a(id int)")])?;
+    let token = CancelToken::new();
+    let hooks = Script {
+        sleep_in_commit: Some(("V1__a.sql", token.clone())),
+        guards: true,
+        ..Script::default()
+    };
+    let error = target("hook_cancel", dir.path())
+        .up_with_hooks(runner, &Events::default(), &hooks, &token)
+        .await
+        .expect_err("the hook statement is cancelled");
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 0 }),
+        "{error}"
+    );
+    assert_eq!(
+        history_scripts(admin, "hook_cancel").await?,
+        Vec::<String>::new()
+    );
+    assert!(!table_exists(admin, "hook_cancel.a").await?);
+    Ok(())
+}
+
+/// Cancelling `CREATE INDEX CONCURRENTLY` leaves an INVALID index behind and a failed
+/// history row; the docs say how to find and drop it.
+async fn cancelled_index_build_leaves_an_invalid_index(runner: &Pool, admin: &Pool) -> TestResult {
+    let dir = migrations(&[
+        (
+            "V1__slow_table.sql",
+            "CREATE TABLE invalid_idx.t(id int);
+             CREATE FUNCTION invalid_idx.slow(v int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM pg_sleep(0.2); RETURN v; END $$;
+             INSERT INTO invalid_idx.t SELECT generate_series(1, 200)",
+        ),
+        (
+            "V2__index.sql",
+            "CREATE INDEX CONCURRENTLY t_slow_idx ON invalid_idx.t (invalid_idx.slow(id))",
+        ),
+    ])?;
+    let token = CancelToken::new();
+    let handle = {
+        let (runner, token) = (runner.clone(), token.clone());
+        let migrator = target("invalid_idx", dir.path());
+        tokio::spawn(async move {
+            migrator
+                .up_with_hooks(&runner, &Events::default(), &NoopMigrationHooks, &token)
+                .await
+        })
+    };
+    wait_until_active(admin, "t_slow_idx").await?;
+    token.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(30), handle)
+        .await??
+        .expect_err("the index build is cancelled");
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 1 }),
+        "{error}"
+    );
+    let client = admin.get().await?;
+    let valid: Vec<bool> = client
+        .query(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE c.relname = 't_slow_idx'",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        valid,
+        [false],
+        "the cancelled build leaves an invalid index"
+    );
+    let failed: i64 = client
+        .query_one(
+            "SELECT count(*) FROM invalid_idx.flyway_schema_history WHERE NOT success AND script = 'V2__index.sql'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(failed, 1);
+    Ok(())
+}
+
+/// A cancel that cannot be sent reaches the observer instead of vanishing.
+async fn unsendable_cancel_is_reported(runner: &Pool, admin: &Pool) -> TestResult {
+    let dir = migrations(&[("V1__slow.sql", "SELECT pg_sleep(60)")])?;
+    let token = CancelToken::new();
+    let events = std::sync::Arc::new(Events::default());
+    let handle = {
+        let (runner, token, events) = (runner.clone(), token.clone(), events.clone());
+        let migrator = target("unsendable", dir.path());
+        tokio::spawn(async move {
+            migrator
+                .up_with_hooks(&runner, &*events, &NoopMigrationHooks, &token)
+                .await
+        })
+    };
+    wait_until_active(admin, "pg_sleep(60)").await?;
+    let client = admin.get().await?;
+    // The run's idle second connection is the cancel connection: close it.
+    client
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE application_name = 'runner' AND state = 'idle'",
+            &[],
+        )
+        .await?;
+    token.cancel();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while events.cancel_failed.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the failed cancel request must be reported");
+    // End the statement from outside; the run then stops as cancelled.
+    client
+        .execute(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+             WHERE application_name = 'runner' AND state = 'active'",
+            &[],
+        )
+        .await?;
+    let error = tokio::time::timeout(Duration::from_secs(30), handle)
+        .await??
+        .expect_err("the statement was cancelled from outside");
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 0 }),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// With one connection the migration session leaves nothing for the cancel request, so the
+/// run refuses to start instead of ignoring a cancel it could never send.
+async fn a_pool_of_one_is_refused(url: &str, admin: &Pool) -> TestResult {
+    let single = pool(url, 1, "single")?;
+    let dir = migrations(&[("V1__a.sql", "CREATE TABLE single.a(id int)")])?;
+    let error = target("single", dir.path())
+        .up_with_hooks(
+            &single,
+            &Events::default(),
+            &NoopMigrationHooks,
+            &CancelToken::new(),
+        )
+        .await
+        .expect_err("a pool of one cannot cancel");
+    assert!(
+        matches!(&error, SchemalaneError::Validation(message) if message.contains("two connections")),
+        "{error}"
+    );
+    assert!(!table_exists(admin, "single.a").await?);
     Ok(())
 }

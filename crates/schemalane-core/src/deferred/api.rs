@@ -18,7 +18,7 @@ use super::{
     DeferredRepository, DeferredStatus, DeferredVerification, FkMode, VerifiedEntry,
 };
 use crate::execute::millis_i32;
-use crate::{CancellationToken, NoopMigrationHooks};
+use crate::{CancelToken, NoopMigrationHooks};
 use crate::{
     MigrationObserver, NoopMigrationObserver, RunReport, SchemalaneError, SchemalaneMigrator,
 };
@@ -75,7 +75,8 @@ impl SchemalaneMigrator {
             observer,
             Some(policy),
             &NoopMigrationHooks,
-            &CancellationToken::new(),
+            &CancelToken::new(),
+            None,
         )
         .await
     }
