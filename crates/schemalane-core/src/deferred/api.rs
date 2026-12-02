@@ -440,7 +440,7 @@ async fn preflight_concurrent_index_targets(
         .map(|entry| crate::ident::qualified_table(&entry.target_schema, &entry.relation_name))
         .collect();
     let rows = client.query(
-        "SELECT target.name, c.relkind::text FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS target(name, ordinal) LEFT JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(target.name) ORDER BY target.ordinal",
+        "SELECT target.name, c.relkind::pg_catalog.text FROM pg_catalog.unnest($1::pg_catalog.text[]) WITH ORDINALITY AS target(name, ordinal) LEFT JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(target.name) ORDER BY target.ordinal",
         &[&targets],
     ).await?;
     for row in rows {
@@ -517,7 +517,7 @@ async fn apply_concurrent_index(
     })?;
     apply_session_settings(&connection, &options.session_settings).await?;
     use_entry_context(&*connection, entry).await?;
-    let backend = connection.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
+    let backend = connection.query_one("SELECT pid, pg_catalog.date_part('epoch', backend_start) FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
     let sql = prepare_index_replay(&*connection, entry, true).await?.sql;
@@ -538,7 +538,7 @@ async fn apply_concurrent_index(
     // Prime the statistics snapshot before the worker starts; every later poll must refresh it.
     blocker
         .query_one(
-            "SELECT count(*) FROM pg_catalog.pg_stat_progress_create_index WHERE pid = $1",
+            "SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_progress_create_index WHERE pid OPERATOR(pg_catalog.=) $1",
             &[&pid],
         )
         .await?;
@@ -555,7 +555,7 @@ async fn apply_concurrent_index(
             if builder.is_finished() { break; }
             blocker.batch_execute("SELECT pg_catalog.pg_stat_clear_snapshot()").await?;
             if let Some(row) = blocker.query_opt(
-                "SELECT p.index_relid FROM pg_catalog.pg_stat_progress_create_index p JOIN pg_catalog.pg_stat_activity a ON a.pid = p.pid WHERE p.pid = $1 AND p.relid = pg_catalog.to_regclass($2) AND p.phase = 'waiting for writers before build' AND p.index_relid <> 0 AND extract(epoch FROM a.backend_start)::float8 = $3",
+                "SELECT p.index_relid FROM pg_catalog.pg_stat_progress_create_index p JOIN pg_catalog.pg_stat_activity a ON a.pid OPERATOR(pg_catalog.=) p.pid WHERE p.pid OPERATOR(pg_catalog.=) $1 AND p.relid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2) AND p.phase OPERATOR(pg_catalog.=) 'waiting for writers before build' AND p.index_relid OPERATOR(pg_catalog.<>) 0 AND pg_catalog.date_part('epoch', a.backend_start) OPERATOR(pg_catalog.=) $3",
                 &[&pid, &relation, &backend_start],
             ).await? {
                 let oid: u32 = row.get(0);
@@ -577,7 +577,7 @@ async fn apply_concurrent_index(
         if !builder.is_finished() {
             let cancelled = if recovered {
                 blocker
-                    .query_opt("SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start])
+                    .query_opt("SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) $1 AND pg_catalog.date_part('epoch', backend_start) OPERATOR(pg_catalog.=) $2", &[&pid, &backend_start])
                     .await
                     .ok()
                     .flatten()
@@ -587,7 +587,7 @@ async fn apply_concurrent_index(
             };
             if !cancelled {
                 let terminated = if recovered {
-                    blocker.query_opt("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::float8 = $2", &[&pid, &backend_start]).await.ok().flatten().is_some_and(|row| row.get::<_, bool>(0))
+                    blocker.query_opt("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) $1 AND pg_catalog.date_part('epoch', backend_start) OPERATOR(pg_catalog.=) $2", &[&pid, &backend_start]).await.ok().flatten().is_some_and(|row| row.get::<_, bool>(0))
                 } else {
                     false
                 };
@@ -642,7 +642,7 @@ async fn finish_concurrent_index(
         ))
         .await?;
     let row = transaction.query_opt(
-        "SELECT c.relname::text, (i.indisvalid AND i.indisready) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indexrelid = $1 AND i.indrelid = pg_catalog.to_regclass($2)",
+        "SELECT c.relname::pg_catalog.text, (i.indisvalid AND i.indisready) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) i.indexrelid WHERE i.indexrelid OPERATOR(pg_catalog.=) $1 AND i.indrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2)",
         &[&oid, &relation],
     ).await?;
     let Some(row) = row else {
@@ -720,7 +720,7 @@ async fn involves_partitioned_table(
     let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
     let reference = foreign_key_reference(&entry.sql)?;
     let row = client.query_one(
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid IN (pg_catalog.to_regclass($1), pg_catalog.to_regclass($2)) AND relkind = 'p')",
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE (oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) OR oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2)) AND relkind OPERATOR(pg_catalog.=) 'p')",
         &[&relation, &reference],
     ).await?;
     Ok(row.get(0))

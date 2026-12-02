@@ -615,10 +615,12 @@ fn generated_sql_ignores_shadowed_operators_and_functions() -> TestResult {
                 .iter()
                 .map(|row| row.get(0))
                 .collect();
-            assert!(
-                hits.is_empty(),
-                "pg{version} resolved generated SQL through shadow objects: {hits:?}"
-            );
+            if !hits.is_empty() {
+                return Err(format!(
+                    "pg{version} resolved generated SQL through shadow objects: {hits:?}"
+                )
+                .into());
+            }
             Ok::<(), Box<dyn Error + 'static>>(())
         });
         if let Err(error) = result {

@@ -6,7 +6,7 @@
 //! constraint names are separate sets. A name that cannot be formed is
 //! [`NameDecision::Unknown`] and must not be invented.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const NAMEDATALEN: usize = 64;
 const MAX_IDENT: usize = NAMEDATALEN - 1;
@@ -38,10 +38,14 @@ pub(crate) struct IndexNameColumn<'a> {
 }
 
 /// Relation and constraint names already present in one schema.
+///
+/// Generated constraint names are unique per schema, matching
+/// `ChooseConstraintName`. An explicit constraint name is unique per table.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Namespace {
     relations: BTreeSet<String>,
     constraints: BTreeSet<String>,
+    relation_constraints: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Namespace {
@@ -49,16 +53,29 @@ impl Namespace {
         self.relations.insert(name.to_owned());
     }
 
-    pub(crate) fn reserve_constraint(&mut self, name: &str) {
+    /// Reserves `name` for generated-name allocation.
+    ///
+    /// `relation` records the table that owns an explicit or generated table
+    /// constraint. Domain constraints pass `None`: they block generated names
+    /// and do not collide with a table's explicit name.
+    pub(crate) fn reserve_constraint(&mut self, relation: Option<&str>, name: &str) {
         self.constraints.insert(name.to_owned());
+        if let Some(relation) = relation {
+            self.relation_constraints
+                .entry(relation.to_owned())
+                .or_default()
+                .insert(name.to_owned());
+        }
     }
 
     pub(crate) fn has_relation(&self, name: &str) -> bool {
         self.relations.contains(name)
     }
 
-    pub(crate) fn has_constraint(&self, name: &str) -> bool {
-        self.constraints.contains(name)
+    pub(crate) fn has_constraint(&self, relation: &str, name: &str) -> bool {
+        self.relation_constraints
+            .get(relation)
+            .is_some_and(|names| names.contains(name))
     }
 
     /// Reserves `name` as a relation, or reports that it is already reserved.
@@ -66,9 +83,17 @@ impl Namespace {
         claim(&mut self.relations, name)
     }
 
-    /// Reserves `name` as a constraint, or reports that it is already reserved.
-    pub(crate) fn claim_constraint(&mut self, name: &str) -> NameDecision {
-        claim(&mut self.constraints, name)
+    /// Reserves an explicit constraint name on `relation`.
+    ///
+    /// The same name on another table stays available. Either claim blocks a
+    /// later generated name in the schema.
+    pub(crate) fn claim_constraint(&mut self, relation: &str, name: &str) -> NameDecision {
+        if self.has_constraint(relation, name) {
+            NameDecision::Taken
+        } else {
+            self.reserve_constraint(Some(relation), name);
+            NameDecision::Assigned(name.to_owned())
+        }
     }
 
     /// Reserves the next `table_columns_idx` name.
@@ -105,7 +130,7 @@ impl Namespace {
         let Some(name) = choose_name(table, Some(&addition), "fkey", &self.constraints) else {
             return NameDecision::Unknown;
         };
-        self.constraints.insert(name.clone());
+        self.reserve_constraint(Some(table), &name);
         NameDecision::Assigned(name)
     }
 
@@ -348,12 +373,19 @@ mod tests {
             assigned(names.allocate_foreign_key("child", &["a".into()])),
             "child_a_fkey"
         );
-        assert_eq!(names.claim_constraint("child_a_fkey"), NameDecision::Taken);
+        assert_eq!(
+            names.claim_constraint("child", "child_a_fkey"),
+            NameDecision::Taken
+        );
+        assert_eq!(
+            names.claim_constraint("other", "child_a_fkey"),
+            NameDecision::Assigned("child_a_fkey".to_owned())
+        );
         assert_eq!(
             assigned(names.allocate_foreign_key("child", &["a".into()])),
             "child_a_fkey1"
         );
-        names.reserve_constraint("t_a_idx");
+        names.reserve_constraint(None, "t_a_idx");
         assert_eq!(
             assigned(names.allocate_index("t", &["a".into()])),
             "t_a_idx"
