@@ -69,6 +69,41 @@ fn delegated_history_row_survives_lock_wait_after_commit() -> Result<(), Box<dyn
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn delegated_history_row_survives_role_lock_timeout() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(version, "sch69e-role", &role_lock_timeout_keeps_history_row)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn delegated_history_row_survives_session_lock_timeout() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(
+            version,
+            "sch69e-session",
+            &session_lock_timeout_keeps_history_row,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn delegated_failed_history_row_survives_lock_timeout() -> Result<(), Box<dyn Error>> {
+    for version in ["14", "19"] {
+        with_postgres(
+            version,
+            "sch69e-failed",
+            &lock_timeout_keeps_failed_history_row,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn delegated_history_lock_blocks_nontransactional_run_before_effect() -> Result<(), Box<dyn Error>>
 {
     for version in ["14", "19"] {
@@ -2968,6 +3003,107 @@ async fn post_commit_history_lock_wait(admin_url: &str) -> Result<(), Box<dyn Er
     admin.get().await?.batch_execute(DROP_SLOW_INDEX).await?;
     let again = delegated_history(dir.path(), "300ms").up(&runner).await?;
     assert!(again.applied.is_empty(), "{:?}", again.applied);
+    Ok(())
+}
+
+/// How the short `lock_timeout` reaches the session that writes the history row.
+#[derive(Clone, Copy)]
+enum LockTimeoutSource {
+    /// `ALTER ROLE ... SET`, applied to every new session of the role.
+    Role,
+    /// A `SET` inside the migration, which stays on the session after it commits.
+    Session,
+}
+
+/// Runs a non-transactional migration whose history row has to wait for a reader
+/// far longer than the `lock_timeout` in force, and returns the run's result once
+/// the reader leaves. The run must still be going before the release.
+async fn run_past_short_lock_timeout(
+    admin_url: &str,
+    fixture: &LockFixture,
+    source: LockTimeoutSource,
+    script: &str,
+) -> Result<Result<RunReport, SchemalaneError>, Box<dyn Error>> {
+    let LockFixture { admin, dir, .. } = fixture;
+    match source {
+        LockTimeoutSource::Role => {
+            admin
+                .get()
+                .await?
+                .batch_execute("ALTER ROLE app_runner SET lock_timeout = '200ms'")
+                .await?;
+        }
+        // Statements of one script cannot mix transaction modes, so the SET has its
+        // own script. Its session setting outlives that script's transaction.
+        LockTimeoutSource::Session => fs::write(
+            dir.path().join("V2__session.sql"),
+            "SET lock_timeout = '200ms';\n",
+        )?,
+    }
+    fs::write(dir.path().join("V3__index.sql"), script)?;
+    admin.get().await?.batch_execute(SLOW_INDEX).await?;
+    // A pool opened after ALTER ROLE, so its sessions carry the role setting.
+    let runner = configured_pool(runner_config(admin_url)?, 2)?;
+    let migrator = delegated_history(dir.path(), "300ms");
+    let migrate = tokio::spawn(async move { migrator.up(&runner).await });
+    wait_for_active_query(admin, "%CREATE INDEX CONCURRENTLY%").await?;
+    let reader = HistoryReader::start(admin, HISTORY_RELATION).await?;
+    wait_for_history_waiter(admin, HISTORY_RELATION).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !migrate.is_finished(),
+        "the history row of a committed migration must wait for the reader, not time out: {:?}",
+        migrate.await
+    );
+    reader.release().await?;
+    let result = tokio::time::timeout(Duration::from_secs(15), migrate)
+        .await
+        .expect("migration should finish once the reader commits")?;
+    admin.get().await?.batch_execute(DROP_SLOW_INDEX).await?;
+    Ok(result)
+}
+
+async fn successful_row_after_short_lock_timeout(
+    admin_url: &str,
+    source: LockTimeoutSource,
+) -> Result<(), Box<dyn Error>> {
+    let fixture = lock_fixture(admin_url).await?;
+    let report = run_past_short_lock_timeout(admin_url, &fixture, source, CREATE_INDEX).await??;
+    let expected = match source {
+        LockTimeoutSource::Role => 1,
+        LockTimeoutSource::Session => 2,
+    };
+    assert_eq!(report.applied.len(), expected, "{:?}", report.applied);
+    assert_eq!(
+        history_rows(&fixture.admin, "hist_lock").await?,
+        i64::try_from(1 + expected)?
+    );
+    assert!(history_all_succeeded(&fixture.admin, "hist_lock").await?);
+    Ok(())
+}
+
+async fn role_lock_timeout_keeps_history_row(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    successful_row_after_short_lock_timeout(admin_url, LockTimeoutSource::Role).await
+}
+
+async fn session_lock_timeout_keeps_history_row(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    successful_row_after_short_lock_timeout(admin_url, LockTimeoutSource::Session).await
+}
+
+async fn lock_timeout_keeps_failed_history_row(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    // The first index commits and a later statement fails. The failed row is
+    // written after that, so it needs the same wait as a successful one.
+    let fixture = lock_fixture(admin_url).await?;
+    let script = format!("{CREATE_INDEX}CREATE INDEX CONCURRENTLY missing_idx ON missing (id);\n");
+    let error = run_past_short_lock_timeout(admin_url, &fixture, LockTimeoutSource::Role, &script)
+        .await?
+        .expect_err("the second index names a missing table");
+    assert!(
+        matches!(error, SchemalaneError::MigrationExecution { .. }),
+        "the failure must not be replaced by a lost history row: {error}"
+    );
+    assert_eq!(history_rows(&fixture.admin, "hist_lock").await?, 2);
+    assert!(!history_all_succeeded(&fixture.admin, "hist_lock").await?);
     Ok(())
 }
 
