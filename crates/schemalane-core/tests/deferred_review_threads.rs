@@ -475,6 +475,221 @@ fn qualified_schema_pin_requires_create_trust() -> TestResult {
     Ok(())
 }
 
+fn error_sources(error: &dyn Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(next) = source {
+        parts.push(next.to_string());
+        source = next.source();
+    }
+    parts.join(": ")
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn explicit_constraint_names_are_per_table() -> TestResult {
+    let mut failures = Vec::new();
+    for version in ["14", "18"] {
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!("schemalane-review-explicit-fk-pg{version}"));
+        let node = fixture.start()?;
+        let db_url = connection_string(&node)?;
+        if let Err(error) = tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 2)?;
+            same_catalog_on(
+                &pool,
+                &format!("cross_fk_{version}"),
+                "CREATE TABLE parent(id int PRIMARY KEY); \
+                 CREATE TABLE child(parent_id int); \
+                 INSERT INTO parent VALUES (1); \
+                 INSERT INTO child VALUES (1); \
+                 CREATE FUNCTION helper() RETURNS int LANGUAGE plpgsql AS $$ BEGIN \
+                   CREATE TABLE other(x int CONSTRAINT fk CHECK (x > 0)); \
+                   RETURN 1; \
+                 END $$; \
+                 ALTER TABLE child ADD COLUMN marker int DEFAULT helper(), \
+                   ADD CONSTRAINT fk FOREIGN KEY (parent_id) REFERENCES parent (id);",
+            )
+            .await
+        }) {
+            failures.push(format!("pg{version}: {}", error_sources(error.as_ref())));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn leading_lock_preserves_later_transaction_isolation() -> TestResult {
+    let mut failures = Vec::new();
+    for version in ["14", "18"] {
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!("schemalane-review-leading-lock-pg{version}"));
+        let node = fixture.start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[
+            (
+                "V1__index.sql",
+                "CREATE TABLE t(x int); CREATE INDEX t_x_idx ON t(x);",
+            ),
+            (
+                "V2__lock.sql",
+                "LOCK TABLE t IN ACCESS SHARE MODE; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;",
+            ),
+        ])?;
+        if let Err(error) = tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 2)?;
+            let plain = format!("lock_plain_{version}");
+            let bulk = format!("lock_bulk_{version}");
+            migrator(&dir, &plain).up(&pool).await?;
+            let deferred = migrator(&dir, &bulk);
+            deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert_eq!(
+                index_definitions(&pool, &bulk).await?,
+                index_definitions(&pool, &plain).await?,
+                "pg{version}"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        }) {
+            failures.push(format!("pg{version}: {}", error_sources(error.as_ref())));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn generated_sql_ignores_shadowed_operators_and_functions() -> TestResult {
+    let mut failures = Vec::new();
+    for version in ["14", "18"] {
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!("schemalane-review-shadow-sql-pg{version}"));
+        let node = fixture.start()?;
+        let db_url = connection_string(&node)?;
+        let result = tokio::runtime::Runtime::new()?.block_on(async move {
+            let admin = create_pool(&db_url, 1)?;
+            admin
+                .get()
+                .await?
+                .batch_execute(SHADOW_SQL)
+                .await?;
+            let mut config: tokio_postgres::Config = db_url.parse()?;
+            config.options("-c search_path=shadow,pg_catalog");
+            let pool = pool_from_config(config, 2)?;
+            let schema = format!("shadow_sql_{version}");
+            let (_temp, dir) = migrations(&[(
+                "V1__shadow.sql",
+                "SET search_path TO shadow, pg_catalog; \
+                 CREATE TABLE parent(id int PRIMARY KEY); \
+                 CREATE TABLE child(parent_id int); \
+                 CREATE TABLE queue(id int); \
+                 CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+                 CREATE CONSTRAINT TRIGGER touch_trg AFTER INSERT ON queue \
+                   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION touch(); \
+                 INSERT INTO queue VALUES (1); \
+                 CREATE INDEX child_parent_idx ON child(parent_id); \
+                 ALTER TABLE child ADD CONSTRAINT fk FOREIGN KEY (parent_id) REFERENCES parent(id);",
+            )])?;
+            pool.get()
+                .await?
+                .batch_execute("DELETE FROM shadow.hit")
+                .await?;
+            let deferred = migrator(&dir, &schema);
+            deferred.up_deferred(&pool, &DeferPolicy::default()).await?;
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            let hits: Vec<String> = pool
+                .get()
+                .await?
+                .query(
+                    "SELECT kind FROM shadow.hit ORDER BY kind",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert!(
+                hits.is_empty(),
+                "pg{version} resolved generated SQL through shadow objects: {hits:?}"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        });
+        if let Err(error) = result {
+            failures.push(format!("pg{version}: {}", error_sources(error.as_ref())));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+const SHADOW_SQL: &str = "
+CREATE SCHEMA shadow;
+REVOKE ALL ON SCHEMA shadow FROM PUBLIC;
+CREATE TABLE shadow.hit(kind text);
+CREATE FUNCTION shadow.eq_text(a text, b text) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(text,text)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.ne_text(a text, b text) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('<>(text,text)'); RETURN a OPERATOR(pg_catalog.<>) b; END $$;
+CREATE FUNCTION shadow.eq_name(a name, b name) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(name,name)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.ne_name(a name, b name) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('<>(name,name)'); RETURN a OPERATOR(pg_catalog.<>) b; END $$;
+CREATE FUNCTION shadow.eq_oid(a oid, b oid) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(oid,oid)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.ne_oid(a oid, b oid) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('<>(oid,oid)'); RETURN a OPERATOR(pg_catalog.<>) b; END $$;
+CREATE FUNCTION shadow.eq_int4(a int4, b int4) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(int4,int4)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.ne_int4(a int4, b int4) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('<>(int4,int4)'); RETURN a OPERATOR(pg_catalog.<>) b; END $$;
+CREATE FUNCTION shadow.eq_int8(a int8, b int8) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(int8,int8)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.ne_int8(a int8, b int8) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('<>(int8,int8)'); RETURN a OPERATOR(pg_catalog.<>) b; END $$;
+CREATE FUNCTION shadow.eq_int2(a int2, b int2) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(int2,int2)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.gt_int2(a int2, b int2) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('>(int2,int2)'); RETURN a OPERATOR(pg_catalog.>) b; END $$;
+CREATE FUNCTION shadow.eq_bool(a bool, b bool) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(bool,bool)'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE FUNCTION shadow.ne_char(a \"char\", b \"char\") RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('<>(\"char\",\"char\")'); RETURN a OPERATOR(pg_catalog.<>) b; END $$;
+CREATE FUNCTION shadow.eq_char(a \"char\", b \"char\") RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('=(\"char\",\"char\")'); RETURN a OPERATOR(pg_catalog.=) b; END $$;
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_text, LEFTARG = text, RIGHTARG = text);
+CREATE OPERATOR shadow.<> (PROCEDURE = shadow.ne_text, LEFTARG = text, RIGHTARG = text);
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_name, LEFTARG = name, RIGHTARG = name);
+CREATE OPERATOR shadow.<> (PROCEDURE = shadow.ne_name, LEFTARG = name, RIGHTARG = name);
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_oid, LEFTARG = oid, RIGHTARG = oid);
+CREATE OPERATOR shadow.<> (PROCEDURE = shadow.ne_oid, LEFTARG = oid, RIGHTARG = oid);
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_int4, LEFTARG = int4, RIGHTARG = int4);
+CREATE OPERATOR shadow.<> (PROCEDURE = shadow.ne_int4, LEFTARG = int4, RIGHTARG = int4);
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_int8, LEFTARG = int8, RIGHTARG = int8);
+CREATE OPERATOR shadow.<> (PROCEDURE = shadow.ne_int8, LEFTARG = int8, RIGHTARG = int8);
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_int2, LEFTARG = int2, RIGHTARG = int2);
+CREATE OPERATOR shadow.> (PROCEDURE = shadow.gt_int2, LEFTARG = int2, RIGHTARG = int2);
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_bool, LEFTARG = bool, RIGHTARG = bool);
+CREATE OPERATOR shadow.<> (PROCEDURE = shadow.ne_char, LEFTARG = \"char\", RIGHTARG = \"char\");
+CREATE OPERATOR shadow.= (PROCEDURE = shadow.eq_char, LEFTARG = \"char\", RIGHTARG = \"char\");
+CREATE FUNCTION shadow.current_setting(setting_name text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('current_setting(text)'); RETURN pg_catalog.current_setting(setting_name); END $$;
+CREATE FUNCTION shadow.current_setting(setting_name text, missing_ok boolean) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('current_setting(text,boolean)'); RETURN pg_catalog.current_setting(setting_name, missing_ok); END $$;
+CREATE FUNCTION shadow.to_regclass(name text) RETURNS regclass LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('to_regclass(text)'); RETURN pg_catalog.to_regclass(name); END $$;
+CREATE FUNCTION shadow.pg_backend_pid() RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('pg_backend_pid()'); RETURN pg_catalog.pg_backend_pid(); END $$;
+CREATE FUNCTION shadow.now() RETURNS timestamptz LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO shadow.hit VALUES ('now()'); RETURN pg_catalog.now(); END $$;
+";
+
 fn on_servers(schema: &str, sql: &str) -> TestResult {
     for version in ["18", "19"] {
         let node = postgres(version).start()?;
