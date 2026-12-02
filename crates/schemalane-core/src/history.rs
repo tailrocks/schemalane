@@ -204,10 +204,13 @@ impl HistoryRepository {
                         EXISTS (
                             SELECT 1 FROM aclexplode(c.relacl) a
                             WHERE a.grantee NOT IN (c.relowner, actor.oid)
+                              AND (a.privilege_type <> 'SELECT' OR a.is_grantable)
                             UNION ALL
                             SELECT 1 FROM pg_attribute a
                             CROSS JOIN LATERAL aclexplode(a.attacl) x
-                            WHERE a.attrelid = c.oid AND x.grantee NOT IN (c.relowner, actor.oid)
+                            WHERE a.attrelid = c.oid
+                              AND x.grantee NOT IN (c.relowner, actor.oid)
+                              AND (x.privilege_type <> 'SELECT' OR x.is_grantable)
                         ) AS extra_grants
                  FROM pg_class c
                  JOIN pg_roles owner ON owner.oid = c.relowner
@@ -364,7 +367,7 @@ impl HistoryRepository {
         }
         if row.get::<_, bool>("extra_grants") {
             return Some(
-                "revoke table and column grants to roles other than the owner and effective role"
+                "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role"
                     .to_owned(),
             );
         }
