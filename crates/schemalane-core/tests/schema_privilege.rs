@@ -50,7 +50,7 @@ fn delegated_history_lock_timeout_names_blocking_pid() -> Result<(), Box<dyn Err
     for version in ["14", "19"] {
         start_postgres(
             version,
-            "sch69b",
+            "sch69c",
             &["-c", "max_prepared_transactions=2"],
             &history_lock_timeout_names_blocking_pid,
         )?;
@@ -2584,6 +2584,22 @@ fn configured(schema: &str, dir: &Path) -> SchemalaneMigrator {
     )
 }
 
+async fn granted_relation_pids(admin: &Pool, relation: &str) -> Result<Vec<i32>, Box<dyn Error>> {
+    let rows = admin
+        .get()
+        .await?
+        .query(
+            "SELECT pid
+             FROM pg_catalog.pg_locks
+             WHERE relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
+               AND granted
+               AND pid IS NOT NULL",
+            &[&relation],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+}
+
 fn names_pid(blocked_by: &str, pid: i32) -> bool {
     blocked_by
         .split(|c: char| !c.is_ascii_digit())
@@ -2718,6 +2734,9 @@ async fn assert_late_holder_is_named(
     dir: &Path,
     relation: &str,
 ) -> Result<(), Box<dyn Error>> {
+    // A share requested after ACCESS EXCLUSIVE queues behind it and is not a holder.
+    // Both shares are granted first. The early one is released once the exclusive
+    // request is waiting, so only the later share holds when the wait expires.
     let mut early_client = admin.get().await?;
     let early = early_client.transaction().await?;
     let early_pid: i32 = early
@@ -2727,13 +2746,6 @@ async fn assert_late_holder_is_named(
     early
         .batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
         .await?;
-
-    let runner_pool = runner.clone();
-    let migrator = delegated_history(dir, "3s");
-    let started = std::time::Instant::now();
-    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
-    wait_for_history_waiter(admin, relation).await?;
-
     let mut late_client = admin.get().await?;
     let late = late_client.transaction().await?;
     let late_pid: i32 = late
@@ -2742,7 +2754,18 @@ async fn assert_late_holder_is_named(
         .get(0);
     late.batch_execute(&format!("LOCK TABLE {relation} IN ACCESS SHARE MODE"))
         .await?;
+
+    let runner_pool = runner.clone();
+    let migrator = delegated_history(dir, "3s");
+    let started = std::time::Instant::now();
+    let migrate = tokio::spawn(async move { migrator.up(&runner_pool).await });
+    wait_for_history_waiter(admin, relation).await?;
     early.commit().await?;
+    let holders = granted_relation_pids(admin, relation).await?;
+    assert!(
+        holders.contains(&late_pid) && !holders.contains(&early_pid),
+        "before timeout the granted holders must be {late_pid}, not {early_pid}: {holders:?}"
+    );
 
     let error = tokio::time::timeout(Duration::from_secs(15), migrate)
         .await
