@@ -314,15 +314,10 @@ url_api = "https://api.github.com/repos/mongodb/kingfisher/releases/assets/65800
 provenance = "github-attestations"
 
 [[tools.mr-boxington]]
-version = "1.30.0"
-backend = "packslip:github.com/jdx/mr-boxington"
-specifiers = ["1.30.0"]
-unsupported_platforms = ["macos-x64"]
-
-[[tools.mr-boxington]]
 version = "1.32.0"
 backend = "packslip:github.com/jdx/mr-boxington"
 specifiers = ["1.32.0"]
+unsupported_platforms = ["macos-x64"]
 
 [tools.mr-boxington."platforms.linux-arm64"]
 checksum = "sha256:c4a4bb8731045e3bf0bc3d4137f78952affb1ecaa6fd5a277d100828acb1a5f5"
