@@ -135,6 +135,16 @@
               "requires_features": false
             },
             {
+              "name": "deferred_key_matrix",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/deferred_key_matrix.rs",
+              "requires_features": false
+            },
+            {
               "name": "deferred_pool_progress",
               "kinds": [
                 "test"
@@ -491,5 +501,5 @@
     "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "d0fd917dfc15b242f76677cc37c60761baf050656e1ab6ac38a1568ef2fc112e"
+  "layout": "c5048af56e7eaad2d031781b8491569ba65fd172cad4711ee5ad4d3c384060b4"
 }
