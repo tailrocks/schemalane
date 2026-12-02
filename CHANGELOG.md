@@ -21,10 +21,14 @@ All notable changes to Schemalane are documented here.
   A non-transactional SQL migration or a Rust migration records its history row
   after it ran. Schemalane takes and releases the lock before the migration, so a
   holder stops the run before any effect. The row written after the run waits
-  without a bound, even under a role, database or session `lock_timeout`,
-  because a timeout there would leave applied changes unrecorded. A run stopped
-  while that row waits leaves the migration applied and unrecorded, as a
-  non-transactional failure did in 0.4.0; `repair` does not remove it.
+  without a bound. Its transaction sets `lock_timeout`, `statement_timeout`,
+  `idle_in_transaction_session_timeout` and, on servers that have it,
+  `transaction_timeout` to 0, so no role, database or session setting cancels
+  it; a timeout there would leave applied changes unrecorded. If that write
+  still fails, for example when an operator cancels it, the error says the
+  migration is applied but unrecorded, names its version and script, and holds
+  the `INSERT` that records the row. Run it before the next `up`; `repair`
+  does not restore a missing row.
 
 ### Changed
 

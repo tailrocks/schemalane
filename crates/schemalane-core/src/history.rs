@@ -3,10 +3,10 @@
 /// A write that runs before the migration commits can give up: its transaction
 /// rolls back and nothing is lost. A write that runs after the migration
 /// committed must not, or the database changes while history does not say so.
-/// `Unbounded` therefore also overrides any role, database or session
-/// `lock_timeout` with `SET LOCAL lock_timeout = 0`. That setting lasts until
-/// the end of the transaction, so only a transaction that exists for the
-/// history write may request it.
+/// `Unbounded` therefore opens a transaction that no server-side timeout can
+/// cancel: `transaction()` sets every such timeout to 0 with `SET LOCAL` before
+/// anything else runs. Only a transaction that exists for the history write may
+/// request it, because the settings last until the transaction ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LockWait {
     Bounded,
@@ -128,7 +128,7 @@ impl HistoryRepository {
         &self,
         client: &mut Client,
     ) -> Result<(), SchemalaneError> {
-        let transaction = self.transaction(client, None).await?;
+        let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         // A missing schema only needs creation. A DROP by name could otherwise
         // target a schema created by another session after this check.
         if let Some(namespace) = self.validate_schema_binding(&transaction, false).await? {
@@ -456,7 +456,9 @@ impl HistoryRepository {
         {
             return Ok(());
         }
-        let transaction = self.transaction(client, Some(script)).await?;
+        let transaction = self
+            .transaction(client, Some(script), LockWait::Bounded)
+            .await?;
         self.lock(&transaction, LockWait::Bounded).await?;
         transaction.rollback().await?;
         Ok(())
@@ -492,11 +494,6 @@ impl HistoryRepository {
         } else {
             None
         };
-        if wait == LockWait::Unbounded {
-            transaction
-                .batch_execute("SET LOCAL lock_timeout = 0")
-                .await?;
-        }
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
             if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
@@ -595,7 +592,7 @@ impl HistoryRepository {
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
-        let mut transaction = self.transaction(client, None).await?;
+        let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         if self.probe(&transaction).await?.is_none() {
             let ddl = format!(
                 "\
@@ -645,7 +642,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
         // Only the owner may repair the index. Recheck ownership after locking.
-        let mut transaction = self.transaction(client, None).await?;
+        let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let (mode, catalog_mode) = Self::OWNER_WRITE_LOCK;
         self.acquire_lock(&transaction, mode, LockWait::Bounded)
             .await?;
@@ -752,7 +749,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<HistoryRow>, SchemalaneError> {
-        let transaction = self.transaction(client, None).await?;
+        let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let rows = match self.probe(&transaction).await? {
             None => Vec::new(),
             Some(probe) if !probe.ordinary => return Err(self.irregular()),
@@ -810,17 +807,54 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
     ) -> Result<(), SchemalaneError> {
         // The migration already ran, so this write waits for the lock however long
         // a reader holds it. Giving up would leave applied changes unrecorded.
-        let transaction = self.transaction(client, Some(history.script)).await?;
-        self.insert_transaction(
-            &transaction,
-            history,
+        let written = async {
+            let transaction = self
+                .transaction(client, Some(history.script), LockWait::Unbounded)
+                .await?;
+            self.insert_transaction(
+                &transaction,
+                history,
+                execution_time,
+                success,
+                LockWait::Unbounded,
+            )
+            .await?;
+            transaction.commit().await?;
+            Ok(())
+        }
+        .await;
+        match written {
+            // A failed row has its own error, which also carries the migration's.
+            Err(error) if success => Err(SchemalaneError::AppliedNotRecorded {
+                version: history.version.to_owned(),
+                script: history.script.to_owned(),
+                recovery: self.recovery_sql(history, execution_time),
+                source: Box::new(error),
+            }),
+            other => other,
+        }
+    }
+
+    /// The statement that records a migration whose effects are applied. The row
+    /// matches what `insert_transaction` would have written.
+    fn recovery_sql(&self, history: &HistoryWrite<'_>, execution_time: i32) -> String {
+        let text = |value: &str| format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"));
+        let checksum = history
+            .checksum
+            .map_or_else(|| "NULL".to_owned(), |checksum| checksum.to_string());
+        format!(
+            "INSERT INTO {} ({}) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, TRUE)",
+            self.qualified,
+            Self::INSERT_COLUMNS,
+            history.installed_rank,
+            text(history.version),
+            text(history.description),
+            text(history.migration_type),
+            text(history.script),
+            checksum,
+            text(history.installed_by),
             execution_time,
-            success,
-            LockWait::Unbounded,
         )
-        .await?;
-        transaction.commit().await?;
-        Ok(())
     }
 
     pub(crate) async fn insert_transaction(
@@ -877,7 +911,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<(i32, String)>, SchemalaneError> {
-        let transaction = self.transaction(client, None).await?;
+        let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let Some(probe) = self.probe(&transaction).await? else {
             transaction.commit().await?;
             return Ok(Vec::new());
@@ -905,6 +939,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &'a mut Client,
         migration: Option<&str>,
+        wait: LockWait,
     ) -> Result<Transaction<'a>, SchemalaneError> {
         // PostgreSQL ignores a nested BEGIN, which could keep an old catalog
         // snapshot. Every standalone history operation needs a fresh one.
@@ -924,6 +959,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        if wait == LockWait::Unbounded {
+            suspend_timeouts(&transaction).await?;
+        }
         transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
         Ok(transaction)
     }
@@ -935,6 +973,35 @@ use std::collections::HashMap;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
+
+/// Switches off every server-side timeout that can cancel the rest of the transaction.
+///
+/// A role, database or session can set these, and any of them would cancel the
+/// history write of a migration that already committed. `transaction_timeout`
+/// exists from PostgreSQL 17, so `pg_settings` says whether to set it. `idle_session_timeout`
+/// applies only outside a transaction. SET and SHOW run first so no timer can end the
+/// transaction before they take effect.
+async fn suspend_timeouts(transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
+    transaction
+        .batch_execute(
+            "SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0; \
+             SET LOCAL idle_in_transaction_session_timeout = 0",
+        )
+        .await?;
+    let has_transaction_timeout = transaction
+        .simple_query(
+            "SELECT 1 FROM pg_catalog.pg_settings WHERE name OPERATOR(pg_catalog.=) 'transaction_timeout'",
+        )
+        .await?
+        .iter()
+        .any(|message| matches!(message, tokio_postgres::SimpleQueryMessage::Row(_)));
+    if has_transaction_timeout {
+        transaction
+            .batch_execute("SET LOCAL transaction_timeout = 0")
+            .await?;
+    }
+    Ok(())
+}
 
 /// Sets `lock_timeout` for the rest of the transaction and returns the old value.
 ///

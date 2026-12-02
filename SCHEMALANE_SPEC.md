@@ -449,9 +449,14 @@ transaction. A non-transactional SQL migration and a Rust migration write their
 history row after they ran. Schemalane takes and releases the lock before such a
 migration, so a holder stops the run before any effect. The row written after
 the run waits for the lock without a bound, whatever role, database or session
-`lock_timeout` is in force, because applied changes without a history row would
-make the next `up` run them again. That statement sets `lock_timeout = 0` with
-`SET LOCAL`, so the setting ends with the history transaction.
+timeout is in force, because applied changes without a history row would make the
+next `up` run them again. The transaction of that write sets `lock_timeout`,
+`statement_timeout`, `idle_in_transaction_session_timeout` and, when
+`pg_settings` lists it, `transaction_timeout` to 0 with `SET LOCAL`, before any
+other statement, so the settings end with it. A failure of that write returns
+`AppliedNotRecorded`: it names the version and script, says the effects are
+applied, and holds the `INSERT` that records the row. Run that statement before
+the next `up`.
 PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
 delegated role. The role also needs `USAGE` on the schema and the privileges for

@@ -72,7 +72,9 @@ use `=0.5.0`. Three behaviours differ:
   function validation, role changes, and statements it cannot classify, and it
   fixes generated index and key names when it records them.
 - The row of a non-transactional or Rust migration, written after it ran,
-  waits for the history lock whatever `lock_timeout` is set.
+  waits for the history lock whatever `lock_timeout`, `statement_timeout` or
+  `transaction_timeout` is set. If that write still fails, the error says the
+  migration is applied but unrecorded and holds the `INSERT` that records it.
 
 ### Upgrading from 0.4.0 to 0.5.0
 
@@ -115,8 +117,11 @@ the wait. Schemalane reports the backend pid that still holds the lock, or the
 prepared transaction gid, and does not record a history row. The bound applies
 only to that history lock. A non-transactional SQL migration or a Rust migration
 records its row after it ran, so the bound stops it before it runs, and the row
-written afterwards waits for the lock without a bound, whatever `lock_timeout`
-the role, database or session sets, instead of being lost.
+written afterwards waits for the lock without a bound, whatever `lock_timeout`,
+`statement_timeout` or `transaction_timeout` the role, database or session
+sets, instead of being lost. A write that still fails, such as one an operator
+cancels, returns an error that names the applied migration and holds the
+`INSERT` that records its row. Run it before the next `up`.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.

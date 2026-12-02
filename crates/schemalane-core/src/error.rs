@@ -65,6 +65,21 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
+    /// A migration ran and committed, but writing its history row failed.
+    #[error(
+        "migration {script} (version {version}) was applied but its history row was not recorded: {source}. Do not run it again. Record it with: {recovery}"
+    )]
+    AppliedNotRecorded {
+        /// Version of the migration whose effects are applied.
+        version: String,
+        /// Migration filename whose effects are applied.
+        script: String,
+        /// SQL that records the row, to run as the history owner or the migration role.
+        recovery: String,
+        /// Why the history write failed.
+        #[source]
+        source: Box<SchemalaneError>,
+    },
     /// A nontransactional migration failed and its failure could not be recorded.
     #[error("{migration} (failed to record failed history row: {history})")]
     FailedHistoryWrite {
