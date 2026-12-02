@@ -657,6 +657,14 @@ pub(crate) async fn execute_rust_migration(
         let _ = client.batch_execute("ROLLBACK").await;
         return Err(execution_failed(kind, error));
     }
+    // PostgreSQL responds to COMMIT in an aborted transaction with a successful
+    // ROLLBACK command tag, which batch_execute does not expose. Check the
+    // transaction before committing so a swallowed SQL error cannot be logged
+    // as a successful migration.
+    if let Err(error) = client.batch_execute("SELECT 1").await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(execution_failed(FailureKind::RolledBack, error));
+    }
     if let Err(error) = client.batch_execute("COMMIT").await {
         let _ = client.batch_execute("ROLLBACK").await;
         return Err(execution_failed(FailureKind::RolledBack, error));
