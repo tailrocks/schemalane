@@ -168,17 +168,52 @@ fn deferred_key_parallel_apply_keeps_plain_catalog() -> TestResult {
     Ok(())
 }
 
+/// One test per key form keeps each run under the per-test time limit of the CI runner
+/// and lets the forms run in parallel.
+macro_rules! key_form_matrix {
+    ($($name:ident => $index:expr),* $(,)?) => {
+        $(
+            #[test]
+            #[ignore = "requires Docker daemon"]
+            fn $name() -> TestResult {
+                deferred_key_schema_dump_matrix($index)
+            }
+        )*
+    };
+}
+
+key_form_matrix! {
+    deferred_key_matrix_form_00 => 0,
+    deferred_key_matrix_form_01 => 1,
+    deferred_key_matrix_form_02 => 2,
+    deferred_key_matrix_form_03 => 3,
+    deferred_key_matrix_form_04 => 4,
+    deferred_key_matrix_form_05 => 5,
+    deferred_key_matrix_form_06 => 6,
+    deferred_key_matrix_form_07 => 7,
+    deferred_key_matrix_form_08 => 8,
+    deferred_key_matrix_form_09 => 9,
+    deferred_key_matrix_form_10 => 10,
+    deferred_key_matrix_form_11 => 11,
+    deferred_key_matrix_form_12 => 12,
+    deferred_key_matrix_form_13 => 13,
+    deferred_key_matrix_form_14 => 14,
+    deferred_key_matrix_form_15 => 15,
+}
+
 #[test]
-#[ignore = "requires Docker daemon"]
-fn deferred_key_schema_dump_matrix() -> TestResult {
+fn key_form_matrix_covers_every_form_and_statement() {
     assert_eq!(KEY_FORMS.len() * LATER_KEY_STATEMENTS.len(), 16 * 36);
+}
+
+fn deferred_key_schema_dump_matrix(form: usize) -> TestResult {
     for tag in ["18", "19"] {
         let node = postgres(tag).start()?;
         let pool = create_pool(&connection_string(&node)?, 4)?;
         let runtime = tokio::runtime::Runtime::new()?;
         let (_temp, dir) = migrations(&[])?;
         let runner = migrator(&dir, "key_matrix");
-        for &(columns, key) in KEY_FORMS {
+        for &(columns, key) in &KEY_FORMS[form..=form] {
             let name_collision = if key == "t_pkey1" {
                 "CREATE TABLE occupied(a int, CONSTRAINT t_pkey CHECK (a >= 0));"
             } else {
