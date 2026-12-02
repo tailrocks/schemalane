@@ -635,26 +635,7 @@ async fn apply_concurrent_index(
             .await
             .is_ok();
         if !builder.is_finished() {
-            let cancelled = if recovered {
-                blocker
-                    .query_opt("SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) $1 AND pg_catalog.date_part('epoch', backend_start) OPERATOR(pg_catalog.=) $2", &[&pid, &backend_start])
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| row.get::<_, bool>(0))
-            } else {
-                false
-            };
-            if !cancelled {
-                let terminated = if recovered {
-                    blocker.query_opt("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) $1 AND pg_catalog.date_part('epoch', backend_start) OPERATOR(pg_catalog.=) $2", &[&pid, &backend_start]).await.ok().flatten().is_some_and(|row| row.get::<_, bool>(0))
-                } else {
-                    false
-                };
-                if !terminated {
-                    builder.abort();
-                }
-            }
+            stop_build(&blocker, &builder, pid, backend_start, recovered).await;
         }
         // Do not release the writer lock until the build future has stopped.
         let result = builder.await;
@@ -681,25 +662,9 @@ async fn apply_concurrent_index(
         }
         return with_key_recovery(Err(error), recovering, entry);
     }
-    let oid = if let Some(oid) = observation? {
-        oid
-    } else {
-        let Some(name) = key_name.as_deref() else {
-            return Err(SchemalaneError::Validation(format!(
-                "could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying",
-                entry.seq
-            )));
-        };
-        let found = index_catalog(client, entry)
-            .await?
-            .into_iter()
-            .find(|index| index.name == name)
-            .map(|index| index.oid)
-            .ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
-        repository
-            .record_index_oid(client, entry.seq, found)
-            .await?;
-        found
+    let oid = match observation? {
+        Some(oid) => oid,
+        None => unobserved_index_oid(client, repository, entry, key_name.as_deref()).await?,
     };
     if key_name.is_some() {
         let promoted =
@@ -711,6 +676,60 @@ async fn apply_concurrent_index(
         return with_key_recovery(promoted, recovering, entry);
     }
     finish_concurrent_index(client, repository, work, Some(oid), started).await
+}
+
+/// A key's index has a known name, so ownership can be found in the catalog when the
+/// progress poll never saw the build.
+async fn unobserved_index_oid(
+    client: &Client,
+    repository: &DeferredRepository,
+    entry: &DeferredEntry,
+    key_name: Option<&str>,
+) -> Result<u32, SchemalaneError> {
+    let unowned = || {
+        SchemalaneError::Validation(format!(
+            "could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying",
+            entry.seq
+        ))
+    };
+    let name = key_name.ok_or_else(unowned)?;
+    let found = index_catalog(client, entry)
+        .await?
+        .into_iter()
+        .find(|index| index.name == name)
+        .map(|index| index.oid)
+        .ok_or_else(unowned)?;
+    repository
+        .record_index_oid(client, entry.seq, found)
+        .await?;
+    Ok(found)
+}
+
+/// Cancels the build backend, then terminates it, and aborts the task if both fail.
+async fn stop_build<T>(
+    blocker: &Transaction<'_>,
+    builder: &tokio::task::JoinHandle<T>,
+    pid: i32,
+    backend_start: f64,
+    recovered: bool,
+) {
+    let signal = |function: &'static str| async move {
+        if !recovered {
+            return false;
+        }
+        blocker
+            .query_opt(
+                &format!("SELECT pg_catalog.{function}(pid) FROM pg_catalog.pg_stat_activity WHERE pid OPERATOR(pg_catalog.=) $1 AND pg_catalog.date_part('epoch', backend_start) OPERATOR(pg_catalog.=) $2"),
+                &[&pid, &backend_start],
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.get::<_, bool>(0))
+    };
+    if !signal("pg_cancel_backend").await && !signal("pg_terminate_backend").await {
+        builder.abort();
+    }
 }
 
 async fn finish_concurrent_index(
