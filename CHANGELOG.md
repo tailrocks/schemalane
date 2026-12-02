@@ -17,6 +17,12 @@ All notable changes to Schemalane are documented here.
   `verify-deferred` once a sidecar holds such a row, so upgrade every tool that
   reads the sidecar before turning the flag on.
 
+### Changed
+
+- `--defer-constraints` does not change migration version ordering, transaction
+  failure recording and repair, future-version rules, or advisory-lock defaults.
+  Those remain as documented in the 0.4.0 and 0.3.1 release notes below.
+
 ## [0.5.1] - 2026-12-02
 
 ### Fixed
