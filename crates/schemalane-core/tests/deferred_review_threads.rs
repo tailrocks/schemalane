@@ -1035,6 +1035,18 @@ mod review_thread_repros {
         run_version("18")
     }
 
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn caller_transaction_flush_postgres_14() -> TestResult {
+        caller_transaction_flush("14")
+    }
+
+    #[test]
+    #[ignore = "requires Docker daemon"]
+    fn caller_transaction_flush_postgres_18() -> TestResult {
+        caller_transaction_flush("18")
+    }
+
     fn run_version(version: &str) -> TestResult {
         let mut fixture = postgres(version);
         fixture.container_name = Some(format!(
@@ -1640,5 +1652,415 @@ mod review_thread_repros {
             .await?
             .get(0);
         Ok(name)
+    }
+
+    fn caller_transaction_flush(version: &str) -> TestResult {
+        let mut fixture = postgres(version);
+        fixture.container_name = Some(format!(
+            "schemalane-caller-tx-pg{version}-{}",
+            std::process::id()
+        ));
+        let node = fixture.start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(caller_transaction_flush_on(version, &db_url))
+    }
+
+    async fn caller_transaction_flush_on(version: &str, db_url: &str) -> TestResult {
+        let mut failures = Vec::new();
+        let latin1 = match latin1_pool(db_url, version).await {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                failures.push(format!("latin1 database: {error}"));
+                None
+            }
+        };
+        let utf8 = match create_pool(db_url, 4) {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                failures.push(format!("utf8 pool: {error}"));
+                None
+            }
+        };
+        if let Some(pool) = &latin1 {
+            collect(
+                &mut failures,
+                "reviewer_repro",
+                reviewer_repro(&pool, &format!("repro_{version}")),
+            )
+            .await;
+            collect(
+                &mut failures,
+                "pending_flush_schema",
+                pending_flush_schema(&pool, &format!("pending_{version}")),
+            )
+            .await;
+            collect(
+                &mut failures,
+                "commit_awaiting",
+                commit_awaiting_failure_rolls_back(&pool, &format!("await_{version}")),
+            )
+            .await;
+            collect(
+                &mut failures,
+                "nontransactional_flush_schema",
+                nontransactional_flush_schema(&pool, &format!("ntschema_{version}")),
+            )
+            .await;
+        }
+        if let Some(pool) = &utf8 {
+            collect(
+                &mut failures,
+                "flush_for",
+                flush_for_failure_rolls_back(&pool, &format!("flushfor_{version}")),
+            )
+            .await;
+            collect(
+                &mut failures,
+                "nontransactional_flush_for",
+                nontransactional_flush_for(&pool, &format!("ntflush_{version}")),
+            )
+            .await;
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n").into())
+        }
+    }
+
+    async fn collect(
+        failures: &mut Vec<String>,
+        name: &str,
+        run: impl std::future::Future<Output = TestResult>,
+    ) {
+        if let Err(error) = run.await {
+            failures.push(format!("{name}: {error}"));
+        }
+    }
+
+    async fn latin1_pool(db_url: &str, version: &str) -> Result<Pool, Box<dyn Error + 'static>> {
+        let database = format!("caller_tx_latin1_{version}");
+        create_pool(db_url, 1)?
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "CREATE DATABASE {database} WITH ENCODING 'LATIN1' TEMPLATE template0 \
+                 LC_COLLATE 'C' LC_CTYPE 'C'"
+            ))
+            .await?;
+        let mut config: tokio_postgres::Config = db_url.parse()?;
+        config.dbname(&database);
+        config.options("-c search_path=pg_catalog");
+        pool_from_config(config, 4)
+    }
+
+    async fn history_rows(pool: &Pool, schema: &str, version: &str) -> Result<i64, Box<dyn Error>> {
+        let sql =
+            format!("SELECT count(*) FROM {schema}.flyway_schema_history WHERE \"version\" = $1");
+        let count: i64 = pool.get().await?.query_one(&sql, &[&version]).await?.get(0);
+        Ok(count)
+    }
+
+    async fn relation(pool: &Pool, schema: &str, name: &str) -> Result<bool, Box<dyn Error>> {
+        regclass(pool, &format!("{schema}.{name}")).await
+    }
+
+    async fn column_indexed(
+        pool: &Pool,
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        let present: bool = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_index i
+                    JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                    JOIN pg_catalog.pg_attribute a
+                      ON a.attrelid = t.oid AND a.attnum = ANY (i.indkey)
+                    WHERE n.nspname = $1 AND t.relname = $2 AND a.attname = $3 AND a.attnum > 0
+                )",
+                &[&schema, &table, &column],
+            )
+            .await?
+            .get(0);
+        Ok(present)
+    }
+
+    async fn procedure_exists(
+        pool: &Pool,
+        schema: &str,
+        signature: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        let present: bool = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT pg_catalog.to_regprocedure(format('%I.%s', $1::text, $2::text)) IS NOT NULL",
+                &[&schema, &signature],
+            )
+            .await?
+            .get(0);
+        Ok(present)
+    }
+
+    /// A read-only statement leaves the migration transaction without an assigned
+    /// transaction id. Later DDL in that migration must still roll back with it.
+    async fn reviewer_repro(pool: &Pool, schema: &str) -> TestResult {
+        let (dir, path) = migrations(&[(
+            "V1__hold.sql",
+            "CREATE TABLE t(a int, b int); CREATE INDEX ON t(a);",
+        )])?;
+        let migrator = migrator(&path, schema);
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        fs::write(
+            path.join("V2__leak.sql"),
+            "SELECT 1; CREATE INDEX ON t(b); CREATE TABLE y(a int); SELECT 1/0;",
+        )?;
+        ensure!(
+            migrator
+                .up_deferred(pool, &DeferPolicy::default())
+                .await
+                .is_err(),
+            "{schema} accepted the failing migration"
+        );
+        ensure!(!relation(pool, schema, "y").await?, "{schema} kept table y");
+        ensure!(
+            !column_indexed(pool, schema, "t", "b").await?,
+            "{schema} kept the index on t(b)"
+        );
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            0,
+            "{schema} recorded the failed migration"
+        );
+        fs::write(
+            path.join("V2__leak.sql"),
+            "SELECT 1; CREATE INDEX ON t(b); CREATE TABLE y(a int);",
+        )?;
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure!(
+            relation(pool, schema, "y").await?,
+            "{schema} retry missed y"
+        );
+        ensure!(
+            column_indexed(pool, schema, "t", "b").await?,
+            "{schema} retry missed the index on t(b)"
+        );
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            1,
+            "{schema} retry was not recorded"
+        );
+        drop(dir);
+        Ok(())
+    }
+
+    /// Naming cannot match the server, so the next index flushes the pending one
+    /// inside the caller's transaction.
+    async fn pending_flush_schema(pool: &Pool, schema: &str) -> TestResult {
+        let (dir, path) = migrations(&[(
+            "V1__named.sql",
+            "CREATE TABLE t(a int, b int); CREATE INDEX t_a_idx ON t(a);",
+        )])?;
+        let migrator = migrator(&path, schema);
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure_eq!(
+            migrator.deferred_status(pool).await?.pending,
+            1,
+            "{schema} did not defer the named index"
+        );
+        ensure!(
+            !relation(pool, schema, "t_a_idx").await?,
+            "{schema} installed the named index during up"
+        );
+        fs::write(
+            path.join("V2__fail.sql"),
+            "SELECT 1; CREATE INDEX ON t(b); CREATE TABLE y(a int); SELECT 1/0;",
+        )?;
+        ensure!(
+            migrator
+                .up_deferred(pool, &DeferPolicy::default())
+                .await
+                .is_err(),
+            "{schema} accepted the failing migration"
+        );
+        ensure!(!relation(pool, schema, "y").await?, "{schema} kept y");
+        ensure!(
+            !relation(pool, schema, "t_a_idx").await?,
+            "{schema} committed the flushed index"
+        );
+        ensure_eq!(
+            migrator.deferred_status(pool).await?.pending,
+            1,
+            "{schema} lost the pending index"
+        );
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            0,
+            "{schema} recorded version 2"
+        );
+        fs::write(
+            path.join("V2__fail.sql"),
+            "SELECT 1; CREATE INDEX ON t(b); CREATE TABLE y(a int);",
+        )?;
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure!(
+            relation(pool, schema, "y").await?,
+            "{schema} retry missed y"
+        );
+        ensure!(
+            relation(pool, schema, "t_a_idx").await?,
+            "{schema} retry missed the flushed index"
+        );
+        ensure_eq!(
+            migrator.deferred_status(pool).await?.pending,
+            0,
+            "{schema} left the index pending"
+        );
+        drop(dir);
+        Ok(())
+    }
+
+    async fn flush_for_failure_rolls_back(pool: &Pool, schema: &str) -> TestResult {
+        let (dir, path) = migrations(&[(
+            "V1__idx.sql",
+            "CREATE TABLE t(a int); CREATE INDEX t_a_idx ON t(a);",
+        )])?;
+        let migrator = migrator(&path, schema);
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure_eq!(
+            migrator.deferred_status(pool).await?.pending,
+            1,
+            "{schema} did not defer the index"
+        );
+        fs::write(
+            path.join("V2__fn.sql"),
+            "SELECT 1; \
+             CREATE FUNCTION leak() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$; \
+             CREATE TABLE y(a int); \
+             SELECT 1/0;",
+        )?;
+        ensure!(
+            migrator
+                .up_deferred(pool, &DeferPolicy::default())
+                .await
+                .is_err(),
+            "{schema} accepted the failing migration"
+        );
+        ensure!(!relation(pool, schema, "y").await?, "{schema} kept y");
+        ensure!(
+            !relation(pool, schema, "t_a_idx").await?,
+            "{schema} committed the flushed index"
+        );
+        ensure!(
+            !procedure_exists(pool, schema, "leak()").await?,
+            "{schema} kept leak()"
+        );
+        ensure_eq!(
+            migrator.deferred_status(pool).await?.pending,
+            1,
+            "{schema} lost the pending index"
+        );
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            0,
+            "{schema} history"
+        );
+        drop(dir);
+        Ok(())
+    }
+
+    async fn commit_awaiting_failure_rolls_back(pool: &Pool, schema: &str) -> TestResult {
+        let (dir, path) =
+            migrations(&[("V1__parent.sql", "CREATE TABLE parent(id int PRIMARY KEY);")])?;
+        let migrator = migrator(&path, schema);
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        fs::write(
+            path.join("V2__child.sql"),
+            "SELECT 1; \
+             CREATE TABLE child( \
+               a int, \
+               b int, \
+               CONSTRAINT child_a_fkey FOREIGN KEY (a) REFERENCES parent(id), \
+               FOREIGN KEY (b) REFERENCES missing(id) \
+             );",
+        )?;
+        ensure!(
+            migrator
+                .up_deferred(pool, &DeferPolicy::default())
+                .await
+                .is_err(),
+            "{schema} accepted the broken foreign key"
+        );
+        ensure!(
+            !relation(pool, schema, "child").await?,
+            "{schema} kept child"
+        );
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            0,
+            "{schema} history"
+        );
+        drop(dir);
+        Ok(())
+    }
+
+    async fn nontransactional_flush_for(pool: &Pool, schema: &str) -> TestResult {
+        let (dir, path) = migrations(&[(
+            "V1__idx.sql",
+            "CREATE TABLE t(a int); CREATE INDEX t_a_idx ON t(a);",
+        )])?;
+        let migrator = migrator(&path, schema);
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure_eq!(migrator.deferred_status(pool).await?.pending, 1, "{schema}");
+        fs::write(path.join("V2__vacuum.sql"), "VACUUM t;")?;
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure!(
+            relation(pool, schema, "t_a_idx").await?,
+            "{schema} vacuum migration did not install the pending index"
+        );
+        ensure_eq!(migrator.deferred_status(pool).await?.pending, 0, "{schema}");
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            1,
+            "{schema} history"
+        );
+        drop(dir);
+        Ok(())
+    }
+
+    async fn nontransactional_flush_schema(pool: &Pool, schema: &str) -> TestResult {
+        let (dir, path) = migrations(&[(
+            "V1__named.sql",
+            "CREATE TABLE t(a int, b int); CREATE INDEX t_a_idx ON t(a);",
+        )])?;
+        let migrator = migrator(&path, schema);
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure_eq!(migrator.deferred_status(pool).await?.pending, 1, "{schema}");
+        fs::write(
+            path.join("V2__concurrent.sql"),
+            "CREATE INDEX CONCURRENTLY ON t(b);",
+        )?;
+        migrator.up_deferred(pool, &DeferPolicy::default()).await?;
+        ensure!(
+            relation(pool, schema, "t_a_idx").await?,
+            "{schema} did not flush the pending index"
+        );
+        ensure!(
+            column_indexed(pool, schema, "t", "b").await?,
+            "{schema} did not build the concurrent index"
+        );
+        ensure_eq!(migrator.deferred_status(pool).await?.pending, 0, "{schema}");
+        ensure_eq!(
+            history_rows(pool, schema, "2").await?,
+            1,
+            "{schema} history"
+        );
+        drop(dir);
+        Ok(())
     }
 }
