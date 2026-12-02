@@ -12,9 +12,9 @@ pub struct SchemalaneConfig {
     pub allow_delegated_history_owner: bool,
     /// PostgreSQL `lock_timeout` for the delegated history `ACCESS EXCLUSIVE` lock.
     ///
-    /// `None` waits until that lock is granted. A value such as `500ms` bounds
-    /// only that lock. Schemalane restores the previous `lock_timeout` before
-    /// later statements in the same transaction.
+    /// `None` preserves the server or session `lock_timeout`. A value such as
+    /// `500ms` overrides it only during that lock wait. Schemalane restores the
+    /// previous `lock_timeout` before later statements in the same transaction.
     pub history_lock_timeout: Option<String>,
     /// Directory containing versioned `.sql` and `.rs` migration files.
     pub migrations_dir: PathBuf,

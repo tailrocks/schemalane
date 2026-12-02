@@ -73,9 +73,9 @@ use `=0.5.0`. Three behaviours differ:
   fixes generated index and key names when it records them.
 - The row of a non-transactional or Rust migration, written after it ran,
   waits for the history lock without a timeout once transaction setup succeeds.
-  If the write fails before COMMIT, the error supplies an `INSERT` for the
-  missing row. If COMMIT is unconfirmed, verify the expected row on a new
-  connection before attempting recovery.
+  If the write fails, the error supplies the expected row values. Revalidate
+  the original history table before recording a missing row. If COMMIT is
+  unconfirmed, verify whether the row was recorded on a fresh trusted connection.
 
 ### Upgrading from 0.4.0 to 0.5.0
 
@@ -120,12 +120,14 @@ only to that history lock. A non-transactional SQL migration or a Rust migration
 records its row after it ran, so the bound stops it before it runs. The history
 write waits without a lock timeout after it starts its own transaction and
 clears the applicable timeouts. Existing timeouts can still interrupt that
-setup. If a history write fails before COMMIT, use the `INSERT` in the error to
-record the applied migration before the next `up`. If COMMIT is unconfirmed,
-stop other migration runners and verify the expected row on a fresh trusted
-connection before running the conditional recovery statement. If the executor
-left a transaction open or its final state could not be determined, reconcile
-the migration's effects and history before rerunning it or inserting a row.
+setup. If a history write fails, stop other migration runners. On a fresh
+trusted connection, identify and lock the original history table. Verify
+its identity, owner, schema binding, and canonical structure before using
+the expected row values from the error. If COMMIT is unconfirmed, record
+the expected row only after verifying that its rank, its version, and every
+later rank are absent. If the executor left a transaction open or its final
+state could not be determined, reconcile the migration's effects and history
+before rerunning it or inserting a row.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.

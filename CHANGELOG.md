@@ -22,9 +22,10 @@ All notable changes to Schemalane are documented here.
   after it ran. Schemalane takes and releases the lock before the migration, so a
   holder stops the run before any effect. The subsequent history write waits
   without a lock timeout after it starts a transaction and clears the applicable
-  timeouts with `SET LOCAL`. A failure before COMMIT supplies an `INSERT` for
-  the missing row. An unconfirmed COMMIT requires checking the expected rank and
-  row on a fresh connection before running the conditional recovery statement.
+  timeouts with `SET LOCAL`. A failure supplies the expected row values.
+  Recover only after revalidating the original trusted relation under lock.
+  An unconfirmed COMMIT also requires checking the expected rank and row
+  on a fresh trusted connection.
   If the executor leaves an open transaction or its final state cannot be
   determined, reconcile its effects and history before retrying.
 

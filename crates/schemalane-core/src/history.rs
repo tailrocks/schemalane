@@ -46,10 +46,6 @@ pub(crate) struct HistoryRepository {
     deferred: bool,
 }
 
-struct LockedHistory {
-    relation: String,
-}
-
 struct RelationProbe {
     is_owner: bool,
     ordinary: bool,
@@ -185,7 +181,7 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
         lock_mode: &str,
         require_success_index: bool,
-    ) -> Result<LockedHistory, SchemalaneError> {
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         let row = transaction
             .query_opt(
                 "SELECT c.oid, c.relnamespace AS namespace,
@@ -286,8 +282,11 @@ impl HistoryRepository {
         if !is_owner && lock_mode != "AccessExclusiveLock" {
             return Err(self.untrusted("ownership changed while acquiring the history lock. Retry"));
         }
-        Ok(LockedHistory {
+        Ok(HistoryRelationIdentity {
             relation: pinned.get("relation"),
+            oid,
+            namespace,
+            owner: row.get("owner"),
         })
     }
 
@@ -573,7 +572,7 @@ impl HistoryRepository {
     async fn lock_and_validate(
         &self,
         transaction: &Transaction<'_>,
-    ) -> Result<LockedHistory, SchemalaneError> {
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         self.lock(transaction, LockWait::Bounded).await?;
         self.require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
             .await
@@ -584,7 +583,7 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
         lock_mode: &str,
         require_success_index: bool,
-    ) -> Result<LockedHistory, SchemalaneError> {
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         self.validate_locked(transaction, lock_mode, require_success_index)
             .await
     }
@@ -817,12 +816,23 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                     error
                 }
             })?;
+        let expected = || {
+            Box::new(ExpectedHistoryRow {
+                installed_rank: history.installed_rank,
+                version: history.version.to_owned(),
+                description: history.description.to_owned(),
+                migration_type: history.migration_type.to_owned(),
+                script: history.script.to_owned(),
+                checksum: history.checksum,
+                installed_by: history.installed_by.to_owned(),
+                execution_time,
+            })
+        };
         let not_recorded = |error: SchemalaneError| {
             if success {
                 SchemalaneError::AppliedNotRecorded {
-                    version: history.version.to_owned(),
-                    script: history.script.to_owned(),
-                    recovery: self.recovery_sql(history, execution_time),
+                    relation: self.qualified.clone(),
+                    expected: expected(),
                     source: Box::new(error),
                 }
             } else {
@@ -833,71 +843,25 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .begin(client, LockWait::Unbounded)
             .await
             .map_err(not_recorded)?;
-        self.insert_transaction(
-            &transaction,
-            history,
-            execution_time,
-            success,
-            LockWait::Unbounded,
-        )
-        .await
-        .map_err(not_recorded)?;
+        let relation = self
+            .insert_transaction(
+                &transaction,
+                history,
+                execution_time,
+                success,
+                LockWait::Unbounded,
+            )
+            .await
+            .map_err(not_recorded)?;
         match transaction.commit().await {
             Ok(()) => Ok(()),
-            Err(source) if success => {
-                let candidates = format!(
-                    "FROM ONLY {} WHERE \"installed_rank\" OPERATOR(pg_catalog.>=) {} OR \"version\" OPERATOR(pg_catalog.=) {}",
-                    self.qualified,
-                    history.installed_rank,
-                    quote_text(history.version),
-                );
-                Err(SchemalaneError::HistoryCommitUnknown {
-                    version: history.version.to_owned(),
-                    script: history.script.to_owned(),
-                    verification: format!(
-                        "SELECT {} {candidates} ORDER BY \"installed_rank\" ASC",
-                        Self::INSERT_COLUMNS,
-                    ),
-                    recovery: format!(
-                        "INSERT INTO {} ({}) SELECT {} WHERE NOT EXISTS (SELECT 1 {candidates})",
-                        self.qualified,
-                        Self::INSERT_COLUMNS,
-                        Self::recovery_values(history, execution_time),
-                    ),
-                    source,
-                })
-            }
+            Err(source) if success => Err(SchemalaneError::HistoryCommitUnknown {
+                relation,
+                expected: expected(),
+                source,
+            }),
             Err(error) => Err(error.into()),
         }
-    }
-
-    /// The statement that records a migration whose effects are applied. The row
-    /// matches what `insert_transaction` would have written.
-    fn recovery_sql(&self, history: &HistoryWrite<'_>, execution_time: i32) -> String {
-        format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            self.qualified,
-            Self::INSERT_COLUMNS,
-            Self::recovery_values(history, execution_time),
-        )
-    }
-
-    fn recovery_values(history: &HistoryWrite<'_>, execution_time: i32) -> String {
-        let checksum = history.checksum.map_or_else(
-            || "NULL::pg_catalog.int4".to_owned(),
-            |checksum| checksum.to_string(),
-        );
-        format!(
-            "{}, {}, {}, {}, {}, {}, {}, {}, TRUE",
-            history.installed_rank,
-            quote_text(history.version),
-            quote_text(history.description),
-            quote_text(history.migration_type),
-            quote_text(history.script),
-            checksum,
-            quote_text(history.installed_by),
-            execution_time,
-        )
     }
 
     pub(crate) async fn insert_transaction(
@@ -907,7 +871,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
         wait: LockWait,
-    ) -> Result<(), SchemalaneError> {
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         let migration_path: String = transaction
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
@@ -945,7 +909,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 &[&migration_path],
             )
             .await?;
-        Ok(())
+        Ok(locked)
     }
 
     /// Deletes every failed history row. Rank gaps are left in place, and no
@@ -1026,17 +990,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         Ok(transaction)
     }
 }
-use crate::SchemalaneError;
 use crate::ident::{qualified_table, quote_ident};
+use crate::{ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
-
-fn quote_text(value: &str) -> String {
-    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-}
 
 /// Switches off every server-side timeout that can cancel the rest of the transaction.
 ///

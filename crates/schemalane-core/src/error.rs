@@ -1,5 +1,39 @@
 use thiserror::Error;
 
+/// Values a successful history row must contain. PostgreSQL assigns its timestamp.
+#[derive(Debug)]
+pub struct ExpectedHistoryRow {
+    /// Rank allocated to the migration.
+    pub installed_rank: i32,
+    /// Migration version.
+    pub version: String,
+    /// Migration description.
+    pub description: String,
+    /// History type, such as `SQL` or `RUST`.
+    pub migration_type: String,
+    /// Migration filename.
+    pub script: String,
+    /// Source checksum, if recorded for this type of migration.
+    pub checksum: Option<i32>,
+    /// Role that ran the migration.
+    pub installed_by: String,
+    /// Migration execution time in milliseconds.
+    pub execution_time: i32,
+}
+
+/// History table binding observed while the migration session held its lock.
+#[derive(Debug)]
+pub struct HistoryRelationIdentity {
+    /// Qualified table name.
+    pub relation: String,
+    /// OID of the table.
+    pub oid: u32,
+    /// OID of the schema.
+    pub namespace: u32,
+    /// Owner role name.
+    pub owner: String,
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 /// Errors produced by configuration, validation, execution, and CLI delegation.
@@ -80,32 +114,30 @@ pub enum SchemalaneError {
     },
     /// A migration ran and committed, but writing its history row failed.
     #[error(
-        "migration {script} (version {version}) was applied but its history row was not recorded: {source}. Do not run it again. Record it with: {recovery}"
+        "migration {script} (version {version}) was applied but its history row was not recorded: {source}. Do not run it again. Stop other migration runners. On a fresh trusted connection, establish and revalidate the original history table {relation} under lock. Record the missing successful row only if its rank, its version, and every later rank are absent. Expected values: {expected:?}",
+        script = .expected.script,
+        version = .expected.version
     )]
     AppliedNotRecorded {
-        /// Version of the migration whose effects are applied.
-        version: String,
-        /// Migration filename whose effects are applied.
-        script: String,
-        /// SQL that records the row, to run as the history owner or the migration role.
-        recovery: String,
+        /// Configured table name. This does not attest to its current binding or trust.
+        relation: String,
+        /// Values for the missing successful row.
+        expected: Box<ExpectedHistoryRow>,
         /// Why the history write failed.
         #[source]
         source: Box<SchemalaneError>,
     },
     /// The migration ran, but the result of committing its history row is unknown.
     #[error(
-        "migration {script} (version {version}) was applied, but its history COMMIT was not confirmed: {source}. Do not run the migration again. Stop other migration runners. On a fresh trusted connection, run {verification} and compare the result with the expected values in {recovery}. Keep an exact matching row. If no rows are returned, run the recovery statement. If any row differs or a later rank exists, reconcile history before proceeding."
+        "migration {script} (version {version}) was applied, but its history COMMIT was not confirmed: {source}. Do not run the migration again. Stop other migration runners. On a fresh trusted connection, revalidate the original history table under lock against {relation:?}. Compare its expected rank and version. Keep an exact matching successful row. Record the missing row only if that rank, that version, and every later rank are absent. Reconcile conflicting history before proceeding. Expected values: {expected:?}",
+        script = .expected.script,
+        version = .expected.version
     )]
     HistoryCommitUnknown {
-        /// Version of the applied migration.
-        version: String,
-        /// Filename of the applied migration.
-        script: String,
-        /// SQL that reads the expected rank, any later ranks, and rows of this version.
-        verification: String,
-        /// SQL that writes the expected row only while those rows are absent.
-        recovery: String,
+        /// Table identity observed before the unconfirmed commit.
+        relation: HistoryRelationIdentity,
+        /// Values for the expected successful row.
+        expected: Box<ExpectedHistoryRow>,
         /// Error received while awaiting the history COMMIT result.
         #[source]
         source: tokio_postgres::Error,

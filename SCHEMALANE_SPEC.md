@@ -459,13 +459,19 @@ If a successful executor leaves an open transaction or the state check fails,
 `MigrationEffectsUnknown` identifies the migration and requires reconciliation
 of its effects and history before a retry or a history insert. If writing
 history fails before COMMIT after the state check succeeds,
-`AppliedNotRecorded` supplies an `INSERT` for the missing row. If Schemalane
-cannot confirm the outcome of history COMMIT, `HistoryCommitUnknown` supplies
-verification and conditional recovery SQL. Stop other migration runners and use
-a fresh trusted connection for verification. Keep an exact matching row at the
-expected rank. Run the conditional recovery only when verification finds no
-rows. A conflicting row or later rank requires reconciliation before the next
-`up`.
+`AppliedNotRecorded` reports the expected values for the missing row. The
+configured name in that error does not attest to the table's binding. When
+Schemalane cannot confirm the outcome of history COMMIT, `HistoryCommitUnknown`
+also reports the table identity observed under lock before COMMIT.
+
+Stop other migration runners before recovery. On a fresh trusted connection,
+lock the original table and revalidate its identity, owner, schema binding, and
+canonical structure. Restore the original trusted relation first if the write
+rejected its binding. If you cannot establish the original binding, stop and
+reconcile the database. Keep an exact matching successful row at the expected
+rank. Record the expected row only when its rank, its version, and every
+later rank are absent. Hold the lock through any recording. A conflicting row
+or later rank requires reconciliation before the next `up`.
 
 PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a

@@ -542,16 +542,17 @@ async fn substituted_table_check_does_not_run(admin: &Pool) -> Result<(), Box<dy
         .up(admin)
         .await
         .expect_err("substituted history must be rejected");
-    // The Rust migration swapped the table and committed, so its row is unrecorded.
-    let error = match error {
-        SchemalaneError::AppliedNotRecorded { source, .. } => *source,
-        other => other,
+    let SchemalaneError::AppliedNotRecorded { source, .. } = &error else {
+        panic!("expected the applied-but-unrecorded error, got {error}");
     };
     assert!(
-        matches!(error, SchemalaneError::Validation(ref message)
+        matches!(&**source, SchemalaneError::Validation(message)
             if message.contains("does not match the Schemalane history table structure")),
         "{error}"
     );
+    let message = error.to_string();
+    assert!(message.contains("revalidate"), "{message}");
+    assert!(!message.contains("INSERT INTO"), "{message}");
     let planted: i64 = admin
         .get()
         .await?
@@ -3168,8 +3169,17 @@ async fn timeout_case(admin_url: &str, case: TimeoutCase) -> Result<(), Box<dyn 
 
 async fn applied_but_unrecorded(admin_url: &str) -> Result<(), Box<dyn Error>> {
     // An operator cancels the history write after the migration committed. The error
-    // says the migration is applied, names it, and carries the statement that records it.
+    // says the migration is applied and reports the missing row's expected values.
     let LockFixture { admin, runner, dir } = lock_fixture(admin_url).await?;
+    let original_oid: u32 = admin
+        .get()
+        .await?
+        .query_one(
+            "SELECT pg_catalog.to_regclass($1)::oid",
+            &[&HISTORY_RELATION],
+        )
+        .await?
+        .get(0);
     fs::write(dir.path().join("V2__index.sql"), CREATE_INDEX)?;
     admin.get().await?.batch_execute(SLOW_INDEX).await?;
     let migrator = delegated_history(dir.path(), "300ms");
@@ -3196,19 +3206,55 @@ async fn applied_but_unrecorded(admin_url: &str) -> Result<(), Box<dyn Error>> {
     reader.release().await?;
     admin.get().await?.batch_execute(DROP_SLOW_INDEX).await?;
     let SchemalaneError::AppliedNotRecorded {
-        version,
-        script,
-        recovery,
-        ..
+        relation, expected, ..
     } = &error
     else {
         panic!("expected the applied-but-unrecorded error, got {error}");
     };
-    assert_eq!((version.as_str(), script.as_str()), ("2", "V2__index.sql"));
+    assert_eq!(
+        (
+            expected.installed_rank,
+            expected.version.as_str(),
+            expected.script.as_str()
+        ),
+        (2, "2", "V2__index.sql")
+    );
+    assert_eq!(relation, "\"hist_lock\".\"flyway_schema_history\"");
     assert!(error.to_string().contains("was applied"), "{error}");
+    assert!(!error.to_string().contains("INSERT INTO"), "{error}");
     assert!(relation_present(&admin, "hist_lock.items_id_idx").await?);
     assert_eq!(history_rows(&admin, "hist_lock").await?, 1);
-    admin.get().await?.batch_execute(recovery).await?;
+    let mut client = admin.get().await?;
+    let transaction = client.transaction().await?;
+    transaction
+        .batch_execute("LOCK TABLE hist_lock.flyway_schema_history IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let current_oid: u32 = transaction
+        .query_one(
+            "SELECT pg_catalog.to_regclass($1)::oid",
+            &[&HISTORY_RELATION],
+        )
+        .await?
+        .get(0);
+    assert_eq!(current_oid, original_oid);
+    transaction
+        .execute(
+            "INSERT INTO hist_lock.flyway_schema_history
+             (installed_rank, version, description, type, script, checksum, installed_by, execution_time, success)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)",
+            &[
+                &expected.installed_rank,
+                &expected.version,
+                &expected.description,
+                &expected.migration_type,
+                &expected.script,
+                &expected.checksum,
+                &expected.installed_by,
+                &expected.execution_time,
+            ],
+        )
+        .await?;
+    transaction.commit().await?;
     assert_eq!(history_rows(&admin, "hist_lock").await?, 2);
     let again = delegated_history(dir.path(), "300ms").up(&runner).await?;
     assert!(again.applied.is_empty(), "{:?}", again.applied);

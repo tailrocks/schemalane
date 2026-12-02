@@ -46,7 +46,7 @@ pub use deferred::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredKind,
     DeferredReport, DeferredStatus, DeferredVerification, FkMode, VerifiedEntry,
 };
-pub use error::SchemalaneError;
+pub use error::{ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 pub use init::init_migration_project;
 pub use migrator::{SchemalaneMigrator, derive_advisory_lock_id, should_fail_on_pending};
 pub use observer::{
