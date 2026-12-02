@@ -1794,8 +1794,7 @@ fn recorded_origin_matches(
         return Ok(false);
     };
     // An omitted name is filled in at record time. An explicit name must still match.
-    // A key's omitted name is chosen when it is built, so it stays empty here.
-    let generated = if expected.object_name.is_none() && !expected.kind.is_key_constraint() {
+    let generated = if expected.object_name.is_none() {
         match entry.object_name.as_deref() {
             Some(name) if !name.is_empty() => Some(name.to_owned()),
             _ => return Ok(false),

@@ -4123,6 +4123,53 @@ fn deferred_primary_and_unique_constraints_match_plain_catalog_order() -> TestRe
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_foreign_key_builds_the_key_it_references_first() -> TestResult {
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let sql = "\
+CREATE TABLE ledger (id bigint NOT NULL, code bigint NOT NULL, \
+  CONSTRAINT ledger_pk PRIMARY KEY (id), UNIQUE (code));\
+CREATE TABLE note (id bigint PRIMARY KEY, ledger_id bigint NOT NULL \
+  REFERENCES ledger (id));\
+ALTER TABLE note ADD UNIQUE (ledger_id);";
+        let (_temp, dir) = migrations(&[("V1__ledger.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 4)?;
+            let policy = DeferPolicy::default()
+                .with_primary_keys(true)
+                .with_unique_constraints(true);
+            migrator(&dir, "plain").up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &policy).await?;
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert!(deferred.verify_deferred(&pool).await?.ok);
+            assert_eq!(
+                history_rows(&pool, "bulk").await?,
+                history_rows(&pool, "plain").await?
+            );
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                ordered_names(&pool, &constraint_order_sql("bulk")).await?,
+                ordered_names(&pool, &constraint_order_sql("plain")).await?
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
 fn deferred_keys_match_plain_catalog(tag: &str) -> TestResult {
     let node = postgres(tag).start()?;
     let db_url = connection_string(&node)?;
@@ -4137,8 +4184,7 @@ CREATE INDEX ledger_code_idx ON ledger (code);\
 CREATE TABLE note (\
   id bigint NOT NULL,\
   ledger_id bigint NOT NULL,\
-  CONSTRAINT note_pk PRIMARY KEY (id),\
-  CONSTRAINT note_ledger_fk FOREIGN KEY (ledger_id) REFERENCES ledger (id)\
+  CONSTRAINT note_pk PRIMARY KEY (id)\
 );";
     let (_temp, dir) = migrations(&[("V1__ledger.sql", sql)])?;
     tokio::runtime::Runtime::new()?.block_on(async move {
