@@ -9,9 +9,9 @@ use tokio_postgres::{Client, Transaction};
 
 use super::comments::{Work, finish_work, verify_comment};
 use super::run::{
-    choose_constraint_name, create_foreign_key, create_index, fk_not_valid_sql, foreign_key_oid,
-    foreign_key_reference, has_event_triggers, has_partitioned_index_target, index_catalog,
-    index_sql, index_target_names, key_index_sql, promote_key, use_entry_context,
+    choose_constraint_name, create_foreign_key, create_index, create_key_index, fk_not_valid_sql,
+    foreign_key_oid, foreign_key_reference, has_event_triggers, has_partitioned_index_target,
+    index_catalog, index_sql, index_target_names, promote_key, use_entry_context,
     validate_foreign_key, validate_index_replay, validate_key_replay,
 };
 use super::{
@@ -212,23 +212,28 @@ impl SchemalaneMigrator {
             let (indexes, foreign_keys): (Vec<_>, Vec<_>) = Work::pending(entries)
                 .into_iter()
                 .partition(|work| work.entry.kind.is_build());
-            let mut worker =
-                if options.concurrently && indexes.iter().any(|work| !work.entry.index_started) {
-                    if pool.status().max_size < 2 {
-                        return Err(SchemalaneError::Validation(
+            // A key whose build already started can still need a new concurrent index
+            // after an invalid or missing leftover is discarded.
+            let mut worker = if options.concurrently
+                && indexes
+                    .iter()
+                    .any(|work| !work.entry.index_started || work.entry.kind.is_key_constraint())
+            {
+                if pool.status().max_size < 2 {
+                    return Err(SchemalaneError::Validation(
                         "concurrent deferred index builds need a pool of at least two connections"
                             .to_owned(),
                     ));
-                    }
-                    let worker_deadline =
-                        (tokio::time::Instant::now() + WORKER_ACQUIRE_TIMEOUT).min(deadline);
-                    match tokio::time::timeout_at(worker_deadline, pool.get()).await {
-                        Ok(result) => Some(crate::migrator::OwnedSession::new(result?)),
-                        Err(_) => return Ok(None),
-                    }
-                } else {
-                    None
-                };
+                }
+                let worker_deadline =
+                    (tokio::time::Instant::now() + WORKER_ACQUIRE_TIMEOUT).min(deadline);
+                match tokio::time::timeout_at(worker_deadline, pool.get()).await {
+                    Ok(result) => Some(crate::migrator::OwnedSession::new(result?)),
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                None
+            };
             let mut applied = self
                 .apply_indexes(pool, client, &repository, indexes, options, &mut worker)
                 .await?;
@@ -524,20 +529,27 @@ async fn apply_concurrent_index(
     let entry = &work.entry;
     let started = Instant::now();
     use_entry_context(client, entry).await?;
-    if entry.index_started {
+    let mut recovering = None;
+    if entry.kind.is_key_constraint() && entry.index_started {
+        match resume_key_constraint(
+            client,
+            repository,
+            work,
+            entry.resolved_name.as_deref(),
+            entry.index_oid,
+            started,
+        )
+        .await?
+        {
+            KeyResume::Applied(entries) => return Ok(entries),
+            KeyResume::Rebuild(cause) => recovering = Some(cause),
+        }
+    } else if entry.index_started {
         return finish_concurrent_index(client, repository, work, entry.index_oid, started).await;
     }
     let key_name = if entry.kind.is_key_constraint() {
         validate_key_replay(client, entry).await?;
-        if let Some(name) = &entry.resolved_name {
-            Some(name.clone())
-        } else {
-            let name = choose_constraint_name(client, entry).await?;
-            repository
-                .record_resolved_name(client, entry.seq, &name)
-                .await?;
-            Some(name)
-        }
+        Some(concurrent_key_index_name(client, repository, entry).await?)
     } else {
         validate_index_replay(client, entry).await?;
         None
@@ -559,10 +571,10 @@ async fn apply_concurrent_index(
     let backend = connection.query_one("SELECT pid, extract(epoch FROM backend_start)::float8 FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()", &[]).await?;
     let pid: i32 = backend.get(0);
     let backend_start: f64 = backend.get(1);
-    let sql = if let Some(name) = &key_name {
-        key_index_sql(&entry.sql, name, true)?
+    let sql = if key_name.is_none() {
+        Some(index_sql(&entry.sql, true)?)
     } else {
-        index_sql(&entry.sql, true)?
+        None
     };
     let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
     let blocker = client
@@ -570,6 +582,10 @@ async fn apply_concurrent_index(
         .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
         .start()
         .await?;
+    // ROW EXCLUSIVE is compatible with the build's SHARE UPDATE EXCLUSIVE lock and
+    // holds CREATE INDEX CONCURRENTLY in "waiting for writers before build" until
+    // this transaction commits. ACCESS SHARE lets that phase pass; the build then
+    // waits on this snapshot, which the poll does not record.
     blocker
         .batch_execute(&format!("LOCK TABLE {relation} IN ROW EXCLUSIVE MODE"))
         .await?;
@@ -589,8 +605,17 @@ async fn apply_concurrent_index(
     repository
         .record_index_start(&*connection, entry.seq)
         .await?;
+    let built_entry = entry.clone();
+    let built_name = key_name.clone();
     let builder = tokio::spawn(async move {
-        let result = connection.batch_execute(&sql).await;
+        let result = if let Some(name) = built_name {
+            create_key_index(&*connection, &built_entry, &name, true).await
+        } else {
+            connection
+                .batch_execute(&sql.expect("index sql"))
+                .await
+                .map_err(SchemalaneError::from)
+        };
         (connection, result)
     });
     let observation: Result<Option<u32>, SchemalaneError> = async {
@@ -662,9 +687,39 @@ async fn apply_concurrent_index(
             .await;
             let _ = cleanup;
         }
-        return Err(error.into());
+        return with_key_recovery(Err(error), recovering, entry);
     }
-    let oid = observation?.ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
+    let oid = if let Some(oid) = observation? {
+        oid
+    } else {
+        let Some(name) = key_name.as_deref() else {
+            return Err(SchemalaneError::Validation(format!(
+                "could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying",
+                entry.seq
+            )));
+        };
+        let found = index_catalog(client, entry)
+            .await?
+            .into_iter()
+            .find(|index| index.name == name)
+            .map(|index| index.oid)
+            .ok_or_else(|| SchemalaneError::Validation(format!("could not establish ownership of concurrent index for deferred entry {}; inspect the database before retrying", entry.seq)))?;
+        repository
+            .record_index_oid(client, entry.seq, found)
+            .await?;
+        found
+    };
+    if let Some(name) = &key_name {
+        let promoted =
+            match resume_key_constraint(client, repository, work, Some(name), Some(oid), started)
+                .await
+            {
+                Ok(KeyResume::Applied(entries)) => Ok(entries),
+                Ok(KeyResume::Rebuild(cause)) => Err(SchemalaneError::Validation(cause)),
+                Err(error) => Err(error),
+            };
+        return with_key_recovery(promoted, recovering, entry);
+    }
     finish_concurrent_index(client, repository, work, Some(oid), started).await
 }
 
@@ -703,8 +758,8 @@ async fn finish_concurrent_index(
         )));
     }
     let applied = if entry.kind.is_key_constraint() {
-        let constraint_name = entry.resolved_name.clone().unwrap_or(name);
-        promote_key(&transaction, entry, &constraint_name).await?;
+        let constraint_name = entry.resolved_name.clone().unwrap_or_else(|| name.clone());
+        promote_key(&transaction, entry, &constraint_name, &name).await?;
         record_applied(
             &transaction,
             repository,
@@ -806,20 +861,157 @@ async fn record_applied(
 fn entry_error(error: SchemalaneError, entry: &DeferredEntry) -> SchemalaneError {
     match error {
         SchemalaneError::Db(source) => {
-            let duplicate =
-                source.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION);
-            let script = if duplicate {
+            use tokio_postgres::error::SqlState;
+            let cause = if source.code() == Some(&SqlState::UNIQUE_VIOLATION) {
                 format!(
-                    "duplicate rows prevent the unique build on {} (deferred statement {})",
-                    entry.relation_name, entry.seq
+                    "duplicate rows prevent the unique build on {}",
+                    entry.relation_name
+                )
+            } else if entry.kind.is_key_constraint()
+                && source.code() == Some(&SqlState::NOT_NULL_VIOLATION)
+            {
+                let column = source
+                    .as_db_error()
+                    .and_then(tokio_postgres::error::DbError::column);
+                format!(
+                    "NULL in key column {} on {}",
+                    column.unwrap_or("of the index"),
+                    entry.relation_name
                 )
             } else {
-                format!("{} (deferred statement {})", entry.script, entry.seq)
+                entry.script.clone()
             };
-            SchemalaneError::MigrationExecution { script, source }
+            SchemalaneError::MigrationExecution {
+                script: format!("{cause} (deferred statement {})", entry.seq),
+                source,
+            }
         }
         other => other,
     }
+}
+
+const KEY_INDEX_PREFIX: &str = "__schemalane_key_";
+
+enum KeyResume {
+    Applied(Vec<DeferredEntry>),
+    Rebuild(String),
+}
+
+fn with_key_recovery(
+    result: Result<Vec<DeferredEntry>, SchemalaneError>,
+    recovery: Option<String>,
+    entry: &DeferredEntry,
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let Some(cause) = recovery else {
+        return result;
+    };
+    result.map_err(|error| match entry_error(error, entry) {
+        SchemalaneError::MigrationExecution { script, source } => {
+            SchemalaneError::MigrationExecution {
+                script: format!("{script}; rebuilding because {cause}"),
+                source,
+            }
+        }
+        other => SchemalaneError::Validation(format!("{cause}; rebuilding failed: {other}")),
+    })
+}
+
+async fn concurrent_key_index_name(
+    client: &Client,
+    repository: &DeferredRepository,
+    entry: &DeferredEntry,
+) -> Result<String, SchemalaneError> {
+    if let Some(name) = &entry.resolved_name {
+        return Ok(name.clone());
+    }
+    // Reserve the index name before the build. The final constraint name is chosen
+    // under a table lock when the index is promoted, because CREATE INDEX CONCURRENTLY
+    // cannot share that transaction.
+    let token: String = client
+        .query_one(
+            "SELECT pg_catalog.md5(pg_catalog.random()::text || \
+             pg_catalog.clock_timestamp()::text || pg_catalog.pg_backend_pid()::text)",
+            &[],
+        )
+        .await?
+        .get(0);
+    let name = format!("{KEY_INDEX_PREFIX}{token}");
+    repository
+        .record_resolved_name(client, entry.seq, &name)
+        .await?;
+    Ok(name)
+}
+
+async fn resume_key_constraint(
+    client: &mut Client,
+    repository: &DeferredRepository,
+    work: &Work,
+    index_name: Option<&str>,
+    index_oid: Option<u32>,
+    started: Instant,
+) -> Result<KeyResume, SchemalaneError> {
+    let entry = &work.entry;
+    let index_name = index_name.ok_or_else(|| {
+        SchemalaneError::Validation(format!(
+            "deferred constraint {} is missing the index name from its interrupted build",
+            entry.seq
+        ))
+    })?;
+    let relation = crate::ident::qualified_table(&entry.target_schema, &entry.relation_name);
+    let transaction = client.transaction().await?;
+    transaction
+        .batch_execute(&format!(
+            "LOCK TABLE {relation} IN SHARE UPDATE EXCLUSIVE MODE"
+        ))
+        .await?;
+    let indexes = index_catalog(&transaction, entry).await?;
+    let recorded = indexes.iter().find(|index| Some(index.oid) == index_oid);
+    let named = indexes.iter().find(|index| index.name == index_name);
+    let index = match (recorded, named) {
+        (Some(recorded), _) if recorded.name == index_name => recorded,
+        (None, Some(named)) => named,
+        (None, None) => {
+            transaction.commit().await?;
+            return Ok(KeyResume::Rebuild(format!(
+                "leftover index {index_name} for deferred entry {} is missing",
+                entry.seq
+            )));
+        }
+        _ => {
+            return Err(SchemalaneError::Validation(format!(
+                "leftover index {index_name} for deferred entry {} was renamed or replaced",
+                entry.seq
+            )));
+        }
+    };
+    if !index.valid {
+        let qualified = crate::ident::qualified_table(&entry.target_schema, index_name);
+        transaction
+            .batch_execute(&format!("DROP INDEX {qualified}"))
+            .await?;
+        transaction.commit().await?;
+        return Ok(KeyResume::Rebuild(format!(
+            "leftover index {index_name} for deferred entry {} is invalid",
+            entry.seq
+        )));
+    }
+    let constraint_name = if index_name.starts_with(KEY_INDEX_PREFIX) {
+        choose_constraint_name(&transaction, entry).await?
+    } else {
+        index_name.to_owned()
+    };
+    promote_key(&transaction, entry, &constraint_name, index_name).await?;
+    let applied = record_applied(
+        &transaction,
+        repository,
+        work,
+        &constraint_name,
+        started,
+        None,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(KeyResume::Applied(applied))
 }
 
 async fn apply_key_constraint(
@@ -829,26 +1021,45 @@ async fn apply_key_constraint(
 ) -> Result<Vec<DeferredEntry>, SchemalaneError> {
     let entry = &work.entry;
     let started = Instant::now();
-    if entry.index_started {
-        let name = entry.resolved_name.clone().ok_or_else(|| {
-            SchemalaneError::Validation(format!(
-                "deferred constraint {} is missing the index name from its interrupted build",
-                entry.seq
-            ))
-        })?;
-        let transaction = client.transaction().await?;
-        promote_key(&transaction, entry, &name).await?;
-        let applied = record_applied(&transaction, repository, work, &name, started, None).await?;
-        transaction.commit().await?;
-        return Ok(applied);
-    }
+    let recovering = if entry.index_started {
+        match resume_key_constraint(
+            client,
+            repository,
+            work,
+            entry.resolved_name.as_deref(),
+            entry.index_oid,
+            started,
+        )
+        .await?
+        {
+            KeyResume::Applied(entries) => return Ok(entries),
+            KeyResume::Rebuild(cause) => Some(cause),
+        }
+    } else {
+        None
+    };
+    let result = build_key_constraint(client, repository, work, started).await;
+    with_key_recovery(result, recovering, entry)
+}
+
+async fn build_key_constraint(
+    client: &mut Client,
+    repository: &DeferredRepository,
+    work: &Work,
+    started: Instant,
+) -> Result<Vec<DeferredEntry>, SchemalaneError> {
+    let entry = &work.entry;
     let transaction = client.transaction().await?;
-    let name = if let Some(name) = &entry.resolved_name {
-        name.clone()
+    let name = if let Some(name) = entry
+        .resolved_name
+        .as_deref()
+        .filter(|name| !name.starts_with(KEY_INDEX_PREFIX))
+    {
+        name.to_owned()
     } else {
         choose_constraint_name(&transaction, entry).await?
     };
-    super::run::create_key_index(&transaction, entry, &name, false).await?;
+    create_key_index(&transaction, entry, &name, false).await?;
     let index_oid: u32 = transaction
         .query_one(
             "SELECT c.oid FROM pg_catalog.pg_class c \
@@ -863,7 +1074,7 @@ async fn apply_key_constraint(
         .await?;
     transaction.commit().await?;
     let transaction = client.transaction().await?;
-    promote_key(&transaction, entry, &name).await?;
+    promote_key(&transaction, entry, &name, &name).await?;
     let applied = record_applied(&transaction, repository, work, &name, started, None).await?;
     transaction.commit().await?;
     Ok(applied)

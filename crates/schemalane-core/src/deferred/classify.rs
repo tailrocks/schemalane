@@ -719,6 +719,11 @@ fn classify_create_table(
     })
 }
 
+/// `SET STATISTICS` does not read or reserve constraint names.
+fn alter_keeps_pending_keys(subtype: i32) -> bool {
+    subtype == AlterTableType::AtSetStatistics as i32
+}
+
 fn is_additive_alter_cmd(subtype: i32) -> bool {
     [
         AlterTableType::AtAddColumn,
@@ -882,10 +887,12 @@ pub(crate) fn entries_to_flush<'a>(
         NodeEnum::AlterTableStmt(alter) if alter.objtype == ObjectType::ObjectTable as i32 => {
             flush_for_alter_table(alter, pending)
         }
-        // Inherited constraints can have names absent from the parent FK's SQL.
+        // Inherited constraints and implicit keys can have names absent from the queued SQL.
         NodeEnum::ConstraintsSetStmt(_) => pending
             .iter()
-            .filter(|entry| entry.kind == DeferredKind::ForeignKey)
+            .filter(|entry| {
+                entry.kind == DeferredKind::ForeignKey || entry.kind.is_key_constraint()
+            })
             .collect(),
         NodeEnum::CreateStmt(create)
             if create.inh_relations.is_empty()
@@ -898,19 +905,20 @@ pub(crate) fn entries_to_flush<'a>(
                 .iter()
                 .filter(|entry| {
                     create.relation.as_ref().is_some_and(|rel| {
-                        entry.kind.is_index()
-                            && entry.created_name().is_none_or(|name| name == rel.relname)
-                    }) || create
-                        .table_elts
-                        .iter()
-                        .any(|elt| references_unique_index(elt, entry))
+                        (entry.kind.is_index()
+                            && entry.created_name().is_none_or(|name| name == rel.relname))
+                            || may_claim_key_name(entry, &rel.relname)
+                    }) || create.table_elts.iter().any(|elt| {
+                        references_unique_index(elt, entry) || claims_key_constraint(elt, entry)
+                    })
                 })
                 .collect()
         }
         NodeEnum::IndexStmt(index) if !index.idxname.is_empty() => pending
             .iter()
             .filter(|entry| {
-                entry.kind.is_index() && entry.created_name() == Some(index.idxname.as_str())
+                (entry.kind.is_index() && entry.created_name() == Some(index.idxname.as_str()))
+                    || may_claim_key_name(entry, &index.idxname)
             })
             .collect(),
         // These utility statements do not depend on deferred indexes or foreign keys.
@@ -974,16 +982,78 @@ pub(crate) fn entries_to_flush<'a>(
     due
 }
 
+fn implicit_key_label(name: &str) -> Option<&'static str> {
+    let base = name.trim_end_matches(|character: char| character.is_ascii_digit());
+    if base.ends_with("_pkey") {
+        Some("pkey")
+    } else if base.ends_with("_key") {
+        Some("key")
+    } else {
+        None
+    }
+}
+
+/// Whether `name` is the constraint or index name PostgreSQL would give `entry`.
+///
+/// Named keys match only their written name. Implicit keys follow PostgreSQL's
+/// label (`table_pkey`, `table_cols_key`) including the numeric suffix used after
+/// a collision. A later `CREATE INDEX` of that name fails in a plain migration
+/// and must do the same here.
+fn may_claim_key_name(entry: &DeferredEntry, name: &str) -> bool {
+    if !entry.kind.is_key_constraint() {
+        return false;
+    }
+    if let Some(object) = entry.object_name.as_deref() {
+        return object == name;
+    }
+    if entry.resolved_name.as_deref() == Some(name) {
+        return true;
+    }
+    matches!(
+        (entry.kind, implicit_key_label(name)),
+        (DeferredKind::PrimaryKey, Some("pkey")) | (DeferredKind::UniqueConstraint, Some("key"))
+    )
+}
+
+fn claims_key_constraint(node: &Node, entry: &DeferredEntry) -> bool {
+    if let Some(NodeEnum::ColumnDef(column)) = node.node.as_ref() {
+        return column
+            .constraints
+            .iter()
+            .any(|child| claims_key_constraint(child, entry));
+    }
+    key_constraint(node).is_some_and(|constraint| {
+        !constraint.conname.is_empty() && may_claim_key_name(entry, &constraint.conname)
+    })
+}
+
+fn names_a_key_object(node: &NodeEnum) -> bool {
+    let index = ObjectType::ObjectIndex as i32;
+    let constraint = ObjectType::ObjectTabconstraint as i32;
+    match node {
+        NodeEnum::AlterObjectSchemaStmt(stmt) => {
+            stmt.object_type == index || stmt.object_type == constraint
+        }
+        NodeEnum::AlterTableStmt(stmt) => stmt.objtype == index || stmt.objtype == constraint,
+        NodeEnum::CommentStmt(stmt) => stmt.objtype == index || stmt.objtype == constraint,
+        NodeEnum::DropStmt(stmt) => stmt.remove_type == index || stmt.remove_type == constraint,
+        NodeEnum::RenameStmt(stmt) => stmt.rename_type == index || stmt.rename_type == constraint,
+        _ => false,
+    }
+}
+
 fn flush_for_named_objects<'a>(
     node: &NodeEnum,
     pending: &'a [DeferredEntry],
 ) -> Vec<&'a DeferredEntry> {
     let names = idents_in(node);
+    let targets_key_name = names_a_key_object(node);
     pending
         .iter()
         .filter(|entry| {
             entry_names(entry).any(|name| names.iter().any(|n| n == name))
                 || (entry.created_name().is_none() && entry.kind.is_index())
+                || (targets_key_name && names.iter().any(|name| may_claim_key_name(entry, name)))
         })
         .collect()
 }
@@ -1021,6 +1091,16 @@ fn flush_for_alter_table<'a>(
         let Some(NodeEnum::AlterTableCmd(cmd)) = cmd.node.as_ref() else {
             return pending.iter().collect();
         };
+        // Implicit key names are not stored on the pending entry. Every ALTER TABLE
+        // that is not on this safe list installs pending keys on the relation first,
+        // so the statement sees the same constraints a plain migration already has.
+        if !alter_keeps_pending_keys(cmd.subtype) {
+            due.extend(
+                pending.iter().filter(|entry| {
+                    entry.kind.is_key_constraint() && entry.relation_name == relation
+                }),
+            );
+        }
         if cmd.subtype == AlterTableType::AtAddColumn as i32
             || cmd.subtype == AlterTableType::AtAlterColumnType as i32
             || cmd.subtype == AlterTableType::AtValidateConstraint as i32
@@ -1191,6 +1271,66 @@ mod tests {
             .as_ref()
             .and_then(|node| node.node.clone())
             .expect("node")
+    }
+
+    #[test]
+    fn table_changes_flush_implicit_keys_by_relation() {
+        let key = pending_entry(DeferredKind::PrimaryKey, "t", None);
+        let pending = std::slice::from_ref(&key);
+        for sql in [
+            "ALTER TABLE t DROP CONSTRAINT t_pkey",
+            "ALTER TABLE t ALTER CONSTRAINT t_pkey DEFERRABLE",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+            "ALTER TABLE t ALTER COLUMN a SET GENERATED ALWAYS",
+            "ALTER TABLE t ALTER COLUMN a DROP IDENTITY",
+            "ALTER TABLE t DROP COLUMN a",
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "ALTER TABLE t RENAME CONSTRAINT t_pkey TO renamed",
+            "ALTER TABLE t ALTER COLUMN a TYPE bigint",
+            "ALTER TABLE t ATTACH PARTITION child FOR VALUES FROM (0) TO (10)",
+            "ALTER TABLE t DETACH PARTITION child",
+            "ALTER TABLE t INHERIT parent",
+            "ALTER TABLE t SET SCHEMA extra",
+            "ALTER TABLE t OWNER TO someone",
+            "ALTER TABLE t ADD PRIMARY KEY (a)",
+            "ALTER TABLE t RENAME TO renamed",
+            "DROP TABLE t",
+            "SET CONSTRAINTS t_pkey IMMEDIATE",
+            "ALTER INDEX t_pkey RENAME TO renamed",
+            "COMMENT ON INDEX t_pkey IS 'backing index'",
+            "DROP INDEX IF EXISTS t_pkey",
+            "CREATE INDEX t_pkey1 ON other(a)",
+            "CREATE TABLE t_pkey(a int)",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), pending).len(), 1, "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE t ALTER COLUMN a SET STATISTICS 200",
+            "ALTER TABLE unrelated ADD COLUMN a int",
+            "SET CONSTRAINTS ALL DEFERRED",
+            "CREATE INDEX unrelated_idx ON t(a)",
+        ] {
+            assert!(entries_to_flush(&node_of(sql), pending).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn later_create_index_claims_pending_implicit_key_name() {
+        for (object, name) in [(None, "t_pkey1"), (Some("key_name"), "key_name")] {
+            let mut key = pending_entry(DeferredKind::PrimaryKey, "t", object);
+            key.resolved_name = Some("__schemalane_key_build".into());
+            for sql in [
+                format!("CREATE TABLE {name}(a int)"),
+                format!("CREATE INDEX {name} ON other(a)"),
+                format!("COMMENT ON INDEX {name} IS 'backing index'"),
+            ] {
+                assert_eq!(
+                    entries_to_flush(&node_of(&sql), std::slice::from_ref(&key)).len(),
+                    1,
+                    "{sql}"
+                );
+            }
+        }
     }
 
     #[test]
