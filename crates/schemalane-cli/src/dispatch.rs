@@ -41,6 +41,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
                 schema,
                 history_table,
                 allow_delegated_history_owner,
+                history_lock_timeout,
                 installed_by,
                 advisory_lock_id,
                 verbosity,
@@ -63,6 +64,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
                 schema: &schema,
                 history_table: &history_table,
                 allow_delegated_history_owner,
+                history_lock_timeout: history_lock_timeout.as_deref(),
                 installed_by: installed_by.as_deref(),
                 advisory_lock_id,
                 command: &command,
@@ -89,6 +91,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
         .with_schema(schema)
         .with_history_table(history_table)
         .with_allow_delegated_history_owner(allow_delegated_history_owner)
+        .with_history_lock_timeout(history_lock_timeout)
         .with_migrations_dir(DEFAULT_SQL_DIR)
         .with_installed_by(installed_by)
         .with_advisory_lock_id(advisory_lock_id);
