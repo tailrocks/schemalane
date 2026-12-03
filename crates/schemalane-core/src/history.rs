@@ -14,6 +14,32 @@ pub(crate) enum LockWait {
     AfterCommittedPrefix,
 }
 
+/// How long one slice of a watched history lock wait lasts on the server. The token is
+/// checked between slices, so this is the longest a cancel waits for a blocked lock.
+const LOCK_SLICE: Duration = Duration::from_millis(200);
+
+/// What can end a history lock wait before the lock is granted: a fired token, or a
+/// deadline. A watched wait runs as short `lock_timeout` slices, so no query is ever
+/// interrupted from outside and a rolled-back slice leaves nothing behind.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockWatch {
+    pub(crate) cancel: Option<CancelToken>,
+    pub(crate) timeout: Option<Duration>,
+}
+
+impl LockWatch {
+    fn is_active(&self) -> bool {
+        self.cancel.is_some() || self.timeout.is_some()
+    }
+}
+
+/// The bound that expired, which decides the error a watched wait returns.
+enum Expiry {
+    History(String),
+    Configured(Duration),
+    Server,
+}
+
 pub(crate) struct HistoryWrite<'a> {
     pub(crate) repository: &'a HistoryRepository,
     pub(crate) installed_rank: i32,
@@ -45,6 +71,7 @@ pub(crate) struct HistoryRepository {
     history_table: String,
     allow_delegated_owner: bool,
     history_lock_timeout: Option<String>,
+    watch: LockWatch,
     deferred: bool,
 }
 
@@ -69,12 +96,18 @@ impl HistoryRepository {
             history_table: history_table.to_owned(),
             allow_delegated_owner,
             history_lock_timeout: None,
+            watch: LockWatch::default(),
             deferred: false,
         }
     }
 
     pub(crate) fn with_history_lock_timeout(mut self, value: Option<String>) -> Self {
         self.history_lock_timeout = value.filter(|timeout| !timeout.is_empty());
+        self
+    }
+
+    pub(crate) fn with_lock_watch(mut self, watch: LockWatch) -> Self {
+        self.watch = watch;
         self
     }
 
@@ -478,6 +511,11 @@ impl HistoryRepository {
         mode: &str,
         wait: LockWait,
     ) -> Result<(), SchemalaneError> {
+        // Only a wait that can still give up is watched. After a committed prefix, or for
+        // a standalone history write, the row must be written whatever it takes.
+        if wait == LockWait::Bounded && self.watch.is_active() {
+            return self.acquire_lock_watched(transaction, mode).await;
+        }
         // A lock timeout aborts the transaction. The savepoint keeps it usable
         // so the holders can be read after the wait, then the caller rolls back.
         // SET LOCAL applies only inside that savepoint and is restored afterward.
@@ -501,14 +539,6 @@ impl HistoryRepository {
         };
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
-            if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
-                return Err(SchemalaneError::InsufficientPrivilege {
-                    privilege: "history relation lock",
-                    object: self.qualified.clone(),
-                    message: "grant MAINTAIN on the history table (or UPDATE, DELETE, or TRUNCATE on PostgreSQL before 17)".to_owned(),
-                    source: error,
-                });
-            }
             if let Some(timeout) = timeout
                 && error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
             {
@@ -524,7 +554,7 @@ impl HistoryRepository {
                     source: error,
                 });
             }
-            return Err(error.into());
+            return Err(self.lock_error(error));
         }
         if timeout.is_some() {
             transaction
@@ -534,6 +564,102 @@ impl HistoryRepository {
         if let Some(previous) = previous_timeout {
             set_local_lock_timeout(transaction, &previous).await?;
         }
+        Ok(())
+    }
+
+    fn lock_error(&self, error: tokio_postgres::Error) -> SchemalaneError {
+        if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+            SchemalaneError::InsufficientPrivilege {
+                privilege: "history relation lock",
+                object: self.qualified.clone(),
+                message: "grant MAINTAIN on the history table (or UPDATE, DELETE, or TRUNCATE on PostgreSQL before 17)".to_owned(),
+                source: error,
+            }
+        } else {
+            error.into()
+        }
+    }
+
+    /// Takes the lock as a series of `LOCK_SLICE` waits, each inside a savepoint, and looks
+    /// at the token and the deadline between them. The server's own timeout ends a slice, so
+    /// the connection is idle at every check and nothing is cancelled from another session:
+    /// a cancel needs no second connection or privilege, and it cannot land on a statement
+    /// that follows. The shortest of the configured wait, the history lock timeout and the
+    /// server's `lock_timeout` ends the wait.
+    async fn acquire_lock_watched(
+        &self,
+        transaction: &Transaction<'_>,
+        mode: &str,
+    ) -> Result<(), SchemalaneError> {
+        let previous = show_lock_timeout(transaction).await?;
+        transaction
+            .batch_execute("SAVEPOINT schemalane_history_lock")
+            .await?;
+        let mut bounds = Vec::new();
+        if let Some(text) = self.bounded_exclusive_timeout(mode, LockWait::Bounded) {
+            // The server validates the text and reports it in canonical form.
+            set_local_lock_timeout(transaction, text).await?;
+            let canonical = show_lock_timeout(transaction).await?;
+            bounds.extend(
+                lock_timeout_duration(&canonical)?.map(|d| (d, Expiry::History(text.to_owned()))),
+            );
+        }
+        bounds.extend(self.watch.timeout.map(|d| (d, Expiry::Configured(d))));
+        bounds.extend(lock_timeout_duration(&previous)?.map(|d| (d, Expiry::Server)));
+        let limit = bounds.into_iter().min_by_key(|(bound, _)| *bound);
+        let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
+        let started = Instant::now();
+        loop {
+            if self
+                .watch
+                .cancel
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(SchemalaneError::Cancelled { applied: 0 });
+            }
+            let slice = limit
+                .as_ref()
+                .map_or(LOCK_SLICE, |(bound, _)| {
+                    bound.saturating_sub(started.elapsed()).min(LOCK_SLICE)
+                })
+                .max(Duration::from_millis(1));
+            set_local_lock_timeout(transaction, &format!("{}ms", slice.as_millis())).await?;
+            let Err(error) = transaction.batch_execute(&sql).await else {
+                break;
+            };
+            if error.code() != Some(&SqlState::LOCK_NOT_AVAILABLE) {
+                return Err(self.lock_error(error));
+            }
+            transaction
+                .batch_execute("ROLLBACK TO SAVEPOINT schemalane_history_lock")
+                .await?;
+            let Some((bound, expiry)) = &limit else {
+                continue;
+            };
+            if started.elapsed() < *bound {
+                continue;
+            }
+            return Err(match expiry {
+                Expiry::History(timeout) => SchemalaneError::HistoryLockTimeout {
+                    relation: self.qualified.clone(),
+                    mode: "ACCESS EXCLUSIVE",
+                    timeout: timeout.clone(),
+                    blocked_by: format_blocked_by(&self.blocking_sessions(transaction).await?),
+                    source: error,
+                },
+                Expiry::Configured(timeout) => SchemalaneError::LockWaitTimeout {
+                    lock: format!("{mode} lock on {}", self.qualified),
+                    timeout: *timeout,
+                    blocked_by: format_blocked_by(&self.blocking_sessions(transaction).await?),
+                },
+                Expiry::Server => error.into(),
+            });
+        }
+        transaction
+            .batch_execute("RELEASE SAVEPOINT schemalane_history_lock")
+            .await?;
+        set_local_lock_timeout(transaction, &previous).await?;
         Ok(())
     }
 
@@ -998,9 +1124,10 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
     }
 }
 use crate::ident::{qualified_table, quote_ident};
-use crate::{ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
+use crate::{CancelToken, ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
@@ -1034,6 +1161,45 @@ async fn suspend_timeouts(transaction: &Transaction<'_>) -> Result<(), Schemalan
     Ok(())
 }
 
+async fn show_lock_timeout(transaction: &Transaction<'_>) -> Result<String, SchemalaneError> {
+    transaction
+        .simple_query("SHOW lock_timeout")
+        .await?
+        .into_iter()
+        .find_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .ok_or_else(|| SchemalaneError::Internal("could not read lock_timeout".to_owned()))
+}
+
+/// Reads `SHOW lock_timeout` output, which PostgreSQL prints as an integer with a unit
+/// (`0`, `250ms`, `5s`, `2min`). `None` means no timeout.
+fn lock_timeout_duration(shown: &str) -> Result<Option<Duration>, SchemalaneError> {
+    let shown = shown.trim();
+    let split = shown
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(shown.len());
+    let (number, unit) = shown.split_at(split);
+    let number: u64 = number.parse().map_err(|_| {
+        SchemalaneError::Internal(format!("could not read lock_timeout value {shown:?}"))
+    })?;
+    let duration = match unit {
+        "" | "ms" => Duration::from_millis(number),
+        "us" => Duration::from_micros(number),
+        "s" => Duration::from_secs(number),
+        "min" => Duration::from_secs(number.saturating_mul(60)),
+        "h" => Duration::from_secs(number.saturating_mul(3600)),
+        "d" => Duration::from_secs(number.saturating_mul(86400)),
+        _ => {
+            return Err(SchemalaneError::Internal(format!(
+                "could not read lock_timeout value {shown:?}"
+            )));
+        }
+    };
+    Ok((!duration.is_zero()).then_some(duration))
+}
+
 /// Sets `lock_timeout` for the rest of the transaction and returns the old value.
 ///
 /// SHOW and SET take no snapshot. A query here would fix a REPEATABLE READ or
@@ -1043,15 +1209,7 @@ async fn set_local_lock_timeout(
     transaction: &Transaction<'_>,
     value: &str,
 ) -> Result<String, SchemalaneError> {
-    let previous = transaction
-        .simple_query("SHOW lock_timeout")
-        .await?
-        .into_iter()
-        .find_map(|message| match message {
-            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
-            _ => None,
-        })
-        .ok_or_else(|| SchemalaneError::Internal("could not read lock_timeout".to_owned()))?;
+    let previous = show_lock_timeout(transaction).await?;
     // E'' with doubled backslashes and quotes is exact whatever
     // standard_conforming_strings says.
     let literal = format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"));

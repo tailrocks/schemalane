@@ -18,6 +18,20 @@ All notable changes to Schemalane are documented here.
   `MigrationStarted`, `MigrationFinished` and `MigrationFailed` carry
   `backend_pid`. `SchemalaneError` gains `HookRefused` and `Cancelled`. See
   `plans/designs/run-control.md`.
+- `SchemalaneConfig::with_lock_wait_timeout` bounds how long a run waits for the
+  migration advisory lock and for a history-table lock taken before a migration can
+  commit. When the wait expires, `SchemalaneError::LockWaitTimeout` names the lock and
+  the blocking backend; a transactional migration rolls back and leaves no history row.
+  Before, the advisory-lock wait had no bound. A history write that follows committed
+  work still never gives up.
+
+### Fixed
+
+- A fired `CancelToken` now interrupts a run that waits for a history-table lock. The
+  wait runs as 200 ms `lock_timeout` slices and the token is checked between them, so
+  the run ends with `Cancelled` within about that time, without a second connection or
+  `pg_cancel_backend`, and a transactional migration leaves no history row. Before, a
+  run blocked on that lock ignored the token until the lock was granted.
 
 ## [0.5.1] - 2026-12-02
 

@@ -72,6 +72,16 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
+    /// A lock was not granted within the configured lock-wait timeout.
+    #[error("timed out after {timeout:?} waiting for {lock}; blocked by {blocked_by}")]
+    LockWaitTimeout {
+        /// The lock that stayed ungranted, such as the migration advisory lock or a history relation lock.
+        lock: String,
+        /// Configured [`SchemalaneConfig::lock_wait_timeout`](crate::SchemalaneConfig::lock_wait_timeout).
+        timeout: std::time::Duration,
+        /// Blocking backend pid, or the prepared transaction gid when it has no pid.
+        blocked_by: String,
+    },
     /// A connection could not be acquired from the configured pool.
     #[error("Pool error: {0}")]
     Pool(#[from] deadpool_postgres::PoolError),
@@ -204,7 +214,8 @@ impl SchemalaneError {
             Self::Config(_)
             | Self::Internal(_)
             | Self::InsufficientPrivilege { .. }
-            | Self::HistoryLockTimeout { .. } => 1,
+            | Self::HistoryLockTimeout { .. }
+            | Self::LockWaitTimeout { .. } => 1,
             Self::Drift(_) => 3,
             Self::FailedHistory(_) => 4,
             Self::PendingMigrations(_) => 5,

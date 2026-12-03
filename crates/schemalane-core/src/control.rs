@@ -171,6 +171,11 @@ impl<'a, H: MigrationHooks> RunControl<'a, H> {
         out
     }
 
+    /// True when this run can send cancel requests, which only `up_with_hooks` can.
+    pub(crate) fn can_cancel(&self) -> bool {
+        self.canceller.is_some()
+    }
+
     /// True when the run's own token fired and `error` is what it produces, so the work
     /// stopped because of the cancel and the caller knows the outcome without asking the
     /// server.

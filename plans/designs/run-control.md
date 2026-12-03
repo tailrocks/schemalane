@@ -26,7 +26,8 @@ The CLI and the deferred mode do not use them.
 
 `CancelToken` (schemalane's own type; it wraps `tokio-util` privately, so the
 API does not depend on a `tokio-util` version) is checked while the run waits
-for the history advisory lock, before each pending migration, after
+for the history advisory lock and for every history-table lock taken before a migration
+can commit, before each pending migration, after
 `before_migration` returns, before every statement of a SQL migration and
 before the commit. When it fires while a migration statement runs, the run calls
 `pg_cancel_backend(pid)`, keeps driving the migration to its own rollback, and
@@ -47,6 +48,27 @@ that is cancelled anyway runs once more. A cancel that interrupts a statement
 of `before_commit` is reported as `Cancelled`, not as `HookRefused`.
 A token that fires after the last commit does not change the result: `Ok`
 means every pending migration committed.
+
+## Lock waits
+
+A run that waits for a lock another session holds must stay stoppable, and must be
+able to give up. The advisory lock is polled with `pg_try_advisory_lock`, so the token
+(and `SchemalaneConfig::lock_wait_timeout`) is checked between polls. A history-table
+lock (`LOCK TABLE`, or the `ACCESS SHARE` lock that loads history) blocks inside one
+server statement, so it is taken as a series of 200 ms waits, each inside a savepoint
+with `SET LOCAL lock_timeout`. The token and the deadline are checked between slices.
+
+Chosen over `pg_cancel_backend` because the connection is idle at every check: nothing
+is sent from another session, so no cancel can land on the statement that follows, it needs
+no extra privilege, and it also serves a run that has no canceller connection (a plain
+`up` with a timeout). The cost is up to 200 ms of cancel latency and a lock request that
+re-queues each slice. The shortest of the configured timeout, the history lock timeout and
+the server's own `lock_timeout` ends the wait, as before.
+
+Only waits that may still give up are sliced. A history write after committed work
+(non-transactional migrations, a transactional file that committed a prefix) must be
+recorded, so it keeps waiting; there the token does not interrupt it. A cancelled
+transactional migration rolls back and leaves no row.
 
 ## Why these shapes
 

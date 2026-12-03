@@ -60,7 +60,7 @@ use crate::execute::{
 };
 use crate::history::latest_history_by_script;
 use crate::history::{CatalogObject, create_object, intended_present};
-use crate::history::{HistoryRepository, HistoryRow, HistoryWrite};
+use crate::history::{HistoryRepository, HistoryRow, HistoryWrite, LockWatch};
 use crate::ident::quote_ident;
 use crate::report::{
     baseline_version, build_status_report, future_scripts, highest_applied_version,
@@ -167,8 +167,11 @@ impl SchemalaneMigrator {
     /// and leaves nothing of that migration behind: a transactional migration, its history
     /// row and the work of `before_commit` commit together or not at all.
     ///
-    /// `cancel` is checked while waiting for the history lock, before each pending
-    /// migration, before every statement of a SQL migration, and before the commit. A run
+    /// `cancel` is checked while waiting for the advisory lock and for every history-table
+    /// lock taken before a migration can commit (the wait runs as 200 ms `lock_timeout`
+    /// slices, so a blocked lock ends within about that time and the transaction rolls back
+    /// without a history row; a history write that follows committed work does not give
+    /// up), before each pending migration, before every statement of a SQL migration, and before the commit. A run
     /// that has fired the token never applies another statement, so the cancel cannot be
     /// lost between statements. While a statement runs, the token also asks the server to
     /// cancel it with `pg_cancel_backend` and repeats the request until the statement
@@ -231,7 +234,15 @@ impl SchemalaneMigrator {
             let client: &mut Client = &mut session;
             let run = RunControl::new(client, hooks, cancel, canceller).await?;
             crate::sql_analysis::ensure_lexical_settings(client).await?;
-            let history_repository = self.history_repository().for_deferred(defer.is_some());
+            // Only `up_with_hooks` reserves a canceller; every other entry point carries a
+            // token nobody can fire, so its history lock waits need no slicing.
+            let history_repository = self
+                .history_repository()
+                .with_lock_watch(LockWatch {
+                    cancel: run.can_cancel().then(|| cancel.clone()),
+                    timeout: self.config.lock_wait_timeout,
+                })
+                .for_deferred(defer.is_some());
             let deferred_repository = self.deferred_repository();
             self.ensure_target_schema(client).await?;
             self.set_search_path(client, &history_repository).await?;
@@ -732,21 +743,70 @@ impl SchemalaneMigrator {
         &self,
         pool: &Pool,
     ) -> Result<(OwnedSession, i64), SchemalaneError> {
+        let started = std::time::Instant::now();
         loop {
             if let Some(locked) = self.try_acquire_locked_session(pool).await? {
                 return Ok(locked);
             }
+            if let Some(timeout) = self.config.lock_wait_timeout
+                && started.elapsed() >= timeout
+            {
+                return Err(SchemalaneError::LockWaitTimeout {
+                    lock: "the migration advisory lock".to_owned(),
+                    timeout,
+                    blocked_by: self.advisory_lock_holders(pool).await,
+                });
+            }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// Names the sessions that hold the migration advisory lock, for the timeout error.
+    /// Best effort: the error is the same without the names.
+    async fn advisory_lock_holders(&self, pool: &Pool) -> String {
+        let lock_id = self.advisory_lock_id();
+        let holders = async {
+            let client = pool.get().await.ok()?;
+            let rows = client
+                .query(
+                    "SELECT DISTINCT pid FROM pg_catalog.pg_locks
+                     WHERE locktype OPERATOR(pg_catalog.=) 'advisory' AND granted
+                       AND objsubid OPERATOR(pg_catalog.=) 1
+                       AND ((classid::pg_catalog.int8 OPERATOR(pg_catalog.<<) 32)
+                            OPERATOR(pg_catalog.|) objid::pg_catalog.int8) OPERATOR(pg_catalog.=) $1
+                       AND database OPERATOR(pg_catalog.=) (
+                           SELECT oid FROM pg_catalog.pg_database
+                           WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())
+                     ORDER BY pid",
+                    &[&lock_id],
+                )
+                .await
+                .ok()?;
+            Some(
+                rows.iter()
+                    .filter_map(|row| row.get::<_, Option<i32>>(0))
+                    .map(|pid| format!("backend {pid}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        }
+        .await;
+        holders
+            .filter(|names| !names.is_empty())
+            .unwrap_or_else(|| "an unknown session".to_owned())
+    }
+
+    fn advisory_lock_id(&self) -> i64 {
+        self.config.advisory_lock_id.unwrap_or_else(|| {
+            derive_advisory_lock_id(&self.config.schema, &self.config.history_table)
+        })
     }
 
     pub(crate) async fn try_acquire_locked_session(
         &self,
         pool: &Pool,
     ) -> Result<Option<(OwnedSession, i64)>, SchemalaneError> {
-        let lock_id = self.config.advisory_lock_id.unwrap_or_else(|| {
-            derive_advisory_lock_id(&self.config.schema, &self.config.history_table)
-        });
+        let lock_id = self.advisory_lock_id();
         let session = OwnedSession::new(pool.get().await?);
         let acquired: bool = session
             .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&lock_id])
