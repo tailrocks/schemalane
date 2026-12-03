@@ -8,15 +8,9 @@ use crate::deferred::{
     supersede_comment,
 };
 
-<<<<<<< HEAD
 use crate::control::{MigrationHooks, RunControl};
 use crate::discovery::MigrationSource;
-use crate::history::HistoryWrite;
-||||||| fb797f2
-use crate::history::HistoryWrite;
-=======
 use crate::history::{HistoryWrite, LockWait};
->>>>>>> origin/main
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
     resolve_sql_transaction_mode, transaction_is_open,
@@ -118,12 +112,8 @@ where
                 total_statements,
                 migration,
                 observer,
-<<<<<<< HEAD
                 run,
-||||||| fb797f2
-=======
                 history_write,
->>>>>>> origin/main
                 deferral,
             )
             .await
@@ -202,17 +192,11 @@ where
             }
         },
         Err(error) => {
-<<<<<<< HEAD
             // A stop the run's own token caused needs no server probe: the transaction
             // never ended before this point, so the rollback below undoes the whole file.
-            let kind = if !may_have_committed
-                && (run.stopped_by_cancel(&error) || transaction_is_open(&transaction).await)
-||||||| fb797f2
-            let kind = if !may_have_committed && transaction_is_open(&transaction).await {
-=======
             let kind = if !effects.may_have_persisted
-                && matches!(transaction_is_open(&transaction).await, Ok(true))
->>>>>>> origin/main
+                && (run.stopped_by_cancel(&error)
+                    || matches!(transaction_is_open(&transaction).await, Ok(true)))
             {
                 FailureKind::RolledBack
             } else {
@@ -224,18 +208,15 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Same context as the transactional path.
 async fn execute_nontransactional<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
-<<<<<<< HEAD
     run: &RunControl<'_, H>,
-||||||| fb797f2
-=======
     history_write: &HistoryWrite<'_>,
->>>>>>> origin/main
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
@@ -418,7 +399,6 @@ where
     Ok(Applied::HistoryRecorded)
 }
 
-<<<<<<< HEAD
 /// Index of the first statement after the last statement that ends a transaction, or 0
 /// when the file never does. Only that final segment can hold the history write.
 fn history_segment(statements: &[ParsedSqlStatement]) -> usize {
@@ -446,8 +426,8 @@ pub(crate) fn has_single_commit_point(source: &MigrationSource, script: &str) ->
         Ok(SqlTransactionMode::Transactional) => history_segment(&statements) == 0,
         Err(_) => true,
     }
-||||||| fb797f2
-=======
+}
+
 #[derive(Default)]
 struct PrefixEffects {
     pending: bool,
@@ -486,7 +466,6 @@ fn may_persist_script_effects(node: Option<&pg_query::NodeEnum>) -> bool {
                 | pg_query::NodeEnum::UnlistenStmt(_)
         )
     )
->>>>>>> origin/main
 }
 
 fn caller_transaction(open: bool) -> CallerTransaction {
@@ -801,18 +780,10 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
         .batch_execute("BEGIN")
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-<<<<<<< HEAD
     if let Err(error) = run.interruptible(migration.up(client)).await {
         // The migration's own code may have ended the transaction, so ask the server;
         // `transaction_is_open` repeats a probe that a cancel hit.
-        let kind = if transaction_is_open(&*client).await {
-||||||| fb797f2
-    if let Err(error) = migration.up(client).await {
-        let kind = if transaction_is_open(&*client).await {
-=======
-    if let Err(error) = migration.up(client).await {
         let kind = if matches!(transaction_is_open(&*client).await, Ok(true)) {
->>>>>>> origin/main
             FailureKind::RolledBack
         } else {
             FailureKind::NonTransactional

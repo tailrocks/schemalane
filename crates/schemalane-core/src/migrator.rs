@@ -954,19 +954,13 @@ impl SchemalaneMigrator {
                             path.display()
                         )))
                     })?;
-<<<<<<< HEAD
-                execute_rust_migration(client, executor, run, deferral).await?;
-||||||| fb797f2
-                execute_rust_migration(client, executor, deferral).await?;
-=======
                 // History is written after the run, so a blocked lock must stop it now.
                 history_write
                     .repository
                     .check_lock_before_run(client, history_write.script)
                     .await
                     .map_err(ExecutionFailure::before_begin)?;
-                execute_rust_migration(client, executor, deferral).await?;
->>>>>>> origin/main
+                execute_rust_migration(client, executor, run, deferral).await?;
                 Ok(Applied::NeedsHistoryRow)
             }
         }
