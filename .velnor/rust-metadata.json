@@ -175,6 +175,26 @@
               "requires_features": false
             },
             {
+              "name": "history_validation",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_validation.rs",
+              "requires_features": false
+            },
+            {
+              "name": "history_write",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_write.rs",
+              "requires_features": false
+            },
+            {
               "name": "postgres_integration",
               "kinds": [
                 "test"
@@ -192,6 +212,16 @@
               "tests": true,
               "doctest": false,
               "source": "crates/schemalane-core/tests/prop_migrations.rs",
+              "requires_features": false
+            },
+            {
+              "name": "run_path",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/run_path.rs",
               "requires_features": false
             },
             {
@@ -465,11 +495,11 @@
   "manifests": {
     "Cargo.toml": "da8a35ca35b39928555d998a3573ad1851f5a4380cf24a6e8b0455e924b71d99",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "236c4f32ae1c2e8cb4053f0dec2f6b8285a9ca491ff350357b7eba741a515c35",
-    "crates/schemalane-core/Cargo.toml": "2e6863a9a54dfa17fccdd8485064ff7712207c3e7f128f9c82ecbcb466127612",
+    "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
+    "crates/schemalane-core/Cargo.toml": "edf9afb43955b87d6dca6180feb4bc2503f6ae89a1fe6de5b09d332e59ddddb3",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
-    "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
+    "crates/schemalane-macros/Cargo.toml": "5cc7231035aaa4076edc0b91eb2b5689647140375e782b757eddcdc52bb28bde",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "3ce401793b9cfca3341c0837346ae590b88652b14a28b74ff77a867b48a6e0c5"
+  "layout": "e46eccfa0b7f101d066af63ded7873d6c6c60e4a5620ffd055a2ba0cffcace0e"
 }
