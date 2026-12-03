@@ -200,6 +200,16 @@
               "requires_features": false
             },
             {
+              "name": "lock_wait",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/lock_wait.rs",
+              "requires_features": false
+            },
+            {
               "name": "postgres_integration",
               "kinds": [
                 "test"
@@ -516,5 +526,5 @@
     "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "f70224ac08db8e44ad0e6e3152a5b0bcf0474087dfb7af4ebf6781cb8a921d7b"
+  "layout": "c57cc6b39af9f56162586afeb0a4b87a981c11cbecf96f1702c83f85155b8fd7"
 }
