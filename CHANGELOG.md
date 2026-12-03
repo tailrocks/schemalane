@@ -4,33 +4,49 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-02
-
 ### Added
 
 - `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
   bound the wait for the `ACCESS EXCLUSIVE` lock that delegated history
-  ownership takes on the history table. An open `SELECT` holds `ACCESS SHARE`
-  and can delay that lock without a bound. The flag requires
-  `--allow-delegated-history-owner` and rejects a value that is not a
-  PostgreSQL `lock_timeout` when the arguments are parsed. Deferred commands
-  refuse delegated ownership, so the bound never applies to them. When the wait
-  expires, the error names the backend pid that still holds the lock, or the
-  prepared transaction gid when that transaction holds it. The attempt leaves
-  history unchanged, and later statements keep the previous `lock_timeout`.
-  A non-transactional SQL migration or a Rust migration records its history row
+  ownership takes on the history table. The flag requires
+  `--allow-delegated-history-owner`. Its value checks only the format when the
+  arguments are parsed; PostgreSQL itself then rejects values it does not
+  accept (for example, fractions before PostgreSQL 12), and that failure is
+  reported as a configuration error. A value of `0` means no timeout, but the
+  pre-run lock check still waits without a bound. The library setter does not
+  require delegated ownership; without `with_allow_delegated_history_owner(true)`
+  it sets no bound and reports no error. Deferred commands refuse delegated
+  ownership, so the bound never applies to them.
+
+#### Behaviour
+
+- An open `SELECT` holds `ACCESS SHARE` and can delay the history lock without a
+  bound. When the wait expires, the error names the backend pid that still holds
+  the lock, or the prepared transaction gid when that transaction holds it. The
+  error lists granted holders only; a queued waiter can be the root blocker and
+  may not appear.
+- A non-transactional SQL migration or a Rust migration records its history row
   after it ran. Schemalane takes and releases the lock before the migration, so a
-  holder stops the run before any effect. The subsequent history write waits
-  without a lock timeout after it starts a transaction and clears the applicable
-  timeouts with `SET LOCAL`. A failure supplies the expected row values.
-  Recover only after revalidating the original trusted relation under lock.
-  An unconfirmed COMMIT also requires checking the expected rank and row
-  on a fresh trusted connection.
-  If the executor leaves an open transaction or its final state cannot be
-  determined, reconcile its effects and history before retrying.
-  After a SQL script commits possible database effects, the final history lock
+  holder stops the run before any effect.
+- The subsequent history write waits without a lock timeout after it starts a
+  transaction and clears the applicable timeouts with `SET LOCAL`.
+- After a SQL script commits possible database effects, the final history lock
   wait temporarily disables `lock_timeout` and restores it before the script
-  continues.
+  continues. A script that starts with read-only autocommit statements counts
+  them as a committed prefix, so its bound is not applied.
+
+#### Recovery
+
+- An expired wait leaves history unchanged, and later statements keep the
+  previous `lock_timeout`.
+- A failure in the history write supplies the expected row values. Recover only
+  after revalidating the original trusted relation under lock. An unconfirmed
+  COMMIT also requires checking the expected rank and row on a fresh trusted
+  connection.
+- If the executor leaves an open transaction or its final state cannot be
+  determined, reconcile its effects and history before retrying.
+- The new error variants (`HistoryLockTimeout`, `MigrationEffectsUnknown`,
+  `AppliedNotRecorded`, `HistoryCommitUnknown`) are the ones to match on.
 
 ### Changed
 
