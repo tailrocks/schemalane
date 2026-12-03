@@ -120,7 +120,7 @@ impl<'a> Target<'a> {
         if self.kind == DeferredKind::IndexComment {
             parent.kind.is_index()
         } else {
-            parent.kind == DeferredKind::ForeignKey
+            parent.kind == DeferredKind::ForeignKey || parent.kind.is_key_constraint()
         }
     }
 
@@ -255,7 +255,13 @@ pub(super) async fn classify_comment<'a>(
     Ok(Some((
         parent,
         NewEntry {
-            kind: target.kind,
+            kind: match parent.kind {
+                DeferredKind::PrimaryKey => DeferredKind::PrimaryKeyComment,
+                DeferredKind::UniqueConstraint => DeferredKind::UniqueConstraintComment,
+                DeferredKind::ForeignKey => DeferredKind::ForeignKeyComment,
+                _ if parent.kind.is_index() => DeferredKind::IndexComment,
+                _ => target.kind,
+            },
             relation_schema: parent.relation_schema.clone(),
             relation_name: parent.relation_name.clone(),
             referenced_relation: None,
@@ -266,12 +272,25 @@ pub(super) async fn classify_comment<'a>(
     )))
 }
 
+fn same_comment_target(target: DeferredKind, entry: DeferredKind) -> bool {
+    target == entry
+        || (target == DeferredKind::ForeignKeyComment
+            && matches!(
+                entry,
+                DeferredKind::ForeignKeyComment
+                    | DeferredKind::PrimaryKeyComment
+                    | DeferredKind::UniqueConstraintComment
+            ))
+}
+
 pub(super) fn matches_source(entry: &DeferredEntry, statement: &ParsedSqlStatement) -> bool {
     let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref()) else {
         return false;
     };
     Target::parse(node).is_some_and(|target| {
-        target.kind == entry.kind && target.matches(entry) && entry.idents == idents_in(node)
+        same_comment_target(target.kind, entry.kind)
+            && target.matches(entry)
+            && entry.idents == idents_in(node)
     }) && entry.sql == statement.sql
 }
 
@@ -309,18 +328,27 @@ pub(crate) async fn supersede_comment(
     } else {
         transaction
             .query_opt(
-                "SELECT oid FROM pg_catalog.pg_constraint
+                "SELECT oid, contype::pg_catalog.text FROM pg_catalog.pg_constraint
              WHERE conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
                AND conname OPERATOR(pg_catalog.=) $2
-               AND contype OPERATOR(pg_catalog.=) 'f'
+               AND contype::pg_catalog.text OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p', 'u'])
                AND conparentid OPERATOR(pg_catalog.=) 0",
                 &[&qualified, &target.name],
             )
             .await?
     };
     if let Some(row) = row {
+        let kind = if target.kind == DeferredKind::IndexComment {
+            target.kind
+        } else {
+            match row.get::<_, String>(1).as_str() {
+                "p" => DeferredKind::PrimaryKeyComment,
+                "u" => DeferredKind::UniqueConstraintComment,
+                _ => DeferredKind::ForeignKeyComment,
+            }
+        };
         repository
-            .mark_comment_superseded(transaction, target.kind, row.get(0))
+            .mark_comment_superseded(transaction, kind, row.get(0))
             .await?;
     }
     Ok(())
@@ -330,6 +358,8 @@ fn is_child(parent: &DeferredEntry, comment: &DeferredEntry) -> bool {
     let kind_matches = match comment.kind {
         DeferredKind::IndexComment => parent.kind.is_index(),
         DeferredKind::ForeignKeyComment => parent.kind == DeferredKind::ForeignKey,
+        DeferredKind::PrimaryKeyComment => parent.kind == DeferredKind::PrimaryKey,
+        DeferredKind::UniqueConstraintComment => parent.kind == DeferredKind::UniqueConstraint,
         _ => false,
     };
     kind_matches
@@ -389,7 +419,7 @@ fn value(entry: &DeferredEntry) -> Result<Option<String>, SchemalaneError> {
     if let [statement] = statements.as_slice()
         && let Some(node) = statement.node.as_ref().and_then(|node| node.node.as_ref())
         && let Some(target) = Target::parse(node)
-        && target.kind == entry.kind
+        && same_comment_target(target.kind, entry.kind)
         && target.matches(entry)
     {
         return Ok(target.value.map(str::to_owned));
@@ -513,8 +543,13 @@ async fn check_catalog(
             "SELECT pg_catalog.obj_description(k.oid, 'pg_constraint') FROM pg_catalog.pg_constraint k
              WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
                AND k.conname OPERATOR(pg_catalog.=) $2 AND k.oid OPERATOR(pg_catalog.=) $3
-               AND k.contype OPERATOR(pg_catalog.=) 'f' AND k.conparentid OPERATOR(pg_catalog.=) 0",
-            &[&table, &name, &parent.created_oid],
+               AND k.contype::pg_catalog.text OPERATOR(pg_catalog.=) $4 AND k.conparentid OPERATOR(pg_catalog.=) 0",
+            &[
+                &table,
+                &name,
+                &parent.created_oid,
+                &parent.kind.constraint_type().unwrap_or('f').to_string(),
+            ],
         ).await?
     };
     Ok(row.map_or((false, false), |row| {
