@@ -1,5 +1,39 @@
 use thiserror::Error;
 
+/// Values a successful history row must contain. PostgreSQL assigns its timestamp.
+#[derive(Debug)]
+pub struct ExpectedHistoryRow {
+    /// Rank allocated to the migration.
+    pub installed_rank: i32,
+    /// Migration version.
+    pub version: String,
+    /// Migration description.
+    pub description: String,
+    /// History type, such as `SQL` or `RUST`.
+    pub migration_type: String,
+    /// Migration filename.
+    pub script: String,
+    /// Source checksum, if recorded for this type of migration.
+    pub checksum: Option<i32>,
+    /// Role that ran the migration.
+    pub installed_by: String,
+    /// Migration execution time in milliseconds.
+    pub execution_time: i32,
+}
+
+/// History table binding observed while the migration session held its lock.
+#[derive(Debug)]
+pub struct HistoryRelationIdentity {
+    /// Qualified table name.
+    pub relation: String,
+    /// OID of the table.
+    pub oid: u32,
+    /// OID of the schema.
+    pub namespace: u32,
+    /// Owner role name.
+    pub owner: String,
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 /// Errors produced by configuration, validation, execution, and CLI delegation.
@@ -20,6 +54,21 @@ pub enum SchemalaneError {
         /// `PostgreSQL` message that reported the denial.
         message: String,
         /// `PostgreSQL` error that reported the denial.
+        #[source]
+        source: tokio_postgres::Error,
+    },
+    /// The delegated history `ACCESS EXCLUSIVE` lock was not granted in time.
+    #[error("timed out after {timeout} waiting for {mode} on {relation}; blocked by {blocked_by}")]
+    HistoryLockTimeout {
+        /// History relation that could not be locked.
+        relation: String,
+        /// Lock mode requested for that relation.
+        mode: &'static str,
+        /// Configured `lock_timeout` value.
+        timeout: String,
+        /// Blocking backend pid, or the prepared transaction gid when it has no pid.
+        blocked_by: String,
+        /// `PostgreSQL` error that reported the timeout.
         #[source]
         source: tokio_postgres::Error,
     },
@@ -50,8 +99,51 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
+    /// A successful executor returned without a confirmed final transaction state.
+    #[error(
+        "migration {script} (version {version}) may have committed changes: {source}. Reconcile its database effects and history on a new connection before rerunning it or recording success."
+    )]
+    MigrationEffectsUnknown {
+        /// Version reported by the migration.
+        version: String,
+        /// Filename of the migration that ran.
+        script: String,
+        /// Open transaction diagnosis or transaction-state probe failure.
+        #[source]
+        source: Box<SchemalaneError>,
+    },
+    /// A migration ran and committed, but writing its history row failed.
+    #[error(
+        "migration {script} (version {version}) was applied but its history row was not recorded: {source}. Do not run it again. Stop other migration runners. On a fresh trusted connection, establish and revalidate the original history table {relation} under lock. Record the missing successful row only if its rank, its version, and every later rank are absent. Expected values: {expected:?}",
+        script = .expected.script,
+        version = .expected.version
+    )]
+    AppliedNotRecorded {
+        /// Configured table name. This does not attest to its current binding or trust.
+        relation: String,
+        /// Values for the missing successful row.
+        expected: Box<ExpectedHistoryRow>,
+        /// Why the history write failed.
+        #[source]
+        source: Box<SchemalaneError>,
+    },
+    /// The migration ran, but the result of committing its history row is unknown.
+    #[error(
+        "migration {script} (version {version}) was applied, but its history COMMIT was not confirmed: {source}. Do not run the migration again. Stop other migration runners. On a fresh trusted connection, revalidate the original history table under lock against {relation:?}. Compare its expected rank and version. Keep an exact matching successful row. Record the missing row only if that rank, that version, and every later rank are absent. Reconcile conflicting history before proceeding. Expected values: {expected:?}",
+        script = .expected.script,
+        version = .expected.version
+    )]
+    HistoryCommitUnknown {
+        /// Table identity observed before the unconfirmed commit.
+        relation: HistoryRelationIdentity,
+        /// Values for the expected successful row.
+        expected: Box<ExpectedHistoryRow>,
+        /// Error received while awaiting the history COMMIT result.
+        #[source]
+        source: tokio_postgres::Error,
+    },
     /// A nontransactional migration failed and its failure could not be recorded.
-    #[error("{migration} (failed to record failed history row: {history})")]
+    #[error("{migration} (could not confirm the failed history row: {history})")]
     FailedHistoryWrite {
         /// The error from executing the migration.
         #[source]
@@ -94,7 +186,10 @@ impl SchemalaneError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Validation(_) => 2,
-            Self::Config(_) | Self::Internal(_) | Self::InsufficientPrivilege { .. } => 1,
+            Self::Config(_)
+            | Self::Internal(_)
+            | Self::InsufficientPrivilege { .. }
+            | Self::HistoryLockTimeout { .. } => 1,
             Self::Drift(_) => 3,
             Self::FailedHistory(_) => 4,
             Self::PendingMigrations(_) => 5,

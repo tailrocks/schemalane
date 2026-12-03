@@ -522,8 +522,50 @@ History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 Another role, including `PUBLIC`, may have table or column `SELECT` on
 history. Other table and column privileges, and a grant option on any
-privilege, may be granted only to the owner and the effective role. Delegated operations hold an `ACCESS EXCLUSIVE` relation lock
-through validation and use. PostgreSQL 17 and newer accept `MAINTAIN` for this
+privilege, may be granted only to the owner and the effective role. Delegated
+operations hold an `ACCESS EXCLUSIVE` relation lock through validation and use.
+That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the history
+table delays the migration until the reader finishes unless
+`history_lock_timeout` is set. The value is a PostgreSQL `lock_timeout`
+interval. On expiry Schemalane returns an error naming each backend pid that
+still holds the lock, or the prepared transaction gid when that transaction
+holds it, rolls the history transaction back, and leaves history unchanged. It
+restores the previous `lock_timeout` before later statements in the same
+transaction. A non-transactional SQL migration and a Rust migration write their
+history row after they ran. Schemalane takes and releases the lock before such a
+migration, so a holder stops the run before any effect. After setup succeeds,
+the history write waits for the lock without a timeout. During setup,
+Schemalane checks the connection's transaction state, starts a transaction,
+and sets `lock_timeout`, `statement_timeout`,
+`idle_in_transaction_session_timeout`, and `transaction_timeout` when
+available, to 0 with `SET LOCAL`. Inherited timeouts can interrupt setup before
+the resets take effect.
+
+If a SQL script commits possible database effects before its final
+transaction, the final history lock wait ignores both the delegated bound and
+the active `lock_timeout`. An empty or session-only prefix keeps the bound.
+Schemalane restores `lock_timeout` after acquiring the lock. Other timeouts
+still apply, and the final script transaction contains the history row.
+
+If a successful executor leaves an open transaction or the state check fails,
+`MigrationEffectsUnknown` identifies the migration and requires reconciliation
+of its effects and history before a retry or a history insert. If writing
+history fails before COMMIT after the state check succeeds,
+`AppliedNotRecorded` reports the expected values for the missing row. The
+configured name in that error does not attest to the table's binding. When
+Schemalane cannot confirm the outcome of history COMMIT, `HistoryCommitUnknown`
+also reports the table identity observed under lock before COMMIT.
+
+Stop other migration runners before recovery. On a fresh trusted connection,
+lock the original table and revalidate its identity, owner, schema binding, and
+canonical structure. Restore the original trusted relation first if the write
+rejected its binding. If you cannot establish the original binding, stop and
+reconcile the database. Keep an exact matching successful row at the expected
+rank. Record the expected row only when its rank, its version, and every
+later rank are absent. Hold the lock through any recording. A conflicting row
+or later rank requires reconciliation before the next `up`.
+
+PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
 delegated role. The role also needs `USAGE` on the schema and the privileges for
 its history operation.

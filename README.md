@@ -143,6 +143,25 @@ including through `pg_database_owner`. Run migrations only in databases whose
 owner you trust. That owner can create objects in schemas it owns, and
 unqualified migration SQL can resolve and execute them.
 
+### Upgrading from 0.5.0 to 0.5.1
+
+Cargo requirements such as `0.5` and `^0.5.0` select 0.5.1. To stay on 0.5.0,
+use `=0.5.0`. Three behaviours differ:
+
+- Another role, including `PUBLIC`, may now hold table or column `SELECT` on the
+  history table. 0.5.0 rejected that grant. Such readers can hold `ACCESS SHARE`
+  and delay a delegated-owner migration without a bound, so set
+  `--history-lock-timeout` there. The flag requires
+  `--allow-delegated-history-owner`.
+- `up --defer` flushes pending deferred work earlier, before row writes,
+  function validation, role changes, and statements it cannot classify, and it
+  fixes generated index and key names when it records them.
+- The row of a non-transactional or Rust migration, written after it ran,
+  waits for the history lock without a timeout once transaction setup succeeds.
+  If the write fails, the error supplies the expected row values. Revalidate
+  the original history table before recording a missing row. If COMMIT is
+  unconfirmed, verify whether the row was recorded on a fresh trusted connection.
+
 ### Upgrading from 0.4.0 to 0.5.0
 
 Schemalane 0.4.0 remains available. Cargo requirements such as `^0.4` do not
@@ -176,7 +195,29 @@ Grant the runner `USAGE` on the schema and `SELECT` on the history table, plus
 validation and use. On
 PostgreSQL 16 and earlier, PostgreSQL accepts `UPDATE`, `DELETE`, or `TRUNCATE`
 for that lock, so a role with only read privileges cannot read delegated
-history through Schemalane on those versions.
+history through Schemalane on those versions. `ACCESS EXCLUSIVE` conflicts
+with `ACCESS SHARE`. An open `SELECT` on the history table holds the migration
+until that reader finishes. Set `--history-lock-timeout 5s` or
+`SchemalaneConfig::with_history_lock_timeout(Some("5s".to_owned()))` to bound
+the wait. Schemalane reports the backend pid that still holds the lock, or the
+prepared transaction gid, and does not record a history row. The bound applies
+only to that history lock. A non-transactional SQL migration or a Rust migration
+records its row after it ran, so the bound stops it before it runs. The history
+write waits without a lock timeout after it starts its own transaction and
+clears the applicable timeouts. Existing timeouts can still interrupt that
+setup. If a history write fails, stop other migration runners. On a fresh
+trusted connection, identify and lock the original history table. Verify
+its identity, owner, schema binding, and canonical structure before using
+the expected row values from the error. If COMMIT is unconfirmed, record
+the expected row only after verifying that its rank, its version, and every
+later rank are absent. If the executor left a transaction open or its final
+state could not be determined, reconcile the migration's effects and history
+before rerunning it or inserting a row.
+
+When a SQL script commits possible database effects before its final
+transaction, the last transaction temporarily disables `lock_timeout` while
+taking the history lock. Later statements keep the script's timeout, and other
+timeout settings still apply.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.
