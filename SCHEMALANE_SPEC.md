@@ -421,9 +421,10 @@ meet all of these requirements:
    can replace them. Each privilege matters for a different reason:
    - `TRIGGER` lets a role create a trigger whose function runs when the
      migration writes to the table.
-   - `REFERENCES` lets a role create a foreign key to the table. PostgreSQL
-     runs the foreign key enforcement queries, including their operators and
-     functions, as the owner of the referenced table.
+   - `REFERENCES` lets a role create a foreign key to the table, so the
+     migration's `DELETE`, `UPDATE`, or `TRUNCATE` on that table can fail with a
+     foreign key violation or fire the foreign key's referential actions on the
+     grantee's rows. Default expressions in those actions run as the grantee.
    - `MAINTAIN` (PostgreSQL 17 and later) lets a role run `VACUUM`,
      `ANALYZE`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, and
      `LOCK TABLE`, which can run index expressions and block the migration.
