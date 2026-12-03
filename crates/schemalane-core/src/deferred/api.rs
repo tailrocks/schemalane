@@ -76,7 +76,7 @@ impl SchemalaneMigrator {
             Some(policy),
             &NoopMigrationHooks,
             &CancelToken::new(),
-            None,
+            false,
         )
         .await
     }

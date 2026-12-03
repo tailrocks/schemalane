@@ -483,9 +483,12 @@ impl HistoryRepository {
         client: &mut Client,
         script: &str,
     ) -> Result<(), SchemalaneError> {
-        if self
-            .bounded_exclusive_timeout(self.write_lock_mode().0, LockWait::Bounded)
-            .is_none()
+        // The probe is needed whenever the write lock wait can give up: the delegated-owner
+        // timeout, a configured `lock_wait_timeout`, or a token that can fire.
+        if !self.watch.is_active()
+            && self
+                .bounded_exclusive_timeout(self.write_lock_mode().0, LockWait::Bounded)
+                .is_none()
         {
             return Ok(());
         }

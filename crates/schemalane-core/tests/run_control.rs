@@ -3,14 +3,17 @@
 use std::error::Error;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
 use schemalane_core::{
     BackendInfo, CancelFailed, CancelToken, HookError, MigrationFinished, MigrationHooks,
     MigrationInfo, MigrationObserver, MigrationStarted, NoopMigrationHooks, RustMigrationExecutor,
-    SchemalaneConfig, SchemalaneError, SchemalaneMigrator, SqlStatementFinished,
+    SchemalaneConfig, SchemalaneError, SchemalaneMigrator, SqlStatementFailed,
+    SqlStatementFinished, SqlStatementStarted,
 };
 use tempfile::TempDir;
 use tokio_postgres::{Client, NoTls, Transaction};
@@ -56,6 +59,11 @@ fn with_postgres(version: &str) -> TestResult {
         cancelled_index_build_leaves_an_invalid_index(&runner, &admin).await?;
         unsendable_cancel_is_reported(&runner, &admin).await?;
         a_pool_of_one_is_refused(&url, &admin).await?;
+        runs_sharing_a_small_pool_do_not_deadlock(&runner, &admin).await?;
+        commit_hook_that_swallows_an_error_is_not_a_success(&runner, &admin).await?;
+        rust_migration_that_committed_before_cancel_records_a_failed_row(&runner, &admin).await?;
+        token_fired_before_a_rust_executor_starts_never_runs_it(&runner, &admin).await?;
+        token_fired_in_the_statement_start_callback_sends_nothing(&runner, &admin).await?;
         random_cancels_never_leave_a_row(&runner, &admin).await?;
         Ok(())
     })
@@ -169,6 +177,8 @@ struct Script {
     refuse_entry: Option<&'static str>,
     refuse_commit: Option<&'static str>,
     sleep_in_commit: Option<(&'static str, CancelToken)>,
+    /// Runs a failing statement in the commit hook, ignores its error and returns Ok.
+    swallow_error_in_commit: Option<&'static str>,
     guards: bool,
     cancel_before: Option<(&'static str, CancelToken)>,
     pids: Mutex<Vec<i32>>,
@@ -225,6 +235,9 @@ impl MigrationHooks for Script {
             token.cancel();
             transaction.batch_execute("SELECT pg_sleep(30)").await?;
         }
+        if self.swallow_error_in_commit == Some(migration.script.as_str()) {
+            let _ = transaction.batch_execute("SELECT 1/0").await;
+        }
         if self.refuse_commit == Some(migration.script.as_str()) {
             return Err("lease proof failed".into());
         }
@@ -242,15 +255,39 @@ struct Events {
     finished: Mutex<Vec<(String, i32)>>,
     /// Fires the token when that statement (file, one-based index) finishes.
     fire_after_statement: Option<(&'static str, usize, CancelToken)>,
+    /// Fires the token in the start callback of that statement (file, one-based index).
+    fire_at_statement_start: Option<(&'static str, usize, CancelToken)>,
+    /// Fires the token in the started callback of that migration.
+    fire_at_migration_start: Option<(&'static str, CancelToken)>,
+    failed_statements: Mutex<Vec<(usize, String)>>,
     cancel_failed: Mutex<Vec<String>>,
 }
 
 impl MigrationObserver for Events {
     fn on_migration_start(&self, event: &MigrationStarted) {
+        if let Some((script, token)) = &self.fire_at_migration_start
+            && event.migration.script == *script
+        {
+            token.cancel();
+        }
         self.started
             .lock()
             .unwrap()
             .push((event.migration.script.clone(), event.backend_pid));
+    }
+    fn on_sql_statement_start(&self, event: &SqlStatementStarted) {
+        if let Some((script, index, token)) = &self.fire_at_statement_start
+            && event.migration.script == *script
+            && event.statement_index == *index
+        {
+            token.cancel();
+        }
+    }
+    fn on_sql_statement_failed(&self, event: &SqlStatementFailed) {
+        self.failed_statements
+            .lock()
+            .unwrap()
+            .push((event.statement_index, event.error.clone()));
     }
     fn on_sql_statement_finish(&self, event: &SqlStatementFinished) {
         if let Some((script, index, token)) = &self.fire_after_statement
@@ -895,6 +932,230 @@ async fn a_pool_of_one_is_refused(url: &str, admin: &Pool) -> TestResult {
         "{error}"
     );
     assert!(!table_exists(admin, "single.a").await?);
+    Ok(())
+}
+
+/// Two runs that each hold one of the two pool connections must not wait for the other
+/// one for ever: the pair is taken without keeping half of it while waiting.
+async fn runs_sharing_a_small_pool_do_not_deadlock(runner: &Pool, admin: &Pool) -> TestResult {
+    for (first, second) in [("twin", "twin"), ("twin_a", "twin_b")] {
+        let dir_a = migrations(&[("V1__a.sql", &format!("CREATE TABLE {first}.a(id int)"))])?;
+        let dir_b = migrations(&[("V1__a.sql", &format!("CREATE TABLE {second}.a(id int)"))])?;
+        let (a, b) = (target(first, dir_a.path()), target(second, dir_b.path()));
+        let (events, token) = (Events::default(), CancelToken::new());
+        let (done_a, done_b) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                a.up_with_hooks(runner, &events, &NoopMigrationHooks, &token),
+                b.up_with_hooks(runner, &events, &NoopMigrationHooks, &token)
+            )
+        })
+        .await
+        .expect("two runs on a pool of two connections must not wait on each other");
+        let applied_now = done_a?.applied.len() + done_b?.applied.len();
+        assert_eq!(
+            applied_now,
+            if first == second { 1 } else { 2 },
+            "{first}/{second}"
+        );
+        assert_eq!(history_rows(admin, first).await?, applied(&["V1__a.sql"]));
+        assert_eq!(history_rows(admin, second).await?, applied(&["V1__a.sql"]));
+    }
+    Ok(())
+}
+
+/// A commit hook that handles its own SQL error and returns Ok leaves the transaction
+/// aborted; PostgreSQL would answer COMMIT with a rollback, and the run must not report the
+/// migration as applied.
+async fn commit_hook_that_swallows_an_error_is_not_a_success(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    let dir = migrations(&[("V1__a.sql", "CREATE TABLE swallow.a(id int)")])?;
+    let events = Events::default();
+    let hooks = Script {
+        swallow_error_in_commit: Some("V1__a.sql"),
+        guards: true,
+        ..Script::default()
+    };
+    let migrator = target("swallow", dir.path());
+    let error = migrator
+        .up_with_hooks(runner, &events, &hooks, &CancelToken::new())
+        .await
+        .expect_err("an aborted transaction cannot be a successful migration");
+    assert!(
+        matches!(&error, SchemalaneError::HookRefused { script, .. } if script == "V1__a.sql"),
+        "{error}"
+    );
+    assert!(
+        events.finished.lock().unwrap().is_empty(),
+        "no finished event for a rolled-back migration"
+    );
+    assert_eq!(history_rows(admin, "swallow").await?, []);
+    assert!(!table_exists(admin, "swallow.a").await?);
+    plain_up_succeeds(runner, admin, &migrator, "swallow", &["V1__a.sql"]).await
+}
+
+/// A transactional Rust executor that committed its own work and returned Ok after the token
+/// fired cannot be rolled back: the run records the failed row so a retry does not repeat it.
+async fn rust_migration_that_committed_before_cancel_records_a_failed_row(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    let dir = migrations(&[("V1__s.rs", "// the body is registered in the test")])?;
+    let token = CancelToken::new();
+    let mut migrator = target("rust_committed", dir.path());
+    migrator.register_rust_migration(
+        "V1__s.rs",
+        RustMigrationExecutor::transactional({
+            let token = token.clone();
+            move |client| {
+                let token = token.clone();
+                Box::pin(async move {
+                    client
+                        .batch_execute("CREATE TABLE rust_committed.a(id int); COMMIT")
+                        .await?;
+                    token.cancel();
+                    Ok(())
+                })
+            }
+        }),
+    );
+    let error = migrator
+        .up_with_hooks(runner, &Events::default(), &NoopMigrationHooks, &token)
+        .await
+        .expect_err("the token fired inside the executor");
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 0 }),
+        "{error}"
+    );
+    assert!(
+        table_exists(admin, "rust_committed.a").await?,
+        "the executor committed its table"
+    );
+    assert_eq!(
+        history_rows(admin, "rust_committed").await?,
+        [("V1__s.rs".to_owned(), false)],
+        "committed work leaves a failed row, not nothing"
+    );
+    Ok(())
+}
+
+/// An observer that fires the token in `on_migration_start` stops the run before the Rust
+/// executor's body starts, whatever its transaction mode.
+async fn token_fired_before_a_rust_executor_starts_never_runs_it(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    for transactional in [false, true] {
+        let schema = format!("rust_precancel_{transactional}");
+        let dir = migrations(&[("V1__s.rs", "// the body is registered in the test")])?;
+        let token = CancelToken::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut migrator = target(&schema, dir.path());
+        // The closure must be written where it is passed, so its lifetimes are inferred.
+        macro_rules! body {
+            () => {{
+                let (ran, schema) = (ran.clone(), schema.clone());
+                move |client| {
+                    let (ran, schema) = (ran.clone(), schema.clone());
+                    Box::pin(async move {
+                        ran.store(true, Ordering::SeqCst);
+                        client
+                            .batch_execute(&format!("CREATE TABLE {schema}.a(id int)"))
+                            .await
+                    })
+                }
+            }};
+        }
+        migrator.register_rust_migration(
+            "V1__s.rs",
+            if transactional {
+                RustMigrationExecutor::transactional(body!())
+            } else {
+                RustMigrationExecutor::new(body!())
+            },
+        );
+        let events = Events {
+            fire_at_migration_start: Some(("V1__s.rs", token.clone())),
+            ..Events::default()
+        };
+        let error = migrator
+            .up_with_hooks(runner, &events, &NoopMigrationHooks, &token)
+            .await
+            .expect_err("the token fired before the executor");
+        assert!(
+            matches!(error, SchemalaneError::Cancelled { applied: 0 }),
+            "transactional {transactional}: {error}"
+        );
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "transactional {transactional}: the executor must not start"
+        );
+        assert_eq!(history_rows(admin, &schema).await?, []);
+        assert!(!table_exists(admin, &format!("{schema}.a")).await?);
+    }
+    Ok(())
+}
+
+/// An observer that fires the token in `on_sql_statement_start` must stop that statement
+/// before it is sent: the slow statement never reaches the server, so the server never
+/// reports a cancelled statement, and the started event still gets its closing event.
+async fn token_fired_in_the_statement_start_callback_sends_nothing(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    for (schema, script, index) in [("start_tx", "V1__a.sql", 3), ("start_nt", "V2__idx.sql", 2)] {
+        let dir = if schema == "start_tx" {
+            migrations(&[(
+                "V1__a.sql",
+                "CREATE TABLE start_tx.t(id int); SELECT 1; SELECT pg_sleep(30)",
+            )])?
+        } else {
+            migrations(&[
+                ("V1__t.sql", "CREATE TABLE start_nt.t(id int)"),
+                (
+                    "V2__idx.sql",
+                    "CREATE INDEX CONCURRENTLY first_idx ON start_nt.t(id); CREATE INDEX CONCURRENTLY second_idx ON start_nt.t(id)",
+                ),
+            ])?
+        };
+        let token = CancelToken::new();
+        let events = Events {
+            fire_at_statement_start: Some((script, index, token.clone())),
+            ..Events::default()
+        };
+        let started = std::time::Instant::now();
+        let error = target(schema, dir.path())
+            .up_with_hooks(runner, &events, &NoopMigrationHooks, &token)
+            .await
+            .expect_err("the token fired at the start of the last statement");
+        let applied_before = usize::from(schema == "start_nt");
+        assert!(
+            matches!(&error, SchemalaneError::Cancelled { applied } if *applied == applied_before),
+            "{schema}: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20), "{schema}");
+        let failed = events.failed_statements.lock().unwrap().clone();
+        assert!(
+            matches!(failed.as_slice(), [(i, message)]
+                if *i == index && message.contains("Cancelled") && !message.contains("canceling statement")),
+            "{schema}: the statement must close without a server round trip: {failed:?}"
+        );
+    }
+    assert_eq!(history_rows(admin, "start_tx").await?, []);
+    assert_eq!(
+        history_rows(admin, "start_nt").await?,
+        [
+            ("V1__t.sql".to_owned(), true),
+            ("V2__idx.sql".to_owned(), false)
+        ]
+    );
+    let client = admin.get().await?;
+    let second: bool = client
+        .query_one("SELECT to_regclass('start_nt.second_idx') IS NOT NULL", &[])
+        .await?
+        .get(0);
+    assert!(!second, "the second statement must never be sent");
     Ok(())
 }
 

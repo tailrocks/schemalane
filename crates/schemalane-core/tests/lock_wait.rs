@@ -50,6 +50,8 @@ fn with_postgres(version: &str) -> TestResult {
         cancel_while_a_migration_takes_the_history_lock(&runner, &admin).await?;
         cancel_while_the_advisory_lock_is_held(&runner, &admin).await?;
         timeout_on_the_history_lock(&runner, &admin).await?;
+        blocked_history_write_stops_a_non_transactional_file_before_it_runs(&runner, &admin)
+            .await?;
         timeout_on_the_advisory_lock(&runner, &admin).await?;
         lock_released_in_time_runs_normally(&runner, &admin).await?;
         Ok(())
@@ -335,6 +337,58 @@ async fn timeout_on_the_history_lock(runner: &Pool, admin: &Pool) -> TestResult 
             applied(&["V1__a.sql", "V2__b.sql"])
         );
     }
+    Ok(())
+}
+
+/// A non-transactional file writes its history row after it ran, so a history write that is
+/// already blocked must stop the run before the file's effects, for a configured timeout and
+/// for a token alike (neither depends on the older delegated-owner timeout).
+async fn blocked_history_write_stops_a_non_transactional_file_before_it_runs(
+    runner: &Pool,
+    admin: &Pool,
+) -> TestResult {
+    let schema = "lw_pre";
+    let index = format!("{schema}.lw_pre_idx");
+    let dir = with_v1_applied(
+        runner,
+        schema,
+        &format!("CREATE INDEX CONCURRENTLY lw_pre_idx ON {schema}.a(id)"),
+    )
+    .await?;
+    let holder = Holder::lock_history(admin, schema, "SHARE UPDATE EXCLUSIVE").await?;
+
+    let error = tokio::time::timeout(
+        BOUND,
+        migrator(schema, dir.path(), Some(Duration::from_millis(500))).up(runner),
+    )
+    .await
+    .expect("the blocked history write must stop the run before the file runs")
+    .expect_err("the lock stays held");
+    assert!(
+        matches!(error, SchemalaneError::LockWaitTimeout { .. }),
+        "{error}"
+    );
+    assert!(!table_exists(admin, &index).await?, "the file must not run");
+
+    let token = CancelToken::new();
+    let (error, took) =
+        cancel_blocked_run(migrator(schema, dir.path(), None), runner, &token).await?;
+    assert!(
+        matches!(error, SchemalaneError::Cancelled { applied: 0 }),
+        "{error}"
+    );
+    assert!(took < BOUND, "{took:?}");
+    assert!(!table_exists(admin, &index).await?, "the file must not run");
+    no_backend_waits(admin).await?;
+
+    holder.release().await?;
+    assert_eq!(history_rows(admin, schema).await?, applied(&["V1__a.sql"]));
+    migrator(schema, dir.path(), None).up(runner).await?;
+    assert_eq!(
+        history_rows(admin, schema).await?,
+        applied(&["V1__a.sql", "V2__b.sql"])
+    );
+    assert!(table_exists(admin, &index).await?);
     Ok(())
 }
 

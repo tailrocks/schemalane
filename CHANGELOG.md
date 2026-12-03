@@ -32,6 +32,23 @@ All notable changes to Schemalane are documented here.
   the run ends with `Cancelled` within about that time, without a second connection or
   `pg_cancel_backend`, and a transactional migration leaves no history row. Before, a
   run blocked on that lock ignored the token until the lock was granted.
+- Review fixes for `up_with_hooks`:
+  - Two runs on a pool of two connections can no longer deadlock: the run takes the
+    migration session first and, if the cancel connection is not free within 100 ms,
+    gives the session back and starts over instead of holding half of the pair.
+  - A `before_commit` hook that handles its own SQL error and returns `Ok` left the
+    transaction aborted, and the run reported the rolled-back migration as applied. The
+    run now checks the transaction after the hook and refuses with `HookRefused`.
+  - A transactional Rust migration that committed its own work and returned `Ok` after
+    the token fired was classified as rolled back, so no failed history row was written
+    and a retry repeated its work. The run now asks the server first, like the error path.
+  - A token fired in `on_migration_start` no longer lets a Rust executor run, and a token
+    fired in `on_sql_statement_start` no longer lets that statement be sent; the started
+    statement event is closed with a failed event.
+  - The history lock check that precedes a non-transactional SQL or Rust migration now also
+    runs when `lock_wait_timeout` is set or a cancel token can fire, not only for the
+    delegated-owner `history_lock_timeout`, so an already blocked history write stops the
+    run before the migration's effects.
 
 ## [0.5.1] - 2026-12-02
 

@@ -65,6 +65,11 @@ no extra privilege, and it also serves a run that has no canceller connection (a
 re-queues each slice. The shortest of the configured timeout, the history lock timeout and
 the server's own `lock_timeout` ends the wait, as before.
 
+Before a non-transactional SQL file or a Rust migration runs, the run takes and releases the
+history write lock once under the same watch (whenever a timeout is configured or a token
+can fire), so a history write that is already blocked stops the run before the migration's
+effects instead of after them.
+
 Only waits that may still give up are sliced. A history write after committed work
 (non-transactional migrations, a transactional file that committed a prefix) must be
 recorded, so it keeps waiting; there the token does not interrupt it. A cancelled
@@ -86,8 +91,12 @@ transactional migration rolls back and leaves no row.
 - Cancellation uses a second connection from the caller's pool because the
   engine has no TLS connector of its own to build a cancel request. The
   migration session keeps its pool slot for the run, so the pool needs two
-  connections. The run reserves the second one for its whole length, so the
-  cancel never waits for a free slot, and `up_with_hooks` refuses a pool whose
+  connections. The run takes the migration session (with the advisory lock)
+  first, then reserves the second connection for its whole length, so the cancel never
+  waits for a free slot. It never holds one of the two while waiting for the other: when
+  the canceller is not free within 100 ms it unlocks, returns the session and starts
+  over after a short random pause, so two runs on a pool of two cannot wait on each
+  other. `up_with_hooks` refuses a pool whose
   `max_size` is below two with a validation error. The role must be the
   session's role or a member of `pg_signal_backend`. When a request cannot be
   sent (the connection died, or the server denied it), the observer receives

@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use pg_query::protobuf::TransactionStmtKind;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::deferred::{
@@ -396,6 +397,21 @@ where
     // The last check before COMMIT: a token that fired during the final statement or the
     // hook rolls the migration back instead of letting it commit.
     run.ensure_not_cancelled()?;
+    // PostgreSQL answers COMMIT in an aborted transaction with a successful ROLLBACK
+    // command tag, so a hook that handled its own SQL error and returned Ok would make the
+    // run report a migration whose changes and history row are gone.
+    if let Err(error) = transaction.batch_execute("SELECT 1").await {
+        return Err(
+            if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) {
+                SchemalaneError::HookRefused {
+                    script: migration.script.clone(),
+                    source: "before_commit returned Ok but left the transaction aborted".into(),
+                }
+            } else {
+                SchemalaneError::Db(error)
+            },
+        );
+    }
     Ok(Applied::HistoryRecorded)
 }
 
@@ -651,9 +667,9 @@ where
         total_statements,
         migration,
         observer,
+        run,
     ))
-    .await
-    .map_err(SchemalaneError::Db)?;
+    .await?;
     if let Some(deferral) = deferral {
         deferral.commit_awaiting(executor, transaction).await?;
     }
@@ -707,7 +723,8 @@ impl BatchExec for Transaction<'_> {
     }
 }
 
-async fn execute_statement<E, O>(
+#[allow(clippy::too_many_arguments)] // Statement, position and run context.
+async fn execute_statement<E, O, H>(
     executor: &E,
     sql: &str,
     source_line: u64,
@@ -715,10 +732,12 @@ async fn execute_statement<E, O>(
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
-) -> Result<(), tokio_postgres::Error>
+    run: &RunControl<'_, H>,
+) -> Result<(), SchemalaneError>
 where
     E: BatchExec,
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let source_line = Some(source_line);
     observer.on_sql_statement_start(&SqlStatementStarted {
@@ -729,6 +748,22 @@ where
         source_line,
     });
     let started = Instant::now();
+    let failed = |error: String| SqlStatementFailed {
+        migration: migration.clone(),
+        statement_index: index + 1,
+        total_statements,
+        statement: sql.to_owned(),
+        execution_time_ms: millis_i32(started.elapsed().as_millis()),
+        error,
+        source_line,
+    };
+    // The start callback may have fired the token, and the checks before it cannot see
+    // that. The statement is not sent after the token fired; the started event still gets
+    // its closing event.
+    if let Err(cancelled) = run.ensure_not_cancelled() {
+        observer.on_sql_statement_failed(&failed(cancelled.to_string()));
+        return Err(cancelled);
+    }
     match executor.batch(sql).await {
         Ok(()) => {
             observer.on_sql_statement_finish(&SqlStatementFinished {
@@ -742,16 +777,8 @@ where
             Ok(())
         }
         Err(error) => {
-            observer.on_sql_statement_failed(&SqlStatementFailed {
-                migration: migration.clone(),
-                statement_index: index + 1,
-                total_statements,
-                statement: sql.to_owned(),
-                execution_time_ms: millis_i32(started.elapsed().as_millis()),
-                error: error.to_string(),
-                source_line,
-            });
-            Err(error)
+            observer.on_sql_statement_failed(&failed(error.to_string()));
+            Err(SchemalaneError::Db(error))
         }
     }
 }
@@ -770,6 +797,10 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
             .await
             .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     }
+    // The checks in the run loop come before the started event, whose observer can fire the
+    // token; nothing of this migration has run yet, so it leaves no row.
+    run.ensure_not_cancelled()
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if migration.transaction_mode() == RustTransactionMode::NoTransaction {
         return run
             .interruptible(migration.up(client))
@@ -781,13 +812,7 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if let Err(error) = run.interruptible(migration.up(client)).await {
-        // The migration's own code may have ended the transaction, so ask the server;
-        // `transaction_is_open` repeats a probe that a cancel hit.
-        let kind = if matches!(transaction_is_open(&*client).await, Ok(true)) {
-            FailureKind::RolledBack
-        } else {
-            FailureKind::NonTransactional
-        };
+        let kind = rust_failure_kind(client).await;
         let _ = client.batch_execute("ROLLBACK").await;
         return Err(execution_failed(kind, error));
     }
@@ -796,8 +821,10 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
     // transaction before committing so a swallowed SQL error cannot be logged
     // as a successful migration.
     if let Err(error) = run.ensure_not_cancelled() {
+        // The executor may have committed its own work before it returned Ok.
+        let kind = rust_failure_kind(client).await;
         let _ = client.batch_execute("ROLLBACK").await;
-        return Err(execution_failed(FailureKind::RolledBack, error));
+        return Err(execution_failed(kind, error));
     }
     if let Err(error) = client.batch_execute("SELECT 1").await {
         let _ = client.batch_execute("ROLLBACK").await;
@@ -808,6 +835,18 @@ pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
         return Err(execution_failed(FailureKind::RolledBack, error));
     }
     Ok(())
+}
+
+/// What a Rust migration that stopped inside its transaction left behind. The migration's
+/// own code may have ended the transaction, so ask the server; `transaction_is_open`
+/// repeats a probe that a cancel hit. An open (or aborted) transaction is rolled back
+/// whole; anything else may hold committed work that a retry would repeat.
+async fn rust_failure_kind(client: &Client) -> FailureKind {
+    if matches!(transaction_is_open(client).await, Ok(true)) {
+        FailureKind::RolledBack
+    } else {
+        FailureKind::NonTransactional
+    }
 }
 
 async fn flush_pending_in_transaction(

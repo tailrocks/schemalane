@@ -126,18 +126,16 @@ pub(crate) struct RunControl<'a, H> {
     in_flight: Mutex<bool>,
 }
 
-/// Reserves the connection that sends the cancel request of one `up_with_hooks` run.
-///
-/// The migration session keeps its own pool slot for the run, so a pool that can never
-/// hold a second connection is refused instead of failing to cancel later.
-pub(crate) async fn reserve_canceller(pool: &Pool) -> Result<Object, SchemalaneError> {
+/// Refuses a pool that can never hold both connections of one `up_with_hooks` run: the
+/// migration session keeps one slot and the cancel request uses the other.
+pub(crate) fn ensure_pool_fits_canceller(pool: &Pool) -> Result<(), SchemalaneError> {
     if pool.status().max_size < 2 {
         return Err(SchemalaneError::Validation(
             "up_with_hooks needs a pool of at least two connections: the migration session keeps one and the cancel request uses the other"
                 .to_owned(),
         ));
     }
-    Ok(pool.get().await?)
+    Ok(())
 }
 
 impl<'a, H: MigrationHooks> RunControl<'a, H> {

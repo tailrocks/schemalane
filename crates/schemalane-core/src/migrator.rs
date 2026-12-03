@@ -9,6 +9,10 @@ use crate::discovery::{DiscoveredMigration, MigrationSource};
 
 const ADVISORY_LOCK_NAMESPACE: i64 = 7_333_654_209_921_337;
 
+/// How long a run that holds the migration session waits for its cancel connection before
+/// it gives the session back and starts over.
+const CANCELLER_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Holds the pool permit while ensuring a stateful connection is closed on drop.
 pub(crate) struct OwnedSession(Option<deadpool_postgres::Object>);
 
@@ -50,7 +54,7 @@ pub fn derive_advisory_lock_id(schema: &str, history_table: &str) -> i64 {
 }
 
 use crate::control::{
-    MigrationHooks, NoopMigrationHooks, RunControl, is_cancel_error, reserve_canceller,
+    MigrationHooks, NoopMigrationHooks, RunControl, ensure_pool_fits_canceller, is_cancel_error,
     unless_cancelled,
 };
 use crate::deferred::{DeferPolicy, Deferral, DeferredEntry, DeferredStatus};
@@ -155,7 +159,7 @@ impl SchemalaneMigrator {
             None,
             &NoopMigrationHooks,
             &CancelToken::new(),
-            None,
+            false,
         )
         .await
     }
@@ -178,7 +182,8 @@ impl SchemalaneMigrator {
     /// ends; nothing is sent while the run does its own bookkeeping, so a cancelled
     /// transactional file leaves no history row. The request is sent on a second pool
     /// connection that the run reserves for its
-    /// whole length (the migration session keeps its own), so a pool that cannot hold
+    /// whole length once it holds the migration session (it gives the session back and starts
+    /// over rather than wait while holding only one of the two), so a pool that cannot hold
     /// two connections is refused with [`SchemalaneError::Validation`]. The role needs to
     /// be the session's own or a member of `pg_signal_backend`; when a request cannot be
     /// sent the observer receives [`CancelFailed`](crate::CancelFailed) and the token
@@ -207,9 +212,7 @@ impl SchemalaneMigrator {
         O: MigrationObserver + ?Sized,
         H: MigrationHooks,
     {
-        let canceller = unless_cancelled(cancel, reserve_canceller(pool)).await?;
-        self.run_up(pool, observer, None, hooks, cancel, Some(canceller))
-            .await
+        self.run_up(pool, observer, None, hooks, cancel, true).await
     }
 
     /// Shared body of `up` and `up_deferred`; `defer` selects the deferred path.
@@ -220,7 +223,7 @@ impl SchemalaneMigrator {
         defer: Option<&DeferPolicy>,
         hooks: &H,
         cancel: &CancelToken,
-        canceller: Option<Object>,
+        with_canceller: bool,
     ) -> Result<RunReport, SchemalaneError>
     where
         O: MigrationObserver + ?Sized,
@@ -228,8 +231,9 @@ impl SchemalaneMigrator {
     {
         let migrations = self.discover_migrations()?;
         self.ensure_rust_executors_registered(&migrations)?;
-        let (mut session, lock_id) =
-            unless_cancelled(cancel, self.acquire_locked_session(pool)).await?;
+        let (mut session, lock_id, canceller) = self
+            .acquire_run_connections(pool, cancel, with_canceller)
+            .await?;
         let result = async {
             let client: &mut Client = &mut session;
             let run = RunControl::new(client, hooks, cancel, canceller).await?;
@@ -739,11 +743,73 @@ impl SchemalaneMigrator {
         }
     }
 
+    /// Takes the migration session with the advisory lock and, when `with_canceller` is set,
+    /// the second connection that sends cancel requests.
+    ///
+    /// The pair is never held half-way while waiting for the other half: a run that has the
+    /// session and cannot get the canceller within `CANCELLER_WAIT` unlocks, gives the
+    /// session back and starts over after a short random pause. Two runs on a pool of two
+    /// connections, each holding one, therefore cannot wait on each other for ever.
+    async fn acquire_run_connections(
+        &self,
+        pool: &Pool,
+        cancel: &CancelToken,
+        with_canceller: bool,
+    ) -> Result<(OwnedSession, i64, Option<Object>), SchemalaneError> {
+        if with_canceller {
+            ensure_pool_fits_canceller(pool)?;
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let (session, lock_id) =
+                unless_cancelled(cancel, self.acquire_locked_session_since(pool, started)).await?;
+            if !with_canceller {
+                return Ok((session, lock_id, None));
+            }
+            let waited = unless_cancelled(cancel, async {
+                Ok(tokio::time::timeout(CANCELLER_WAIT, pool.get()).await)
+            })
+            .await;
+            match waited {
+                Ok(Ok(canceller)) => return Ok((session, lock_id, Some(canceller?))),
+                Ok(Err(_elapsed)) => {
+                    let released = Self::finish_locked_session(&session, lock_id, Ok(())).await;
+                    drop(session);
+                    released?;
+                    let pause = u64::from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |elapsed| elapsed.subsec_nanos())
+                            % 80,
+                    ) + 20;
+                    unless_cancelled(cancel, async {
+                        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+                        Ok(())
+                    })
+                    .await?;
+                }
+                Err(error) => {
+                    let _ = Self::finish_locked_session(&session, lock_id, Ok(())).await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     pub(crate) async fn acquire_locked_session(
         &self,
         pool: &Pool,
     ) -> Result<(OwnedSession, i64), SchemalaneError> {
-        let started = std::time::Instant::now();
+        self.acquire_locked_session_since(pool, std::time::Instant::now())
+            .await
+    }
+
+    /// Like `acquire_locked_session`, with `lock_wait_timeout` counted from `started`.
+    async fn acquire_locked_session_since(
+        &self,
+        pool: &Pool,
+        started: std::time::Instant,
+    ) -> Result<(OwnedSession, i64), SchemalaneError> {
         loop {
             if let Some(locked) = self.try_acquire_locked_session(pool).await? {
                 return Ok(locked);
