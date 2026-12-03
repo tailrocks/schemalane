@@ -6,6 +6,26 @@ All notable changes to Schemalane are documented here.
 
 ### Added
 
+- `SchemalaneMigrator::up_with_hooks` with `MigrationHooks` (`before_migration`,
+  and `before_commit` inside the migration transaction after the history row),
+  a `CancelToken` that stops the run before every statement and cancels a
+  running statement with `pg_cancel_backend` until it ends, and the migration
+  session's `BackendInfo` pid. A hook error refuses the migration and rolls it
+  back. The run needs a pool of at least two connections; a cancel that cannot
+  be sent reaches `MigrationObserver::on_cancel_failed`. Cancelling a
+  non-transactional `CREATE INDEX CONCURRENTLY` leaves an invalid index that
+  needs a manual `DROP INDEX CONCURRENTLY` (see the design note).
+  `MigrationStarted`, `MigrationFinished` and `MigrationFailed` carry
+  `backend_pid`. `SchemalaneError` gains `HookRefused` and `Cancelled`. See
+  `plans/designs/run-control.md`.
+- `SchemalaneConfig::with_lock_wait_timeout` bounds how long a run waits for the
+  migration advisory lock and for a history-table lock taken before a migration can
+  commit. When the wait expires, `SchemalaneError::LockWaitTimeout` names the lock and
+  the blocking backend; a transactional migration rolls back and leaves no history row.
+  Before, the advisory-lock wait had no bound. A history write that follows committed
+  work still never gives up.
+
+
 - `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
   bound the wait for the `ACCESS EXCLUSIVE` lock that delegated history
   ownership takes on the history table. The flag requires
@@ -66,6 +86,29 @@ All notable changes to Schemalane are documented here.
   operators and functions.
 
 ### Fixed
+
+- A fired `CancelToken` now interrupts a run that waits for a history-table lock. The
+  wait runs as 200 ms `lock_timeout` slices and the token is checked between them, so
+  the run ends with `Cancelled` within about that time, without a second connection or
+  `pg_cancel_backend`, and a transactional migration leaves no history row. Before, a
+  run blocked on that lock ignored the token until the lock was granted.
+- Review fixes for `up_with_hooks`:
+  - Two runs on a pool of two connections can no longer deadlock: the run takes the
+    migration session first and, if the cancel connection is not free within 100 ms,
+    gives the session back and starts over instead of holding half of the pair.
+  - A `before_commit` hook that handles its own SQL error and returns `Ok` left the
+    transaction aborted, and the run reported the rolled-back migration as applied. The
+    run now checks the transaction after the hook and refuses with `HookRefused`.
+  - A transactional Rust migration that committed its own work and returned `Ok` after
+    the token fired was classified as rolled back, so no failed history row was written
+    and a retry repeated its work. The run now asks the server first, like the error path.
+  - A token fired in `on_migration_start` no longer lets a Rust executor run, and a token
+    fired in `on_sql_statement_start` no longer lets that statement be sent; the started
+    statement event is closed with a failed event.
+  - The history lock check that precedes a non-transactional SQL or Rust migration now also
+    runs when `lock_wait_timeout` is set or a cancel token can fire, not only for the
+    delegated-owner `history_lock_timeout`, so an already blocked history write stops the
+    run before the migration's effects.
 
 - Accept a table or column `SELECT` grant on migration history for another
   role, including `PUBLIC` and a grant created by default privileges.

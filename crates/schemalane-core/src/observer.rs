@@ -19,6 +19,8 @@ pub struct MigrationInfo {
 pub struct MigrationStarted {
     /// Identity of the migration being started.
     pub migration: MigrationInfo,
+    /// Server process id of the session running this migration.
+    pub backend_pid: i32,
     /// One-based position among migrations applied by this run.
     pub index: usize,
     /// Total migrations scheduled for this run.
@@ -30,6 +32,8 @@ pub struct MigrationStarted {
 pub struct MigrationFinished {
     /// Identity of the migration that completed.
     pub migration: MigrationInfo,
+    /// Server process id of the session that ran this migration.
+    pub backend_pid: i32,
     /// One-based position among migrations applied by this run.
     pub index: usize,
     /// Total migrations scheduled for this run.
@@ -43,6 +47,8 @@ pub struct MigrationFinished {
 pub struct MigrationFailed {
     /// Identity of the migration that failed.
     pub migration: MigrationInfo,
+    /// Server process id of the session that ran this migration.
+    pub backend_pid: i32,
     /// One-based position among migrations applied by this run.
     pub index: usize,
     /// Total migrations scheduled for this run.
@@ -120,6 +126,19 @@ pub struct SqlStatementDeferred {
     pub source_line: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+/// Emitted when a fired [`CancelToken`](crate::CancelToken) could not cancel the running
+/// statement. The run continues; the token still stops it before its next statement.
+pub struct CancelFailed {
+    /// Identity of the migration that was running.
+    pub migration: MigrationInfo,
+    /// Server process id of the session the cancel request targeted.
+    pub backend_pid: i32,
+    /// Displayable reason, such as a permission error from `pg_cancel_backend`.
+    pub error: String,
+}
+
 /// Receives synchronous lifecycle notifications during migration execution.
 pub trait MigrationObserver: Send + Sync {
     /// Receives the reconciled plan once, before any pending migration starts.
@@ -138,6 +157,8 @@ pub trait MigrationObserver: Send + Sync {
     fn on_sql_statement_failed(&self, _event: &SqlStatementFailed) {}
     /// Receives events for statements recorded in the deferred set instead of executed.
     fn on_sql_statement_deferred(&self, _event: &SqlStatementDeferred) {}
+    /// Receives the first failure to send a cancel request for a running migration.
+    fn on_cancel_failed(&self, _event: &CancelFailed) {}
 }
 #[derive(Debug, Clone, Copy, Default)]
 /// Observer implementation that intentionally discards every event.
