@@ -31,7 +31,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-postgres = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.27"
-testcontainers = { version = "0.27", default-features = false, features = ["blocking", "aws-lc-rs"] }
+tempfile = "=3.27.0"
+testcontainers = { version = "=0.27.3", default-features = false, features = ["blocking", "aws-lc-rs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio-postgres = { workspace = true }
