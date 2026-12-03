@@ -4,22 +4,31 @@ use crate::SchemalaneError;
 
 /// Check after executing the migration body. Checking earlier can take the
 /// migration's first snapshot before a leading SET TRANSACTION statement.
-pub(crate) async fn transaction_is_open(client: &impl tokio_postgres::GenericClient) -> bool {
+pub(crate) async fn transaction_is_open(
+    client: &impl tokio_postgres::GenericClient,
+) -> Result<bool, SchemalaneError> {
     // A single simple-protocol statement gets equal timestamps when it starts
     // its own transaction. An already aborted transaction returns 25P02.
     match client
         .simple_query("SELECT pg_catalog.transaction_timestamp() OPERATOR(pg_catalog.<>) pg_catalog.statement_timestamp()")
         .await
     {
-        Ok(messages) => messages.iter().any(|message| {
-            matches!(
-                message,
-                tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")
-            )
-        }),
-        Err(error) => {
-            error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
+        Ok(messages) => match messages.iter().find_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0),
+            _ => None,
+        }) {
+            Some("t") => Ok(true),
+            Some("f") => Ok(false),
+            _ => Err(SchemalaneError::Internal(
+                "could not determine the connection's transaction state".to_owned(),
+            )),
+        },
+        Err(error)
+            if error.code() == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) =>
+        {
+            Ok(true)
         }
+        Err(error) => Err(error.into()),
     }
 }
 
