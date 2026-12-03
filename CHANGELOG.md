@@ -86,6 +86,9 @@ All notable changes to Schemalane are documented here.
   `TRIGGER`, `MAINTAIN`, and a grant option on any privilege. Schema `CREATE`
   checks are the same as in 0.5.0. This relaxes the 0.5.0 rule that revoked
   table and column grants from roles other than the history owner and runner.
+- Reject a Rust migration whose transaction aborted. Schemalane checks the
+  transaction before `COMMIT`. A migration that caught a SQL error and returned
+  success now fails, and no success history row is written.
 
 ## [0.5.0] - 2026-12-02
 
