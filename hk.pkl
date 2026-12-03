@@ -2,8 +2,8 @@
 // documents as the recommended place: it creates the `check`, `fix` and `pre-commit` hooks from one list. The explicit
 // `pre-commit` below keeps the check-only, no-stash hook settings and adds the staged secret scan on top of
 // those inherited steps. `pre-push` and `security-audit` are custom hooks and are declared explicitly.
-amends "package://github.com/jdx/hk/releases/download/v2.8.0/hk@2.8.0#/Config.pkl"
-import "package://github.com/jdx/hk/releases/download/v2.8.0/hk@2.8.0#/Builtins.pkl"
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
 jobs = 2
 fail_fast = false
 steps {
