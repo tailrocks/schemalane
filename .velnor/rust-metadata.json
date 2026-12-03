@@ -220,6 +220,7 @@
               "requires_features": false
             },
             {
+<<<<<<< HEAD
               "name": "run_control",
               "kinds": [
                 "test"
@@ -227,6 +228,16 @@
               "tests": true,
               "doctest": false,
               "source": "crates/schemalane-core/tests/run_control.rs",
+||||||| fb797f2
+=======
+              "name": "run_path",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/run_path.rs",
+>>>>>>> origin/main
               "requires_features": false
             },
             {
@@ -503,8 +514,14 @@
     "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
     "crates/schemalane-core/Cargo.toml": "028318145dc1ee988683c9aab775a8449e28721db99f5ef0fe04edf056054dba",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
-    "crates/schemalane-macros/Cargo.toml": "5cc7231035aaa4076edc0b91eb2b5689647140375e782b757eddcdc52bb28bde",
+    "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
+<<<<<<< HEAD
   "layout": "b6a18814c736113cbf0d54762a3728a9a0cda842a40a6be4ade4dc2867175fcd"
+||||||| fb797f2
+  "layout": "d0fd917dfc15b242f76677cc37c60761baf050656e1ab6ac38a1568ef2fc112e"
+=======
+  "layout": "e46eccfa0b7f101d066af63ded7873d6c6c60e4a5620ffd055a2ba0cffcace0e"
+>>>>>>> origin/main
 }
