@@ -8,7 +8,7 @@ use crate::deferred::{
     supersede_comment,
 };
 
-use crate::history::HistoryWrite;
+use crate::history::{HistoryWrite, LockWait};
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
     resolve_sql_transaction_mode, transaction_is_open,
@@ -106,6 +106,7 @@ where
                 total_statements,
                 migration,
                 observer,
+                history_write,
                 deferral,
             )
             .await
@@ -153,7 +154,7 @@ where
         .transaction()
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-    let mut may_have_committed = false;
+    let mut effects = PrefixEffects::default();
     let executed = run_open_transaction(
         &transaction,
         statements,
@@ -164,7 +165,7 @@ where
         deferred_repository,
         deferral,
         started,
-        &mut may_have_committed,
+        &mut effects,
     )
     .await;
     match executed {
@@ -172,7 +173,7 @@ where
             Ok(()) => Ok(applied),
             Err(error) => {
                 let _ = client.batch_execute("ROLLBACK").await;
-                let kind = if may_have_committed {
+                let kind = if effects.may_have_persisted {
                     FailureKind::NonTransactional
                 } else {
                     FailureKind::RolledBack
@@ -181,7 +182,9 @@ where
             }
         },
         Err(error) => {
-            let kind = if !may_have_committed && transaction_is_open(&transaction).await {
+            let kind = if !effects.may_have_persisted
+                && matches!(transaction_is_open(&transaction).await, Ok(true))
+            {
                 FailureKind::RolledBack
             } else {
                 FailureKind::NonTransactional
@@ -198,11 +201,18 @@ async fn execute_nontransactional<O>(
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    history_write: &HistoryWrite<'_>,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
 {
+    // History is written after the run, so a blocked lock must stop it now.
+    history_write
+        .repository
+        .check_lock_before_run(client, history_write.script)
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     run_without_transaction(
         client,
         statements,
@@ -227,7 +237,7 @@ async fn run_open_transaction<O>(
     deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
     started: Instant,
-    may_have_committed: &mut bool,
+    effects: &mut PrefixEffects,
 ) -> Result<Applied, SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
@@ -253,7 +263,10 @@ where
             && !history_locked
             && !node.is_some_and(is_snapshot_free)
         {
-            history_write.repository.lock(transaction).await?;
+            history_write
+                .repository
+                .lock(transaction, effects.history_wait())
+                .await?;
             history_locked = true;
         }
         if let Some(deferral) = deferral.as_deref_mut()
@@ -261,15 +274,20 @@ where
                 .prepare_comment(transaction, migration, index, statement)
                 .await?
         {
+            effects.record(in_transaction);
             observe_deferred(observer, migration, statement, index, total_statements);
             continue;
         }
         if let Some(deferral) = deferral.as_deref_mut()
             && let Some(node) = node
         {
+            let pending = deferral.pending.len();
             deferral
                 .flush_for(transaction, Some(node), caller_transaction(in_transaction))
                 .await?;
+            if deferral.pending.len() != pending {
+                effects.record(in_transaction);
+            }
         }
         ensure_lexical_settings(transaction).await?;
         let harmless_ddl = harmless_ddl(statement);
@@ -301,18 +319,27 @@ where
         if let Some(pg_query::NodeEnum::TransactionStmt(control)) = node {
             let kind = control.kind();
             if ends_transaction(kind) {
-                *may_have_committed |=
-                    in_transaction && kind != TransactionStmtKind::TransStmtRollback;
+                if in_transaction {
+                    if kind == TransactionStmtKind::TransStmtCommit && effects.pending {
+                        effects.record(false);
+                    } else if kind == TransactionStmtKind::TransStmtPrepare {
+                        effects.may_have_persisted = true;
+                    }
+                }
+                effects.pending = false;
                 in_transaction = control.chain;
                 may_have_queued_triggers = false;
+            } else if kind == TransactionStmtKind::TransStmtCommitPrepared {
+                effects.record(false);
             } else if matches!(
                 kind,
                 TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart
             ) {
                 in_transaction = true;
             }
-        } else if ran && !in_transaction {
-            *may_have_committed = true;
+        } else if !ran || may_persist_script_effects(node) {
+            // A deferred statement records metadata instead of running its SQL.
+            effects.record(in_transaction);
         }
         may_have_queued_triggers |=
             ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
@@ -325,7 +352,10 @@ where
     if !history_locked {
         // A migration containing only utility statements can reach the history
         // write without taking a snapshot or locking the history relation.
-        history_write.repository.lock(transaction).await?;
+        history_write
+            .repository
+            .lock(transaction, effects.history_wait())
+            .await?;
     }
     if let Some(deferral) = deferral
         && may_have_queued_triggers
@@ -339,9 +369,50 @@ where
             history_write,
             millis_i32(started.elapsed().as_millis()),
             true,
+            effects.history_wait(),
         )
         .await?;
     Ok(Applied::HistoryRecorded)
+}
+
+#[derive(Default)]
+struct PrefixEffects {
+    pending: bool,
+    committed: bool,
+    may_have_persisted: bool,
+}
+
+impl PrefixEffects {
+    fn record(&mut self, in_transaction: bool) {
+        if in_transaction {
+            self.pending = true;
+        } else {
+            self.committed = true;
+            self.may_have_persisted = true;
+        }
+    }
+
+    fn history_wait(&self) -> LockWait {
+        if self.committed {
+            LockWait::AfterCommittedPrefix
+        } else {
+            LockWait::Bounded
+        }
+    }
+}
+
+fn may_persist_script_effects(node: Option<&pg_query::NodeEnum>) -> bool {
+    !matches!(
+        node,
+        Some(
+            pg_query::NodeEnum::VariableSetStmt(_)
+                | pg_query::NodeEnum::VariableShowStmt(_)
+                | pg_query::NodeEnum::ConstraintsSetStmt(_)
+                | pg_query::NodeEnum::LockStmt(_)
+                | pg_query::NodeEnum::ListenStmt(_)
+                | pg_query::NodeEnum::UnlistenStmt(_)
+        )
+    )
 }
 
 fn caller_transaction(open: bool) -> CallerTransaction {
@@ -649,7 +720,7 @@ pub(crate) async fn execute_rust_migration(
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if let Err(error) = migration.up(client).await {
-        let kind = if transaction_is_open(&*client).await {
+        let kind = if matches!(transaction_is_open(&*client).await, Ok(true)) {
             FailureKind::RolledBack
         } else {
             FailureKind::NonTransactional
