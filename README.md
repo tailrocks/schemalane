@@ -301,14 +301,15 @@ default `outOfOrder=false`. Schemalane has no switch that applies that version.
 Schemalane intentionally records no failed history row when a transactional
 migration rolls back, including a lock timeout. It leaves the migration pending,
 so the next `up` retries it. Flyway also rolls back failed migrations when the
-database supports it. If Flyway cannot roll back a failed migration cleanly, such as when DDL commits
-implicitly, it marks that migration as failed. [Flyway documents this
-database-dependent behavior](https://documentation.red-gate.com/fd/schema-model-273973399.html).
-On PostgreSQL, the [pinned Flyway comparison](crates/schemalane-core/tests/flyway_comparison.rs#L194)
-also finds no failed row for a failed transactional SQL migration. The
-[SQL rollback regression test](crates/schemalane-core/tests/postgres_integration.rs#L832)
-checks that the failed attempt leaves no history row and the next `up` applies
-the migration.
+database supports it. If Flyway cannot roll back a failed migration cleanly,
+such as when DDL commits implicitly, it marks that migration as failed.
+[Flyway documents this database-dependent behavior](https://documentation.red-gate.com/fd/schema-model-273973399.html).
+On PostgreSQL, the [pinned Flyway comparison](crates/schemalane-core/tests/flyway_comparison.rs)
+(`failed_out_of_order_and_baseline`, through `compare_failed`) also finds no
+failed row for a failed transactional SQL migration. The
+[SQL rollback regression test](crates/schemalane-core/tests/postgres_integration.rs)
+(`sql_migration_failure_rolls_back_without_failed_row`) checks that the failed
+attempt leaves no history row and the next `up` applies the migration.
 
 A non-transactional failure records `success = false` and blocks until
 `migrate repair` deletes that row. Repair does not drop objects created before
