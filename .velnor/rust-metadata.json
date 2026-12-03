@@ -500,10 +500,10 @@
   "manifests": {
     "Cargo.toml": "5e4747effb149ab2c60d026fa820afac655ac3c3451e8bec8d9c216656d06d1a",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "236c4f32ae1c2e8cb4053f0dec2f6b8285a9ca491ff350357b7eba741a515c35",
-    "crates/schemalane-core/Cargo.toml": "2818b135356c24d125030155a5ecebc39967e73fba6a0371ef2d81ef32240867",
+    "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
+    "crates/schemalane-core/Cargo.toml": "028318145dc1ee988683c9aab775a8449e28721db99f5ef0fe04edf056054dba",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
-    "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
+    "crates/schemalane-macros/Cargo.toml": "5cc7231035aaa4076edc0b91eb2b5689647140375e782b757eddcdc52bb28bde",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
   "layout": "b6a18814c736113cbf0d54762a3728a9a0cda842a40a6be4ade4dc2867175fcd"
