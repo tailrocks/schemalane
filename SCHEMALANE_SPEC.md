@@ -378,9 +378,95 @@ Before running migrations, schemalane:
 
 - Checks the PostgreSQL catalog and runs `CREATE SCHEMA "<schema>"` only when the
   configured schema is missing.
-- Sets the session `search_path` to the configured schema (`SET search_path TO "<schema>"`) on every connection used to execute a migration.
+- Prepends the configured schema to the existing session `search_path` on every
+  connection used to execute a migration.
 
 Both behaviors mirror Flyway's handling of `-schemas=<name>`. They ensure unqualified DDL in user migrations (e.g. `CREATE TABLE foo (...)`) lands in the target schema rather than `public`.
+
+**Warning:** Schemalane prepends the target schema to the session `search_path`
+for user migration SQL and keeps the connection's original entries after it.
+Ordinary migrations check none of those retained schemas. With runner-owned
+history they also accept other roles that have `CREATE` on the target schema.
+PostgreSQL resolves unqualified names across every schema on the path.
+Functions, procedures, aggregates, and operators resolve by argument types, so
+a later schema can supply an overload that matches better than an earlier one.
+With `search_path = target, public`, an existing `target.f(bigint)` does not
+stop `public.f(integer)` from handling `f(1)`. These kinds resolve by name, and
+the first schema that has the name wins: relations (tables, views, materialized
+views, sequences, indexes, foreign tables), types, collations, conversions,
+operator classes, operator families, statistics objects, and text search
+configurations, dictionaries, parsers, and templates. Casts have no schema, but
+they run functions and use types that do. A role that can create any of these
+objects in a schema on the path can make migration SQL run its code with the
+migration role's privileges.
+
+Every schema on the migration `search_path`, including the target schema, must
+meet all of these requirements:
+
+1. It has an owner you trust.
+2. No role you do not trust has `CREATE` on it, including `PUBLIC` where that
+   grant exists. Revoking `CREATE` stops new objects only, and the schema owner
+   can grant it again.
+3. You have audited its existing objects of every kind listed above and dropped
+   or recreated each one you do not trust. Audit dependencies of every object
+   the migrations use, including dependencies outside the search path, and trust
+   their owners and every role that can replace them.
+4. No untrusted role has effective `TRIGGER`, `REFERENCES`, or `MAINTAIN`
+   privilege on any table or view the migrations affect, even if it has no
+   trigger or foreign key now. Check table-level and column-level grants,
+   including grants through `PUBLIC` and role membership. Only trusted roles can
+   create or change triggers and foreign keys on those tables and views. Audit
+   each existing trigger and foreign key and their dependencies, including
+   dependencies outside the search path; trust their owners and every role that
+   can replace them. Each privilege matters for a different reason:
+   - `TRIGGER` lets a role create a trigger whose function runs when the
+     migration writes to the table.
+   - `REFERENCES` lets a role create a foreign key to the table, so the
+     migration's `DELETE`, `UPDATE`, or `TRUNCATE` on that table can fail with a
+     foreign key violation or fire the foreign key's referential actions on the
+     grantee's rows. Default expressions in those actions run as the grantee.
+   - `MAINTAIN` (PostgreSQL 17 and later) lets a role run `VACUUM`,
+     `ANALYZE`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, and
+     `LOCK TABLE`, which can run index expressions and block the migration.
+   - `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` read or change
+     the data of the table and do not run a function chosen by the grantee as
+     the migration role. Revoke them from untrusted roles to protect the data,
+     not to protect the migration.
+
+Inspect the migration connection's configured path with `SHOW search_path` and
+remove unresolved and untrusted entries from that setting before running
+migrations where possible. Separately inspect the resolved path as the
+effective migration role with `SELECT pg_catalog.current_schemas(true)`.
+Schema-qualify every function in audit SQL. An unqualified name resolves
+through the search path under audit, so a function planted in an earlier schema
+can forge the result. Run `current_schemas` first and unchanged, because
+`SET LOCAL search_path` would replace the path it reports. Run every other
+audit query in a transaction that starts with `SET LOCAL search_path =
+pg_catalog`, and still qualify its functions with `pg_catalog`. Account for
+that role's `$user` schema and its `USAGE` privilege: a configured entry absent
+from the resolved path may name a schema that does not exist or that the role
+cannot use. Neither case makes the entry harmless; it may become visible if the
+schema is created or effective roles or `USAGE` privileges change.
+
+If a configured entry for a missing schema must remain, ensure no untrusted
+role has effective `CREATE` privilege on the database to create that schema.
+For a retained entry that is hidden by missing `USAGE`, ensure only trusted
+roles can grant `USAGE` or change the effective role so the entry becomes
+visible.
+In either case, trust every role that can create or expose the schema, and
+ensure the schema, its objects, and their dependencies remain trusted throughout
+the migration run.
+
+For references that remain, schema-qualify a name only when you trust the
+referenced schema, its existing objects, and their owners. Qualification does
+not make an untrusted schema safe, and it does not cover triggers or other
+dependencies.
+
+Deferred execution already requires each recorded search-path schema to satisfy
+§2.4. Schemalane trusts the database owner as a target schema owner, including
+through `pg_database_owner` (see §6.2). Run migrations only in databases whose
+owner you trust. That owner can create objects in schemas it owns, and
+unqualified migration SQL can resolve and execute them.
 
 ## 5. PostgreSQL Locking
 
