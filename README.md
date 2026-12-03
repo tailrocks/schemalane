@@ -86,16 +86,37 @@ meet all of these requirements:
    or recreated each one you do not trust. Audit dependencies of every object
    the migrations use, including dependencies outside the search path, and trust
    their owners and every role that can replace them.
-4. No untrusted role has effective `TRIGGER` privilege on any table or view the
-   migrations affect, even if it has no trigger now. Only trusted roles can
-   create or change triggers on those tables and views. Audit each existing
-   trigger and its dependencies, including dependencies outside the search path;
-   trust their owners and every role that can replace them.
+4. No untrusted role has effective `TRIGGER`, `REFERENCES`, or `MAINTAIN`
+   privilege on any table or view the migrations affect, even if it has no
+   trigger or foreign key now. Check table-level and column-level grants,
+   including grants through `PUBLIC` and role membership. Only trusted roles can
+   create or change triggers and foreign keys on those tables and views. Audit
+   each existing trigger and foreign key and their dependencies, including
+   dependencies outside the search path; trust their owners and every role that
+   can replace them. Each privilege matters for a different reason:
+   - `TRIGGER` lets a role create a trigger whose function runs when the
+     migration writes to the table.
+   - `REFERENCES` lets a role create a foreign key to the table. PostgreSQL
+     runs the foreign key enforcement queries, including their operators and
+     functions, as the owner of the referenced table.
+   - `MAINTAIN` (PostgreSQL 17 and later) lets a role run `VACUUM`,
+     `ANALYZE`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, and
+     `LOCK TABLE`, which can run index expressions and block the migration.
+   - `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` read or change
+     the data of the table and do not run a function chosen by the grantee as
+     the migration role. Revoke them from untrusted roles to protect the data,
+     not to protect the migration.
 
 Inspect the migration connection's configured path with `SHOW search_path` and
 remove unresolved and untrusted entries from that setting before running
-migrations where possible. Separately inspect the resolved path with
-`SELECT current_schemas(true)` as the effective migration role. Account for
+migrations where possible. Separately inspect the resolved path as the
+effective migration role with `SELECT pg_catalog.current_schemas(true)`.
+Schema-qualify every function in audit SQL. An unqualified name resolves
+through the search path under audit, so a function planted in an earlier schema
+can forge the result. Run `current_schemas` first and unchanged, because
+`SET LOCAL search_path` would replace the path it reports. Run every other
+audit query in a transaction that starts with `SET LOCAL search_path =
+pg_catalog`, and still qualify its functions with `pg_catalog`. Account for
 that role's `$user` schema and its `USAGE` privilege: a configured entry absent
 from the resolved path may name a schema that does not exist or that the role
 cannot use. Neither case makes the entry harmless; it may become visible if the
