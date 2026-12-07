@@ -214,6 +214,28 @@ later rank are absent. If the executor left a transaction open or its final
 state could not be determined, reconcile the migration's effects and history
 before rerunning it or inserting a row.
 
+`SchemalaneConfig::with_lock_wait_timeout(Some(duration))` bounds waits for the
+migration advisory lock and for history-table locks needed before a migration can
+commit, including the history lock needed to load history and the write lock for
+a transactional migration. Its default is `None`, which adds no bound; a zero
+duration expires immediately after an initial advisory-lock attempt. Expiry
+returns `SchemalaneError::LockWaitTimeout`, naming the lock and the blocking
+backend (or prepared transaction gid when available). A timeout while a
+transactional migration is still pending rolls back its SQL and history row. For
+a non-transactional migration, Schemalane checks the history write lock before
+running the file, so a blocked lock prevents its effects; once execution has
+committed effects, writing its history row waits without this bound.
+
+On history-table waits, this duration works alongside
+`with_history_lock_timeout` and the PostgreSQL session or script `lock_timeout`;
+the shortest active bound applies. The delegated-history setting applies to its
+`ACCESS EXCLUSIVE` lock and only when delegated history ownership is enabled.
+`with_lock_wait_timeout` is a core configuration API and has no CLI flag (the
+CLI exposes `--history-lock-timeout` for the delegated-history bound). In
+`up_with_hooks`, a fired `CancelToken` is checked during advisory and bounded
+history-lock waits; cancellation ends a watched history wait in lock-timeout
+slices and returns `Cancelled` rather than waiting for the configured deadline.
+
 When a SQL script commits possible database effects before its final
 transaction, the last transaction temporarily disables `lock_timeout` while
 taking the history lock. Later statements keep the script's timeout, and other
