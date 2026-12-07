@@ -176,18 +176,18 @@ pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> Result<bool, Sc
         Node::VacuumStmt(vacuum) => vacuum.is_vacuumcmd,
         Node::ReindexStmt(reindex) => {
             let kind = reindex.kind;
+            let mut concurrently = false;
+            for param in &reindex.params {
+                if let Some(Node::DefElem(option)) = param.node.as_ref() {
+                    concurrently |= reindex_concurrently_enabled(option)?;
+                }
+            }
             if kind == protobuf::ReindexObjectType::ReindexObjectSchema as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectDatabase as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectSystem as i32
             {
                 true
             } else {
-                let mut concurrently = false;
-                for param in &reindex.params {
-                    if let Some(Node::DefElem(option)) = param.node.as_ref() {
-                        concurrently |= reindex_concurrently_enabled(option)?;
-                    }
-                }
                 concurrently
             }
         }
@@ -298,6 +298,30 @@ mod tests {
                 resolve_sql_transaction_mode(&statements, "V1__reindex.sql"),
                 Err(crate::SchemalaneError::Validation(_))
             ));
+        }
+    }
+
+    #[test]
+    fn reindex_schema_and_database_validate_concurrently_values() {
+        for sql in [
+            "REINDEX (CONCURRENTLY 2) SCHEMA public;",
+            "REINDEX (CONCURRENTLY yes) DATABASE d;",
+        ] {
+            let statements = parse_sql_migration(sql).expect("parse");
+            assert!(matches!(
+                resolve_sql_transaction_mode(&statements, "V1__reindex.sql"),
+                Err(crate::SchemalaneError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn reindex_schema_and_database_remain_non_transactional() {
+        for sql in [
+            "REINDEX SCHEMA public;",
+            "REINDEX (CONCURRENTLY false) SCHEMA public;",
+        ] {
+            assert_transaction_mode(sql, SqlTransactionMode::NonTransactional);
         }
     }
 
