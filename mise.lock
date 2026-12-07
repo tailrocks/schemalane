@@ -150,14 +150,6 @@ backend = "github:tailrocks/velnor-new"
 specifiers = ["tools-v0.1.116"]
 
 [tools."github:tailrocks/velnor-new".options]
-asset_pattern = "velnor-gen-*-unknown-linux-musl.tar.gz"
-
-[[tools."github:tailrocks/velnor-new"]]
-version = "tools-v0.1.116"
-backend = "github:tailrocks/velnor-new"
-specifiers = ["tools-v0.1.116"]
-
-[tools."github:tailrocks/velnor-new".options]
 asset_pattern = "velnor-gen-x86_64-unknown-linux-musl.tar.gz"
 
 [tools."github:tailrocks/velnor-new"."platforms.linux-x64"]
