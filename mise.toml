@@ -2,7 +2,7 @@ min_version = "2026.11.10"
 
 [tools]
 hk = "2.15.0"
-kingfisher = "v2.20.0"
+kingfisher = "v2.21.0"
 betterleaks = "v1.10.1"
 gitleaks = "8.30.1"
 rust = { version = "1.100.1", profile = "minimal", components = [
@@ -14,8 +14,8 @@ rust = { version = "1.100.1", profile = "minimal", components = [
 ], mr_boxington = true }
 mr-boxington = "1.32.0"
 cargo-binstall = "1.29.0"
-cargo-deny = "0.20.2"
-rumdl = "v0.3.10"
+cargo-deny = "0.22.2"
+rumdl = "v0.3.11"
 # jactionlint shells out to shellcheck for `run:` steps; shellcheck also lints the repo's shell scripts.
 jactionlint = "v2.7.1"
 shellcheck = "0.12.0"
