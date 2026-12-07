@@ -1,6 +1,6 @@
 # Generator input for velnor-gen. Run `velnor-gen --root . generate` after a change.
 # The repository is public: every job runs on a GitHub-hosted runner.
-runner = "ubuntu-latest"
+runner = "ubuntu-26.04"
 hosted = true
 required_check = "Required"
 default_branch = "main"
