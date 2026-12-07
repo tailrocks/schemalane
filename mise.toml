@@ -12,7 +12,7 @@ rust = { version = "1.100.1", profile = "minimal", components = [
   "aarch64-unknown-linux-gnu",
   "x86_64-unknown-linux-gnu",
 ], mr_boxington = true }
-mr-boxington = "1.32.0"
+mr-boxington = "2.0.1"
 cargo-binstall = "1.29.0"
 cargo-deny = "0.20.2"
 rumdl = "v0.3.10"
