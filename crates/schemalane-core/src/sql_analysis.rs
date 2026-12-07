@@ -202,4 +202,58 @@ mod tests {
             SqlTransactionMode::NonTransactional
         );
     }
+
+    #[test]
+    fn reindex_concurrently_table_is_non_transactional() {
+        assert_transaction_mode(
+            "REINDEX (CONCURRENTLY) TABLE public.t;",
+            SqlTransactionMode::NonTransactional,
+        );
+    }
+
+    #[test]
+    fn reindex_verbose_index_is_transactional() {
+        assert_transaction_mode(
+            "REINDEX (VERBOSE) INDEX public.i;",
+            SqlTransactionMode::Transactional,
+        );
+    }
+
+    #[test]
+    fn reindex_verbose_table_is_transactional() {
+        assert_transaction_mode(
+            "REINDEX (VERBOSE) TABLE public.t;",
+            SqlTransactionMode::Transactional,
+        );
+    }
+
+    #[test]
+    fn reindex_verbose_concurrently_index_is_non_transactional() {
+        assert_transaction_mode(
+            "REINDEX (VERBOSE, CONCURRENTLY) INDEX public.i;",
+            SqlTransactionMode::NonTransactional,
+        );
+    }
+
+    #[test]
+    fn reindex_legacy_index_concurrently_is_non_transactional() {
+        assert_transaction_mode(
+            "REINDEX INDEX CONCURRENTLY public.i;",
+            SqlTransactionMode::NonTransactional,
+        );
+    }
+
+    #[test]
+    fn reindex_index_without_options_is_transactional() {
+        assert_transaction_mode("REINDEX INDEX public.i;", SqlTransactionMode::Transactional);
+    }
+
+    fn assert_transaction_mode(sql: &str, expected: SqlTransactionMode) {
+        let statements = parse_sql_migration(sql).expect("parse");
+
+        assert_eq!(
+            resolve_sql_transaction_mode(&statements, "V1__reindex.sql").expect("resolve"),
+            expected
+        );
+    }
 }
