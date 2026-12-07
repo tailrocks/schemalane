@@ -87,11 +87,22 @@ fn fmt_column_ref(cr: &ColumnRef) -> Result<String, FormatError> {
 // ── FuncCall ────────────────────────────────────────────────────────────────
 
 pub(crate) fn fmt_func_call(fc: &FuncCall) -> Result<String, FormatError> {
+    let is_qualified = fc.funcname.len() > 1;
     let name_parts: Vec<String> = fc
         .funcname
         .iter()
-        .filter_map(|n| match n.node.as_ref() {
-            Some(Node::String(s)) => Some(s.sval.clone()),
+        .enumerate()
+        .filter_map(|(index, n)| match n.node.as_ref() {
+            Some(Node::String(s)) => {
+                let position = if !is_qualified {
+                    FunctionNamePosition::Unqualified
+                } else if index == 0 {
+                    FunctionNamePosition::QualifiedFirst
+                } else {
+                    FunctionNamePosition::QualifiedAttribute
+                };
+                Some(quote_function_identifier(&s.sval, position))
+            }
             _ => None,
         })
         .collect();
@@ -530,6 +541,72 @@ fn map_pg_catalog_type(name: &str) -> Option<&'static str> {
 }
 
 // ── Identifier quoting ──────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum FunctionNamePosition {
+    Unqualified,
+    QualifiedFirst,
+    QualifiedAttribute,
+}
+
+fn quote_function_identifier(ident: &str, position: FunctionNamePosition) -> String {
+    // `scan_tokens` treats quotes and other syntax as part of the SQL spelling,
+    // not as characters in an identifier. Only scan spellings that are already
+    // plain lowercase identifiers, so a scanner IDENT can never erase or fold
+    // characters from the AST name.
+    let has_plain_spelling = !ident.is_empty()
+        && ident
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_lowercase() || character == '_')
+        && ident.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        });
+
+    let can_be_bare = has_plain_spelling
+        && pg_query::scan_tokens(ident).is_ok_and(|tokens| {
+            let [token] = tokens.as_slice() else {
+                return false;
+            };
+
+            if token.start != 0 || i32::try_from(ident.len()).ok() != Some(token.end) {
+                return false;
+            }
+
+            let Ok(keyword_kind) = pg_query::protobuf::KeywordKind::try_from(token.keyword_kind)
+            else {
+                return false;
+            };
+
+            let Ok(token_kind) = pg_query::protobuf::Token::try_from(token.token) else {
+                return false;
+            };
+
+            match keyword_kind {
+                pg_query::protobuf::KeywordKind::NoKeyword => {
+                    token_kind == pg_query::protobuf::Token::Ident
+                }
+                pg_query::protobuf::KeywordKind::UnreservedKeyword => true,
+                pg_query::protobuf::KeywordKind::ColNameKeyword => matches!(
+                    position,
+                    FunctionNamePosition::QualifiedFirst | FunctionNamePosition::QualifiedAttribute
+                ),
+                pg_query::protobuf::KeywordKind::TypeFuncNameKeyword => matches!(
+                    position,
+                    FunctionNamePosition::Unqualified | FunctionNamePosition::QualifiedAttribute
+                ),
+                pg_query::protobuf::KeywordKind::ReservedKeyword => {
+                    matches!(position, FunctionNamePosition::QualifiedAttribute)
+                }
+            }
+        });
+
+    if can_be_bare {
+        ident.to_owned()
+    } else {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    }
+}
 
 pub(crate) fn quote_identifier(ident: &str) -> String {
     let plain = !ident.is_empty()
