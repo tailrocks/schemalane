@@ -129,6 +129,12 @@ pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> bool {
             kind == protobuf::ReindexObjectType::ReindexObjectSchema as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectDatabase as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectSystem as i32
+                || reindex.params.iter().any(|param| {
+                    matches!(
+                        param.node.as_ref(),
+                        Some(Node::DefElem(option)) if option.defname == "concurrently"
+                    )
+                })
         }
         Node::DiscardStmt(discard) => discard.target == protobuf::DiscardMode::DiscardAll as i32,
         Node::AlterSystemStmt(_)
@@ -180,4 +186,20 @@ pub(crate) fn resolve_sql_transaction_mode(
     } else {
         SqlTransactionMode::Transactional
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SqlTransactionMode, parse_sql_migration, resolve_sql_transaction_mode};
+
+    #[test]
+    fn reindex_index_concurrently_is_non_transactional() {
+        let sql = "REINDEX (CONCURRENTLY) INDEX public.idx_wallets_address;";
+        let statements = parse_sql_migration(sql).expect("parse");
+
+        assert_eq!(
+            resolve_sql_transaction_mode(&statements, "V1__reindex.sql").expect("resolve"),
+            SqlTransactionMode::NonTransactional
+        );
+    }
 }
