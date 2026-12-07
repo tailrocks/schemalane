@@ -75,6 +75,11 @@
               "manifest": null
             },
             {
+              "name": "tokio-util",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
               "name": "tempfile",
               "kind": "dev",
               "manifest": null
@@ -175,6 +180,36 @@
               "requires_features": false
             },
             {
+              "name": "history_validation",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_validation.rs",
+              "requires_features": false
+            },
+            {
+              "name": "history_write",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_write.rs",
+              "requires_features": false
+            },
+            {
+              "name": "lock_wait",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/lock_wait.rs",
+              "requires_features": false
+            },
+            {
               "name": "postgres_integration",
               "kinds": [
                 "test"
@@ -192,6 +227,26 @@
               "tests": true,
               "doctest": false,
               "source": "crates/schemalane-core/tests/prop_migrations.rs",
+              "requires_features": false
+            },
+            {
+              "name": "run_control",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/run_control.rs",
+              "requires_features": false
+            },
+            {
+              "name": "run_path",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/run_path.rs",
               "requires_features": false
             },
             {
@@ -463,13 +518,13 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "fd85de3b748127d10e17febc18f2760e673273418584e2cb4f1218a850e58ce9",
+    "Cargo.toml": "5df81e5b460b2a9f5bd22e813d9bd2b4dd0d6178c057b08f686dee3e65baf03e",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "236c4f32ae1c2e8cb4053f0dec2f6b8285a9ca491ff350357b7eba741a515c35",
-    "crates/schemalane-core/Cargo.toml": "de59c85ee7c9109896bc80bc06ac66f95f5256d4b19afb8c019bc01a3aaf82b7",
+    "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
+    "crates/schemalane-core/Cargo.toml": "3c9ee056eaea1776ba023328df6ab3857a0769ad851be97cd355f90e0df2bf98",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
-    "crates/schemalane-macros/Cargo.toml": "3ebd554246a63859a4998ae8e2dd509b5f4b38ba8017c5d52b16a63a1bdc5296",
+    "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "3ce401793b9cfca3341c0837346ae590b88652b14a28b74ff77a867b48a6e0c5"
+  "layout": "c57cc6b39af9f56162586afeb0a4b87a981c11cbecf96f1702c83f85155b8fd7"
 }
