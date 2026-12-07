@@ -228,18 +228,31 @@ committed effects, writing its history row waits without this bound.
 
 On history-table waits, this duration works alongside
 `with_history_lock_timeout` and the PostgreSQL session or script `lock_timeout`;
-the shortest active bound applies. The delegated-history setting applies to its
+for waits that can still give up, the shortest active bound applies. If a SQL
+script has already committed possible database effects, including a prefix of
+read-only autocommit statements, its final history write temporarily sets
+`lock_timeout` to 0. Neither `with_lock_wait_timeout` nor the delegated-history
+timeout bounds that final lock wait, so the migration runner can wait
+indefinitely for the history lock; operators should account for that when
+handling scripts with a committed prefix. The delegated-history setting applies to its
 `ACCESS EXCLUSIVE` lock and only when delegated history ownership is enabled.
-`with_lock_wait_timeout` is a core configuration API and has no CLI flag (the
-CLI exposes `--history-lock-timeout` for the delegated-history bound). In
+`with_lock_wait_timeout` is a core configuration API and has no CLI flag. The
+CLI exposes `--history-lock-timeout` for the delegated-history bound; its value
+uses PostgreSQL duration syntax: a number with an optional unit (`us`, `ms`,
+`s`, `min`, `h`, or `d`). A bare number means milliseconds, and `0` means no
+timeout. For example, `--history-lock-timeout 5s`. In
 `up_with_hooks`, a fired `CancelToken` is checked during advisory and bounded
 history-lock waits; cancellation ends a watched history wait in lock-timeout
 slices and returns `Cancelled` rather than waiting for the configured deadline.
 
 When a SQL script commits possible database effects before its final
 transaction, the last transaction temporarily disables `lock_timeout` while
-taking the history lock. Later statements keep the script's timeout, and other
-timeout settings still apply.
+taking the history lock. This occurs when the script has committed a prefix
+that may have persisted effects, including read-only autocommit statements;
+neither `with_lock_wait_timeout` nor `with_history_lock_timeout` bounds this
+final wait. Operators should expect it can wait indefinitely for the history
+lock. Later statements keep the script's timeout, and other timeout settings
+still apply.
 
 See the [0.5.0 release notes](CHANGELOG.md#050---2026-12-02) for the complete
 list of breaking changes.
