@@ -4,33 +4,69 @@ All notable changes to Schemalane are documented here.
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-02
-
 ### Added
+
+- `SchemalaneMigrator::up_with_hooks` with `MigrationHooks` (`before_migration`,
+  and `before_commit` inside the migration transaction after the history row),
+  a `CancelToken` that stops the run before every statement and cancels a
+  running statement with `pg_cancel_backend` until it ends, and the migration
+  session's `BackendInfo` pid. A hook error refuses the migration and rolls it
+  back. The run needs a pool of at least two connections; a cancel that cannot
+  be sent reaches `MigrationObserver::on_cancel_failed`. Cancelling a
+  non-transactional `CREATE INDEX CONCURRENTLY` leaves an invalid index that
+  needs a manual `DROP INDEX CONCURRENTLY` (see the design note).
+  `MigrationStarted`, `MigrationFinished` and `MigrationFailed` carry
+  `backend_pid`. `SchemalaneError` gains `HookRefused` and `Cancelled`. See
+  `plans/designs/run-control.md`.
+- `SchemalaneConfig::with_lock_wait_timeout` bounds how long a run waits for the
+  migration advisory lock and for a history-table lock taken before a migration can
+  commit. When the wait expires, `SchemalaneError::LockWaitTimeout` names the lock and
+  the blocking backend; a transactional migration rolls back and leaves no history row.
+  Before, the advisory-lock wait had no bound. A history write that follows committed
+  work still never gives up.
+
 
 - `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
   bound the wait for the `ACCESS EXCLUSIVE` lock that delegated history
-  ownership takes on the history table. An open `SELECT` holds `ACCESS SHARE`
-  and can delay that lock without a bound. The flag requires
-  `--allow-delegated-history-owner` and rejects a value that is not a
-  PostgreSQL `lock_timeout` when the arguments are parsed. Deferred commands
-  refuse delegated ownership, so the bound never applies to them. When the wait
-  expires, the error names the backend pid that still holds the lock, or the
-  prepared transaction gid when that transaction holds it. The attempt leaves
-  history unchanged, and later statements keep the previous `lock_timeout`.
-  A non-transactional SQL migration or a Rust migration records its history row
+  ownership takes on the history table. The flag requires
+  `--allow-delegated-history-owner`. Its value checks only the format when the
+  arguments are parsed; PostgreSQL itself then rejects values it does not
+  accept (for example, fractions before PostgreSQL 12), and that failure is
+  reported as a configuration error. A value of `0` means no timeout, but the
+  pre-run lock check still waits without a bound. The library setter does not
+  require delegated ownership; without `with_allow_delegated_history_owner(true)`
+  it sets no bound and reports no error. Deferred commands refuse delegated
+  ownership, so the bound never applies to them.
+
+#### Behaviour
+
+- An open `SELECT` holds `ACCESS SHARE` and can delay the history lock without a
+  bound. When the wait expires, the error names the backend pid that still holds
+  the lock, or the prepared transaction gid when that transaction holds it. The
+  error lists granted holders only; a queued waiter can be the root blocker and
+  may not appear.
+- A non-transactional SQL migration or a Rust migration records its history row
   after it ran. Schemalane takes and releases the lock before the migration, so a
-  holder stops the run before any effect. The subsequent history write waits
-  without a lock timeout after it starts a transaction and clears the applicable
-  timeouts with `SET LOCAL`. A failure supplies the expected row values.
-  Recover only after revalidating the original trusted relation under lock.
-  An unconfirmed COMMIT also requires checking the expected rank and row
-  on a fresh trusted connection.
-  If the executor leaves an open transaction or its final state cannot be
-  determined, reconcile its effects and history before retrying.
-  After a SQL script commits possible database effects, the final history lock
+  holder stops the run before any effect.
+- The subsequent history write waits without a lock timeout after it starts a
+  transaction and clears the applicable timeouts with `SET LOCAL`.
+- After a SQL script commits possible database effects, the final history lock
   wait temporarily disables `lock_timeout` and restores it before the script
-  continues.
+  continues. A script that starts with read-only autocommit statements counts
+  them as a committed prefix, so its bound is not applied.
+
+#### Recovery
+
+- An expired wait leaves history unchanged, and later statements keep the
+  previous `lock_timeout`.
+- A failure in the history write supplies the expected row values. Recover only
+  after revalidating the original trusted relation under lock. An unconfirmed
+  COMMIT also requires checking the expected rank and row on a fresh trusted
+  connection.
+- If the executor leaves an open transaction or its final state cannot be
+  determined, reconcile its effects and history before retrying.
+- The new error variants (`HistoryLockTimeout`, `MigrationEffectsUnknown`,
+  `AppliedNotRecorded`, `HistoryCommitUnknown`) are the ones to match on.
 
 ### Changed
 
@@ -51,12 +87,38 @@ All notable changes to Schemalane are documented here.
 
 ### Fixed
 
+- A fired `CancelToken` now interrupts a run that waits for a history-table lock. The
+  wait runs as 200 ms `lock_timeout` slices and the token is checked between them, so
+  the run ends with `Cancelled` within about that time, without a second connection or
+  `pg_cancel_backend`, and a transactional migration leaves no history row. Before, a
+  run blocked on that lock ignored the token until the lock was granted.
+- Review fixes for `up_with_hooks`:
+  - Two runs on a pool of two connections can no longer deadlock: the run takes the
+    migration session first and, if the cancel connection is not free within 100 ms,
+    gives the session back and starts over instead of holding half of the pair.
+  - A `before_commit` hook that handles its own SQL error and returns `Ok` left the
+    transaction aborted, and the run reported the rolled-back migration as applied. The
+    run now checks the transaction after the hook and refuses with `HookRefused`.
+  - A transactional Rust migration that committed its own work and returned `Ok` after
+    the token fired was classified as rolled back, so no failed history row was written
+    and a retry repeated its work. The run now asks the server first, like the error path.
+  - A token fired in `on_migration_start` no longer lets a Rust executor run, and a token
+    fired in `on_sql_statement_start` no longer lets that statement be sent; the started
+    statement event is closed with a failed event.
+  - The history lock check that precedes a non-transactional SQL or Rust migration now also
+    runs when `lock_wait_timeout` is set or a cancel token can fire, not only for the
+    delegated-owner `history_lock_timeout`, so an already blocked history write stops the
+    run before the migration's effects.
+
 - Accept a table or column `SELECT` grant on migration history for another
   role, including `PUBLIC` and a grant created by default privileges.
   Schemalane rejects `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`,
   `TRIGGER`, `MAINTAIN`, and a grant option on any privilege. Schema `CREATE`
   checks are the same as in 0.5.0. This relaxes the 0.5.0 rule that revoked
   table and column grants from roles other than the history owner and runner.
+- Reject a Rust migration whose transaction aborted. Schemalane checks the
+  transaction before `COMMIT`. A migration that caught a SQL error and returned
+  success now fails, and no success history row is written.
 
 ## [0.5.0] - 2026-12-02
 

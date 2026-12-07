@@ -75,6 +75,11 @@
               "manifest": null
             },
             {
+              "name": "tokio-util",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
               "name": "tempfile",
               "kind": "dev",
               "manifest": null
@@ -195,6 +200,16 @@
               "requires_features": false
             },
             {
+              "name": "lock_wait",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/lock_wait.rs",
+              "requires_features": false
+            },
+            {
               "name": "postgres_integration",
               "kinds": [
                 "test"
@@ -212,6 +227,16 @@
               "tests": true,
               "doctest": false,
               "source": "crates/schemalane-core/tests/prop_migrations.rs",
+              "requires_features": false
+            },
+            {
+              "name": "run_control",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/run_control.rs",
               "requires_features": false
             },
             {
@@ -493,13 +518,13 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "da8a35ca35b39928555d998a3573ad1851f5a4380cf24a6e8b0455e924b71d99",
+    "Cargo.toml": "5e4747effb149ab2c60d026fa820afac655ac3c3451e8bec8d9c216656d06d1a",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
     "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
-    "crates/schemalane-core/Cargo.toml": "f982d6c044d8fbd24df373791889966d6ab50963882b49762f25e52561822eef",
+    "crates/schemalane-core/Cargo.toml": "3c9ee056eaea1776ba023328df6ab3857a0769ad851be97cd355f90e0df2bf98",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
-    "crates/schemalane-macros/Cargo.toml": "5cc7231035aaa4076edc0b91eb2b5689647140375e782b757eddcdc52bb28bde",
+    "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "e46eccfa0b7f101d066af63ded7873d6c6c60e4a5620ffd055a2ba0cffcace0e"
+  "layout": "c57cc6b39af9f56162586afeb0a4b87a981c11cbecf96f1702c83f85155b8fd7"
 }
