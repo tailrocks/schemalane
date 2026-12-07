@@ -490,6 +490,42 @@ Schemalane acquires a single PostgreSQL advisory lock for the full migration ses
 - Acquire lock before reading history and applying migrations.
 - Release lock after completion (or on error via cleanup path).
 
+The core configuration `SchemalaneConfig::with_lock_wait_timeout` optionally
+bounds waiting for this advisory lock and for history-table locks taken before a
+migration can commit, including history loading and the transactional
+migration's history write lock. The default `None` adds no bound. A zero duration
+is an immediate deadline after an initial advisory-lock attempt. Expiry returns
+`SchemalaneError::LockWaitTimeout`, which names the lock and the blocking backend
+(or prepared transaction gid when available).
+
+For a transactional migration, expiry before commit rolls back the migration
+and its history row. A non-transactional migration checks its history write lock
+before running, so a blocked lock prevents the file from running; after
+non-transactional effects have committed, recording its history row waits without
+this bound. On history-table waits that can still give up,
+`with_history_lock_timeout` and PostgreSQL's session or script `lock_timeout`
+also apply, and the shortest active bound wins. If a SQL script has committed a
+prefix that may have persisted database effects, including a prefix of read-only
+autocommit statements, the final history write temporarily sets `lock_timeout`
+to 0. Neither `with_lock_wait_timeout` nor `with_history_lock_timeout` bounds
+that final lock wait, so an operator should expect the runner can wait
+indefinitely for the history lock. The delegated-history timeout bounds its
+`ACCESS EXCLUSIVE` lock for delegated history ownership. The CLI exposes that
+setting as `--history-lock-timeout`, but does not expose
+`with_lock_wait_timeout`.
+
+The `--history-lock-timeout` value uses PostgreSQL duration syntax: a number
+with an optional unit (`us`, `ms`, `s`, `min`, `h`, or `d`). A bare number means
+milliseconds, and `0` means no timeout. For example,
+`--history-lock-timeout 5s`. The CLI accepts digits with at most one decimal
+point; it rejects a missing number, multiple decimal points, and units outside
+that list.
+
+`up_with_hooks` checks its `CancelToken` while waiting for the advisory lock and
+for history-table locks that can still give up. A cancellation ends a watched
+history wait between lock-timeout slices and returns `Cancelled`; it does not
+wait for the configured deadline.
+
 ## 6. History Table (Flyway-Compatible)
 
 Default fully-qualified table name:
