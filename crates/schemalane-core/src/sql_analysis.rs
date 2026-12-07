@@ -178,8 +178,10 @@ pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> Result<bool, Sc
             let kind = reindex.kind;
             let mut concurrently = false;
             for param in &reindex.params {
-                if let Some(Node::DefElem(option)) = param.node.as_ref() {
-                    concurrently |= reindex_concurrently_enabled(option)?;
+                if let Some(Node::DefElem(option)) = param.node.as_ref()
+                    && option.defname == "concurrently"
+                {
+                    concurrently = reindex_concurrently_enabled(option)?;
                 }
             }
             if kind == protobuf::ReindexObjectType::ReindexObjectSchema as i32
@@ -298,6 +300,37 @@ mod tests {
                 resolve_sql_transaction_mode(&statements, "V1__reindex.sql"),
                 Err(crate::SchemalaneError::Validation(_))
             ));
+        }
+    }
+
+    #[test]
+    fn reindex_index_concurrently_uses_last_option_value() {
+        assert_transaction_mode(
+            "REINDEX (CONCURRENTLY true, CONCURRENTLY false) INDEX public.i;",
+            SqlTransactionMode::Transactional,
+        );
+        assert_transaction_mode(
+            "REINDEX (CONCURRENTLY false, CONCURRENTLY true) INDEX public.i;",
+            SqlTransactionMode::NonTransactional,
+        );
+    }
+
+    #[test]
+    fn reindex_index_concurrently_validates_every_option() {
+        // An invalid value is rejected wherever it appears, so neither a
+        // first-only nor a last-only validator passes this test.
+        for sql in [
+            "REINDEX (CONCURRENTLY true, CONCURRENTLY 2) INDEX public.i;",
+            "REINDEX (CONCURRENTLY 2, CONCURRENTLY true) INDEX public.i;",
+        ] {
+            let statements = parse_sql_migration(sql).expect("parse");
+            assert!(
+                matches!(
+                    resolve_sql_transaction_mode(&statements, "V1__reindex.sql"),
+                    Err(crate::SchemalaneError::Validation(_))
+                ),
+                "{sql}"
+            );
         }
     }
 
