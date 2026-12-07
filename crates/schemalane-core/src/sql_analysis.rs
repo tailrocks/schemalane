@@ -113,54 +113,83 @@ fn offset_to_line(full_sql: &str, stmt_slice: &str) -> u64 {
         + 1) as u64
 }
 
-fn reindex_concurrently_enabled(option: &protobuf::DefElem) -> bool {
+fn reindex_concurrently_enabled(option: &protobuf::DefElem) -> Result<bool, SchemalaneError> {
     use protobuf::{a_const::Val, node::Node};
 
     if option.defname != "concurrently" {
-        return false;
+        return Ok(false);
     }
     let Some(argument) = option.arg.as_deref() else {
-        return true;
+        return Ok(true);
     };
-    let word = |text: &str| {
-        matches!(
-            text.to_ascii_lowercase().as_str(),
-            "true" | "on" | "1" | "yes"
-        )
+    let invalid = || {
+        SchemalaneError::Validation(format!(
+            "invalid value for REINDEX CONCURRENTLY option: {}",
+            argument
+                .node
+                .as_ref()
+                .map_or("unknown value", |_| "unsupported value")
+        ))
     };
     match argument.node.as_ref() {
-        Some(Node::Boolean(value)) => value.boolval,
-        Some(Node::Integer(value)) => value.ival == 1,
-        Some(Node::String(value)) => word(&value.sval),
-        Some(Node::AConst(value)) => match value.val.as_ref() {
-            Some(Val::Boolval(value)) => value.boolval,
-            Some(Val::Ival(value)) => value.ival == 1,
-            Some(Val::Sval(value)) => word(&value.sval),
-            _ => false,
+        Some(Node::Boolean(value)) => Ok(value.boolval),
+        Some(Node::Integer(value)) => match value.ival {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid()),
         },
-        _ => false,
+        Some(Node::String(value)) => match value.sval.to_ascii_lowercase().as_str() {
+            "true" | "on" => Ok(true),
+            "false" | "off" => Ok(false),
+            _ => Err(invalid()),
+        },
+        Some(Node::AConst(value)) => match value.val.as_ref() {
+            Some(Val::Boolval(value)) => Ok(value.boolval),
+            Some(Val::Ival(value)) => match value.ival {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(invalid()),
+            },
+            Some(Val::Sval(value)) => match value.sval.to_ascii_lowercase().as_str() {
+                "true" | "on" => Ok(true),
+                "false" | "off" => Ok(false),
+                _ => Err(invalid()),
+            },
+            _ => Err(invalid()),
+        },
+        _ => Err(invalid()),
     }
 }
 
-pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> bool {
+pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> Result<bool, SchemalaneError> {
     use protobuf::node::Node;
 
-    let Some(node) = &stmt.node else { return false };
-    let Some(node_inner) = &node.node else {
-        return false;
+    let Some(node) = &stmt.node else {
+        return Ok(false);
     };
-    match node_inner {
+    let Some(node_inner) = &node.node else {
+        return Ok(false);
+    };
+    Ok(match node_inner {
         Node::IndexStmt(index) => index.concurrent,
         Node::DropStmt(drop) => drop.concurrent,
         Node::VacuumStmt(vacuum) => vacuum.is_vacuumcmd,
         Node::ReindexStmt(reindex) => {
             let kind = reindex.kind;
-            kind == protobuf::ReindexObjectType::ReindexObjectSchema as i32
+            if kind == protobuf::ReindexObjectType::ReindexObjectSchema as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectDatabase as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectSystem as i32
-                || reindex.params.iter().any(|param| {
-                    matches!(param.node.as_ref(), Some(Node::DefElem(option)) if reindex_concurrently_enabled(option))
-                })
+            {
+                true
+            } else {
+                let mut concurrently = false;
+                for param in &reindex.params {
+                    if let Some(Node::DefElem(option)) = param.node.as_ref() {
+                        concurrently |= reindex_concurrently_enabled(option)?;
+                    }
+                }
+                concurrently
+            }
         }
         Node::DiscardStmt(discard) => discard.target == protobuf::DiscardMode::DiscardAll as i32,
         Node::AlterSystemStmt(_)
@@ -171,7 +200,7 @@ pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> bool {
         | Node::DropTableSpaceStmt(_)
         | Node::DropSubscriptionStmt(_) => true,
         _ => false,
-    }
+    })
 }
 
 pub(crate) fn resolve_sql_transaction_mode(
@@ -188,7 +217,7 @@ pub(crate) fn resolve_sql_transaction_mode(
                 "{script} imports a transaction snapshot. Remove SET TRANSACTION SNAPSHOT so history validation can see current PostgreSQL catalog state"
             )));
         }
-        let slot = if is_non_transactional(statement) {
+        let slot = if is_non_transactional(statement)? {
             &mut first_non_transactional_line
         } else {
             &mut first_transactional_line
@@ -241,12 +270,34 @@ mod tests {
     }
 
     #[test]
+    fn reindex_index_concurrently_integer_one_is_non_transactional() {
+        assert_transaction_mode(
+            "REINDEX (CONCURRENTLY 1) INDEX public.i;",
+            SqlTransactionMode::NonTransactional,
+        );
+    }
+
+    #[test]
     fn reindex_index_concurrently_true_values_are_non_transactional() {
         for sql in [
             "REINDEX (CONCURRENTLY true) INDEX public.i;",
             "REINDEX (CONCURRENTLY on) INDEX public.i;",
         ] {
             assert_transaction_mode(sql, SqlTransactionMode::NonTransactional);
+        }
+    }
+
+    #[test]
+    fn reindex_index_concurrently_rejects_invalid_values() {
+        for sql in [
+            "REINDEX (CONCURRENTLY 2) INDEX public.i;",
+            "REINDEX (CONCURRENTLY 'yes') INDEX public.i;",
+        ] {
+            let statements = parse_sql_migration(sql).expect("parse");
+            assert!(matches!(
+                resolve_sql_transaction_mode(&statements, "V1__reindex.sql"),
+                Err(crate::SchemalaneError::Validation(_))
+            ));
         }
     }
 
