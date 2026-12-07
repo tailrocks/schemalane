@@ -101,12 +101,19 @@ pub(crate) fn fmt_func_call(fc: &FuncCall) -> Result<String, FormatError> {
         return Ok(format!("{funcname}(*)"));
     }
 
-    let mut args_str = fc
+    let mut args = fc
         .args
         .iter()
         .map(fmt_node)
-        .collect::<Result<Vec<_>, _>>()?
-        .join(", ");
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if fc.func_variadic
+        && let Some(last_arg) = args.last_mut()
+    {
+        *last_arg = format!("VARIADIC {last_arg}");
+    }
+
+    let mut args_str = args.join(", ");
 
     if fc.agg_distinct {
         args_str = format!("DISTINCT {args_str}");
