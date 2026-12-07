@@ -212,6 +212,15 @@ mod tests {
                 first_function_name_parts(&formatted),
                 "function name changed: {sql} -> {formatted}"
             );
+            assert_eq!(
+                pg_query::fingerprint(sql, 0, pg_query::FingerprintOptions::FULL_RELNAME)
+                    .unwrap()
+                    .hex,
+                pg_query::fingerprint(&formatted, 0, pg_query::FingerprintOptions::FULL_RELNAME)
+                    .unwrap()
+                    .hex,
+                "parse tree changed: {sql} -> {formatted}"
+            );
         }
     }
 
