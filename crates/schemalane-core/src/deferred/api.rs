@@ -19,6 +19,7 @@ use super::{
     DeferredRepository, DeferredStatus, DeferredVerification, FkMode, VerifiedEntry,
 };
 use crate::execute::millis_i32;
+use crate::{CancelToken, NoopMigrationHooks};
 use crate::{
     MigrationObserver, NoopMigrationObserver, RunReport, SchemalaneError, SchemalaneMigrator,
 };
@@ -70,7 +71,15 @@ impl SchemalaneMigrator {
     where
         O: MigrationObserver + ?Sized,
     {
-        self.run_up(pool, observer, Some(policy)).await
+        self.run_up(
+            pool,
+            observer,
+            Some(policy),
+            &NoopMigrationHooks,
+            &CancelToken::new(),
+            false,
+        )
+        .await
     }
 
     /// Recreates the schema like [`fresh`](Self::fresh), deferring statements that match

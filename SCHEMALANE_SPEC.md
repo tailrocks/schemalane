@@ -393,9 +393,95 @@ Before running migrations, schemalane:
 
 - Checks the PostgreSQL catalog and runs `CREATE SCHEMA "<schema>"` only when the
   configured schema is missing.
-- Sets the session `search_path` to the configured schema (`SET search_path TO "<schema>"`) on every connection used to execute a migration.
+- Prepends the configured schema to the existing session `search_path` on every
+  connection used to execute a migration.
 
 Both behaviors mirror Flyway's handling of `-schemas=<name>`. They ensure unqualified DDL in user migrations (e.g. `CREATE TABLE foo (...)`) lands in the target schema rather than `public`.
+
+**Warning:** Schemalane prepends the target schema to the session `search_path`
+for user migration SQL and keeps the connection's original entries after it.
+Ordinary migrations check none of those retained schemas. With runner-owned
+history they also accept other roles that have `CREATE` on the target schema.
+PostgreSQL resolves unqualified names across every schema on the path.
+Functions, procedures, aggregates, and operators resolve by argument types, so
+a later schema can supply an overload that matches better than an earlier one.
+With `search_path = target, public`, an existing `target.f(bigint)` does not
+stop `public.f(integer)` from handling `f(1)`. These kinds resolve by name, and
+the first schema that has the name wins: relations (tables, views, materialized
+views, sequences, indexes, foreign tables), types, collations, conversions,
+operator classes, operator families, statistics objects, and text search
+configurations, dictionaries, parsers, and templates. Casts have no schema, but
+they run functions and use types that do. A role that can create any of these
+objects in a schema on the path can make migration SQL run its code with the
+migration role's privileges.
+
+Every schema on the migration `search_path`, including the target schema, must
+meet all of these requirements:
+
+1. It has an owner you trust.
+2. No role you do not trust has `CREATE` on it, including `PUBLIC` where that
+   grant exists. Revoking `CREATE` stops new objects only, and the schema owner
+   can grant it again.
+3. You have audited its existing objects of every kind listed above and dropped
+   or recreated each one you do not trust. Audit dependencies of every object
+   the migrations use, including dependencies outside the search path, and trust
+   their owners and every role that can replace them.
+4. No untrusted role has effective `TRIGGER`, `REFERENCES`, or `MAINTAIN`
+   privilege on any table or view the migrations affect, even if it has no
+   trigger or foreign key now. Check table-level and column-level grants,
+   including grants through `PUBLIC` and role membership. Only trusted roles can
+   create or change triggers and foreign keys on those tables and views. Audit
+   each existing trigger and foreign key and their dependencies, including
+   dependencies outside the search path; trust their owners and every role that
+   can replace them. Each privilege matters for a different reason:
+   - `TRIGGER` lets a role create a trigger whose function runs when the
+     migration writes to the table.
+   - `REFERENCES` lets a role create a foreign key to the table, so the
+     migration's `DELETE`, `UPDATE`, or `TRUNCATE` on that table can fail with a
+     foreign key violation or fire the foreign key's referential actions on the
+     grantee's rows. Default expressions in those actions run as the grantee.
+   - `MAINTAIN` (PostgreSQL 17 and later) lets a role run `VACUUM`,
+     `ANALYZE`, `CLUSTER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, and
+     `LOCK TABLE`, which can run index expressions and block the migration.
+   - `SELECT`, `INSERT`, `UPDATE`, `DELETE`, and `TRUNCATE` read or change
+     the data of the table and do not run a function chosen by the grantee as
+     the migration role. Revoke them from untrusted roles to protect the data,
+     not to protect the migration.
+
+Inspect the migration connection's configured path with `SHOW search_path` and
+remove unresolved and untrusted entries from that setting before running
+migrations where possible. Separately inspect the resolved path as the
+effective migration role with `SELECT pg_catalog.current_schemas(true)`.
+Schema-qualify every function in audit SQL. An unqualified name resolves
+through the search path under audit, so a function planted in an earlier schema
+can forge the result. Run `current_schemas` first and unchanged, because
+`SET LOCAL search_path` would replace the path it reports. Run every other
+audit query in a transaction that starts with `SET LOCAL search_path =
+pg_catalog`, and still qualify its functions with `pg_catalog`. Account for
+that role's `$user` schema and its `USAGE` privilege: a configured entry absent
+from the resolved path may name a schema that does not exist or that the role
+cannot use. Neither case makes the entry harmless; it may become visible if the
+schema is created or effective roles or `USAGE` privileges change.
+
+If a configured entry for a missing schema must remain, ensure no untrusted
+role has effective `CREATE` privilege on the database to create that schema.
+For a retained entry that is hidden by missing `USAGE`, ensure only trusted
+roles can grant `USAGE` or change the effective role so the entry becomes
+visible.
+In either case, trust every role that can create or expose the schema, and
+ensure the schema, its objects, and their dependencies remain trusted throughout
+the migration run.
+
+For references that remain, schema-qualify a name only when you trust the
+referenced schema, its existing objects, and their owners. Qualification does
+not make an untrusted schema safe, and it does not cover triggers or other
+dependencies.
+
+Deferred execution already requires each recorded search-path schema to satisfy
+§2.4. Schemalane trusts the database owner as a target schema owner, including
+through `pg_database_owner` (see §6.2). Run migrations only in databases whose
+owner you trust. That owner can create objects in schemas it owns, and
+unqualified migration SQL can resolve and execute them.
 
 ## 5. PostgreSQL Locking
 
@@ -451,8 +537,50 @@ History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 Another role, including `PUBLIC`, may have table or column `SELECT` on
 history. Other table and column privileges, and a grant option on any
-privilege, may be granted only to the owner and the effective role. Delegated operations hold an `ACCESS EXCLUSIVE` relation lock
-through validation and use. PostgreSQL 17 and newer accept `MAINTAIN` for this
+privilege, may be granted only to the owner and the effective role. Delegated
+operations hold an `ACCESS EXCLUSIVE` relation lock through validation and use.
+That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the history
+table delays the migration until the reader finishes unless
+`history_lock_timeout` is set. The value is a PostgreSQL `lock_timeout`
+interval. On expiry Schemalane returns an error naming each backend pid that
+still holds the lock, or the prepared transaction gid when that transaction
+holds it, rolls the history transaction back, and leaves history unchanged. It
+restores the previous `lock_timeout` before later statements in the same
+transaction. A non-transactional SQL migration and a Rust migration write their
+history row after they ran. Schemalane takes and releases the lock before such a
+migration, so a holder stops the run before any effect. After setup succeeds,
+the history write waits for the lock without a timeout. During setup,
+Schemalane checks the connection's transaction state, starts a transaction,
+and sets `lock_timeout`, `statement_timeout`,
+`idle_in_transaction_session_timeout`, and `transaction_timeout` when
+available, to 0 with `SET LOCAL`. Inherited timeouts can interrupt setup before
+the resets take effect.
+
+If a SQL script commits possible database effects before its final
+transaction, the final history lock wait ignores both the delegated bound and
+the active `lock_timeout`. An empty or session-only prefix keeps the bound.
+Schemalane restores `lock_timeout` after acquiring the lock. Other timeouts
+still apply, and the final script transaction contains the history row.
+
+If a successful executor leaves an open transaction or the state check fails,
+`MigrationEffectsUnknown` identifies the migration and requires reconciliation
+of its effects and history before a retry or a history insert. If writing
+history fails before COMMIT after the state check succeeds,
+`AppliedNotRecorded` reports the expected values for the missing row. The
+configured name in that error does not attest to the table's binding. When
+Schemalane cannot confirm the outcome of history COMMIT, `HistoryCommitUnknown`
+also reports the table identity observed under lock before COMMIT.
+
+Stop other migration runners before recovery. On a fresh trusted connection,
+lock the original table and revalidate its identity, owner, schema binding, and
+canonical structure. Restore the original trusted relation first if the write
+rejected its binding. If you cannot establish the original binding, stop and
+reconcile the database. Keep an exact matching successful row at the expected
+rank. Record the expected row only when its rank, its version, and every
+later rank are absent. Hold the lock through any recording. A conflicting row
+or later rank requires reconciliation before the next `up`.
+
+PostgreSQL 17 and newer accept `MAINTAIN` for this
 lock, while earlier versions require `UPDATE`, `DELETE`, or `TRUNCATE` for a
 delegated role. The role also needs `USAGE` on the schema and the privileges for
 its history operation.
@@ -609,6 +737,14 @@ row, so the next run retries it. Non-transactional SQL and Rust migrations
 record a failed history row after execution and therefore have at-least-once
 semantics; those migrations must be idempotent. `repair` removes failed history
 rows without changing application objects.
+
+`up_with_hooks` adds caller control to one run: `MigrationHooks::before_migration`
+runs before a migration starts and `before_commit` runs inside its transaction
+after the history row, immediately before `COMMIT`; an error from either refuses
+the migration and rolls it back. The hooks and the migration events carry the
+backend pid of the migration session. A `CancelToken` stops the run
+before the next statement and, through `pg_cancel_backend` on a second pool
+connection reserved for the run, cancels a running statement. See `plans/designs/run-control.md`.
 
 All four usage modes (crate, embedded, CLI, and programmatic) share this core
 engine. Rustdoc owns exact signatures; this specification owns behavior.

@@ -10,6 +10,7 @@ use testcontainers::{
 pub struct Postgres<'a> {
     tag: &'a str,
     pub container_name: Option<String>,
+    pub server_args: Vec<String>,
 }
 
 pub fn postgres(tag: &str) -> Postgres<'_> {
@@ -23,6 +24,7 @@ pub fn postgres(tag: &str) -> Postgres<'_> {
     Postgres {
         tag,
         container_name: None,
+        server_args: Vec::new(),
     }
 }
 
@@ -54,7 +56,11 @@ impl Postgres<'_> {
             .with_env_var("POSTGRES_DB", "postgres")
             .with_env_var("POSTGRES_USER", "postgres")
             .with_env_var("POSTGRES_PASSWORD", "postgres")
-            .with_cmd(["-c", "fsync=off"]);
+            .with_cmd(
+                ["-c".to_owned(), "fsync=off".to_owned()]
+                    .into_iter()
+                    .chain(self.server_args.iter().cloned()),
+            );
         match &self.container_name {
             Some(name) => request.with_container_name(name),
             None => request,
