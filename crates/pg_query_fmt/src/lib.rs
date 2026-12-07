@@ -147,6 +147,44 @@ mod tests {
             .collect()
     }
 
+    fn first_target_func_call(sql: &str) -> pg_query::protobuf::FuncCall {
+        let parsed = pg_query::parse(sql, 0).expect("parse");
+        parsed.protobuf.stmts[0]
+            .stmt
+            .as_ref()
+            .and_then(|stmt| stmt.node.as_ref())
+            .and_then(|node| match node {
+                Node::SelectStmt(stmt) => stmt.target_list.first(),
+                _ => None,
+            })
+            .and_then(|target| target.node.as_ref())
+            .and_then(|node| match node {
+                Node::ResTarget(target) => target.val.as_ref(),
+                _ => None,
+            })
+            .and_then(|value| value.node.as_ref())
+            .and_then(|node| match node {
+                Node::FuncCall(call) => Some((**call).clone()),
+                _ => None,
+            })
+            .expect("SELECT target is a function call")
+    }
+
+    fn column_argument_name(arg: &pg_query::protobuf::Node) -> String {
+        arg.node
+            .as_ref()
+            .and_then(|node| match node {
+                Node::ColumnRef(column) => column.fields.first(),
+                _ => None,
+            })
+            .and_then(|field| field.node.as_ref())
+            .and_then(|node| match node {
+                Node::String(string) => Some(string.sval.clone()),
+                _ => None,
+            })
+            .expect("function argument is a column reference")
+    }
+
     #[test]
     fn round_trip_corpus() {
         for sql in [
@@ -222,6 +260,36 @@ mod tests {
                 "parse tree changed: {sql} -> {formatted}"
             );
         }
+    }
+
+    #[test]
+    fn preserves_single_variadic_function_call_argument() {
+        let input = "SELECT f(VARIADIC ARRAY[1])";
+        assert!(first_target_func_call(input).func_variadic);
+
+        let formatted = format_statement(input).expect("format");
+        assert!(formatted.contains("f(VARIADIC ARRAY[1])"));
+        assert!(first_target_func_call(&formatted).func_variadic);
+    }
+
+    #[test]
+    fn preserves_variadic_function_call_after_normal_arguments() {
+        let input = "SELECT f(first_arg, VARIADIC second_arg)";
+        let input_call = first_target_func_call(input);
+        assert_eq!(input_call.args.len(), 2);
+        assert!(input_call.func_variadic);
+        assert_eq!(column_argument_name(&input_call.args[0]), "first_arg");
+        assert_eq!(column_argument_name(&input_call.args[1]), "second_arg");
+
+        let formatted = format_statement(input).expect("format");
+        assert!(formatted.contains("f(first_arg, VARIADIC second_arg)"));
+
+        let reparsed_call = first_target_func_call(&formatted);
+        assert_eq!(reparsed_call.args.len(), 2);
+        assert!(reparsed_call.func_variadic);
+        assert_eq!(column_argument_name(&reparsed_call.args[0]), "first_arg");
+        assert_eq!(column_argument_name(&reparsed_call.args[1]), "second_arg");
+        assert_eq!(format_statement(&formatted).expect("reformat"), formatted);
     }
 
     #[test]
