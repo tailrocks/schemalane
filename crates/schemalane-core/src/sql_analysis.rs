@@ -113,6 +113,35 @@ fn offset_to_line(full_sql: &str, stmt_slice: &str) -> u64 {
         + 1) as u64
 }
 
+fn reindex_concurrently_enabled(option: &protobuf::DefElem) -> bool {
+    use protobuf::{a_const::Val, node::Node};
+
+    if option.defname != "concurrently" {
+        return false;
+    }
+    let Some(argument) = option.arg.as_deref() else {
+        return true;
+    };
+    let word = |text: &str| {
+        matches!(
+            text.to_ascii_lowercase().as_str(),
+            "true" | "on" | "1" | "yes"
+        )
+    };
+    match argument.node.as_ref() {
+        Some(Node::Boolean(value)) => value.boolval,
+        Some(Node::Integer(value)) => value.ival == 1,
+        Some(Node::String(value)) => word(&value.sval),
+        Some(Node::AConst(value)) => match value.val.as_ref() {
+            Some(Val::Boolval(value)) => value.boolval,
+            Some(Val::Ival(value)) => value.ival == 1,
+            Some(Val::Sval(value)) => word(&value.sval),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> bool {
     use protobuf::node::Node;
 
@@ -130,10 +159,7 @@ pub(crate) fn is_non_transactional(stmt: &ParsedSqlStatement) -> bool {
                 || kind == protobuf::ReindexObjectType::ReindexObjectDatabase as i32
                 || kind == protobuf::ReindexObjectType::ReindexObjectSystem as i32
                 || reindex.params.iter().any(|param| {
-                    matches!(
-                        param.node.as_ref(),
-                        Some(Node::DefElem(option)) if option.defname == "concurrently"
-                    )
+                    matches!(param.node.as_ref(), Some(Node::DefElem(option)) if reindex_concurrently_enabled(option))
                 })
         }
         Node::DiscardStmt(discard) => discard.target == protobuf::DiscardMode::DiscardAll as i32,
@@ -201,6 +227,27 @@ mod tests {
             resolve_sql_transaction_mode(&statements, "V1__reindex.sql").expect("resolve"),
             SqlTransactionMode::NonTransactional
         );
+    }
+
+    #[test]
+    fn reindex_index_concurrently_false_values_are_transactional() {
+        for sql in [
+            "REINDEX (CONCURRENTLY false) INDEX public.i;",
+            "REINDEX (CONCURRENTLY off) INDEX public.i;",
+            "REINDEX (CONCURRENTLY 0) INDEX public.i;",
+        ] {
+            assert_transaction_mode(sql, SqlTransactionMode::Transactional);
+        }
+    }
+
+    #[test]
+    fn reindex_index_concurrently_true_values_are_non_transactional() {
+        for sql in [
+            "REINDEX (CONCURRENTLY true) INDEX public.i;",
+            "REINDEX (CONCURRENTLY on) INDEX public.i;",
+        ] {
+            assert_transaction_mode(sql, SqlTransactionMode::NonTransactional);
+        }
     }
 
     #[test]
