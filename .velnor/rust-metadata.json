@@ -180,6 +180,16 @@
               "requires_features": false
             },
             {
+              "name": "history_trust_integration",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/history_trust_integration.rs",
+              "requires_features": false
+            },
+            {
               "name": "history_validation",
               "kinds": [
                 "test"
@@ -526,5 +536,5 @@
     "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "c57cc6b39af9f56162586afeb0a4b87a981c11cbecf96f1702c83f85155b8fd7"
+  "layout": "997c1cf720c8386f3de8a72c066bde8ce2955c54ff5f89fecbec7df823835d89"
 }
