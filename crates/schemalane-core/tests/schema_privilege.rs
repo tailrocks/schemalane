@@ -2566,6 +2566,10 @@ async fn missing_index_requires_table_ownership(
     )?;
     let migrator = with_delegated_history("owned_table", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    fs::write(
+        dir.path().join("V2__more_items.sql"),
+        "CREATE TABLE more_items (id int);\n",
+    )?;
     trust_history_owner(admin, runner, "owned_table", "flyway_schema_history").await?;
     admin
         .get()
@@ -2576,25 +2580,30 @@ async fn missing_index_requires_table_ownership(
              GRANT SELECT, MAINTAIN ON TABLE owned_table.flyway_schema_history TO app_runner;",
         )
         .await?;
+    let rows_before = history_row_snapshot(admin, "owned_table").await?;
     let error = migrator
         .up(runner)
         .await
         .expect_err("delegated history must already contain the success index");
     assert!(
         matches!(error, SchemalaneError::Validation(ref message)
-            if message.contains("does not match the Schemalane history table structure")),
+            if message == "\"owned_table\".\"flyway_schema_history\" is not a trusted migration history relation: the table does not match the Schemalane history table structure"),
         "{error}"
     );
     assert!(!relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
-    assert_eq!(history_rows(admin, "owned_table").await?, 1);
+    assert_eq!(
+        history_row_snapshot(admin, "owned_table").await?,
+        rows_before
+    );
     set_history_reader(admin, "owned_table", "flyway_schema_history", false).await?;
     admin
         .get()
         .await?
         .batch_execute("ALTER TABLE owned_table.flyway_schema_history OWNER TO postgres")
         .await?;
-    assert_eq!(migrator.up(admin).await?.skipped, 1);
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
     assert!(relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
+    assert_eq!(history_rows(admin, "owned_table").await?, 2);
     Ok(())
 }
 
@@ -3982,6 +3991,16 @@ async fn history_rows(pool: &Pool, schema: &str) -> Result<i64, Box<dyn Error>> 
     let sql = format!("SELECT count(*) FROM {schema}.flyway_schema_history");
     let row = pool.get().await?.query_one(&sql, &[]).await?;
     Ok(row.get(0))
+}
+
+async fn history_row_snapshot(pool: &Pool, schema: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let sql = format!(
+        "SELECT pg_catalog.row_to_json(history)::text
+         FROM {schema}.flyway_schema_history AS history
+         ORDER BY installed_rank"
+    );
+    let rows = pool.get().await?.query(&sql, &[]).await?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
 async fn history_all_succeeded(pool: &Pool, schema: &str) -> Result<bool, Box<dyn Error>> {

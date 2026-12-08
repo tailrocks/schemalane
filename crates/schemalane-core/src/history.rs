@@ -291,7 +291,7 @@ impl HistoryRepository {
         let canonical = transaction
             .query_one(
                 history_shape_query(server_version).as_ref(),
-                &[&oid, &require_success_index],
+                &[&oid, &(require_success_index || !is_owner)],
             )
             .await?
             .get::<_, Option<bool>>(0);
