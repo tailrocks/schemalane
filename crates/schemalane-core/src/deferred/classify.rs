@@ -576,8 +576,8 @@ fn classify_alter_table(
         match node.node.as_ref() {
             Some(NodeEnum::AlterTableCmd(cmd)) => cmd.def.as_deref().is_some_and(|def| {
                 def.node.as_ref().is_some_and(|node| {
-                    foreign_key(node).is_some()
-                        || matches!(node, NodeEnum::ColumnDef(column) if column.constraints.iter().any(|constraint| constraint.node.as_ref().is_some_and(|node| foreign_key(node).is_some())))
+                    foreign_key(&wrap(node.clone())).is_some()
+                        || matches!(node, NodeEnum::ColumnDef(column) if column.constraints.iter().any(|constraint| constraint.node.as_ref().is_some_and(|node| foreign_key(&wrap(node.clone())).is_some())))
                 })
             }),
             _ => false,
@@ -699,7 +699,7 @@ fn classify_create_table(
     let defer_keys = create_keys_deferrable(create, policy);
     if defer_keys && !policy.foreign_keys && create.table_elts.iter().any(|element| {
         foreign_key(element).is_some()
-            || matches!(element.node.as_ref(), Some(NodeEnum::ColumnDef(column)) if column.constraints.iter().any(|constraint| constraint.node.as_ref().is_some_and(|node| foreign_key(node).is_some())))
+            || matches!(element.node.as_ref(), Some(NodeEnum::ColumnDef(column)) if column.constraints.iter().any(|constraint| constraint.node.as_ref().is_some_and(|node| foreign_key(&wrap(node.clone())).is_some())))
     }) {
         return Ok(Classified::passthrough(statement));
     }
@@ -1451,7 +1451,8 @@ mod tests {
         let mut fk = pending_entry(DeferredKind::ForeignKey, "child", Some("child_fk"));
         fk.seq = 2;
         fk.referenced_relation = Some("parent".into());
-        let due = entries_to_flush(&node_of("DROP INDEX IF EXISTS absent"), &[key, fk]);
+        let pending = [key, fk];
+        let due = entries_to_flush(&node_of("DROP INDEX IF EXISTS absent"), &pending);
         assert_eq!(
             due.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
             [DeferredKind::PrimaryKey, DeferredKind::ForeignKey]
