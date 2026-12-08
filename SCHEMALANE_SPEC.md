@@ -201,8 +201,10 @@ when the migration role owns the database. History and sidecar tables in every
 mode must be ordinary tables with no row security, user triggers, rewrite rules,
 or inherited children. The history owner is trusted when it is the current role
 or the current role can `SET ROLE` to it (`pg_has_role(..., 'SET')`); plain
-membership without the `SET` option is insufficient. Deferred mode retains its
-stricter requirement that the migration role owns sidecar tables. Another role,
+membership without the `SET` option is insufficient. Ordinary operations
+require `--allow-delegated-history-owner` to trust a SET-able history owner.
+Deferred operations require the effective role to own both history and
+sidecar tables. Another role,
 including `PUBLIC`, may have table or column `SELECT` on the history table
 without a grant option. Every other history privilege, and every sidecar grant
 to another role, is rejected. Roles that can assume the migration

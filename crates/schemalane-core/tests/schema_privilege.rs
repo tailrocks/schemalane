@@ -448,11 +448,14 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     }
     ddl.batch_execute("ALTER SCHEMA contract OWNER TO app_runner")
         .await?;
-    record_history_rejection(
-        &mut failures,
-        "delegated owner",
-        "up --defer",
-        migrator.up_deferred(&runner, &DeferPolicy::default()).await,
+    let deferred_error = migrator
+        .up_deferred(&runner, &DeferPolicy::default())
+        .await
+        .expect_err("deferred mode requires effective history ownership");
+    assert!(
+        matches!(&deferred_error, SchemalaneError::Validation(message)
+            if message == "\"contract\".\"flyway_schema_history\" is not a trusted migration history relation: owner \"history_owner\" differs from the effective role. Deferred operations require the effective role to own the history table"),
+        "{deferred_error}"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
@@ -865,7 +868,10 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
 
     ddl.batch_execute("GRANT history_owner TO app_runner")
         .await?;
-    assert_history_rejection(migrator.up(&runner).await, "owner \"history_owner\"");
+    assert_history_rejection(
+        migrator.up(&runner).await,
+        "delegated history ownership requires --allow-delegated-history-owner",
+    );
     assert_eq!(delegated.up(&runner).await?.applied.len(), 1);
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO app_runner")
         .await?;
@@ -979,8 +985,14 @@ async fn reject_unsafe_history_metadata(
         ),
     ] {
         ddl.batch_execute(add).await?;
-        assert_history_rejection(migrator.up(runner).await, "owner \"history_owner\"");
-        assert_history_rejection(migrator.up(admin).await, "owner \"history_owner\"");
+        assert_history_rejection(
+            migrator.up(runner).await,
+            "delegated history ownership requires --allow-delegated-history-owner",
+        );
+        assert_history_rejection(
+            migrator.up(admin).await,
+            "delegated history ownership requires --allow-delegated-history-owner",
+        );
         assert_history_rejection(delegated.up(runner).await, diagnosis);
         let error = delegated
             .repair(runner)

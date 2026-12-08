@@ -63,7 +63,7 @@ fn runner_owned_history_is_accepted_by_plain_and_deferred_up() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn settable_history_owner_is_accepted_by_plain_and_deferred_up() -> TestResult {
+fn settable_history_owner_requires_opt_in_for_plain_and_is_rejected_by_deferred_up() -> TestResult {
     run_case_on_both_versions(HistoryCase::SettableOwner)
 }
 
@@ -150,7 +150,39 @@ fn run_mode(
             .await?;
         run_up(&migrator, runner, deferred).await?;
         alter_history(admin, &schema, case).await?;
+        if matches!(case, HistoryCase::SettableOwner) && !deferred {
+            let report = migrator.up(runner).await?;
+            assert!(report.applied.is_empty());
+            assert_eq!(report.skipped, 1);
+            let without_opt_in = SchemalaneMigrator::new(
+                SchemalaneConfig::new()
+                    .with_schema(&schema)
+                    .with_migrations_dir(migrations_dir),
+            );
+            let error = run_up(&without_opt_in, runner, false)
+                .await
+                .expect_err("plain mode requires explicit delegated history ownership opt-in");
+            let expected = format!(
+                "\"{schema}\".\"flyway_schema_history\" is not a trusted migration history relation: delegated history ownership requires --allow-delegated-history-owner"
+            );
+            assert!(
+                matches!(&error, SchemalaneError::Validation(message) if message == &expected),
+                "expected exact validation error `{expected}`, got {error}"
+            );
+            return Ok(());
+        }
         let result = run_up(&migrator, runner, deferred).await;
+        if matches!(case, HistoryCase::SettableOwner) && deferred {
+            let expected = format!(
+                "\"{schema}\".\"flyway_schema_history\" is not a trusted migration history relation: owner \"settable_history_owner\" differs from the effective role. Deferred operations require the effective role to own the history table"
+            );
+            let error = result.expect_err("deferred mode requires effective history ownership");
+            assert!(
+                matches!(&error, SchemalaneError::Validation(message) if message == &expected),
+                "expected exact validation error `{expected}`, got {error}"
+            );
+            return Ok(());
+        }
         assert_case_result(result, case, &schema)?;
         Ok::<(), Box<dyn Error + 'static>>(())
     })?;
