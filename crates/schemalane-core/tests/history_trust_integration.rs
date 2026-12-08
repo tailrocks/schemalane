@@ -237,20 +237,20 @@ fn assert_case_result(
     let error = result.expect_err("untrusted history relation must be rejected");
     let reason = match case {
         HistoryCase::HostileOwner => {
-            "owner hostile_history_owner is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership"
+            "owner \"hostile_history_owner\" is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership"
         }
         HistoryCase::NoSetOwner => {
-            "owner no_set_history_owner is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership"
+            "owner \"no_set_history_owner\" is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership"
         }
-        HistoryCase::Trigger => "drop user trigger history_trust_trigger",
-        HistoryCase::Rule => "drop user rule history_trust_rule",
+        HistoryCase::Trigger => "drop user trigger \"history_trust_trigger\"",
+        HistoryCase::Rule => "drop user rule \"history_trust_rule\"",
         HistoryCase::RowSecurity => {
             "disable row-level security and remove FORCE ROW LEVEL SECURITY"
         }
         _ => unreachable!("successful cases returned an error"),
     };
     let expected = format!(
-        "{schema}.flyway_schema_history is not a trusted migration history relation: {reason}"
+        "\"{schema}\".\"flyway_schema_history\" is not a trusted migration history relation: {reason}"
     );
     assert!(
         matches!(&error, SchemalaneError::Validation(message) if message == &expected),

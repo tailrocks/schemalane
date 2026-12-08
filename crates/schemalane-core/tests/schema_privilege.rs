@@ -364,8 +364,9 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     )
     .await?;
     let ddl = admin.get().await?;
+    set_history_reader(&admin, "contract", "flyway_schema_history", true).await?;
     ddl.batch_execute(
-        "GRANT SELECT, INSERT, MAINTAIN ON contract.flyway_schema_history TO app_runner;
+        "GRANT INSERT ON contract.flyway_schema_history TO app_runner;
          CREATE ROLE other_reader;
          CREATE DOMAIN contract.rank_domain AS integer;
          CREATE TABLE contract.link (rank int REFERENCES contract.flyway_schema_history);
@@ -831,20 +832,13 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
             .contains("--allow-delegated-history-owner"),
         "{plan_error}"
     );
-    assert_eq!(
-        with_delegated_history("history_trust", dir.path())
-            .up(&runner)
-            .await?
-            .applied
-            .len(),
-        1
-    );
+    let delegated = with_delegated_history("history_trust", dir.path());
+    assert_eq!(delegated.up(&runner).await?.applied.len(), 1);
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner")
         .await?;
-    assert_history_rejection(migrator.up(&admin).await, "owner \"pg_database_owner\"");
+    assert_history_rejection(delegated.up(&admin).await, "owner \"pg_database_owner\"");
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
         .await?;
-    let delegated = with_delegated_history("history_trust", dir.path());
     assert_eq!(delegated.up(&runner).await?.skipped, 2);
 
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
@@ -2158,7 +2152,6 @@ async fn concurrent_spellings_keep_one_success_index(
 ) -> Result<(), Box<dyn Error>> {
     const INDEX_DDL_BARRIER: i64 = 9_712_505;
     let admin = pool(admin_url, 4)?;
-    let runner = create_runner(&admin, admin_url).await?;
     let stored = format!("t{}", "雪".repeat(20));
     let first = format!("{stored}雪_one");
     let second = format!("{stored}雪_two");
@@ -2200,8 +2193,6 @@ async fn concurrent_spellings_keep_one_success_index(
              EXECUTE FUNCTION schemalane_index_lock_fn();"
         ))
         .await?;
-    trust_history_owner(&admin, &runner, &schema, &stored).await?;
-
     // Keep CREATE INDEX paused after its runner takes the history relation lock.
     let mut barrier_client = admin.get().await?;
     let barrier = barrier_client.transaction().await?;
@@ -2591,6 +2582,11 @@ async fn missing_index_requires_table_ownership(
     assert!(!relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
     assert_eq!(history_rows(admin, "owned_table").await?, 1);
     set_history_reader(admin, "owned_table", "flyway_schema_history", false).await?;
+    admin
+        .get()
+        .await?
+        .batch_execute("ALTER TABLE owned_table.flyway_schema_history OWNER TO postgres")
+        .await?;
     assert_eq!(migrator.up(admin).await?.skipped, 1);
     assert!(relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
     Ok(())
