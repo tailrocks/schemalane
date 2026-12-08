@@ -1,0 +1,251 @@
+use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
+use schemalane_core::{DeferPolicy, SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+use tokio_postgres::NoTls;
+
+mod support;
+use support::postgres;
+
+type TestResult = Result<(), Box<dyn Error + 'static>>;
+
+#[derive(Clone, Copy)]
+enum HistoryCase {
+    HostileOwner,
+    RunnerOwner,
+    SettableOwner,
+    NoSetOwner,
+    Trigger,
+    Rule,
+    RowSecurity,
+}
+
+impl HistoryCase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HostileOwner => "hostile_owner",
+            Self::RunnerOwner => "runner_owner",
+            Self::SettableOwner => "settable_owner",
+            Self::NoSetOwner => "no_set_owner",
+            Self::Trigger => "trigger",
+            Self::Rule => "rule",
+            Self::RowSecurity => "row_security",
+        }
+    }
+
+    fn owner(self) -> Option<&'static str> {
+        match self {
+            Self::HostileOwner => Some("hostile_history_owner"),
+            Self::SettableOwner => Some("settable_history_owner"),
+            Self::NoSetOwner => Some("no_set_history_owner"),
+            _ => None,
+        }
+    }
+
+    fn succeeds(self) -> bool {
+        matches!(self, Self::RunnerOwner | Self::SettableOwner)
+    }
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn hostile_history_owner_is_rejected_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::HostileOwner)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn runner_owned_history_is_accepted_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::RunnerOwner)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn settable_history_owner_is_accepted_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::SettableOwner)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_owner_without_set_membership_is_rejected_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::NoSetOwner)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_user_trigger_is_rejected_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::Trigger)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_rewrite_rule_is_rejected_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::Rule)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_row_security_is_rejected_by_plain_and_deferred_up() -> TestResult {
+    run_case_on_both_versions(HistoryCase::RowSecurity)
+}
+
+fn run_case_on_both_versions(case: HistoryCase) -> TestResult {
+    for version in ["18", "19"] {
+        let node = postgres(version).start()?;
+        let admin_url = connection_string(&node)?;
+        let admin = create_pool(admin_url.parse()?)?;
+        provision_roles(&admin)?;
+        let mut runner_config: tokio_postgres::Config = admin_url.parse()?;
+        runner_config.user("history_runner").password("runner");
+        runner_config.options("-c search_path=pg_catalog");
+        let runner = create_pool(runner_config)?;
+        let temp = TempDir::new()?;
+        fs::write(temp.path().join("V1__base.sql"), "SELECT 1;")?;
+        for deferred in [false, true] {
+            run_mode(&admin, &runner, temp.path(), case, deferred)?;
+        }
+    }
+    Ok(())
+}
+
+fn provision_roles(admin: &Pool) -> TestResult {
+    tokio::runtime::Runtime::new()?.block_on(async {
+        admin
+            .get()
+            .await?
+            .batch_execute(
+                "CREATE ROLE history_runner LOGIN PASSWORD 'runner';
+             CREATE ROLE hostile_history_owner NOLOGIN;
+             CREATE ROLE settable_history_owner NOLOGIN;
+             CREATE ROLE no_set_history_owner NOLOGIN;
+             GRANT settable_history_owner TO history_runner WITH SET TRUE;
+             GRANT no_set_history_owner TO history_runner WITH SET FALSE;",
+            )
+            .await?;
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+fn run_mode(
+    admin: &Pool,
+    runner: &Pool,
+    migrations_dir: &Path,
+    case: HistoryCase,
+    deferred: bool,
+) -> TestResult {
+    let mode = if deferred { "deferred" } else { "plain" };
+    let schema = format!("history_{}_{}", case.name(), mode);
+    let migrator = migrator(migrations_dir, &schema);
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        admin
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema} AUTHORIZATION history_runner"
+            ))
+            .await?;
+        run_up(&migrator, runner, deferred).await?;
+        alter_history(admin, &schema, case).await?;
+        let result = run_up(&migrator, runner, deferred).await;
+        assert_case_result(result, case, &schema)?;
+        Ok::<(), Box<dyn Error + 'static>>(())
+    })?;
+    Ok(())
+}
+
+async fn alter_history(admin: &Pool, schema: &str, case: HistoryCase) -> TestResult {
+    let client = admin.get().await?;
+    if let Some(owner) = case.owner() {
+        client
+            .batch_execute(&format!(
+                "ALTER TABLE {schema}.flyway_schema_history OWNER TO {owner};
+                 GRANT SELECT, INSERT ON {schema}.flyway_schema_history TO history_runner"
+            ))
+            .await?;
+        return Ok(());
+    }
+    let sql = match case {
+        HistoryCase::Trigger => format!(
+            "CREATE OR REPLACE FUNCTION public.history_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+             CREATE TRIGGER history_trust_trigger BEFORE INSERT ON {schema}.flyway_schema_history
+             FOR EACH ROW EXECUTE FUNCTION public.history_noop()"
+        ),
+        HistoryCase::Rule => format!(
+            "CREATE RULE history_trust_rule AS ON UPDATE TO {schema}.flyway_schema_history DO INSTEAD NOTHING"
+        ),
+        HistoryCase::RowSecurity => {
+            format!("ALTER TABLE {schema}.flyway_schema_history ENABLE ROW LEVEL SECURITY")
+        }
+        _ => return Ok(()),
+    };
+    client.batch_execute(&sql).await?;
+    Ok(())
+}
+
+async fn run_up(
+    migrator: &SchemalaneMigrator,
+    runner: &Pool,
+    deferred: bool,
+) -> Result<(), SchemalaneError> {
+    if deferred {
+        migrator
+            .up_deferred(runner, &DeferPolicy::default())
+            .await?;
+    } else {
+        migrator.up(runner).await?;
+    }
+    Ok(())
+}
+
+fn assert_case_result(
+    result: Result<(), SchemalaneError>,
+    case: HistoryCase,
+    schema: &str,
+) -> TestResult {
+    if case.succeeds() {
+        result?;
+        return Ok(());
+    }
+    let error = result.expect_err("untrusted history relation must be rejected");
+    let expected =
+        format!("{schema}.flyway_schema_history is not a trusted migration history relation");
+    assert!(
+        matches!(&error, SchemalaneError::Validation(message) if message.contains(&expected)),
+        "expected a qualified history trust validation error, got {error}"
+    );
+    Ok(())
+}
+
+fn migrator(migrations_dir: &Path, schema: &str) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_allow_delegated_history_owner(true)
+            .with_migrations_dir(migrations_dir),
+    )
+}
+
+fn connection_string(
+    node: &testcontainers::Container<testcontainers::GenericImage>,
+) -> Result<String, Box<dyn Error + 'static>> {
+    let host = node.get_host()?;
+    let port = node.get_host_port_ipv4(5432)?;
+    Ok(format!(
+        "postgres://postgres:postgres@{host}:{port}/postgres"
+    ))
+}
+
+fn create_pool(config: tokio_postgres::Config) -> Result<Pool, Box<dyn Error + 'static>> {
+    let manager = deadpool_postgres::Manager::from_config(
+        config,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    Ok(Pool::builder(manager).max_size(2).build()?)
+}
