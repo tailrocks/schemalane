@@ -1,7 +1,7 @@
 min_version = "2026.11.10"
 
 [tools]
-hk = "2.15.0"
+hk = "2.16.0"
 kingfisher = "v2.21.0"
 betterleaks = "v1.10.1"
 gitleaks = "8.30.1"
