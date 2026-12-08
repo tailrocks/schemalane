@@ -340,7 +340,7 @@ const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
     ),
     (
         "view",
-        "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT ON contract.flyway_schema_history TO app_runner",
+        "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT, MAINTAIN ON contract.flyway_schema_history TO app_runner",
         "DROP VIEW contract.flyway_schema_history; ALTER TABLE contract.history_saved RENAME TO flyway_schema_history",
     ),
 ];
@@ -834,11 +834,17 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     );
     let delegated = with_delegated_history("history_trust", dir.path());
     assert_eq!(delegated.up(&runner).await?.applied.len(), 1);
-    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner")
-        .await?;
+    ddl.batch_execute(
+        "REVOKE ALL PRIVILEGES ON history_trust.flyway_schema_history FROM app_runner;
+         ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner",
+    )
+    .await?;
     assert_history_rejection(delegated.up(&admin).await, "owner \"pg_database_owner\"");
-    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
-        .await?;
+    ddl.batch_execute(
+        "ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner;
+         GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner",
+    )
+    .await?;
     assert_eq!(delegated.up(&runner).await?.skipped, 2);
 
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
