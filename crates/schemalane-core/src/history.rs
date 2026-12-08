@@ -718,7 +718,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .await?;
         }
         if self.probe(&transaction).await?.is_some() {
-            self.lock_and_validate(&transaction).await?;
+            self.lock(&transaction, LockWait::Bounded).await?;
+            self.require_valid_locked_relation(&transaction, self.write_lock_mode().1, false)
+                .await?;
         }
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
         // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
@@ -758,6 +760,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
+        self.require_valid_locked_relation(&transaction, catalog_mode, true)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }
