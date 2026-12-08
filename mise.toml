@@ -22,12 +22,12 @@ shellcheck = "0.12.0"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.149"
 # velnor-gen writes the CI workflows. Linux takes the release asset. The
 # release has no macOS asset, so macOS builds the same commit from source.
-# The version here must equal the version in .velnor/rust-ci.lock. The Linux
-# asset is x86_64 only, so mise.lock locks no Linux ARM64 platform: a locked
-# install there fails instead of running an x86_64 binary. Lock with
-# `mise lock --platform linux-x64,linux-x64-musl,macos-arm64,macos-x64`.
-# Bump both with `velnor-gen pin-helper <version>`.
-"github:tailrocks/velnor-new" = { version = "tools-v0.1.116", asset_pattern = "velnor-gen-x86_64-unknown-linux-musl.tar.gz", os = ["linux"] }
+# The version here must equal the version in .velnor/rust-ci.lock. Linux
+# release assets are architecture-specific; use each architecture's exact
+# pattern for both GNU and musl platforms.
+# Update this version and run `velnor-gen pin-helper <version>` to keep it in
+# sync with .velnor/rust-ci.lock.
+"github:tailrocks/velnor-new" = { version = "tools-v0.1.116", os = ["linux"], platforms = { linux-x64 = { asset_pattern = "velnor-gen-x86_64-unknown-linux-musl.tar.gz" }, linux-arm64 = { asset_pattern = "velnor-gen-aarch64-unknown-linux-musl.tar.gz" } } }
 "cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:5e3c38d6eca734106e0f2b0e677f9191be26c012", crate = "velnor-gen", os = ["macos"] }
 # pg_query (the SQL parser behind schemalane) needs a system protoc
 protoc = "36.2"
