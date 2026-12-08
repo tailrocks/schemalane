@@ -2266,10 +2266,6 @@ async fn concurrent_spellings_keep_one_success_index(
     let left_report = left_result?.map_err(std::io::Error::other)?;
     let right_report = right_result?.map_err(std::io::Error::other)?;
     let wait = wait?;
-    eprintln!(
-        "concurrent spelling lock observation: left_pid={left_pid}, right_pid={right_pid}, {}",
-        wait.evidence
-    );
     assert!(
         wait.saw_wait,
         "one spelling did not wait for the other's success index; left_pid={left_pid}, right_pid={right_pid}, observed={}",
