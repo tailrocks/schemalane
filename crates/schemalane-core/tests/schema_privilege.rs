@@ -2229,9 +2229,25 @@ async fn concurrent_spellings_keep_one_success_index(
             &[&INDEX_DDL_BARRIER],
         )
         .await?;
-    let left = admin.clone();
-    let right = admin.clone();
+    let mut left_config: tokio_postgres::Config = admin_url.parse()?;
+    left_config.application_name("concurrent_spellings_left");
+    let mut right_config: tokio_postgres::Config = admin_url.parse()?;
+    right_config.application_name("concurrent_spellings_right");
+    let left = configured_pool(left_config, 1)?;
+    let right = configured_pool(right_config, 1)?;
     let watcher = admin.clone();
+    let left_pid: i32 = left
+        .get()
+        .await?
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let right_pid: i32 = right
+        .get()
+        .await?
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
     let left_schema = format!("{schema}界_one");
     let right_schema = format!("{schema}界_two");
     let left_task = tokio::spawn(async move {
@@ -2244,14 +2260,20 @@ async fn concurrent_spellings_keep_one_success_index(
             .await
             .map_err(|error| error.to_string())
     });
-    let saw_wait = wait_for_history_index_lock(&watcher, &qualified).await;
+    let wait = wait_for_history_index_lock(&watcher, &qualified, left_pid, right_pid).await;
     barrier.commit().await?;
     let (left_result, right_result) = tokio::join!(left_task, right_task);
     let left_report = left_result?.map_err(std::io::Error::other)?;
     let right_report = right_result?.map_err(std::io::Error::other)?;
+    let wait = wait?;
+    eprintln!(
+        "concurrent spelling lock observation: left_pid={left_pid}, right_pid={right_pid}, {}",
+        wait.evidence
+    );
     assert!(
-        saw_wait?,
-        "one spelling did not wait for the other's success index"
+        wait.saw_wait,
+        "one spelling did not wait for the other's success index; left_pid={left_pid}, right_pid={right_pid}, observed={}",
+        wait.evidence
     );
     assert!(left_report.applied.is_empty(), "{:?}", left_report.applied);
     assert!(
@@ -2260,30 +2282,73 @@ async fn concurrent_spellings_keep_one_success_index(
         right_report.applied
     );
     assert_eq!(success_index_count(&admin, &schema, &stored).await?, 1);
+    let history_rows: i64 = admin
+        .get()
+        .await?
+        .query_one(&format!("SELECT count(*) FROM {qualified}"), &[])
+        .await?
+        .get(0);
+    assert_eq!(history_rows, 1, "unexpected history rows for {qualified}");
     Ok(())
 }
 
-async fn wait_for_history_index_lock(admin: &Pool, table: &str) -> Result<bool, Box<dyn Error>> {
+struct HistoryLockWait {
+    saw_wait: bool,
+    evidence: String,
+}
+
+async fn wait_for_history_index_lock(
+    admin: &Pool,
+    table: &str,
+    left_pid: i32,
+    right_pid: i32,
+) -> Result<HistoryLockWait, Box<dyn Error>> {
     let started = std::time::Instant::now();
+    let mut evidence = String::from("no matching blocked session observed");
     loop {
-        let seen: bool = admin
+        let rows = admin
             .get()
             .await?
-            .query_one(
-                "SELECT EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_locks
-                    WHERE relation = pg_catalog.to_regclass($1::text)
-                      AND mode = 'ShareUpdateExclusiveLock' AND NOT granted
-                )",
-                &[&table],
+            .query(
+                "SELECT a.pid, l.mode, l.locktype, l.relation::pg_catalog.regclass::text,
+                        pg_catalog.pg_blocking_pids(a.pid), a.query, a.wait_event_type, a.wait_event
+                 FROM pg_catalog.pg_locks l
+                 JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+                 WHERE l.relation = pg_catalog.to_regclass($1::text)
+                   AND NOT l.granted AND a.pid IN ($2, $3)",
+                &[&table, &left_pid, &right_pid],
             )
-            .await?
-            .get(0);
-        if seen {
-            return Ok(true);
+            .await?;
+        for row in rows {
+            let pid: i32 = row.get(0);
+            let mode: String = row.get(1);
+            let locktype: String = row.get(2);
+            let relation: String = row.get(3);
+            let blockers: Vec<i32> = row.get(4);
+            let query: String = row.get(5);
+            let wait_type: Option<String> = row.get(6);
+            let wait_event: Option<String> = row.get(7);
+            evidence = format!(
+                "pid={pid} mode={mode} locktype={locktype} relation={relation} granted=false blocking_pids={blockers:?} phase/query={query:?} wait={wait_type:?}/{wait_event:?}"
+            );
+            let other_pid = if pid == left_pid { right_pid } else { left_pid };
+            let history_lock = locktype == "relation"
+                && matches!(
+                    mode.as_str(),
+                    "ShareUpdateExclusiveLock" | "AccessExclusiveLock"
+                );
+            if history_lock && blockers.contains(&other_pid) {
+                return Ok(HistoryLockWait {
+                    saw_wait: true,
+                    evidence,
+                });
+            }
         }
         if started.elapsed() > std::time::Duration::from_secs(20) {
-            return Ok(false);
+            return Ok(HistoryLockWait {
+                saw_wait: false,
+                evidence,
+            });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
