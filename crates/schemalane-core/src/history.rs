@@ -77,8 +77,49 @@ pub(crate) struct HistoryRepository {
 
 struct RelationProbe;
 
-fn history_owner_is_trusted(is_owner: bool, can_set_owner: bool) -> bool {
-    is_owner || can_set_owner
+#[derive(Clone, Copy)]
+enum HistoryOwnerRole {
+    Effective,
+    Settable,
+    Untrusted,
+}
+
+impl HistoryOwnerRole {
+    fn from_catalog(is_owner: bool, can_set_owner: bool) -> Self {
+        if is_owner {
+            Self::Effective
+        } else if can_set_owner {
+            Self::Settable
+        } else {
+            Self::Untrusted
+        }
+    }
+}
+
+fn history_owner_rejection(
+    role: HistoryOwnerRole,
+    deferred: bool,
+    allow_delegated_owner: bool,
+    owner: &str,
+) -> Option<String> {
+    if matches!(role, HistoryOwnerRole::Untrusted) {
+        return Some(format!(
+            "owner {} is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership",
+            quote_ident(owner)
+        ));
+    }
+    if deferred && !matches!(role, HistoryOwnerRole::Effective) {
+        return Some(format!(
+            "owner {} differs from the effective role. Deferred operations require the effective role to own the history table",
+            quote_ident(owner)
+        ));
+    }
+    if matches!(role, HistoryOwnerRole::Settable) && !allow_delegated_owner {
+        return Some(
+            "delegated history ownership requires --allow-delegated-history-owner".to_owned(),
+        );
+    }
+    None
 }
 
 impl HistoryRepository {
@@ -346,17 +387,14 @@ impl HistoryRepository {
                     .to_owned(),
             );
         }
-        if !history_owner_is_trusted(is_owner, row.get("can_set_owner")) {
-            let owner: &str = row.get("owner");
-            return Some(format!(
-                "owner {} is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership",
-                quote_ident(owner)
-            ));
-        }
-        if !is_owner && !self.allow_delegated_owner {
-            return Some(
-                "delegated history ownership requires --allow-delegated-history-owner".to_owned(),
-            );
+        let owner: &str = row.get("owner");
+        if let Some(rejection) = history_owner_rejection(
+            HistoryOwnerRole::from_catalog(is_owner, row.get("can_set_owner")),
+            self.deferred,
+            self.allow_delegated_owner,
+            owner,
+        ) {
+            return Some(rejection);
         }
         if !row.get::<_, bool>("ordinary") {
             return Some("use a regular table without inheritance or partitions".to_owned());
@@ -1072,13 +1110,47 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
 
 #[cfg(test)]
 mod owner_trust_tests {
-    use super::history_owner_is_trusted;
+    use super::{HistoryOwnerRole, history_owner_rejection};
 
     #[test]
     fn history_owner_requires_effective_or_settable_role() {
-        assert!(history_owner_is_trusted(true, false));
-        assert!(history_owner_is_trusted(false, true));
-        assert!(!history_owner_is_trusted(false, false));
+        assert!(matches!(
+            HistoryOwnerRole::from_catalog(true, false),
+            HistoryOwnerRole::Effective
+        ));
+        assert!(matches!(
+            HistoryOwnerRole::from_catalog(false, true),
+            HistoryOwnerRole::Settable
+        ));
+        assert!(matches!(
+            HistoryOwnerRole::from_catalog(false, false),
+            HistoryOwnerRole::Untrusted
+        ));
+    }
+
+    #[test]
+    fn deferred_history_requires_effective_role_ownership() {
+        let rejection =
+            history_owner_rejection(HistoryOwnerRole::Settable, true, true, "history_owner")
+                .expect("deferred operation must reject a settable non-owner");
+        assert!(rejection.contains("\"history_owner\""));
+        assert!(
+            rejection.contains(
+                "Deferred operations require the effective role to own the history table"
+            )
+        );
+    }
+
+    #[test]
+    fn delegated_history_opt_in_remains_available_outside_deferred_mode() {
+        assert_eq!(
+            history_owner_rejection(HistoryOwnerRole::Settable, false, false, "history_owner"),
+            Some("delegated history ownership requires --allow-delegated-history-owner".to_owned())
+        );
+        assert_eq!(
+            history_owner_rejection(HistoryOwnerRole::Settable, false, true, "history_owner"),
+            None
+        );
     }
 }
 use crate::ident::{qualified_table, quote_ident};

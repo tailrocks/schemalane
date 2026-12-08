@@ -781,6 +781,7 @@ fn error_chain(error: &dyn Error) -> String {
     detail
 }
 
+#[track_caller]
 fn record_history_rejection<T>(
     failures: &mut Vec<String>,
     case: &str,
@@ -788,7 +789,10 @@ fn record_history_rejection<T>(
     result: Result<T, SchemalaneError>,
 ) {
     match result {
-        Ok(_) => failures.push(format!("{case}: {operation} accepted changed history")),
+        Ok(_) => failures.push(format!(
+            "{}: {case}: {operation} accepted changed history",
+            std::panic::Location::caller()
+        )),
         Err(SchemalaneError::Validation(message)) if message.contains("flyway_schema_history") => {}
         Err(error) => failures.push(format!("{case}: {operation}: {error}")),
     }
@@ -839,7 +843,11 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
          ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner",
     )
     .await?;
-    assert_history_rejection(delegated.up(&admin).await, "owner \"pg_database_owner\"");
+    ddl.batch_execute(
+        "GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner",
+    )
+    .await?;
+    assert_history_rejection(delegated.up(&runner).await, "owner \"pg_database_owner\"");
     ddl.batch_execute(
         "ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner;
          GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner",
@@ -1083,6 +1091,7 @@ async fn failed_migration_reports_history_rejection(admin: &Pool) -> Result<(), 
     Ok(())
 }
 
+#[track_caller]
 fn assert_history_rejection(result: Result<RunReport, SchemalaneError>, diagnosis: &str) {
     let error = result.expect_err("the history table must be rejected");
     assert!(
