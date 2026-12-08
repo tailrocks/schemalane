@@ -987,34 +987,6 @@ async fn resume_key_constraint(
     Ok(KeyResume::Applied(applied))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::select_key_resume_index;
-    use crate::deferred::run::IndexState;
-
-    #[test]
-    fn recorded_key_index_oid_rejects_same_name_replacement() {
-        let replacement = IndexState {
-            oid: 42,
-            name: "deferred_key".to_owned(),
-            valid: true,
-        };
-
-        assert!(select_key_resume_index(&[replacement], Some(41), "deferred_key").is_err());
-    }
-
-    #[test]
-    fn key_index_name_recovery_requires_no_recorded_oid() {
-        let named = IndexState {
-            oid: 42,
-            name: "deferred_key".to_owned(),
-            valid: true,
-        };
-
-        assert!(select_key_resume_index(&[named], None, "deferred_key").is_ok());
-    }
-}
-
 async fn apply_key_constraint(
     client: &mut Client,
     repository: &DeferredRepository,
@@ -1077,4 +1049,32 @@ async fn apply_session_settings(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_key_resume_index;
+    use crate::deferred::run::IndexState;
+
+    #[test]
+    fn recorded_key_index_oid_rejects_same_name_replacement() {
+        let replacement = IndexState {
+            oid: 42,
+            name: "deferred_key".to_owned(),
+            valid: true,
+        };
+
+        assert!(select_key_resume_index(&[replacement], Some(41), "deferred_key").is_err());
+    }
+
+    #[test]
+    fn key_index_name_recovery_requires_no_recorded_oid() {
+        let named = IndexState {
+            oid: 42,
+            name: "deferred_key".to_owned(),
+            valid: true,
+        };
+
+        assert!(select_key_resume_index(&[named], None, "deferred_key").is_ok());
+    }
 }
