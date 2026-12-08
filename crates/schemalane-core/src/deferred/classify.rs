@@ -91,9 +91,17 @@ pub(crate) fn classify(
     if primary_keys > 1 {
         return Ok(Classified::passthrough(statement));
     }
-    classified
-        .deferred
-        .sort_by_key(|entry| !entry.kind.is_key_constraint());
+    classified.deferred.sort_by_key(|entry| match entry.kind {
+        DeferredKind::PrimaryKey => 0,
+        DeferredKind::UniqueConstraint => 1,
+        DeferredKind::UniqueIndex => 2,
+        DeferredKind::Index => 3,
+        DeferredKind::ForeignKey => 4,
+        DeferredKind::IndexComment
+        | DeferredKind::ForeignKeyComment
+        | DeferredKind::PrimaryKeyComment
+        | DeferredKind::UniqueConstraintComment => 5,
+    });
     Ok(classified)
 }
 
@@ -564,6 +572,19 @@ fn classify_alter_table(
         return Ok(Classified::passthrough(statement));
     };
     let defer_keys = alter_keys_deferrable(alter, policy);
+    if defer_keys && !policy.foreign_keys && alter.cmds.iter().any(|node| {
+        match node.node.as_ref() {
+            Some(NodeEnum::AlterTableCmd(cmd)) => cmd.def.as_deref().is_some_and(|def| {
+                def.node.as_ref().is_some_and(|node| {
+                    foreign_key(node).is_some()
+                        || matches!(node, NodeEnum::ColumnDef(column) if column.constraints.iter().any(|constraint| constraint.node.as_ref().is_some_and(|node| foreign_key(node).is_some())))
+                })
+            }),
+            _ => false,
+        }
+    }) {
+        return Ok(Classified::passthrough(statement));
+    }
     if alter.objtype != ObjectType::ObjectTable as i32
         || alter.missing_ok
         || relation.relpersistence == "t"
@@ -676,6 +697,12 @@ fn classify_create_table(
     // `IF NOT EXISTS` may skip the whole definition, temporary tables vanish with the session,
     // and partitions inherit their foreign keys from the parent.
     let defer_keys = create_keys_deferrable(create, policy);
+    if defer_keys && !policy.foreign_keys && create.table_elts.iter().any(|element| {
+        foreign_key(element).is_some()
+            || matches!(element.node.as_ref(), Some(NodeEnum::ColumnDef(column)) if column.constraints.iter().any(|constraint| constraint.node.as_ref().is_some_and(|node| foreign_key(node).is_some())))
+    }) {
+        return Ok(Classified::passthrough(statement));
+    }
     if create.if_not_exists
         || create.partbound.is_some()
         || relation.relpersistence == "t"
@@ -820,7 +847,7 @@ pub(crate) fn entries_to_flush<'a>(
         .filter(|entry| entry.kind == DeferredKind::ForeignKey)
     {
         due.extend(pending.iter().filter(|index| {
-            index.kind == DeferredKind::UniqueIndex
+            (index.kind == DeferredKind::UniqueIndex || index.kind.is_key_constraint())
                 && index.seq < foreign_key.seq
                 && foreign_key.referenced_relation.as_deref() == Some(index.relation_name.as_str())
         }));
@@ -1398,6 +1425,50 @@ mod tests {
             assert_eq!(classified.run.as_deref(), Some(sql));
             assert_eq!(classified.deferred, []);
         }
+    }
+
+    #[test]
+    fn inline_foreign_keys_keep_keys_when_foreign_keys_are_immediate() {
+        let policy = DeferPolicy::none()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        for sql in [
+            "CREATE TABLE t (id int PRIMARY KEY, parent_id int REFERENCES t(id))",
+            "CREATE TABLE t (id int UNIQUE, parent_id int REFERENCES t(id))",
+            "ALTER TABLE t ADD PRIMARY KEY (id), ADD FOREIGN KEY (parent_id) REFERENCES t(id)",
+            "ALTER TABLE t ADD COLUMN id int PRIMARY KEY, ADD COLUMN parent_id int REFERENCES t(id)",
+        ] {
+            let classified = classify_sql(sql, policy);
+            assert_eq!(classified.run.as_deref(), Some(sql), "{sql}");
+            assert!(classified.deferred.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn deferred_foreign_key_flush_includes_pending_key_constraints() {
+        let mut key = pending_entry(DeferredKind::PrimaryKey, "parent", Some("parent_pkey"));
+        key.seq = 1;
+        let mut fk = pending_entry(DeferredKind::ForeignKey, "child", Some("child_fk"));
+        fk.seq = 2;
+        fk.referenced_relation = Some("parent".into());
+        let due = entries_to_flush(&node_of("DROP INDEX IF EXISTS absent"), &[key, fk]);
+        assert_eq!(
+            due.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+            [DeferredKind::PrimaryKey, DeferredKind::ForeignKey]
+        );
+    }
+
+    #[test]
+    fn primary_key_name_is_allocated_before_unique_constraint_name() {
+        let policy = DeferPolicy::none()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        let classified = classify_sql(
+            "CREATE TABLE t (a int UNIQUE, b int CONSTRAINT t_a_key PRIMARY KEY)",
+            policy,
+        );
+        assert_eq!(classified.deferred[0].kind, DeferredKind::PrimaryKey);
+        assert_eq!(classified.deferred[1].kind, DeferredKind::UniqueConstraint);
     }
 
     #[test]

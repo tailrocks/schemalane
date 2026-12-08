@@ -903,6 +903,21 @@ enum KeyResume {
     Rebuild(String),
 }
 
+fn select_key_resume_index<'a>(
+    indexes: &'a [super::run::IndexState],
+    index_oid: Option<u32>,
+    index_name: &str,
+) -> Result<Option<&'a super::run::IndexState>, ()> {
+    let recorded = indexes.iter().find(|index| Some(index.oid) == index_oid);
+    let named = indexes.iter().find(|index| index.name == index_name);
+    match (recorded, named) {
+        (Some(recorded), _) if recorded.name == index_name => Ok(Some(recorded)),
+        (None, Some(named)) if index_oid.is_none() => Ok(Some(named)),
+        (None, None) if index_oid.is_none() => Ok(None),
+        _ => Err(()),
+    }
+}
+
 fn with_key_recovery(
     result: Result<Vec<DeferredEntry>, SchemalaneError>,
     recovery: Option<String>,
@@ -939,19 +954,16 @@ async fn resume_key_constraint(
         ))
         .await?;
     let indexes = index_catalog(&transaction, entry).await?;
-    let recorded = indexes.iter().find(|index| Some(index.oid) == index_oid);
-    let named = indexes.iter().find(|index| index.name == index_name);
-    let index = match (recorded, named) {
-        (Some(recorded), _) if recorded.name == index_name => recorded,
-        (None, Some(named)) => named,
-        (None, None) => {
+    let index = match select_key_resume_index(&indexes, index_oid, index_name) {
+        Ok(Some(index)) => index,
+        Ok(None) => {
             transaction.commit().await?;
             return Ok(KeyResume::Rebuild(format!(
                 "leftover index {index_name} for deferred entry {} is missing",
                 entry.seq
             )));
         }
-        _ => {
+        Err(()) => {
             return Err(SchemalaneError::Validation(format!(
                 "leftover index {index_name} for deferred entry {} was renamed or replaced",
                 entry.seq
@@ -973,6 +985,34 @@ async fn resume_key_constraint(
     let applied = record_applied(&transaction, repository, work, index_name, started, None).await?;
     transaction.commit().await?;
     Ok(KeyResume::Applied(applied))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_key_resume_index;
+    use crate::deferred::run::IndexState;
+
+    #[test]
+    fn recorded_key_index_oid_rejects_same_name_replacement() {
+        let replacement = IndexState {
+            oid: 42,
+            name: "deferred_key".to_owned(),
+            valid: true,
+        };
+
+        assert!(select_key_resume_index(&[replacement], Some(41), "deferred_key").is_err());
+    }
+
+    #[test]
+    fn key_index_name_recovery_requires_no_recorded_oid() {
+        let named = IndexState {
+            oid: 42,
+            name: "deferred_key".to_owned(),
+            valid: true,
+        };
+
+        assert!(select_key_resume_index(&[named], None, "deferred_key").is_ok());
+    }
 }
 
 async fn apply_key_constraint(
