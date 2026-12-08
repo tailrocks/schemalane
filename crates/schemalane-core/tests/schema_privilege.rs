@@ -356,6 +356,7 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     )?;
     install_history(
         &admin,
+        &runner,
         "contract",
         "flyway_schema_history",
         "flyway_schema_history_pk",
@@ -403,8 +404,8 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     }
 
     ddl.batch_execute(
-        "CREATE ROLE history_owner NOLOGIN;
-         ALTER ROLE app_runner NOINHERIT;
+        "ALTER ROLE app_runner NOINHERIT;
+         REVOKE history_owner FROM app_runner;
          GRANT history_owner TO app_runner WITH INHERIT FALSE;
          GRANT USAGE ON SCHEMA contract TO history_owner;
          REVOKE ALL PRIVILEGES ON contract.flyway_schema_history FROM app_runner;
@@ -802,10 +803,10 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         "CREATE TABLE items (id int)",
     )?;
     assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    trust_history_owner(&admin, &runner, "history_trust", "flyway_schema_history").await?;
     let ddl = admin.get().await?;
     ddl.batch_execute(
-        "CREATE ROLE history_owner NOLOGIN;
-         GRANT USAGE ON SCHEMA history_trust TO app_runner;
+        "GRANT USAGE ON SCHEMA history_trust TO app_runner;
          GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner;
          GRANT INSERT ON history_trust.items TO app_runner;
          CREATE FUNCTION history_trust.identity_trigger() RETURNS trigger
@@ -841,6 +842,8 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner")
         .await?;
     assert_history_rejection(migrator.up(&admin).await, "owner \"pg_database_owner\"");
+    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
+        .await?;
     let delegated = with_delegated_history("history_trust", dir.path());
     assert_eq!(delegated.up(&runner).await?.skipped, 2);
 
@@ -1496,13 +1499,12 @@ async fn delegated_reader_allows_select(
     } else {
         "UPDATE"
     };
+    trust_history_owner(admin, runner, "read_grants", "flyway_schema_history").await?;
     apply_sql(
         admin,
         &format!(
-            "CREATE ROLE history_owner NOLOGIN;
-             GRANT USAGE ON SCHEMA read_grants TO app_runner;
+            "GRANT USAGE ON SCHEMA read_grants TO app_runner;
              GRANT SELECT, {lock_privilege} ON read_grants.flyway_schema_history TO app_runner;
-             ALTER TABLE read_grants.flyway_schema_history OWNER TO history_owner;
              GRANT SELECT ON read_grants.flyway_schema_history TO reporter"
         ),
     )
@@ -1768,6 +1770,7 @@ async fn long_identifiers(admin_url: &str) -> Result<(), Box<dyn Error>> {
             .with_migrations_dir(dir.path()),
     );
     assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    trust_history_owner(&admin, &runner, &schema_prefix, &table_prefix).await?;
     let client = admin.get().await?;
     let success_index_count: i64 = client
         .query_one(
@@ -1839,6 +1842,7 @@ async fn truncated_spelling_keeps_success_index(admin_url: &str) -> Result<(), B
             .len(),
         1
     );
+    trust_history_owner(&admin, &runner, "spell_shared", &stored).await?;
     assert_eq!(
         success_index_count(&admin, "spell_shared", &stored).await?,
         1
@@ -1957,7 +1961,7 @@ async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn E
     assert_eq!(pk.len(), 63);
     assert_ne!(legacy, stored);
 
-    install_history(&admin, "from_040", &history, &pk, &legacy).await?;
+    install_history(&admin, &runner, "from_040", &history, &pk, &legacy).await?;
     set_history_reader(&admin, "from_040", &history, true).await?;
     let report = migrate(&runner, "from_040", &history).await?;
     assert!(report.applied.is_empty(), "{:?}", report.applied);
@@ -1979,7 +1983,7 @@ async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn E
     );
     assert!(!relation_present(&admin, &format!("from_040.\"{stored}\"")).await?);
 
-    install_history(&admin, "from_stored", &history, &pk, &stored).await?;
+    install_history(&admin, &runner, "from_stored", &history, &pk, &stored).await?;
     let kept = migrate(&admin, "from_stored", &history).await?;
     assert_eq!(kept.skipped, 1);
     assert_eq!(
@@ -2017,6 +2021,7 @@ async fn released_success_index_is_kept(admin_url: &str) -> Result<(), Box<dyn E
 
 async fn install_history(
     admin: &Pool,
+    runner: &Pool,
     schema: &str,
     history: &str,
     pk: &str,
@@ -2049,6 +2054,72 @@ async fn install_history(
              );
              CREATE TABLE {schema}.items (id int);
              GRANT USAGE ON SCHEMA {schema} TO app_runner;"
+        ))
+        .await?;
+    trust_history_owner(admin, runner, schema, history).await?;
+    Ok(())
+}
+
+async fn trust_history_owner(
+    admin: &Pool,
+    runner: &Pool,
+    schema: &str,
+    table: &str,
+) -> Result<(), Box<dyn Error>> {
+    let runner_name: String = runner
+        .get()
+        .await?
+        .query_one("SELECT session_user::text", &[])
+        .await?
+        .get(0);
+    let client = admin.get().await?;
+    let is_superuser: bool = client
+        .query_one(
+            "SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = $1",
+            &[&runner_name],
+        )
+        .await?
+        .get(0);
+    if is_superuser {
+        return Err(
+            format!("refusing to grant history ownership to superuser {runner_name}").into(),
+        );
+    }
+    client
+        .batch_execute(
+            "DO $role$ BEGIN
+                 CREATE ROLE history_owner NOLOGIN;
+             EXCEPTION WHEN duplicate_object THEN NULL;
+             END $role$",
+        )
+        .await?;
+    let qualified: String = client
+        .query_one(
+            "SELECT pg_catalog.format('%I.%I', $1::text, $2::text)",
+            &[&schema, &table],
+        )
+        .await?
+        .get(0);
+    let runner_identifier: String = client
+        .query_one("SELECT pg_catalog.format('%I', $1::text)", &[&runner_name])
+        .await?
+        .get(0);
+    let supports_set_option: bool = client
+        .query_one(
+            "SELECT current_setting('server_version_num')::integer >= 160000",
+            &[],
+        )
+        .await?
+        .get(0);
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {qualified} OWNER TO history_owner;
+             GRANT history_owner TO {runner_identifier}{}",
+            if supports_set_option {
+                " WITH INHERIT FALSE, SET TRUE"
+            } else {
+                ""
+            }
         ))
         .await?;
     Ok(())
@@ -2087,6 +2158,7 @@ async fn concurrent_spellings_keep_one_success_index(
 ) -> Result<(), Box<dyn Error>> {
     const INDEX_DDL_BARRIER: i64 = 9_712_505;
     let admin = pool(admin_url, 4)?;
+    let runner = create_runner(&admin, admin_url).await?;
     let stored = format!("t{}", "雪".repeat(20));
     let first = format!("{stored}雪_one");
     let second = format!("{stored}雪_two");
@@ -2128,6 +2200,7 @@ async fn concurrent_spellings_keep_one_success_index(
              EXECUTE FUNCTION schemalane_index_lock_fn();"
         ))
         .await?;
+    trust_history_owner(&admin, &runner, &schema, &stored).await?;
 
     // Keep CREATE INDEX paused after its runner takes the history relation lock.
     let mut barrier_client = admin.get().await?;
@@ -2240,6 +2313,7 @@ async fn nothing_to_apply(admin: &Pool, runner: &Pool) -> Result<(), Box<dyn Err
     )?;
     let migrator = with_delegated_history("applied", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    trust_history_owner(admin, runner, "applied", "flyway_schema_history").await?;
     admin
         .get()
         .await?
@@ -2343,6 +2417,7 @@ async fn pending_migration_leaves_no_partial_state(
     )?;
     let migrator = with_delegated_history("pending", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    trust_history_owner(admin, runner, "pending", "flyway_schema_history").await?;
     admin
         .get()
         .await?
@@ -2494,6 +2569,7 @@ async fn missing_index_requires_table_ownership(
     )?;
     let migrator = with_delegated_history("owned_table", dir.path());
     assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    trust_history_owner(admin, runner, "owned_table", "flyway_schema_history").await?;
     admin
         .get()
         .await?
@@ -2833,6 +2909,7 @@ async fn history_lock_timeout_names_blocking_pid(admin_url: &str) -> Result<(), 
             .len(),
         1
     );
+    trust_history_owner(&admin, &runner, "hist_lock", "flyway_schema_history").await?;
     admin
         .get()
         .await?
@@ -2904,6 +2981,7 @@ async fn history_lock_wait_snapshot(admin_url: &str) -> Result<(), Box<dyn Error
             .len(),
         1
     );
+    trust_history_owner(&admin, &runner, "hist_lock", "flyway_schema_history").await?;
     admin
         .get()
         .await?
@@ -2992,6 +3070,7 @@ async fn lock_fixture(admin_url: &str) -> Result<LockFixture, Box<dyn Error>> {
             .len(),
         1
     );
+    trust_history_owner(&admin, &runner, "hist_lock", "flyway_schema_history").await?;
     admin
         .get()
         .await?
