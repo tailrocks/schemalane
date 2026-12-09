@@ -80,14 +80,21 @@ pub(crate) struct HistoryRepository {
     owner_seen: AtomicU8,
 }
 
+impl RelationProbe {
+    fn is_owner(&self) -> bool {
+        matches!(self.role, HistoryOwnerRole::Effective)
+    }
+}
+
+const EXTRA_GRANTS_REASON: &str = "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role";
 const OWNER_UNSEEN: u8 = 0;
 const OWNER_IS_RUNNER: u8 = 1;
 const OWNER_IS_OTHER: u8 = 2;
 
 struct RelationProbe {
-    is_owner: bool,
-    can_set_owner: bool,
+    role: HistoryOwnerRole,
     ordinary: bool,
+    extra_grants: bool,
     owner: String,
 }
 
@@ -253,7 +260,20 @@ impl HistoryRepository {
                           WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 160000
                             THEN pg_catalog.pg_has_role(actor.oid, owner.oid, 'SET')
                           ELSE pg_catalog.pg_has_role(actor.oid, owner.oid, 'MEMBER')
-                        END AS can_set_owner
+                        END AS can_set_owner,
+                        EXISTS (
+                            SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
+                            WHERE a.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND a.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (a.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR a.is_grantable)
+                            UNION ALL
+                            SELECT 1 FROM pg_catalog.pg_attribute a
+                            CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
+                            WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+                              AND x.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND x.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (x.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR x.is_grantable)
+                        ) AS extra_grants
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
@@ -262,13 +282,13 @@ impl HistoryRepository {
             )
             .await?;
         let probe = row.map(|row| RelationProbe {
-            is_owner: row.get("is_owner"),
-            can_set_owner: row.get("can_set_owner"),
+            role: HistoryOwnerRole::from_catalog(row.get("is_owner"), row.get("can_set_owner")),
             ordinary: row.get("ordinary"),
+            extra_grants: row.get("extra_grants"),
             owner: row.get("owner"),
         });
         if let Some(probe) = &probe {
-            let seen = if probe.is_owner {
+            let seen = if probe.is_owner() {
                 OWNER_IS_RUNNER
             } else {
                 OWNER_IS_OTHER
@@ -459,10 +479,7 @@ impl HistoryRepository {
             );
         }
         if row.get::<_, bool>("extra_grants") {
-            return Some(
-                "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role"
-                    .to_owned(),
-            );
+            return Some(EXTRA_GRANTS_REASON.to_owned());
         }
         None
     }
@@ -503,9 +520,8 @@ impl HistoryRepository {
     /// this role may not trust. A foreign owner can hold a conflicting lock, and waiting for it
     /// would delay the rejection or never reach it.
     fn probe_rejection(&self, probe: &RelationProbe) -> Option<SchemalaneError> {
-        let role = HistoryOwnerRole::from_catalog(probe.is_owner, probe.can_set_owner);
         history_owner_rejection(
-            role,
+            probe.role,
             self.deferred,
             self.allow_delegated_owner,
             &probe.owner,
@@ -514,6 +530,10 @@ impl HistoryRepository {
             (!probe.ordinary)
                 .then(|| "use a regular table without inheritance or partitions".to_owned())
         })
+        // Read from the catalog, so it needs no relation lock. A foreign grant such as
+        // TRIGGER could otherwise park a conflicting lock ahead of the write lock. The same
+        // check runs again under the lock.
+        .or_else(|| probe.extra_grants.then(|| EXTRA_GRANTS_REASON.to_owned()))
         .map(|reason| self.untrusted(&reason))
     }
 
@@ -963,7 +983,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 // A read needs no more than ACCESS SHARE, the only lock a hot standby
                 // allows beside ROW SHARE and ROW EXCLUSIVE. A settable foreign owner
                 // may change the ACL under it, so that read keeps ACCESS EXCLUSIVE.
-                let locked = if probe.is_owner {
+                let locked = if probe.is_owner() {
                     self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
                         .await?;
                     self.require_valid_locked_relation(&transaction, "AccessShareLock", true)
