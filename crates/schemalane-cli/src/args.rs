@@ -82,7 +82,8 @@ pub(crate) struct CommonDbArgs {
     /// Allow a different PostgreSQL role to own an exact Schemalane history table.
     #[arg(long)]
     pub(crate) allow_delegated_history_owner: bool,
-    /// Bound every wait for a lock on the history relation.
+    /// Bound the waits for locks on the history relation, except the history write after a
+    /// migration's effects have committed, which is unbounded.
     ///
     /// The CLI only exposes it with delegated history ownership, so this requires
     /// `--allow-delegated-history-owner`, and `--defer` commands refuse delegated

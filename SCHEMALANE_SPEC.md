@@ -501,10 +501,10 @@ prefix that may have persisted database effects, including a prefix of read-only
 autocommit statements, the final history write temporarily sets `lock_timeout`
 to 0. Neither `with_lock_wait_timeout` nor `with_history_lock_timeout` bounds
 that final lock wait, so an operator should expect the runner can wait
-indefinitely for the history lock. `with_history_lock_timeout` bounds every
-lock Schemalane takes on the history relation, whatever its mode (`ACCESS
-SHARE`, `SHARE UPDATE EXCLUSIVE` or `ACCESS EXCLUSIVE`), except that final
-write. The CLI exposes it as `--history-lock-timeout`, which requires
+indefinitely for the history lock. `with_history_lock_timeout` bounds the waits
+for locks Schemalane takes on the history relation (`ACCESS SHARE`, `SHARE UPDATE
+EXCLUSIVE` or `ACCESS EXCLUSIVE`), except the history write after a migration's
+effects have committed. The CLI exposes it as `--history-lock-timeout`, which requires
 `--allow-delegated-history-owner`, but does not expose `with_lock_wait_timeout`.
 
 The `--history-lock-timeout` value uses PostgreSQL duration syntax: a number
@@ -579,8 +579,9 @@ unless delegation is enabled, and with delegation
 its history is read and written under `ACCESS EXCLUSIVE`, held through validation
 and use. That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the
 history table delays the migration until the reader finishes unless
-`history_lock_timeout` is set. That timeout bounds every history lock mode, not
-only this one. The value is a PostgreSQL `lock_timeout`
+`history_lock_timeout` is set. That timeout also bounds the waits for the other
+history-lock modes, except the history write after a migration's effects have
+committed. The value is a PostgreSQL `lock_timeout`
 interval. On expiry Schemalane returns an error naming each backend pid that
 still holds the lock, or the prepared transaction gid when that transaction
 holds it, rolls the history transaction back, and leaves history unchanged. It

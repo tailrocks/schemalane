@@ -600,7 +600,8 @@ impl HistoryRepository {
         }
     }
 
-    /// The configured history timeout bounds every history lock mode, while the wait can give up.
+    /// The configured history timeout bounds history lock waits in every mode, except the
+    /// write after committed effects. A bounded wait can give up.
     fn bounded_timeout(&self, wait: LockWait) -> Option<&str> {
         if wait == LockWait::Bounded {
             self.history_lock_timeout.as_deref()
