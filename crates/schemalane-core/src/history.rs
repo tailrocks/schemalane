@@ -219,7 +219,10 @@ impl HistoryRepository {
         // target a schema created by another session after this check.
         if let Some(namespace) = self.validate_schema_binding(&transaction, false).await? {
             let probe = self.probe(&transaction).await?;
-            if probe.is_some() {
+            if let Some(probe) = &probe {
+                if let Some(rejection) = self.probe_rejection(probe) {
+                    return Err(rejection);
+                }
                 self.lock_and_validate(&transaction).await?;
             }
             self.pin_schema(&transaction, namespace).await?;
