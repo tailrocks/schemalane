@@ -1,0 +1,500 @@
+//! Which relation lock each history operation takes, against a real server.
+//!
+//! The discriminator is `pg_locks`, never the clock: a blocked read or write is reported
+//! with the lock mode it is waiting for, and the safety timeout only ends a hung test.
+
+use std::error::Error;
+use std::fs;
+use std::future::Future;
+use std::path::Path;
+use std::pin::pin;
+use std::time::Duration;
+
+use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod};
+use futures_util::future::{Either, select};
+use schemalane_core::{SchemalaneConfig, SchemalaneError, SchemalaneMigrator};
+use tempfile::TempDir;
+use tokio_postgres::NoTls;
+
+#[path = "support/lock_probe.rs"]
+mod lock_probe;
+mod support;
+use lock_probe::wait_for_lock;
+use support::postgres;
+
+type TestResult = Result<(), Box<dyn Error + 'static>>;
+
+const RUNNER_APP: &str = "hl_runner";
+const SAFETY: Duration = Duration::from_secs(30);
+
+fn history(schema: &str) -> String {
+    format!("{schema}.flyway_schema_history")
+}
+
+fn url(node: &testcontainers::Container<testcontainers::GenericImage>) -> TestResultOf<String> {
+    Ok(format!(
+        "postgres://postgres:postgres@{}:{}/postgres",
+        node.get_host()?,
+        node.get_host_port_ipv4(5432)?
+    ))
+}
+
+type TestResultOf<T> = Result<T, Box<dyn Error + 'static>>;
+
+fn pool(config: tokio_postgres::Config, size: usize) -> TestResultOf<Pool> {
+    let manager = deadpool_postgres::Manager::from_config(
+        config,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    Ok(Pool::builder(manager).max_size(size).build()?)
+}
+
+struct Pools {
+    admin: Pool,
+    runner: Pool,
+}
+
+fn pools(url: &str) -> TestResultOf<Pools> {
+    let mut admin: tokio_postgres::Config = url.parse()?;
+    admin.application_name("hl_admin");
+    let mut runner: tokio_postgres::Config = url.parse()?;
+    runner
+        .user("history_runner")
+        .password("runner")
+        .application_name(RUNNER_APP)
+        .options("-c search_path=pg_catalog");
+    Ok(Pools {
+        admin: pool(admin, 6)?,
+        runner: pool(runner, 2)?,
+    })
+}
+
+async fn provision_roles(admin: &Pool) -> TestResult {
+    admin
+        .get()
+        .await?
+        .batch_execute(
+            "CREATE ROLE history_runner LOGIN PASSWORD 'runner';
+             CREATE ROLE hostile_history_owner NOLOGIN;
+             CREATE ROLE settable_history_owner NOLOGIN;
+             CREATE ROLE no_set_history_owner NOLOGIN;
+             GRANT settable_history_owner TO history_runner WITH SET TRUE;
+             GRANT no_set_history_owner TO history_runner WITH SET FALSE;",
+        )
+        .await?;
+    Ok(())
+}
+
+fn migrations(pending: bool) -> TestResultOf<TempDir> {
+    let dir = TempDir::new()?;
+    fs::write(dir.path().join("V1__base.sql"), "SELECT 1;")?;
+    if pending {
+        fs::write(dir.path().join("V2__next.sql"), "SELECT 2;")?;
+    }
+    Ok(dir)
+}
+
+fn migrator(
+    schema: &str,
+    dir: &Path,
+    delegated: bool,
+    configure: impl FnOnce(SchemalaneConfig) -> SchemalaneConfig,
+) -> SchemalaneMigrator {
+    SchemalaneMigrator::new(configure(
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_allow_delegated_history_owner(delegated)
+            .with_migrations_dir(dir),
+    ))
+}
+
+/// A schema owned by the runner whose history holds `V1` only.
+async fn runner_schema(pools: &Pools, schema: &str) -> TestResult {
+    pools
+        .admin
+        .get()
+        .await?
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema} AUTHORIZATION history_runner"
+        ))
+        .await?;
+    let only_v1 = migrations(false)?;
+    migrator(schema, only_v1.path(), false, |c| c)
+        .up(&pools.runner)
+        .await?;
+    Ok(())
+}
+
+/// A session that keeps `mode` on the history relation until it is released.
+struct Holder {
+    client: deadpool_postgres::Client,
+    pid: i32,
+}
+
+impl Holder {
+    async fn lock(
+        admin: &Pool,
+        schema: &str,
+        mode: &str,
+        catalog_mode: &str,
+    ) -> TestResultOf<Self> {
+        let client = admin.get().await?;
+        let pid: i32 = client
+            .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+            .await?
+            .get(0);
+        client
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE ONLY {} IN {mode} MODE",
+                history(schema)
+            ))
+            .await?;
+        wait_for_lock(admin, &history(schema), catalog_mode, true).await?;
+        Ok(Self { client, pid })
+    }
+
+    async fn release(self) -> TestResult {
+        self.client.batch_execute("ROLLBACK").await?;
+        Ok(())
+    }
+}
+
+/// The mode the runner is waiting for on the history relation, if it waits.
+async fn runner_wait(admin: &Pool, schema: &str) -> TestResultOf<Option<String>> {
+    let row = admin
+        .get()
+        .await?
+        .query_opt(
+            "SELECT l.mode FROM pg_catalog.pg_locks l
+             JOIN pg_catalog.pg_stat_activity a ON a.pid OPERATOR(pg_catalog.=) l.pid
+             WHERE a.application_name OPERATOR(pg_catalog.=) $1
+               AND l.relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($2)
+               AND NOT l.granted",
+            &[&RUNNER_APP, &history(schema)],
+        )
+        .await?;
+    Ok(row.map(|row| row.get(0)))
+}
+
+/// Runs `call` and fails at once, naming the mode, when the runner starts waiting for a
+/// history lock. A call that finishes first is returned whole.
+async fn guarded<T>(
+    pools: &Pools,
+    schema: &str,
+    what: &str,
+    call: impl Future<Output = T>,
+) -> TestResultOf<T> {
+    let watcher = async {
+        loop {
+            if let Ok(Some(mode)) = runner_wait(&pools.admin, schema).await {
+                return mode;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let call = pin!(call);
+    let watcher = pin!(watcher);
+    match tokio::time::timeout(SAFETY, select(call, watcher)).await {
+        Ok(Either::Left((value, _))) => Ok(value),
+        Ok(Either::Right((mode, _))) => {
+            Err(format!("{what} waits for {mode} on the history relation").into())
+        }
+        Err(_) => Err(format!("{what} neither finished nor waited for a lock").into()),
+    }
+}
+
+fn ok<T>(what: &str, result: Result<T, SchemalaneError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{what} failed: {error} ({error:?})"),
+    }
+}
+
+/// `status`, `validate` and `plan_up` as the owner while `holder_mode` is held.
+async fn owner_reads_pass(pools: &Pools, schema: &str, m: &SchemalaneMigrator) -> TestResult {
+    let status = guarded(pools, schema, "status", m.status(&pools.runner)).await?;
+    let status = ok("status", status);
+    assert_eq!((status.summary.success, status.summary.pending), (1, 0));
+    let validated = guarded(pools, schema, "validate", m.validate(&pools.runner)).await?;
+    let validated = ok("validate", validated);
+    assert_eq!(
+        (validated.summary.success, validated.summary.pending),
+        (1, 0)
+    );
+    let plan = guarded(pools, schema, "plan_up", m.plan_up(&pools.runner)).await?;
+    assert!(ok("plan_up", plan).migrations.is_empty());
+    Ok(())
+}
+
+fn with_node<F, Fut>(version: &str, body: F) -> TestResult
+where
+    F: FnOnce(Pools) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    let node = postgres(version).start()?;
+    let pools = pools(&url(&node)?)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        provision_roles(&pools.admin).await?;
+        body(pools).await
+    })
+}
+
+// T1: an owner's read takes at most ACCESS SHARE. EXCLUSIVE conflicts with every other mode.
+fn owner_reads_take_at_most_access_share(version: &str) -> TestResult {
+    with_node(version, |pools| async move {
+        for (delegated, schema) in [(false, "hl_t1_plain"), (true, "hl_t1_delegated")] {
+            let dir = migrations(false)?;
+            runner_schema(&pools, schema).await?;
+            let holder = Holder::lock(&pools.admin, schema, "EXCLUSIVE", "ExclusiveLock").await?;
+            let m = migrator(schema, dir.path(), delegated, |c| c);
+            let result = owner_reads_pass(&pools, schema, &m).await;
+            holder.release().await?;
+            result?;
+        }
+        Ok(())
+    })
+}
+
+// T2 lives in the standby section below.
+
+// T3: a foreign owner is rejected before any lock is requested. ACCESS EXCLUSIVE held by
+// the holder blocks every lock the runner could request, so only a rejection can return.
+fn foreign_owner_is_rejected_before_any_lock(version: &str) -> TestResult {
+    with_node(version, |pools| async move {
+        for (case, owner) in [
+            ("hostile", "hostile_history_owner"),
+            ("no_set", "no_set_history_owner"),
+            ("settable", "settable_history_owner"),
+        ] {
+            let schema = format!("hl_t3_{case}");
+            let dir = migrations(false)?;
+            runner_schema(&pools, &schema).await?;
+            let privilege = lock_privilege(&pools.admin).await?;
+            pools
+                .admin
+                .get()
+                .await?
+                .batch_execute(&format!(
+                    "ALTER TABLE {rel} OWNER TO {owner};
+                     GRANT SELECT, INSERT, {privilege} ON {rel} TO history_runner",
+                    rel = history(&schema)
+                ))
+                .await?;
+            let holder = Holder::lock(
+                &pools.admin,
+                &schema,
+                "ACCESS EXCLUSIVE",
+                "AccessExclusiveLock",
+            )
+            .await?;
+            let m = migrator(&schema, dir.path(), false, |c| c);
+            let outcome = async {
+                let status = guarded(&pools, &schema, "status", m.status(&pools.runner)).await?;
+                assert!(
+                    matches!(status, Err(SchemalaneError::Validation(_))),
+                    "{case}: status returned {status:?}"
+                );
+                let validate =
+                    guarded(&pools, &schema, "validate", m.validate(&pools.runner)).await?;
+                assert!(
+                    matches!(validate, Err(SchemalaneError::Validation(_))),
+                    "{case}: validate returned {validate:?}"
+                );
+                let plan = guarded(&pools, &schema, "plan_up", m.plan_up(&pools.runner)).await?;
+                assert!(
+                    matches!(plan, Err(SchemalaneError::Validation(_))),
+                    "{case}: plan_up returned {plan:?}"
+                );
+                Ok::<(), Box<dyn Error>>(())
+            }
+            .await;
+            holder.release().await?;
+            outcome?;
+        }
+        Ok(())
+    })
+}
+
+async fn lock_privilege(admin: &Pool) -> TestResultOf<&'static str> {
+    let version: String = admin
+        .get()
+        .await?
+        .query_one("SHOW server_version_num", &[])
+        .await?
+        .get(0);
+    Ok(if version.parse::<i32>()? >= 170_000 {
+        "MAINTAIN"
+    } else {
+        "DELETE"
+    })
+}
+
+// T4: a genuinely delegated owner still takes ACCESS EXCLUSIVE, bounded by the history timeout.
+fn delegated_owner_read_is_bounded(version: &str) -> TestResult {
+    with_node(version, |pools| async move {
+        let schema = "hl_t4";
+        let dir = migrations(false)?;
+        runner_schema(&pools, schema).await?;
+        let privilege = lock_privilege(&pools.admin).await?;
+        pools
+            .admin
+            .get()
+            .await?
+            .batch_execute(&format!(
+                "ALTER TABLE {rel} OWNER TO settable_history_owner;
+                 GRANT SELECT, INSERT, {privilege} ON {rel} TO history_runner",
+                rel = history(schema)
+            ))
+            .await?;
+        let holder = Holder::lock(&pools.admin, schema, "ACCESS SHARE", "AccessShareLock").await?;
+        let m = migrator(schema, dir.path(), true, |c| {
+            c.with_history_lock_timeout(Some("1s".to_owned()))
+        });
+        let result = m.status(&pools.runner).await;
+        let pid = holder.pid;
+        holder.release().await?;
+        let Err(SchemalaneError::HistoryLockTimeout {
+            mode, blocked_by, ..
+        }) = result
+        else {
+            panic!("expected HistoryLockTimeout, got {result:?}");
+        };
+        assert_eq!(mode, "ACCESS EXCLUSIVE");
+        assert!(blocked_by.contains(&pid.to_string()), "{blocked_by}");
+        Ok(())
+    })
+}
+
+// T5: the writers' lock follows the probed owner. ROW EXCLUSIVE conflicts with SHARE and
+// above, not with SHARE UPDATE EXCLUSIVE; a SHARE UPDATE EXCLUSIVE holder stops the write.
+fn writer_lock_mode_is_pinned(version: &str) -> TestResult {
+    with_node(version, |pools| async move {
+        for (delegated, tag) in [(false, "plain"), (true, "delegated")] {
+            // (i) a ROW EXCLUSIVE holder does not stop `up`.
+            let schema = format!("hl_t5_row_{tag}");
+            let dir = migrations(true)?;
+            runner_schema(&pools, &schema).await?;
+            let holder =
+                Holder::lock(&pools.admin, &schema, "ROW EXCLUSIVE", "RowExclusiveLock").await?;
+            let m = migrator(&schema, dir.path(), delegated, |c| c);
+            let outcome = guarded(&pools, &schema, "up", m.up(&pools.runner)).await;
+            holder.release().await?;
+            let report = ok("up", outcome?);
+            assert_eq!((report.applied.len(), report.skipped), (1, 1), "{tag}");
+
+            // (ii) a SHARE UPDATE EXCLUSIVE holder: the read passes, the write times out.
+            let schema = format!("hl_t5_sue_{tag}");
+            runner_schema(&pools, &schema).await?;
+            let holder = Holder::lock(
+                &pools.admin,
+                &schema,
+                "SHARE UPDATE EXCLUSIVE",
+                "ShareUpdateExclusiveLock",
+            )
+            .await?;
+            let m = migrator(&schema, dir.path(), delegated, |c| {
+                c.with_lock_wait_timeout(Some(Duration::from_millis(500)))
+            });
+            let status = guarded(&pools, &schema, "status", m.status(&pools.runner)).await;
+            let up = m.up(&pools.runner).await;
+            let pid = holder.pid;
+            holder.release().await?;
+            let status = ok("status", status?);
+            assert_eq!(status.summary.pending, 1, "{tag}");
+            let Err(SchemalaneError::LockWaitTimeout { blocked_by, .. }) = &up else {
+                panic!("{tag}: expected LockWaitTimeout from the write, got {up:?}");
+            };
+            assert!(blocked_by.contains(&pid.to_string()), "{tag}: {blocked_by}");
+            let applied: i64 = pools
+                .admin
+                .get()
+                .await?
+                .query_one(&format!("SELECT count(*) FROM {}", history(&schema)), &[])
+                .await?
+                .get(0);
+            assert_eq!(applied, 1, "{tag}: V2 must not be recorded");
+        }
+        Ok(())
+    })
+}
+
+// T2: on a hot standby only locks up to ROW EXCLUSIVE are allowed. The primary is stopped
+// cleanly, and a second container starts on the same data directory with `standby.signal`.
+fn owner_reads_work_on_a_hot_standby(version: &str) -> TestResult {
+    let data = TempDir::new()?;
+    let schema = "hl_t2";
+    let dir = migrations(false)?;
+    {
+        let mut primary = postgres(version);
+        primary.data_dir = Some(data.path().to_path_buf());
+        let node = primary.start()?;
+        let pools = pools(&url(&node)?)?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            provision_roles(&pools.admin).await?;
+            runner_schema(&pools, schema).await
+        })?;
+        node.stop()?;
+        node.rm()?;
+    }
+    let mut standby = postgres(version);
+    standby.data_dir = Some(data.path().to_path_buf());
+    standby.standby = true;
+    let node = standby.start()?;
+    let pools = pools(&url(&node)?)?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let in_recovery: bool = pools
+            .admin
+            .get()
+            .await?
+            .query_one("SELECT pg_catalog.pg_is_in_recovery()", &[])
+            .await?
+            .get(0);
+        assert!(in_recovery, "the second container must be a standby");
+        for delegated in [false, true] {
+            let m = migrator(schema, dir.path(), delegated, |c| c);
+            owner_reads_pass(&pools, schema, &m).await?;
+        }
+        Ok(())
+    })
+}
+
+macro_rules! on_postgres {
+    ($name:ident, $body:path) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            #[ignore = "requires Docker daemon"]
+            fn postgres_18() -> TestResult {
+                $body("18")
+            }
+
+            #[test]
+            #[ignore = "requires Docker daemon"]
+            fn postgres_19() -> TestResult {
+                $body("19")
+            }
+        }
+    };
+}
+
+on_postgres!(
+    owner_reads_take_at_most_access_share_on,
+    owner_reads_take_at_most_access_share
+);
+on_postgres!(
+    owner_reads_work_on_a_hot_standby_on,
+    owner_reads_work_on_a_hot_standby
+);
+on_postgres!(
+    foreign_owner_is_rejected_before_any_lock_on,
+    foreign_owner_is_rejected_before_any_lock
+);
+on_postgres!(
+    delegated_owner_read_is_bounded_on,
+    delegated_owner_read_is_bounded
+);
+on_postgres!(writer_lock_mode_is_pinned_on, writer_lock_mode_is_pinned);

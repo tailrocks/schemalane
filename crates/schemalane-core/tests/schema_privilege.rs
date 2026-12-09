@@ -17,7 +17,10 @@ use testcontainers::core::ExecCommand;
 use tokio_postgres::NoTls;
 use tokio_postgres::error::SqlState;
 
+#[path = "support/lock_probe.rs"]
+mod lock_probe;
 mod support;
+use lock_probe::wait_for_lock;
 use support::postgres;
 
 const SLOW_CATALOG: &str = "\
@@ -3781,38 +3784,6 @@ async fn wait_for_active_query(admin: &Pool, pattern: &str) -> Result<(), Box<dy
         }
         if std::time::Instant::now() > deadline {
             return Err(format!("timed out waiting for a query like {pattern}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn wait_for_lock(
-    admin: &Pool,
-    relation: &str,
-    mode: &str,
-    granted: bool,
-) -> Result<(), Box<dyn Error>> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let present: bool = admin
-            .get()
-            .await?
-            .query_one(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_locks
-                     WHERE relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
-                       AND mode OPERATOR(pg_catalog.=) $2
-                       AND granted OPERATOR(pg_catalog.=) $3
-                 )",
-                &[&relation, &mode, &granted],
-            )
-            .await?
-            .get(0);
-        if present {
-            return Ok(());
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(format!("timed out waiting for {mode} granted={granted}").into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
