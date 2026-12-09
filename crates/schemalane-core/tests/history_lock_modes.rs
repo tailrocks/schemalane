@@ -398,11 +398,17 @@ fn writer_lock_mode_is_pinned(version: &str) -> TestResult {
             let m = migrator(&schema, dir.path(), delegated, |c| {
                 c.with_lock_wait_timeout(Some(Duration::from_millis(500)))
             });
-            let status = guarded(&pools, &schema, "status", m.status(&pools.runner)).await;
+            let status = match guarded(&pools, &schema, "status", m.status(&pools.runner)).await {
+                Ok(status) => status,
+                Err(error) => {
+                    holder.release().await?;
+                    return Err(error);
+                }
+            };
             let up = m.up(&pools.runner).await;
             let pid = holder.pid;
             holder.release().await?;
-            let status = ok("status", status?);
+            let status = ok("status", status);
             assert_eq!(status.summary.pending, 1, "{tag}");
             let Err(SchemalaneError::LockWaitTimeout { blocked_by, .. }) = &up else {
                 panic!("{tag}: expected LockWaitTimeout from the write, got {up:?}");
