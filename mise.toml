@@ -26,8 +26,8 @@ shellcheck = "0.12.0"
 # release assets are selected with a common matching pattern.
 # Update this version and run `velnor-gen pin-helper <version>` to keep it in
 # sync with .velnor/rust-ci.lock.
-"github:tailrocks/velnor-new" = { version = "tools-v0.1.125", os = ["linux"], matching = "velnor-gen-" }
-"cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:a22b919fcaf6dff14918081570c2602120e7ff1c", crate = "velnor-gen", os = ["macos"] }
+"github:tailrocks/velnor-new" = { version = "tools-v0.1.126", os = ["linux"], matching = "velnor-gen-" }
+"cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:a9c2264ef598f31626bd4043dd04e09bcbe15a2a", crate = "velnor-gen", os = ["macos"] }
 # pg_query (the SQL parser behind schemalane) needs a system protoc
 protoc = "36.2"
 
