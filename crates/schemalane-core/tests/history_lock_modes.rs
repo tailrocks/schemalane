@@ -814,7 +814,18 @@ fn history_lock_timeout_bounds_every_mode(version: &str, case: &'static str) -> 
             runner_schema(&pools, &schema).await?;
             let dir = match case {
                 "repair" => migrations(false)?,
-                "write" => migrations(true)?,
+                // V2 takes the history lock before its first snapshot (execute.rs, before SELECT 2).
+                "pre_snapshot_lock" => migrations(true)?,
+                // V2 only has statements that take no snapshot, so the lock is first taken
+                // by the in-transaction history write, after the file's statements.
+                "in_transaction_write" => {
+                    let dir = migrations(false)?;
+                    fs::write(
+                        dir.path().join("V2__next.sql"),
+                        "SET LOCAL work_mem = '4MB';",
+                    )?;
+                    dir
+                }
                 _ => non_transactional_pending(&pools, &schema).await?,
             };
             if case == "repair" {
@@ -952,9 +963,14 @@ on_postgres_case!(
     "repair"
 );
 on_postgres_case!(
-    timeout_bounds_transactional_write_on,
+    timeout_bounds_pre_snapshot_lock_on,
     history_lock_timeout_bounds_every_mode,
-    "write"
+    "pre_snapshot_lock"
+);
+on_postgres_case!(
+    timeout_bounds_in_transaction_write_on,
+    history_lock_timeout_bounds_every_mode,
+    "in_transaction_write"
 );
 on_postgres_case!(
     timeout_bounds_non_transactional_run_on,
