@@ -75,7 +75,12 @@ pub(crate) struct HistoryRepository {
     deferred: bool,
 }
 
-struct RelationProbe;
+struct RelationProbe {
+    is_owner: bool,
+    can_set_owner: bool,
+    ordinary: bool,
+    owner: String,
+}
 
 #[derive(Clone, Copy)]
 enum HistoryOwnerRole {
@@ -225,12 +230,30 @@ impl HistoryRepository {
     ) -> Result<Option<RelationProbe>, SchemalaneError> {
         let row = client
             .query_opt(
-                "SELECT c.oid FROM pg_catalog.pg_class c
+                "SELECT c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
+                            SELECT 1 FROM pg_catalog.pg_inherits i
+                            WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid
+                        ) AS ordinary,
+                        owner.rolname::pg_catalog.text AS owner,
+                        owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
+                        CASE
+                          WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 160000
+                            THEN pg_catalog.pg_has_role(actor.oid, owner.oid, 'SET')
+                          ELSE pg_catalog.pg_has_role(actor.oid, owner.oid, 'MEMBER')
+                        END AS can_set_owner
+                 FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
+                 JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
                  WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
                 &[&self.qualified],
             )
             .await?;
-        Ok(row.map(|_| RelationProbe))
+        Ok(row.map(|row| RelationProbe {
+            is_owner: row.get("is_owner"),
+            can_set_owner: row.get("can_set_owner"),
+            ordinary: row.get("ordinary"),
+            owner: row.get("owner"),
+        }))
     }
 
     /// One gate for every history read and write. The caller holds `lock_mode`
@@ -454,23 +477,55 @@ impl HistoryRepository {
         ))
     }
 
-    fn write_lock_mode(&self) -> (&'static str, &'static str) {
-        if self.allow_delegated_owner {
-            // GRANT takes AccessShareLock; delegated history needs this stronger
-            // lock to keep the checked ACL stable through the write.
-            ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
-        } else {
-            Self::OWNER_WRITE_LOCK
+    /// Rejects, from the probe alone and before any lock is requested, a relation whose owner
+    /// this role may not trust. A foreign owner can hold a conflicting lock, and waiting for it
+    /// would delay the rejection or never reach it.
+    fn probe_rejection(&self, probe: &RelationProbe) -> Option<SchemalaneError> {
+        let role = HistoryOwnerRole::from_catalog(probe.is_owner, probe.can_set_owner);
+        history_owner_rejection(
+            role,
+            self.deferred,
+            self.allow_delegated_owner,
+            &probe.owner,
+        )
+        .or_else(|| {
+            (!probe.ordinary)
+                .then(|| "use a regular table without inheritance or partitions".to_owned())
+        })
+        .map(|reason| self.untrusted(&reason))
+    }
+
+    /// The write lock follows the probed owner, not the opt-in flag. A runner that owns the
+    /// table takes SHARE UPDATE EXCLUSIVE. Only a different owner it can set needs ACCESS
+    /// EXCLUSIVE, because GRANT takes only ACCESS SHARE and the checked ACL must stay stable.
+    async fn write_lock_mode(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<(&'static str, &'static str), SchemalaneError> {
+        match self.probe(transaction).await? {
+            Some(probe) => {
+                if let Some(rejection) = self.probe_rejection(&probe) {
+                    return Err(rejection);
+                }
+                Ok(if probe.is_owner {
+                    Self::OWNER_WRITE_LOCK
+                } else {
+                    ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
+                })
+            }
+            None => Ok(Self::OWNER_WRITE_LOCK),
         }
     }
 
+    /// Takes the write lock and returns the catalog name of the mode it took.
     pub(crate) async fn lock(
         &self,
         transaction: &Transaction<'_>,
         wait: LockWait,
-    ) -> Result<(), SchemalaneError> {
-        self.acquire_lock(transaction, self.write_lock_mode().0, wait)
-            .await
+    ) -> Result<&'static str, SchemalaneError> {
+        let (mode, catalog_mode) = self.write_lock_mode(transaction).await?;
+        self.acquire_lock(transaction, mode, wait).await?;
+        Ok(catalog_mode)
     }
 
     /// Takes and releases the history write lock before a migration whose history
@@ -483,11 +538,9 @@ impl HistoryRepository {
     ) -> Result<(), SchemalaneError> {
         // The probe is needed whenever the write lock wait can give up: the delegated-owner
         // timeout, a configured `lock_wait_timeout`, or a token that can fire.
-        if !self.watch.is_active()
-            && self
-                .bounded_exclusive_timeout(self.write_lock_mode().0, LockWait::Bounded)
-                .is_none()
-        {
+        let may_wait_bounded = self.watch.is_active()
+            || (self.allow_delegated_owner && self.history_lock_timeout.is_some());
+        if !may_wait_bounded {
             return Ok(());
         }
         let transaction = self
@@ -707,8 +760,8 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
-        self.lock(transaction, LockWait::Bounded).await?;
-        self.require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
+        let catalog_mode = self.lock(transaction, LockWait::Bounded).await?;
+        self.require_valid_locked_relation(transaction, catalog_mode, true)
             .await
     }
 
@@ -756,8 +809,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .await?;
         }
         if self.probe(&transaction).await?.is_some() {
-            self.lock(&transaction, LockWait::Bounded).await?;
-            self.require_valid_locked_relation(&transaction, self.write_lock_mode().1, false)
+            let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
+            self.require_valid_locked_relation(&transaction, catalog_mode, false)
                 .await?;
         }
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
@@ -881,14 +934,26 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         client: &mut Client,
     ) -> Result<Vec<HistoryRow>, SchemalaneError> {
         let transaction = self.transaction(client, None, LockWait::Bounded).await?;
-        let rows = if self.probe(&transaction).await?.is_none() {
-            Vec::new()
-        } else {
-            self.lock(&transaction, LockWait::Bounded).await?;
-            let locked = self
-                .require_valid_locked_relation(&transaction, self.write_lock_mode().1, true)
-                .await?;
-            self.load_rows(&transaction, &locked.relation).await?
+        let rows = match self.probe(&transaction).await? {
+            None => Vec::new(),
+            Some(probe) => {
+                // Reject a foreign owner before waiting on any lock it may hold.
+                if let Some(rejection) = self.probe_rejection(&probe) {
+                    return Err(rejection);
+                }
+                // A read needs no more than ACCESS SHARE, the only lock a hot standby
+                // allows beside ROW SHARE and ROW EXCLUSIVE. A settable foreign owner
+                // may change the ACL under it, so that read keeps ACCESS EXCLUSIVE.
+                let locked = if probe.is_owner {
+                    self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
+                        .await?;
+                    self.require_valid_locked_relation(&transaction, "AccessShareLock", true)
+                        .await?
+                } else {
+                    self.lock_and_validate(&transaction).await?
+                };
+                self.load_rows(&transaction, &locked.relation).await?
+            }
         };
         transaction.commit().await?;
         Ok(rows)
@@ -1001,9 +1066,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .await?
             .get(0);
         transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
-        self.lock(transaction, wait).await?;
+        let catalog_mode = self.lock(transaction, wait).await?;
         let locked = self
-            .require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
+            .require_valid_locked_relation(transaction, catalog_mode, true)
             .await?;
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",

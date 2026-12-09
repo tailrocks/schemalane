@@ -565,10 +565,15 @@ History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 Another role, including `PUBLIC`, may have table or column `SELECT` on
 history. Other table and column privileges, and a grant option on any
-privilege, may be granted only to the owner and the effective role. Delegated
-operations hold an `ACCESS EXCLUSIVE` relation lock through validation and use.
-That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the history
-table delays the migration until the reader finishes unless
+privilege, may be granted only to the owner and the effective role. The lock follows the table's owner, not the opt-in flag.
+A history table owned by
+the effective role is read under `ACCESS SHARE`, so `status`, `validate` and
+`plan_up` also work on a hot standby, and is written under `SHARE UPDATE
+EXCLUSIVE`. A foreign owner that the effective role can assume is rejected
+before any lock is requested unless delegation is enabled, and with delegation
+its history is read and written under `ACCESS EXCLUSIVE`, held through validation
+and use. That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the
+history table delays the migration until the reader finishes unless
 `history_lock_timeout` is set. The value is a PostgreSQL `lock_timeout`
 interval. On expiry Schemalane returns an error naming each backend pid that
 still holds the lock, or the prepared transaction gid when that transaction

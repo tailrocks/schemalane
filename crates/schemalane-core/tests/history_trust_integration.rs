@@ -45,7 +45,7 @@ impl HistoryCase {
     }
 
     fn succeeds(self) -> bool {
-        matches!(self, Self::RunnerOwner | Self::SettableOwner)
+        matches!(self, Self::RunnerOwner)
     }
 }
 
