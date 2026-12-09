@@ -323,6 +323,13 @@ testcontainers starts a disposable Postgres per test):
 mise run test-integration
 ```
 
+The trybuild compile-fail test of `schemalane-macros` spawns its own cargo, so it is `#[ignore]`d in
+the default run and has its own task:
+
+```sh
+mise run test-trybuild
+```
+
 ## Local CLI Testing
 
 Install `schemalane` locally and test it as a standalone command:

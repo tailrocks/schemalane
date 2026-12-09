@@ -45,12 +45,16 @@ description = "Build the Rust workspace test graph"
 run = "cargo nextest list --workspace --all-targets --profile ci --list-type binaries-only --locked"
 
 [tasks.test]
-description = "Test the Rust workspace (the PostgreSQL integration tests are #[ignore]d; see test-integration)"
+description = "Test the Rust workspace (the PostgreSQL integration tests and the trybuild compile-fail test are #[ignore]d; see test-integration and test-trybuild)"
 run = "cargo nextest run --workspace --all-targets --profile ci --no-tests=fail --locked"
 
 [tasks.test-integration]
 description = "Run the PostgreSQL integration tests (needs a Docker daemon; testcontainers starts a disposable Postgres per test)"
 run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only"
+
+[tasks.test-trybuild]
+description = "Run the trybuild compile-fail test (it spawns its own cargo into target/tests/trybuild, so CI runs it outside the audited nextest lane)"
+run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-macros --test trybuild --profile ci --locked --run-ignored ignored-only --no-tests=fail"
 
 [tasks.lint]
 description = "Lint the Rust workspace"

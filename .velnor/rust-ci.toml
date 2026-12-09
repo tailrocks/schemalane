@@ -33,3 +33,11 @@ name = "PostgreSQL integration"
 task = "test-integration"
 timeout_minutes = 30
 inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]
+
+[[lint]]
+kind = "mise-task"
+id = "trybuild"
+name = "trybuild compile-fail"
+task = "test-trybuild"
+timeout_minutes = 30
+inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]
