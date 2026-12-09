@@ -2035,7 +2035,7 @@ INSERT INTO ledger(note) VALUES ('ok');
     fn check_non_transactional(sql: &str) -> bool {
         let stmts = parse_sql_migration(sql).expect("should parse");
         assert_eq!(stmts.len(), 1, "expected 1 statement for: {sql}");
-        is_non_transactional(&stmts[0])
+        is_non_transactional(&stmts[0]).expect("classification should succeed")
     }
 
     #[test]
