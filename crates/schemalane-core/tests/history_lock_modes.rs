@@ -461,6 +461,52 @@ fn owner_reads_work_on_a_hot_standby(version: &str) -> TestResult {
     })
 }
 
+// T6: a role with TRIGGER on the history table can park CREATE TRIGGER (SHARE ROW EXCLUSIVE)
+// in an open transaction. The unsafe grant is refused from the catalog before any lock is
+// requested, so the run returns at once instead of waiting behind it.
+fn unsafe_grant_is_refused_before_the_write_lock(version: &str) -> TestResult {
+    with_node(version, |pools| async move {
+        let schema = "hl_t6";
+        let dir = migrations(true)?;
+        runner_schema(&pools, schema).await?;
+        let admin = pools.admin.get().await?;
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE trigger_holder NOLOGIN;
+                 GRANT USAGE ON SCHEMA {schema} TO trigger_holder;
+                 GRANT TRIGGER ON {rel} TO trigger_holder;
+                 CREATE FUNCTION public.hl_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
+                rel = history(schema)
+            ))
+            .await?;
+        let holder = pools.admin.get().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; SET LOCAL ROLE trigger_holder;
+                 CREATE TRIGGER hl_parked BEFORE INSERT ON {} FOR EACH ROW EXECUTE FUNCTION public.hl_noop()",
+                history(schema)
+            ))
+            .await?;
+        wait_for_lock(
+            &pools.admin,
+            &history(schema),
+            "ShareRowExclusiveLock",
+            true,
+        )
+        .await?;
+        let m = migrator(schema, dir.path(), false, |c| c);
+        let up = guarded(&pools, schema, "up", m.up(&pools.runner)).await;
+        holder.batch_execute("ROLLBACK").await?;
+        let up = up?;
+        assert!(
+            matches!(&up, Err(SchemalaneError::Validation(message))
+                if message.contains("revoke table and column privileges")),
+            "expected the unsafe-grant rejection, got {up:?}"
+        );
+        Ok(())
+    })
+}
+
 macro_rules! on_postgres {
     ($name:ident, $body:path) => {
         mod $name {
@@ -498,3 +544,7 @@ on_postgres!(
     delegated_owner_read_is_bounded
 );
 on_postgres!(writer_lock_mode_is_pinned_on, writer_lock_mode_is_pinned);
+on_postgres!(
+    unsafe_grant_is_refused_before_the_write_lock_on,
+    unsafe_grant_is_refused_before_the_write_lock
+);
