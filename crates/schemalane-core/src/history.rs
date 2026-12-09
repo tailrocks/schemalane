@@ -73,7 +73,16 @@ pub(crate) struct HistoryRepository {
     history_lock_timeout: Option<String>,
     watch: LockWatch,
     deferred: bool,
+    /// Who owned the history table at the last probe. A write that runs inside a migration
+    /// transaction cannot probe before its lock: under REPEATABLE READ the probe would fix
+    /// the snapshot before the lock wait. It follows the probe taken at the start of the run,
+    /// and the revalidation under the lock catches an owner that changed since.
+    owner_seen: AtomicU8,
 }
+
+const OWNER_UNSEEN: u8 = 0;
+const OWNER_IS_RUNNER: u8 = 1;
+const OWNER_IS_OTHER: u8 = 2;
 
 struct RelationProbe {
     is_owner: bool,
@@ -144,6 +153,7 @@ impl HistoryRepository {
             history_lock_timeout: None,
             watch: LockWatch::default(),
             deferred: false,
+            owner_seen: AtomicU8::new(OWNER_UNSEEN),
         }
     }
 
@@ -248,12 +258,21 @@ impl HistoryRepository {
                 &[&self.qualified],
             )
             .await?;
-        Ok(row.map(|row| RelationProbe {
+        let probe = row.map(|row| RelationProbe {
             is_owner: row.get("is_owner"),
             can_set_owner: row.get("can_set_owner"),
             ordinary: row.get("ordinary"),
             owner: row.get("owner"),
-        }))
+        });
+        if let Some(probe) = &probe {
+            let seen = if probe.is_owner {
+                OWNER_IS_RUNNER
+            } else {
+                OWNER_IS_OTHER
+            };
+            self.owner_seen.store(seen, Ordering::Relaxed);
+        }
+        Ok(probe)
     }
 
     /// One gate for every history read and write. The caller holds `lock_mode`
@@ -495,25 +514,19 @@ impl HistoryRepository {
         .map(|reason| self.untrusted(&reason))
     }
 
-    /// The write lock follows the probed owner, not the opt-in flag. A runner that owns the
-    /// table takes SHARE UPDATE EXCLUSIVE. Only a different owner it can set needs ACCESS
+    /// The write lock follows the owner seen by the last probe, not the opt-in flag. A runner that
+    /// owns the table takes SHARE UPDATE EXCLUSIVE. Only a different owner it can set needs ACCESS
     /// EXCLUSIVE, because GRANT takes only ACCESS SHARE and the checked ACL must stay stable.
-    async fn write_lock_mode(
-        &self,
-        transaction: &Transaction<'_>,
-    ) -> Result<(&'static str, &'static str), SchemalaneError> {
-        match self.probe(transaction).await? {
-            Some(probe) => {
-                if let Some(rejection) = self.probe_rejection(&probe) {
-                    return Err(rejection);
-                }
-                Ok(if probe.is_owner {
-                    Self::OWNER_WRITE_LOCK
-                } else {
-                    ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
-                })
-            }
-            None => Ok(Self::OWNER_WRITE_LOCK),
+    fn write_lock_mode(&self) -> (&'static str, &'static str) {
+        let owned = match self.owner_seen.load(Ordering::Relaxed) {
+            OWNER_IS_RUNNER => true,
+            OWNER_IS_OTHER => false,
+            _ => !self.allow_delegated_owner,
+        };
+        if owned {
+            Self::OWNER_WRITE_LOCK
+        } else {
+            ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
         }
     }
 
@@ -523,7 +536,7 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
         wait: LockWait,
     ) -> Result<&'static str, SchemalaneError> {
-        let (mode, catalog_mode) = self.write_lock_mode(transaction).await?;
+        let (mode, catalog_mode) = self.write_lock_mode();
         self.acquire_lock(transaction, mode, wait).await?;
         Ok(catalog_mode)
     }
@@ -808,7 +821,10 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        if self.probe(&transaction).await?.is_some() {
+        if let Some(probe) = self.probe(&transaction).await? {
+            if let Some(rejection) = self.probe_rejection(&probe) {
+                return Err(rejection);
+            }
             let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
             self.require_valid_locked_relation(&transaction, catalog_mode, false)
                 .await?;
@@ -1105,9 +1121,12 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         client: &mut Client,
     ) -> Result<Vec<(i32, String)>, SchemalaneError> {
         let transaction = self.transaction(client, None, LockWait::Bounded).await?;
-        if self.probe(&transaction).await?.is_none() {
+        let Some(probe) = self.probe(&transaction).await? else {
             transaction.commit().await?;
             return Ok(Vec::new());
+        };
+        if let Some(rejection) = self.probe_rejection(&probe) {
+            return Err(rejection);
         }
         let locked = self.lock_and_validate(&transaction).await?;
         let sql = format!(
@@ -1222,6 +1241,7 @@ use crate::ident::{qualified_table, quote_ident};
 use crate::{CancelToken, ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
