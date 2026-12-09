@@ -11,7 +11,7 @@ pub struct SchemalaneConfig {
     pub history_table: String,
     /// Permit an exact Schemalane history table owned by a different effective role.
     pub allow_delegated_history_owner: bool,
-    /// PostgreSQL `lock_timeout` for the delegated history `ACCESS EXCLUSIVE` lock.
+    /// PostgreSQL `lock_timeout` for every lock a run takes on the history relation.
     ///
     /// `None` preserves the server or session `lock_timeout`. A value such as
     /// `500ms` overrides it only during that lock wait. Schemalane restores the
@@ -66,7 +66,7 @@ impl SchemalaneConfig {
         self.allow_delegated_history_owner = value;
         self
     }
-    /// Bounds the delegated history `ACCESS EXCLUSIVE` lock.
+    /// Bounds every lock a run takes on the history relation, whatever its mode.
     ///
     /// `value` is a PostgreSQL `lock_timeout` interval, for example `500ms`.
     /// An empty string clears the bound. PostgreSQL treats `0` as no timeout.

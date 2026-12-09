@@ -201,7 +201,7 @@ until that reader finishes. Set `--history-lock-timeout 5s` or
 `SchemalaneConfig::with_history_lock_timeout(Some("5s".to_owned()))` to bound
 the wait. Schemalane reports the backend pid that still holds the lock, or the
 prepared transaction gid, and does not record a history row. The bound applies
-only to that history lock. A non-transactional SQL migration or a Rust migration
+to every lock on the history relation, whatever its mode, and to nothing else. A non-transactional SQL migration or a Rust migration
 records its row after it ran, so the bound stops it before it runs. The history
 write waits without a lock timeout after it starts its own transaction and
 clears the applicable timeouts. Existing timeouts can still interrupt that
@@ -234,10 +234,11 @@ read-only autocommit statements, its final history write temporarily sets
 `lock_timeout` to 0. Neither `with_lock_wait_timeout` nor the delegated-history
 timeout bounds that final lock wait, so the migration runner can wait
 indefinitely for the history lock; operators should account for that when
-handling scripts with a committed prefix. The delegated-history setting applies to its
-`ACCESS EXCLUSIVE` lock and only when delegated history ownership is enabled.
+handling scripts with a committed prefix. The history timeout bounds every lock on
+the history relation, whatever its mode.
 `with_lock_wait_timeout` is a core configuration API and has no CLI flag. The
-CLI exposes `--history-lock-timeout` for the delegated-history bound; its value
+CLI exposes `--history-lock-timeout` (which requires
+`--allow-delegated-history-owner`) for the history bound; its value
 uses PostgreSQL duration syntax: a number with an optional unit (`us`, `ms`,
 `s`, `min`, `h`, or `d`). A bare number means milliseconds, and `0` means no
 timeout. For example, `--history-lock-timeout 5s`. In

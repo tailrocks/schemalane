@@ -501,10 +501,11 @@ prefix that may have persisted database effects, including a prefix of read-only
 autocommit statements, the final history write temporarily sets `lock_timeout`
 to 0. Neither `with_lock_wait_timeout` nor `with_history_lock_timeout` bounds
 that final lock wait, so an operator should expect the runner can wait
-indefinitely for the history lock. The delegated-history timeout bounds its
-`ACCESS EXCLUSIVE` lock for delegated history ownership. The CLI exposes that
-setting as `--history-lock-timeout`, but does not expose
-`with_lock_wait_timeout`.
+indefinitely for the history lock. `with_history_lock_timeout` bounds every
+lock Schemalane takes on the history relation, whatever its mode (`ACCESS
+SHARE`, `SHARE UPDATE EXCLUSIVE` or `ACCESS EXCLUSIVE`), except that final
+write. The CLI exposes it as `--history-lock-timeout`, which requires
+`--allow-delegated-history-owner`, but does not expose `with_lock_wait_timeout`.
 
 The `--history-lock-timeout` value uses PostgreSQL duration syntax: a number
 with an optional unit (`us`, `ms`, `s`, `min`, `h`, or `d`). A bare number means
@@ -569,12 +570,17 @@ privilege, may be granted only to the owner and the effective role. The lock fol
 A history table owned by
 the effective role is read under `ACCESS SHARE`, so `status`, `validate` and
 `plan_up` also work on a hot standby, and is written under `SHARE UPDATE
-EXCLUSIVE`. A foreign owner that the effective role can assume is rejected
-before any lock is requested unless delegation is enabled, and with delegation
+EXCLUSIVE`. An `up` with nothing to repair takes no history lock; only the
+index repair takes `SHARE UPDATE EXCLUSIVE`. Before every transaction that takes a
+history lock, a catalog-only check refuses a relation the effective role may not trust,
+so a foreign owner or grantee cannot park a conflicting lock first. A foreign owner
+that the effective role can assume is rejected before any lock is requested
+unless delegation is enabled, and with delegation
 its history is read and written under `ACCESS EXCLUSIVE`, held through validation
 and use. That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the
 history table delays the migration until the reader finishes unless
-`history_lock_timeout` is set. The value is a PostgreSQL `lock_timeout`
+`history_lock_timeout` is set. That timeout bounds every history lock mode, not
+only this one. The value is a PostgreSQL `lock_timeout`
 interval. On expiry Schemalane returns an error naming each backend pid that
 still holds the lock, or the prepared transaction gid when that transaction
 holds it, rolls the history transaction back, and leaves history unchanged. It

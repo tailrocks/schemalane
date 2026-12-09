@@ -82,9 +82,9 @@ pub(crate) struct CommonDbArgs {
     /// Allow a different PostgreSQL role to own an exact Schemalane history table.
     #[arg(long)]
     pub(crate) allow_delegated_history_owner: bool,
-    /// Bound the delegated history ACCESS EXCLUSIVE lock.
+    /// Bound every wait for a lock on the history relation.
     ///
-    /// Only delegated history ownership takes that lock, so this requires
+    /// The CLI only exposes it with delegated history ownership, so this requires
     /// `--allow-delegated-history-owner`, and `--defer` commands refuse delegated
     /// ownership. A PostgreSQL `lock_timeout` value, for example `5s`. When the
     /// wait expires, the error names the backend that still holds the lock, or the

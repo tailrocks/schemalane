@@ -531,8 +531,9 @@ impl HistoryRepository {
                 .then(|| "use a regular table without inheritance or partitions".to_owned())
         })
         // Read from the catalog, so it needs no relation lock. A foreign grant such as
-        // TRIGGER could otherwise park a conflicting lock ahead of the write lock. The same
-        // check runs again under the lock.
+        // TRIGGER could otherwise park a conflicting lock ahead of the write lock. This covers
+        // the owner, the relation kind and the grants only; triggers, rules, row security and
+        // the structure are checked under the lock. The grant check runs again there.
         .or_else(|| probe.extra_grants.then(|| EXTRA_GRANTS_REASON.to_owned()))
         .map(|reason| self.untrusted(&reason))
     }
@@ -572,13 +573,12 @@ impl HistoryRepository {
         client: &mut Client,
         script: &str,
     ) -> Result<(), SchemalaneError> {
-        // The probe is needed whenever the write lock wait can give up: the delegated-owner
+        // The check is only needed when the write lock wait can give up: a history lock
         // timeout, a configured `lock_wait_timeout`, or a token that can fire.
-        let may_wait_bounded = self.watch.is_active()
-            || (self.allow_delegated_owner && self.history_lock_timeout.is_some());
-        if !may_wait_bounded {
+        if !self.watch.is_active() && self.history_lock_timeout.is_none() {
             return Ok(());
         }
+        self.refuse_untrusted(&*client).await?;
         let transaction = self
             .transaction(client, Some(script), LockWait::Bounded)
             .await?;
@@ -587,8 +587,22 @@ impl HistoryRepository {
         Ok(())
     }
 
-    fn bounded_exclusive_timeout(&self, mode: &str, wait: LockWait) -> Option<&str> {
-        if wait == LockWait::Bounded && mode == "ACCESS EXCLUSIVE" {
+    /// Refuses a relation this role may not trust from the catalog alone. It runs immediately
+    /// before each transaction that takes a history lock, because a foreign owner or grantee
+    /// can hold a conflicting lock, and waiting for it would delay the refusal or never reach it.
+    pub(crate) async fn refuse_untrusted(
+        &self,
+        client: &impl GenericClient,
+    ) -> Result<(), SchemalaneError> {
+        match self.probe(client).await? {
+            Some(probe) => self.probe_rejection(&probe).map_or(Ok(()), Err),
+            None => Ok(()),
+        }
+    }
+
+    /// The configured history timeout bounds every history lock mode, while the wait can give up.
+    fn bounded_timeout(&self, wait: LockWait) -> Option<&str> {
+        if wait == LockWait::Bounded {
             self.history_lock_timeout.as_deref()
         } else {
             None
@@ -598,7 +612,7 @@ impl HistoryRepository {
     async fn acquire_lock(
         &self,
         transaction: &Transaction<'_>,
-        mode: &str,
+        mode: &'static str,
         wait: LockWait,
     ) -> Result<(), SchemalaneError> {
         // Only a wait that can still give up is watched. After a committed prefix, or for
@@ -609,9 +623,7 @@ impl HistoryRepository {
         // A lock timeout aborts the transaction. The savepoint keeps it usable
         // so the holders can be read after the wait, then the caller rolls back.
         // SET LOCAL applies only inside that savepoint and is restored afterward.
-        let timeout = self
-            .bounded_exclusive_timeout(mode, wait)
-            .map(str::to_owned);
+        let timeout = self.bounded_timeout(wait).map(str::to_owned);
         if timeout.is_some() {
             transaction
                 .batch_execute("SAVEPOINT schemalane_history_lock")
@@ -638,7 +650,7 @@ impl HistoryRepository {
                 let blockers = self.blocking_sessions(transaction).await?;
                 return Err(SchemalaneError::HistoryLockTimeout {
                     relation: self.qualified.clone(),
-                    mode: "ACCESS EXCLUSIVE",
+                    mode,
                     timeout,
                     blocked_by: format_blocked_by(&blockers),
                     source: error,
@@ -679,14 +691,14 @@ impl HistoryRepository {
     async fn acquire_lock_watched(
         &self,
         transaction: &Transaction<'_>,
-        mode: &str,
+        mode: &'static str,
     ) -> Result<(), SchemalaneError> {
         let previous = show_lock_timeout(transaction).await?;
         transaction
             .batch_execute("SAVEPOINT schemalane_history_lock")
             .await?;
         let mut bounds = Vec::new();
-        if let Some(text) = self.bounded_exclusive_timeout(mode, LockWait::Bounded) {
+        if let Some(text) = self.bounded_timeout(LockWait::Bounded) {
             // The server validates the text and reports it in canonical form.
             set_local_lock_timeout(transaction, text).await?;
             let canonical = show_lock_timeout(transaction).await?;
@@ -733,7 +745,7 @@ impl HistoryRepository {
             return Err(match expiry {
                 Expiry::History(timeout) => SchemalaneError::HistoryLockTimeout {
                     relation: self.qualified.clone(),
-                    mode: "ACCESS EXCLUSIVE",
+                    mode,
                     timeout: timeout.clone(),
                     blocked_by: format_blocked_by(&self.blocking_sessions(transaction).await?),
                     source: error,
@@ -848,9 +860,13 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             if let Some(rejection) = self.probe_rejection(&probe) {
                 return Err(rejection);
             }
-            let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
-            self.require_valid_locked_relation(&transaction, catalog_mode, false)
-                .await?;
+            // The owner takes no lock here: nothing may need repair. A different owner the
+            // runner can set keeps its lock, since it can change the ACL under the check.
+            if !probe.is_owner() {
+                let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
+                self.require_valid_locked_relation(&transaction, catalog_mode, false)
+                    .await?;
+            }
         }
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
         // also stored as bounded_name(the bytes PostgreSQL keeps). Create only
@@ -863,6 +879,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
         // Only the owner may repair the index. Recheck ownership after locking.
+        self.refuse_untrusted(&*client).await?;
         let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let (mode, catalog_mode) = Self::OWNER_WRITE_LOCK;
         self.acquire_lock(&transaction, mode, LockWait::Bounded)
@@ -1067,6 +1084,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 error
             }
         };
+        self.refuse_untrusted(&*client)
+            .await
+            .map_err(not_recorded)?;
         let transaction = self
             .begin(client, LockWait::Unbounded)
             .await
