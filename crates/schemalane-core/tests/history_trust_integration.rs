@@ -164,6 +164,15 @@ async fn append_with_grants_only(admin: &Pool, runner: &Pool, dir: &Path) -> Tes
         matches!(&without_opt_in, Err(SchemalaneError::Validation(message)) if *message == expected),
         "expected {expected:?}, got {without_opt_in:?}"
     );
+    let report = delegated.up(runner).await?;
+    assert_eq!((report.applied.len(), report.skipped), (2, 1));
+    delegated.validate(runner).await?;
+
+    // Deferred mode checks schema ownership before history ownership. Give
+    // the runner the schema only after proving ordinary append-only behavior.
+    client
+        .batch_execute("ALTER SCHEMA append_only OWNER TO history_runner")
+        .await?;
     let deferred = delegated.up_deferred(runner, &DeferPolicy::default()).await;
     let expected = refused(
         "owner \"postgres\" differs from the effective role. Deferred operations require the effective role to own the history table",
@@ -173,9 +182,6 @@ async fn append_with_grants_only(admin: &Pool, runner: &Pool, dir: &Path) -> Tes
         "expected {expected:?}, got {deferred:?}"
     );
 
-    let report = delegated.up(runner).await?;
-    assert_eq!((report.applied.len(), report.skipped), (2, 1));
-    delegated.validate(runner).await?;
     Ok(())
 }
 
