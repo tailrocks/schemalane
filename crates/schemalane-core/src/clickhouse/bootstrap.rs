@@ -49,6 +49,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ),
     ("ignore_drop_queries_probability", "0"),
     ("create_if_not_exists", "0"),
+    ("data_type_default_nullable", "0"),
     ("fsync_metadata", "1"),
     ("log_queries", "1"),
     ("log_queries_min_type", "QUERY_START"),

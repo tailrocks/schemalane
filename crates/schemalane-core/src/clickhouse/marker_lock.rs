@@ -1,3 +1,9 @@
+use std::pin::pin;
+
+use futures_util::future::{Either, select};
+
+use crate::CancelToken;
+
 use super::{
     bootstrap::{ProtocolUuid, RequestClass},
     marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker, qualified_marker},
@@ -26,6 +32,10 @@ pub(super) enum AcquireError {
     Preflight(#[source] CatalogMarkerError),
     #[error("the ClickHouse marker is held by run {run_id}")]
     Busy { run_id: String },
+    #[error("ClickHouse marker acquisition was cancelled")]
+    Cancelled,
+    #[error("could not settle the ClickHouse marker creation query")]
+    Settlement(#[source] TransportError),
     #[error("the ClickHouse marker already exists for this run")]
     AlreadyOwned,
     #[error("could not prepare ClickHouse marker creation")]
@@ -42,6 +52,8 @@ pub(super) enum AcquireError {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CreateError {
+    #[error("marker creation was cancelled in flight")]
+    Cancelled,
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
@@ -50,10 +62,14 @@ pub(super) enum CreateError {
 
 /// Acquire the database marker with one create attempt and positive identity readback.
 /// Taking ownership of the sessions prevents reacquisition after an uncertain result.
-/// An async cancellation can leave the marker in place for operator reconciliation.
-pub(super) async fn acquire_marker(
-    mut bound: BoundTransport<'_>,
-) -> Result<HeldMarker<'_>, AcquireError> {
+/// The caller signals cancellation and awaits this future through bounded cleanup.
+pub(super) async fn acquire_marker<'target>(
+    mut bound: BoundTransport<'target>,
+    cancel: &CancelToken,
+) -> Result<HeldMarker<'target>, AcquireError> {
+    if cancel.is_cancelled() {
+        return Err(AcquireError::Cancelled);
+    }
     match inspect_marker(&mut bound)
         .await
         .map_err(AcquireError::Preflight)?
@@ -67,6 +83,10 @@ pub(super) async fn acquire_marker(
         CatalogMarker::Owned { .. } => return Err(AcquireError::AlreadyOwned),
     }
 
+    if cancel.is_cancelled() {
+        return Err(AcquireError::Cancelled);
+    }
+
     let sessions = bound.verified_sessions().map_err(AcquireError::Prepare)?;
     let sql = format!(
         "CREATE TABLE {} (marker UInt8) ENGINE = Null COMMENT 'schemalane:v1:{}:{}'",
@@ -77,22 +97,38 @@ pub(super) async fn acquire_marker(
     let create = bound
         .prepare_checked(RequestClass::Work, 0)
         .map_err(AcquireError::Prepare)?;
-    let acknowledgement = match create.send(&sql).await {
-        Ok((response, id)) => match response.completed().acknowledge_write(&id) {
-            Err(error @ ResponseError::QueryException { .. }) => {
-                return Err(AcquireError::Rejected(error));
+    let work_id = create.query_id().to_owned();
+    let acknowledgement = match select(pin!(cancel.cancelled()), pin!(create.send(&sql))).await {
+        Either::Left(_) => Err(CreateError::Cancelled),
+        Either::Right((Ok((response, id)), _)) => {
+            match response.completed().acknowledge_write(&id) {
+                Err(error @ ResponseError::QueryException { .. }) => {
+                    return Err(AcquireError::Rejected(error));
+                }
+                result => result.map_err(CreateError::from),
             }
-            result => result.map_err(CreateError::from),
-        },
-        Err(error) => Err(CreateError::from(error)),
+        }
+        Either::Right((Err(error), _)) => Err(CreateError::from(error)),
     };
+    if acknowledgement.is_err() {
+        bound
+            .cancel_and_observe_empty_work(&work_id, 0)
+            .await
+            .map_err(AcquireError::Settlement)?;
+    }
+    if cancel.is_cancelled() {
+        return Err(AcquireError::Cancelled);
+    }
 
     // An ambiguous acknowledgement never authorizes a retry. If the create was
     // applied, its unique run comment and table UUID are recoverable on control.
-    match inspect_marker(&mut bound)
+    let marker = inspect_marker(&mut bound)
         .await
-        .map_err(AcquireError::Verification)?
-    {
+        .map_err(AcquireError::Verification)?;
+    if cancel.is_cancelled() {
+        return Err(AcquireError::Cancelled);
+    }
+    match marker {
         CatalogMarker::Owned { table_uuid } => Ok(HeldMarker { bound, table_uuid }),
         CatalogMarker::Absent | CatalogMarker::Busy { .. } => match acknowledgement {
             Ok(()) => Err(AcquireError::Lost),

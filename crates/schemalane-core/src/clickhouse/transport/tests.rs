@@ -7,6 +7,7 @@ use tokio::{
 };
 
 use super::{HttpResponse, HttpTransport, TransportError};
+use crate::CancelToken;
 use crate::clickhouse::{
     bootstrap::{PreparedRequest, ProtocolUuid, RequestClass},
     target::ClickHouseTarget,
@@ -158,6 +159,7 @@ async fn serve_bootstrap_in_database(
         assert_eq!(parameters["database"], database);
         assert_eq!(parameters["session_timeout"], idle_seconds.to_string());
         assert_eq!(parameters["ignore_drop_queries_probability"], "0");
+        assert_eq!(parameters["data_type_default_nullable"], "0");
         assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
@@ -1096,6 +1098,9 @@ fn marker_show_create_overrides_the_profiles_quoting_style_or_fails_closed() {
 enum AcquisitionScenario {
     Confirmed,
     LostAcknowledgement,
+    TimedOut,
+    Cancelled,
+    StalledSettlement,
     Unobserved,
     ConfirmedMissing,
     ForeignBeforeCreate,
@@ -1123,7 +1128,12 @@ async fn serve_marker_observation(
     .await;
 }
 
-async fn serve_marker_create(listener: &TcpListener, work: &str, scenario: AcquisitionScenario) {
+async fn serve_marker_create(
+    listener: &TcpListener,
+    work: &str,
+    scenario: AcquisitionScenario,
+    cancel: &CancelToken,
+) -> String {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -1131,6 +1141,7 @@ async fn serve_marker_create(listener: &TcpListener, work: &str, scenario: Acqui
     assert_eq!(parameters["session_check"], "1");
     assert_eq!(parameters["create_if_not_exists"], "0");
     assert_eq!(parameters["fsync_metadata"], "1");
+    assert_eq!(parameters["data_type_default_nullable"], "0");
     let query_id = &parameters["query_id"];
     let run_id = query_id
         .strip_prefix("schemalane-")
@@ -1161,8 +1172,129 @@ async fn serve_marker_create(listener: &TcpListener, work: &str, scenario: Acqui
                 .unwrap();
             socket.shutdown().await.unwrap();
         }
+        AcquisitionScenario::Cancelled => {
+            cancel.cancel();
+            expect_marker_socket_closed(&mut socket).await;
+        }
+        AcquisitionScenario::TimedOut => {
+            expect_marker_socket_closed(&mut socket).await;
+        }
         _ => socket.shutdown().await.unwrap(),
     }
+    query_id.to_string()
+}
+
+async fn expect_marker_socket_closed(socket: &mut tokio::net::TcpStream) {
+    let mut input = [0; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut input))
+        .await
+        .expect("marker request must close on deadline or cancellation");
+    assert!(
+        matches!(closed, Ok(0))
+            || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+    );
+}
+
+async fn serve_marker_settlement(
+    listener: &TcpListener,
+    control: &str,
+    work_id: &str,
+    scenario: AcquisitionScenario,
+) -> u32 {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with("-c7"));
+    assert_eq!(
+        body,
+        format!("KILL QUERY WHERE query_id = '{work_id}' SYNC").as_bytes()
+    );
+    if matches!(scenario, AcquisitionScenario::StalledSettlement) {
+        expect_marker_socket_closed(&mut socket).await;
+        return 8;
+    }
+    send_ok(
+        &mut socket,
+        &parameters["query_id"],
+        &format!("finished\t{work_id}\n"),
+    )
+    .await;
+
+    let mut sequence = 8;
+    let work_prefix = work_id.strip_suffix('1').unwrap();
+    let counts: &[u8] = if matches!(scenario, AcquisitionScenario::TimedOut) {
+        &[1, 0]
+    } else {
+        &[0]
+    };
+    for active in counts {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_id"], control);
+        assert_eq!(parameters["session_check"], "1");
+        assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
+        assert_eq!(
+            body,
+            format!(
+                "SELECT toString(count()) AS active_work FROM system.processes WHERE startsWith(query_id, '{work_prefix}') FORMAT JSON",
+            )
+            .as_bytes()
+        );
+        let rows = format!(
+            r#"{{"meta":[{{"name":"active_work","type":"String"}}],"rows":1,"data":[{{"active_work":"{active}"}}]}}"#
+        );
+        send_ok(&mut socket, &parameters["query_id"], &rows).await;
+        sequence += 1;
+    }
+    sequence
+}
+
+async fn serve_marker_acquisition(
+    listener: TcpListener,
+    idle_seconds: u32,
+    scenario: AcquisitionScenario,
+    cancel: CancelToken,
+) {
+    let [work, control] = serve_bootstrap(&listener, idle_seconds).await;
+    if matches!(scenario, AcquisitionScenario::ForeignBeforeCreate) {
+        serve_marker_observation(&listener, &control, MarkerScenario::Foreign, 3).await;
+    } else {
+        serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+        let work_id = serve_marker_create(&listener, &work, scenario, &cancel).await;
+        let mut next = 7;
+        if matches!(
+            scenario,
+            AcquisitionScenario::LostAcknowledgement
+                | AcquisitionScenario::Unobserved
+                | AcquisitionScenario::ForeignAfterUncertainCreate
+                | AcquisitionScenario::TimedOut
+                | AcquisitionScenario::Cancelled
+                | AcquisitionScenario::StalledSettlement
+        ) {
+            next = serve_marker_settlement(&listener, &control, &work_id, scenario).await;
+        }
+        let observation = match scenario {
+            AcquisitionScenario::Confirmed
+            | AcquisitionScenario::LostAcknowledgement
+            | AcquisitionScenario::TimedOut => Some(MarkerScenario::Owned),
+            AcquisitionScenario::Unobserved | AcquisitionScenario::ConfirmedMissing => {
+                Some(MarkerScenario::Absent)
+            }
+            AcquisitionScenario::ForeignAfterUncertainCreate => Some(MarkerScenario::Foreign),
+            _ => None,
+        };
+        if let Some(observation) = observation {
+            serve_marker_observation(&listener, &control, observation, next).await;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn marker_acquisition(scenario: AcquisitionScenario) {
@@ -1174,49 +1306,38 @@ async fn marker_acquisition(scenario: AcquisitionScenario) {
         listener.local_addr().unwrap()
     ))
     .unwrap();
+    let request_timeout = if matches!(scenario, AcquisitionScenario::TimedOut) {
+        Duration::from_millis(600)
+    } else {
+        Duration::from_secs(3)
+    };
+    let cancellation_timeout = Duration::from_secs(1);
+    let idle_seconds =
+        u32::try_from((request_timeout + cancellation_timeout).as_secs() + 1).unwrap();
     let transport = HttpTransport::new(
         &target,
-        Duration::from_secs(3),
-        Duration::from_secs(1),
+        request_timeout,
+        cancellation_timeout,
         NonZeroUsize::new(4_096).unwrap(),
     )
     .unwrap();
-
-    let serve = tokio::spawn(async move {
-        let [work, control] = serve_bootstrap(&listener, 5).await;
-        if matches!(scenario, AcquisitionScenario::ForeignBeforeCreate) {
-            serve_marker_observation(&listener, &control, MarkerScenario::Foreign, 3).await;
-        } else {
-            serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
-            serve_marker_create(&listener, &work, scenario).await;
-            let observation = match scenario {
-                AcquisitionScenario::Confirmed | AcquisitionScenario::LostAcknowledgement => {
-                    Some(MarkerScenario::Owned)
-                }
-                AcquisitionScenario::Unobserved | AcquisitionScenario::ConfirmedMissing => {
-                    Some(MarkerScenario::Absent)
-                }
-                AcquisitionScenario::ForeignAfterUncertainCreate => Some(MarkerScenario::Foreign),
-                _ => None,
-            };
-            if let Some(observation) = observation {
-                serve_marker_observation(&listener, &control, observation, 7).await;
-            }
-        }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        );
-    });
+    let cancel = CancelToken::new();
+    let serve = tokio::spawn(serve_marker_acquisition(
+        listener,
+        idle_seconds,
+        scenario,
+        cancel.clone(),
+    ));
 
     let bound = transport
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
         .unwrap();
-    let result = acquire_marker(bound).await;
+    let result = acquire_marker(bound, &cancel).await;
     match scenario {
-        AcquisitionScenario::Confirmed | AcquisitionScenario::LostAcknowledgement => {
+        AcquisitionScenario::Confirmed
+        | AcquisitionScenario::LostAcknowledgement
+        | AcquisitionScenario::TimedOut => {
             let mut held = result.unwrap();
             assert!(held.table_uuid() == &ProtocolUuid::parse(EXPECTED_UUID).unwrap());
             let sessions = held.bound().verified_sessions().unwrap();
@@ -1224,6 +1345,17 @@ async fn marker_acquisition(scenario: AcquisitionScenario) {
         }
         AcquisitionScenario::Unobserved | AcquisitionScenario::ForeignAfterUncertainCreate => {
             assert!(matches!(result, Err(AcquireError::Unconfirmed(_))));
+        }
+        AcquisitionScenario::Cancelled => {
+            assert!(matches!(result, Err(AcquireError::Cancelled)));
+        }
+        AcquisitionScenario::StalledSettlement => {
+            assert!(matches!(
+                result,
+                Err(AcquireError::Settlement(
+                    TransportError::CancellationTimeout
+                ))
+            ));
         }
         AcquisitionScenario::ConfirmedMissing => {
             assert!(matches!(result, Err(AcquireError::Lost)));
@@ -1266,5 +1398,66 @@ fn marker_acquisition_refuses_contention_without_retry() {
     run(async {
         marker_acquisition(AcquisitionScenario::ForeignBeforeCreate).await;
         marker_acquisition(AcquisitionScenario::Rejected).await;
+    });
+}
+
+#[test]
+fn marker_acquisition_settles_the_exact_query_after_timeout_or_cancellation() {
+    run(async {
+        marker_acquisition(AcquisitionScenario::TimedOut).await;
+        marker_acquisition(AcquisitionScenario::Cancelled).await;
+        marker_acquisition(AcquisitionScenario::StalledSettlement).await;
+    });
+}
+
+#[test]
+fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+
+        let serve = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_request(&mut socket).await;
+                let parameters = request_parameters(&headers);
+                assert!(body.starts_with(b"SELECT "));
+                assert_eq!(parameters["data_type_default_nullable"], "0");
+                socket
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 452\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+
+        assert!(matches!(
+            transport
+                .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+                .await,
+            Err(TransportError::Bootstrap(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(4), serve)
+            .await
+            .unwrap()
+            .unwrap();
     });
 }
