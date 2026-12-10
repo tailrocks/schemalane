@@ -3,6 +3,8 @@ mod bootstrap;
 #[cfg(test)]
 mod marker_catalog;
 #[cfg(test)]
+mod marker_lock;
+#[cfg(test)]
 mod policy;
 #[cfg(test)]
 mod response;

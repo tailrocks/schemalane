@@ -108,7 +108,7 @@ pub(super) async fn inspect_marker(
         sessions.expected_server(),
         sessions.run_id(),
     )?;
-    let qualified_name = format!("{}.__schemalane_lock", backquoted(bound.database()));
+    let qualified_name = qualified_marker(bound.database());
     let show = bound.prepare_show_create(0)?;
     let (response, id) = show
         .send(&format!("SHOW CREATE TABLE {qualified_name} FORMAT JSON"))
@@ -162,6 +162,10 @@ pub(super) async fn inspect_marker(
         }
     }
     Ok(marker)
+}
+
+pub(super) fn qualified_marker(database: &str) -> String {
+    format!("{}.__schemalane_lock", backquoted(database))
 }
 
 fn backquoted(identifier: &str) -> String {
