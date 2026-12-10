@@ -721,6 +721,8 @@ enum MarkerScenario {
     Absent,
     Owned,
     Foreign,
+    ForeignReplacement,
+    ChangedOwned,
     QuotedDatabase,
     FormattingPinForbidden,
     HiddenObject,
@@ -811,6 +813,14 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
 }
 
 const OTHER_MARKER_RUN: &str = "07fdfc78-cafa-47e0-91b3-2c493c8f6773";
+const NEW_MARKER_UUID: &str = "795d1180-e51c-4d1a-8396-eb181f34bf63";
+
+fn observed_marker_uuid(scenario: MarkerScenario) -> &'static str {
+    match scenario {
+        MarkerScenario::ChangedOwned | MarkerScenario::ForeignReplacement => NEW_MARKER_UUID,
+        _ => EXPECTED_UUID,
+    }
+}
 
 async fn serve_marker_catalog(
     listener: &TcpListener,
@@ -839,20 +849,26 @@ async fn serve_marker_catalog(
         .unwrap()
         .strip_suffix(&suffix)
         .unwrap();
-    let run_id = if matches!(scenario, MarkerScenario::Foreign) {
+    let run_id = if matches!(
+        scenario,
+        MarkerScenario::Foreign | MarkerScenario::ForeignReplacement
+    ) {
         OTHER_MARKER_RUN
     } else {
         run_id
     };
     let comment = format!("schemalane:v1:{run_id}:{EXPECTED_UUID}");
+    let table_uuid = observed_marker_uuid(scenario);
     let (objects, columns) = match scenario {
         MarkerScenario::Owned
         | MarkerScenario::Foreign
+        | MarkerScenario::ForeignReplacement
+        | MarkerScenario::ChangedOwned
         | MarkerScenario::QuotedDatabase
         | MarkerScenario::FormattingPinForbidden
         | MarkerScenario::HiddenColumn
         | MarkerScenario::ReplacedMarker => (
-            json!([["Null", "Null", EXPECTED_UUID, &comment]]),
+            json!([["Null", "Null", table_uuid, &comment]]),
             json!([["marker", "UInt8", "", ""]]),
         ),
         _ => (json!([]), json!([])),
@@ -962,9 +978,9 @@ async fn serve_marker_definition(
                 ""
             };
             let table_uuid = if matches!(scenario, MarkerScenario::ReplacedMarker) {
-                "07fdfc78-cafa-47e0-91b3-2c493c8f6773"
+                NEW_MARKER_UUID
             } else {
-                EXPECTED_UUID
+                observed_marker_uuid(scenario)
             };
             let rendered_database = if matches!(scenario, MarkerScenario::QuotedDatabase)
                 && quoting_style == "DoubleQuotes"
@@ -1097,6 +1113,7 @@ fn marker_show_create_overrides_the_profiles_quoting_style_or_fails_closed() {
 #[derive(Clone, Copy)]
 enum AcquisitionScenario {
     Confirmed,
+    AlreadyUsedSessions,
     LostAcknowledgement,
     TimedOut,
     Cancelled,
@@ -1206,13 +1223,14 @@ async fn serve_marker_settlement(
     work_id: &str,
     scenario: AcquisitionScenario,
     cancel: &CancelToken,
+    first_sequence: u32,
 ) -> u32 {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
-    assert!(parameters["query_id"].ends_with("-c7"));
+    assert!(parameters["query_id"].ends_with(&format!("-c{first_sequence}")));
     assert_eq!(
         body,
         format!("KILL QUERY WHERE query_id = '{work_id}' SYNC").as_bytes()
@@ -1222,7 +1240,7 @@ async fn serve_marker_settlement(
     }
     if matches!(scenario, AcquisitionScenario::StalledSettlement) {
         expect_marker_socket_closed(&mut socket).await;
-        return 8;
+        return first_sequence + 1;
     }
     send_ok(
         &mut socket,
@@ -1231,8 +1249,8 @@ async fn serve_marker_settlement(
     )
     .await;
 
-    let mut sequence = 8;
-    let work_prefix = work_id.strip_suffix('1').unwrap();
+    let mut sequence = first_sequence + 1;
+    let work_prefix = work_id.trim_end_matches(|character: char| character.is_ascii_digit());
     let counts: &[u8] = if matches!(scenario, AcquisitionScenario::TimedOut) {
         &[1, 0]
     } else {
@@ -1302,7 +1320,7 @@ async fn serve_marker_acquisition(
         .await;
     } else if matches!(scenario, AcquisitionScenario::ForeignBeforeCreate) {
         serve_marker_observation(&listener, &control, MarkerScenario::Foreign, 3).await;
-    } else {
+    } else if !matches!(scenario, AcquisitionScenario::AlreadyUsedSessions) {
         serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
         let work_id = serve_marker_create(&listener, &work, scenario, &cancel).await;
         let mut next = 7;
@@ -1316,7 +1334,8 @@ async fn serve_marker_acquisition(
                 | AcquisitionScenario::CancelledDuringSettlement
                 | AcquisitionScenario::StalledSettlement
         ) {
-            next = serve_marker_settlement(&listener, &control, &work_id, scenario, &cancel).await;
+            next =
+                serve_marker_settlement(&listener, &control, &work_id, scenario, &cancel, 7).await;
         }
         let observation = match scenario {
             AcquisitionScenario::Confirmed
@@ -1382,19 +1401,20 @@ async fn marker_acquisition(scenario: AcquisitionScenario) {
         cancel.clone(),
     ));
 
-    let bound = transport
+    let mut bound = transport
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
         .unwrap();
+    if matches!(scenario, AcquisitionScenario::AlreadyUsedSessions) {
+        assert!(bound.prepare_checked(RequestClass::Control, 0).is_ok());
+    }
     let result = acquire_marker(bound, &cancel).await;
     match scenario {
         AcquisitionScenario::Confirmed
         | AcquisitionScenario::LostAcknowledgement
         | AcquisitionScenario::TimedOut => {
-            let mut held = result.unwrap();
+            let held = result.unwrap();
             assert!(held.table_uuid() == &ProtocolUuid::parse(EXPECTED_UUID).unwrap());
-            let sessions = held.bound().verified_sessions().unwrap();
-            assert!(sessions.owns_work_query(&format!("{}1", sessions.work_prefix())));
         }
         AcquisitionScenario::Unobserved | AcquisitionScenario::ForeignAfterUncertainCreate => {
             assert!(matches!(result, Err(AcquireError::Unconfirmed(_))));
@@ -1421,6 +1441,9 @@ async fn marker_acquisition(scenario: AcquisitionScenario) {
                 result,
                 Err(AcquireError::Busy { run_id }) if run_id == OTHER_MARKER_RUN
             ));
+        }
+        AcquisitionScenario::AlreadyUsedSessions => {
+            assert!(matches!(result, Err(AcquireError::QueryBeforeAcquisition)));
         }
         AcquisitionScenario::Rejected => {
             assert!(matches!(result, Err(AcquireError::Rejected(_))));
@@ -1452,6 +1475,7 @@ fn marker_acquisition_recovers_only_verified_own_creation_after_a_lost_response(
 #[test]
 fn marker_acquisition_refuses_contention_without_retry() {
     run(async {
+        marker_acquisition(AcquisitionScenario::AlreadyUsedSessions).await;
         marker_acquisition(AcquisitionScenario::ForeignBeforeCreate).await;
         marker_acquisition(AcquisitionScenario::Rejected).await;
     });
@@ -1524,5 +1548,146 @@ fn marker_acquisition_abandons_stalled_read_only_inspections_on_cancel() {
     run(async {
         marker_acquisition(AcquisitionScenario::CancelledPreflightRead).await;
         marker_acquisition(AcquisitionScenario::CancelledVerificationRead).await;
+    });
+}
+
+#[derive(Clone, Copy)]
+enum MarkerReleaseScenario {
+    Removed,
+    Reacquired,
+    IgnoredDrop,
+    UuidChangedBeforeDrop,
+    SameUuidWithForeignOwner,
+    LostAcknowledgement,
+}
+
+async fn serve_marker_drop(
+    listener: &TcpListener,
+    work: &str,
+    scenario: MarkerReleaseScenario,
+) -> String {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["ignore_drop_queries_probability"], "0");
+    let id = &parameters["query_id"];
+    assert!(id.ends_with("-w2"));
+    assert_eq!(body, b"DROP TABLE `events`.__schemalane_lock SYNC");
+    if matches!(scenario, MarkerReleaseScenario::LostAcknowledgement) {
+        socket.shutdown().await.unwrap();
+    } else {
+        send_ok(&mut socket, id, "").await;
+    }
+    id.to_string()
+}
+
+async fn serve_marker_release(listener: TcpListener, scenario: MarkerReleaseScenario) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
+
+    let before_release = if matches!(scenario, MarkerReleaseScenario::UuidChangedBeforeDrop) {
+        MarkerScenario::ChangedOwned
+    } else {
+        MarkerScenario::Owned
+    };
+    serve_marker_observation(&listener, &control, before_release, 10).await;
+    if !matches!(scenario, MarkerReleaseScenario::UuidChangedBeforeDrop) {
+        let work_id = serve_marker_drop(&listener, &work, scenario).await;
+        let after_release = match scenario {
+            MarkerReleaseScenario::Removed => Some(MarkerScenario::Absent),
+            MarkerReleaseScenario::Reacquired => Some(MarkerScenario::ForeignReplacement),
+            MarkerReleaseScenario::IgnoredDrop => Some(MarkerScenario::Owned),
+            MarkerReleaseScenario::SameUuidWithForeignOwner => Some(MarkerScenario::Foreign),
+            _ => None,
+        };
+        if let Some(observation) = after_release {
+            serve_marker_observation(&listener, &control, observation, 13).await;
+        } else {
+            serve_marker_settlement(
+                &listener,
+                &control,
+                &work_id,
+                AcquisitionScenario::LostAcknowledgement,
+                &CancelToken::new(),
+                13,
+            )
+            .await;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn marker_release(scenario: MarkerReleaseScenario) {
+    use crate::clickhouse::marker_lock::{ReleaseError, acquire_marker};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let serve = tokio::spawn(serve_marker_release(listener, scenario));
+
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let cancel = CancelToken::new();
+    let held = acquire_marker(bound, &cancel).await.unwrap();
+    let result = held.release_unused(&cancel).await;
+    match scenario {
+        MarkerReleaseScenario::Removed | MarkerReleaseScenario::Reacquired => result.unwrap(),
+        MarkerReleaseScenario::IgnoredDrop | MarkerReleaseScenario::SameUuidWithForeignOwner => {
+            assert!(matches!(result, Err(ReleaseError::StillPresent)));
+        }
+        MarkerReleaseScenario::UuidChangedBeforeDrop => {
+            assert!(matches!(result, Err(ReleaseError::Lost)));
+        }
+        MarkerReleaseScenario::LostAcknowledgement => {
+            assert!(matches!(result, Err(ReleaseError::Unconfirmed(_))));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), serve)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn release_requires_the_old_uuid_to_disappear_and_preserves_a_replacement() {
+    run(async {
+        marker_release(MarkerReleaseScenario::Removed).await;
+        marker_release(MarkerReleaseScenario::Reacquired).await;
+        marker_release(MarkerReleaseScenario::IgnoredDrop).await;
+        marker_release(MarkerReleaseScenario::SameUuidWithForeignOwner).await;
+    });
+}
+
+#[test]
+fn release_refuses_changed_ownership_and_never_retries_an_ambiguous_drop() {
+    run(async {
+        marker_release(MarkerReleaseScenario::UuidChangedBeforeDrop).await;
+        marker_release(MarkerReleaseScenario::LostAcknowledgement).await;
     });
 }

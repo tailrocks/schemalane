@@ -221,6 +221,10 @@ impl<'a> PendingBootstrap<'a> {
 }
 
 impl VerifiedSessions<'_> {
+    pub(super) fn has_only_bootstrap_queries(&self) -> bool {
+        self.work_queries == 0 && self.control_queries == 2
+    }
+
     pub(super) fn work_prefix(&self) -> String {
         format!("schemalane-{}-w", self.sessions.run_id.0)
     }
