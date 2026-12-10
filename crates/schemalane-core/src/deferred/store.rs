@@ -350,9 +350,9 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
-    /// Forgets a build whose index schemalane itself drops, so that the next
-    /// attempt does not read the missing OID as a replaced index.
-    pub(crate) async fn reset_dropped_index(
+    /// Forgets a build whose index no longer exists, so that a later attempt does
+    /// not read the next index of that name as a replacement.
+    pub(crate) async fn forget_index_build(
         &self,
         client: &impl GenericClient,
         seq: i64,

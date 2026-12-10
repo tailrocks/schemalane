@@ -291,8 +291,9 @@ classes. All key and included columns must be non-generated `smallint`, `integer
 order. See [deferred objects](SCHEMALANE_SPEC.md#24-deferred-objects) for details.
 Concurrent application requires PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index identity before the
-build finishes and checks it before marking the entry applied. An interrupted build
-whose identity could not be captured requires manual inspection before retrying.
+build finishes and checks it before marking the entry applied. An interrupted index
+build whose identity could not be captured requires manual inspection before
+retrying. A deferred key is recovered by its recorded name instead.
 To bound
 PostgreSQL lock waits while building objects, set an appropriate timeout for your
 workload, for example `schemalane migrate apply-deferred --set lock_timeout=5s`.

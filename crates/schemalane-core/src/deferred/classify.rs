@@ -331,17 +331,33 @@ fn supported_key_type(name: &str) -> bool {
     matches!(name, "int2" | "int4" | "int8" | "bool" | "uuid" | "bytea")
 }
 
-fn column_key_blocked(column: &ColumnDef) -> bool {
+fn column_has(column: &ColumnDef, wanted: impl Fn(ConstrType) -> bool) -> bool {
     column.constraints.iter().any(|node| {
-        matches!(node.node.as_ref(), Some(NodeEnum::Constraint(constraint)) if matches!(
-            ConstrType::try_from(constraint.contype),
-            Ok(ConstrType::ConstrGenerated
-                | ConstrType::ConstrAttrDeferrable
+        matches!(node.node.as_ref(), Some(NodeEnum::Constraint(constraint))
+            if ConstrType::try_from(constraint.contype).is_ok_and(&wanted))
+    })
+}
+
+/// The column grammar emits `DEFERRABLE`, `ENFORCED` and their opposites as separate
+/// nodes that PostgreSQL attaches to the constraint before them. Removing a constraint
+/// from such a column could hand its attribute to another one.
+fn has_constraint_attribute(column: &ColumnDef) -> bool {
+    column_has(column, |kind| {
+        matches!(
+            kind,
+            ConstrType::ConstrAttrDeferrable
                 | ConstrType::ConstrAttrNotDeferrable
                 | ConstrType::ConstrAttrDeferred
-                | ConstrType::ConstrAttrImmediate)
-        ))
+                | ConstrType::ConstrAttrImmediate
+                | ConstrType::ConstrAttrEnforced
+                | ConstrType::ConstrAttrNotEnforced
+        )
     })
+}
+
+fn column_key_blocked(column: &ColumnDef) -> bool {
+    has_constraint_attribute(column)
+        || column_has(column, |kind| kind == ConstrType::ConstrGenerated)
 }
 
 fn column_key_type(column: &ColumnDef) -> Option<String> {
@@ -368,12 +384,39 @@ fn named_column<'a>(create: &'a CreateStmt, name: &str) -> Option<&'a ColumnDef>
         })
 }
 
-pub(super) fn create_key_column_type(create: &CreateStmt, name: &str) -> Option<String> {
-    let column = named_column(create, name)?;
+/// The type of a key column taken from its definition, when a key on it is eligible.
+pub(super) fn defined_key_column_type(column: &ColumnDef) -> Option<String> {
     if column_key_blocked(column) {
         return None;
     }
     column_key_type(column)
+}
+
+/// Columns that `node` defines and the catalog therefore cannot describe yet.
+pub(super) fn defined_columns(node: &NodeEnum) -> Vec<&ColumnDef> {
+    fn column(node: &Node) -> Option<&ColumnDef> {
+        match node.node.as_ref() {
+            Some(NodeEnum::ColumnDef(column)) => Some(column.as_ref()),
+            _ => None,
+        }
+    }
+    match node {
+        NodeEnum::CreateStmt(create) => create.table_elts.iter().filter_map(column).collect(),
+        NodeEnum::AlterTableStmt(alter) => alter
+            .cmds
+            .iter()
+            .filter_map(|cmd| match cmd.node.as_ref() {
+                Some(NodeEnum::AlterTableCmd(cmd))
+                    if cmd.subtype == AlterTableType::AtAddColumn as i32 =>
+                {
+                    cmd.def.as_deref()
+                }
+                _ => None,
+            })
+            .filter_map(column)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn explicit_key_columns(constraint: &Constraint) -> Option<Vec<&str>> {
@@ -439,9 +482,11 @@ fn create_keys_deferrable(create: &CreateStmt, policy: DeferPolicy) -> bool {
                         return false;
                     };
                     if !policy_wants_key(kind, policy)
-                        || !columns
-                            .iter()
-                            .all(|name| create_key_column_type(create, name).is_some())
+                        || !columns.iter().all(|name| {
+                            named_column(create, name)
+                                .and_then(defined_key_column_type)
+                                .is_some()
+                        })
                         || !keys.insert(columns)
                     {
                         return false;
@@ -553,19 +598,8 @@ fn fk_entry(
 /// Removes foreign-key column constraints from `column` and returns them as table-level
 /// constraints that name the column.
 fn take_column_foreign_keys(column: &mut ColumnDef) -> Vec<Constraint> {
-    // The column grammar emits these as separate nodes attached by PostgreSQL during
-    // analysis. Keep the original column intact so no attribute can change owners.
-    if column.constraints.iter().any(|node| {
-        matches!(node.node.as_ref(), Some(NodeEnum::Constraint(constraint)) if matches!(
-            ConstrType::try_from(constraint.contype),
-            Ok(ConstrType::ConstrAttrDeferrable
-                | ConstrType::ConstrAttrNotDeferrable
-                | ConstrType::ConstrAttrDeferred
-                | ConstrType::ConstrAttrImmediate
-                | ConstrType::ConstrAttrEnforced
-                | ConstrType::ConstrAttrNotEnforced)
-        ))
-    }) {
+    // Keep the original column intact so no attribute can change owners.
+    if has_constraint_attribute(column) {
         return Vec::new();
     }
     let mut taken = Vec::new();
@@ -1242,7 +1276,37 @@ fn flush_for_named_objects<'a>(
         .collect()
 }
 
-fn stated_constraint_names(create: &CreateStmt) -> Vec<String> {
+/// Columns of a plain `CREATE TABLE` that get a `NOT NULL` constraint, stated or implied
+/// by a primary key.
+pub(super) fn not_null_columns(create: &CreateStmt) -> Vec<&str> {
+    let makes_not_null = |kind: i32| {
+        kind == ConstrType::ConstrNotnull as i32 || kind == ConstrType::ConstrPrimary as i32
+    };
+    let mut columns = Vec::new();
+    for node in create
+        .table_elts
+        .iter()
+        .chain(&create.constraints)
+        .chain(&create.nnconstraints)
+    {
+        match node.node.as_ref() {
+            Some(NodeEnum::ColumnDef(column))
+                if column.is_not_null || column_has(column, |kind| makes_not_null(kind as i32)) =>
+            {
+                columns.push(column.colname.as_str());
+            }
+            Some(NodeEnum::Constraint(constraint)) if makes_not_null(constraint.contype) => {
+                columns.extend(constraint.keys.iter().filter_map(node_text));
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    columns.retain(|column| seen.insert(*column));
+    columns
+}
+
+pub(super) fn stated_constraint_names(create: &CreateStmt) -> Vec<String> {
     let mut names = Vec::new();
     collect_constraint_names(&create.table_elts, &mut names);
     collect_constraint_names(&create.constraints, &mut names);

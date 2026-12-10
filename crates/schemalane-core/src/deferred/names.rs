@@ -151,6 +151,16 @@ impl Namespace {
         NameDecision::Assigned(name)
     }
 
+    /// Reserves the next `table_column_not_null` name, as PostgreSQL 18 does for
+    /// a `NOT NULL` constraint.
+    pub(crate) fn allocate_not_null(&mut self, table: &str, column: &str) -> NameDecision {
+        let Some(name) = choose_name(table, Some(column), "not_null", &self.constraints) else {
+            return NameDecision::Unknown;
+        };
+        self.reserve_constraint(Some(table), &name);
+        NameDecision::Assigned(name)
+    }
+
     fn allocate_relation(
         &mut self,
         table: &str,
