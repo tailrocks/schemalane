@@ -1838,6 +1838,11 @@ enum MutationProbe {
     HiddenByPolicy,
     DeferredDatabase,
     WrongDatabase,
+    DeferredAfterReattach,
+    MissingMarker,
+    UnresolvedStorage,
+    UnknownEngine,
+    UnlistedMutationTable,
     MalformedCount,
 }
 
@@ -1875,7 +1880,7 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
             "data": [{"result": result}],
         });
         send_ok(&mut socket, &parameters["query_id"], &grant.to_string()).await;
-        if result == 1 {
+        if result == 1 && serve_live_mutation_inventory(&listener, &control, probe).await {
             serve_pending_mutation_rows(&listener, &control, probe).await;
         }
     }
@@ -1922,6 +1927,62 @@ async fn serve_mutation_database_definition(
     send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
 }
 
+async fn serve_live_mutation_inventory(
+    listener: &TcpListener,
+    control: &str,
+    probe: MutationProbe,
+) -> bool {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, query) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with("-c6"));
+    assert_eq!(
+        query,
+        b"SELECT toString(name) AS table_name, toString(engine) AS engine, \
+          toString(uuid) AS table_uuid FROM system.tables \
+          WHERE database = currentDatabase() FORMAT JSON"
+    );
+    let engine = match probe {
+        MutationProbe::DeferredAfterReattach => "TableProxy",
+        MutationProbe::UnresolvedStorage => "",
+        MutationProbe::UnknownEngine => "UnexpectedProxy",
+        _ => "MergeTree",
+    };
+    let mut rows = vec![json!({
+        "table_name": "changes",
+        "engine": engine,
+        "table_uuid": NEW_MARKER_UUID,
+    })];
+    if !matches!(probe, MutationProbe::MissingMarker) {
+        rows.push(json!({
+            "table_name": "__schemalane_lock",
+            "engine": "Null",
+            "table_uuid": EXPECTED_UUID,
+        }));
+    }
+    let envelope = json!({
+        "meta": [
+            {"name": "table_name", "type": "String"},
+            {"name": "engine", "type": "String"},
+            {"name": "table_uuid", "type": "String"},
+        ],
+        "rows": rows.len(),
+        "data": rows,
+    });
+    send_ok(&mut socket, &parameters["query_id"], &envelope.to_string()).await;
+    !matches!(
+        probe,
+        MutationProbe::DeferredAfterReattach
+            | MutationProbe::MissingMarker
+            | MutationProbe::UnresolvedStorage
+            | MutationProbe::UnknownEngine
+    )
+}
+
 async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, probe: MutationProbe) {
     use serde_json::json;
 
@@ -1930,7 +1991,7 @@ async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, prob
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
-    assert!(parameters["query_id"].ends_with("-c6"));
+    assert!(parameters["query_id"].ends_with("-c7"));
     assert_eq!(
         body,
         b"SELECT toString(table) AS table_name, toString(mutation_id) AS mutation_id, \
@@ -1945,8 +2006,13 @@ async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, prob
         } else {
             "2"
         };
+        let table_name = if matches!(probe, MutationProbe::UnlistedMutationTable) {
+            "unexpected"
+        } else {
+            "changes"
+        };
         json!([{
-            "table_name": "changes",
+            "table_name": table_name,
             "mutation_id": "mutation_7.txt",
             "parts_to_do": parts,
             "latest_fail_reason": "mutation is stuck",
@@ -1984,7 +2050,8 @@ async fn pending_mutation_observation(probe: MutationProbe) {
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
         .unwrap();
-    let result = bound.observe_pending_mutations(0).await;
+    let marker_uuid = ProtocolUuid::parse(EXPECTED_UUID).unwrap();
+    let result = bound.observe_pending_mutations(&marker_uuid, 0).await;
     match probe {
         MutationProbe::Empty => assert!(result.unwrap().is_empty()),
         MutationProbe::Pending => {
@@ -2006,7 +2073,13 @@ async fn pending_mutation_observation(probe: MutationProbe) {
         MutationProbe::DeferredDatabase | MutationProbe::WrongDatabase => {
             assert!(matches!(result, Err(TransportError::MutationDatabase)));
         }
-        MutationProbe::MalformedCount => {
+        MutationProbe::DeferredAfterReattach
+        | MutationProbe::MissingMarker
+        | MutationProbe::UnresolvedStorage
+        | MutationProbe::UnknownEngine => {
+            assert!(matches!(result, Err(TransportError::MutationStorage)));
+        }
+        MutationProbe::MalformedCount | MutationProbe::UnlistedMutationTable => {
             assert!(matches!(result, Err(TransportError::InvalidMutation)));
         }
     }
@@ -2027,6 +2100,21 @@ fn mutation_observation_requires_full_database_scope_and_valid_metadata() {
             MutationProbe::DeferredDatabase,
             MutationProbe::WrongDatabase,
             MutationProbe::MalformedCount,
+        ] {
+            pending_mutation_observation(probe).await;
+        }
+    });
+}
+
+#[test]
+fn mutation_observation_verifies_live_storage_even_with_eager_persisted_metadata() {
+    run(async {
+        for probe in [
+            MutationProbe::DeferredAfterReattach,
+            MutationProbe::MissingMarker,
+            MutationProbe::UnresolvedStorage,
+            MutationProbe::UnknownEngine,
+            MutationProbe::UnlistedMutationTable,
         ] {
             pending_mutation_observation(probe).await;
         }

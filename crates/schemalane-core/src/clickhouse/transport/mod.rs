@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     pin::pin,
@@ -80,6 +81,8 @@ pub(super) enum TransportError {
     InvalidMutation,
     #[error("cannot prove eager loading on the target ClickHouse Atomic database")]
     MutationDatabase,
+    #[error("cannot verify live ClickHouse mutation storage and the held marker")]
+    MutationStorage,
     #[error("the verified ClickHouse session was lost")]
     SessionLost,
     #[error("could not encode ClickHouse HTTP request")]
@@ -373,6 +376,7 @@ impl<'target> BoundTransport<'target> {
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(
         &mut self,
+        held_marker: &ProtocolUuid,
         ordinal: u32,
     ) -> Result<Vec<PendingMutation>, TransportError> {
         timeout(self.transport.request_timeout, async {
@@ -387,6 +391,8 @@ impl<'target> BoundTransport<'target> {
             if !matches!(rows.as_slice(), [MutationGrant { result: 1 }]) {
                 return Err(TransportError::MutationVisibility);
             }
+
+            let live_tables = self.observe_live_mutation_tables(held_marker, ordinal).await?;
 
             let control = self.prepare_checked(RequestClass::Control, ordinal)?;
             let (response, id) = control.send_once(
@@ -406,11 +412,58 @@ impl<'target> BoundTransport<'target> {
                     ],
                 )?
                 .into_iter()
-                .map(PendingMutationRow::validate)
+                .map(|row| row.validate(&live_tables))
                 .collect()
         })
         .await
         .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn observe_live_mutation_tables(
+        &mut self,
+        held_marker: &ProtocolUuid,
+        ordinal: u32,
+    ) -> Result<HashSet<String>, TransportError> {
+        let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        let (response, id) = control
+            .send_once(
+                "SELECT toString(name) AS table_name, toString(engine) AS engine, \
+                 toString(uuid) AS table_uuid FROM system.tables \
+                 WHERE database = currentDatabase() FORMAT JSON",
+            )
+            .await?;
+        let rows = response.completed().read_rows::<LiveMutationTable>(
+            &id,
+            &[
+                ("table_name", "String"),
+                ("engine", "String"),
+                ("table_uuid", "String"),
+            ],
+        )?;
+        let mut names = HashSet::with_capacity(rows.len());
+        let mut uuids = HashSet::with_capacity(rows.len());
+        let mut verified_marker = false;
+        for table in rows {
+            let uuid = ProtocolUuid::parse(&table.table_uuid)
+                .map_err(|_| TransportError::MutationStorage)?;
+            if !table.has_known_live_engine()
+                || table.table_name.is_empty()
+                || !uuids.insert(uuid.as_str().to_owned())
+            {
+                return Err(TransportError::MutationStorage);
+            }
+            if table.table_name == "__schemalane_lock" {
+                verified_marker = &uuid == held_marker && table.engine == "Null";
+            }
+            if !names.insert(table.table_name) {
+                return Err(TransportError::MutationStorage);
+            }
+        }
+        if verified_marker {
+            Ok(names)
+        } else {
+            Err(TransportError::MutationStorage)
+        }
     }
 
     async fn require_eager_atomic_database(&mut self, ordinal: u32) -> Result<(), TransportError> {
@@ -482,8 +535,8 @@ struct PendingMutationRow {
 }
 
 impl PendingMutationRow {
-    fn validate(self) -> Result<PendingMutation, TransportError> {
-        if self.table_name.is_empty() || self.mutation_id.is_empty() {
+    fn validate(self, live_tables: &HashSet<String>) -> Result<PendingMutation, TransportError> {
+        if !live_tables.contains(&self.table_name) || self.mutation_id.is_empty() {
             return Err(TransportError::InvalidMutation);
         }
         let parts_to_do =
@@ -494,6 +547,35 @@ impl PendingMutationRow {
             parts_to_do,
             latest_fail_reason: self.latest_fail_reason,
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct LiveMutationTable {
+    table_name: String,
+    engine: String,
+    table_uuid: String,
+}
+
+impl LiveMutationTable {
+    fn has_known_live_engine(&self) -> bool {
+        matches!(
+            self.engine.as_str(),
+            "MergeTree"
+                | "ReplacingMergeTree"
+                | "SummingMergeTree"
+                | "AggregatingMergeTree"
+                | "CollapsingMergeTree"
+                | "VersionedCollapsingMergeTree"
+                | "Log"
+                | "TinyLog"
+                | "StripeLog"
+                | "Memory"
+                | "Null"
+                | "View"
+                | "MaterializedView"
+                | "Dictionary"
+        )
     }
 }
 

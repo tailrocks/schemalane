@@ -62,7 +62,12 @@ fn eager_atomic_definition(tokens: &[Lexeme<'_>], database: &str) -> Option<()> 
                 {
                     lazy_setting_seen = true;
                     match value {
-                        [(Number, "0") | (Word, "false"), tail @ ..] => tail,
+                        [
+                            (Number, "0")
+                            | (Word, "false" | "DEFAULT")
+                            | (StringLiteral, "'0'" | "'false'"),
+                            tail @ ..,
+                        ] => tail,
                         _ => return None,
                     }
                 }
@@ -121,6 +126,9 @@ mod tests {
         for definition in [
             "CREATE DATABASE events ENGINE = Atomic",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 0",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = DEFAULT",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = '0'",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 'false'",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS disk = 'metadata', lazy_load_tables = false COMMENT 'lazy_load_tables=1'",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS disk = disk(type = 'local', path = concat('x', 'y'))",
             "CREATE DATABASE IF NOT EXISTS `events` UUID '851b95f7-4867-40fc-8108-f8960f468233' ENGINE = Atomic() COMMENT 'example'",
