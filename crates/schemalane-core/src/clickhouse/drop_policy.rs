@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use super::scanner::{ScanError, Scanner, Token};
 use super::sql_name::{LocalTable, TableTargetError, is_keyword, is_symbol, read_local_table};
@@ -24,12 +24,15 @@ impl DropOperation {
     pub(super) fn accepts_catalog_kind(self, kind: CatalogDropKind) -> bool {
         matches!(
             (self, kind),
-            (Self::Table, _)
-                | (
-                    Self::View,
-                    CatalogDropKind::PlainView | CatalogDropKind::IncrementalMaterializedView
-                )
-                | (Self::Dictionary, CatalogDropKind::Dictionary)
+            (
+                Self::Table,
+                CatalogDropKind::LocalStorage
+                    | CatalogDropKind::PlainView
+                    | CatalogDropKind::IncrementalMaterializedView
+            ) | (
+                Self::View,
+                CatalogDropKind::PlainView | CatalogDropKind::IncrementalMaterializedView
+            ) | (Self::Dictionary, CatalogDropKind::Dictionary)
                 | (Self::TruncateTable, CatalogDropKind::LocalStorage)
         )
     }
@@ -40,7 +43,6 @@ pub(super) struct DropSyntax<'a> {
     pub(super) operation: DropOperation,
     pub(super) targets: Vec<Cow<'a, str>>,
     pub(super) if_exists: bool,
-    pub(super) if_empty: bool,
     pub(super) sync: bool,
 }
 
@@ -52,10 +54,15 @@ pub(super) enum DropSyntaxError {
     Target(#[from] TableTargetError),
     #[error("invalid or unsupported DROP or TRUNCATE clause at byte {0}")]
     Unsupported(usize),
+    #[error("IF EMPTY cannot guarantee an empty ClickHouse DROP target at byte {0}")]
+    IfEmpty(usize),
+    #[error("duplicate DROP target at byte {0}")]
+    DuplicateTarget(usize),
 }
 
 /// Resolve every named target of a supported `DROP` or `TRUNCATE` statement.
-/// Catalog inspection still needs to prove the object kinds and history layouts.
+/// Before sending the statement, the caller must check every target against the catalog
+/// for its object kind and history layout.
 pub(super) fn check_drop_syntax<'a>(
     sql: &'a str,
     database: &str,
@@ -82,32 +89,35 @@ pub(super) fn check_drop_syntax<'a>(
 
     let mut target = next(&mut lexer, sql.len())?;
     let mut if_exists = false;
-    let mut if_empty = false;
     while is_keyword(sql, &target, "IF") {
         let mut lookahead = lexer.clone();
         let Some(option) = lookahead.next_token()? else {
             break;
         };
-        let exists = is_keyword(sql, &option, "EXISTS");
-        let empty = is_keyword(sql, &option, "EMPTY");
-        if !exists && !empty {
+        if is_keyword(sql, &option, "EMPTY") {
+            // ClickHouse treats an unavailable row count as empty for some local engines.
+            return Err(DropSyntaxError::IfEmpty(target.range.start));
+        }
+        if !is_keyword(sql, &option, "EXISTS") {
             break;
         }
-        if exists && !if_exists && !if_empty {
-            if_exists = true;
-        } else if empty && !if_empty {
-            if_empty = true;
-        } else {
+        if if_exists {
             return Err(DropSyntaxError::Unsupported(option.range.start));
         }
+        if_exists = true;
         lexer = lookahead;
         target = next(&mut lexer, sql.len())?;
     }
 
+    let mut seen = HashSet::new();
     let mut targets = Vec::new();
     let sync = loop {
+        let target_start = target.range.start;
         let LocalTable { name, tail } =
             read_local_table(sql, &mut lexer, target, database, history_table)?;
+        if !seen.insert(name.clone()) {
+            return Err(DropSyntaxError::DuplicateTarget(target_start));
+        }
         targets.push(name);
         let Some(tail) = tail else {
             break false;
@@ -135,7 +145,6 @@ pub(super) fn check_drop_syntax<'a>(
         operation,
         targets,
         if_exists,
-        if_empty,
         sync,
     })
 }
@@ -153,14 +162,14 @@ mod tests {
     #[test]
     fn resolves_all_drop_targets_and_the_closed_options() {
         let syntax = check_drop_syntax(
-            "drop TABLE if EXISTS IF EMPTY `old`, \"events-db\" . `old``two` SYNC",
+            "drop TABLE if EXISTS `old`, \"events-db\" . `old``two` SYNC",
             "events-db",
             "custom_history",
         )
         .unwrap();
         assert_eq!(syntax.operation, DropOperation::Table);
         assert_eq!(syntax.targets, ["old", "old`two"]);
-        assert!(syntax.if_exists && syntax.if_empty && syntax.sync);
+        assert!(syntax.if_exists && syntax.sync);
 
         for (sql, operation) in [
             ("DROP VIEW v", DropOperation::View),
@@ -173,7 +182,7 @@ mod tests {
             let syntax = check_drop_syntax(sql, "events-db", "custom_history").unwrap();
             assert_eq!(syntax.operation, operation);
             assert_eq!(syntax.targets.len(), 1);
-            assert!(!syntax.if_exists && !syntax.if_empty && !syntax.sync);
+            assert!(!syntax.if_exists && !syntax.sync);
         }
     }
 
@@ -207,8 +216,13 @@ mod tests {
             CatalogDropKind::Dictionary,
         ] {
             assert!(!syntax.operation.accepts_catalog_kind(kind));
-            assert!(DropOperation::Table.accepts_catalog_kind(kind));
         }
+        assert!(DropOperation::Table.accepts_catalog_kind(CatalogDropKind::LocalStorage));
+        assert!(DropOperation::Table.accepts_catalog_kind(CatalogDropKind::PlainView));
+        assert!(
+            DropOperation::Table.accepts_catalog_kind(CatalogDropKind::IncrementalMaterializedView)
+        );
+        assert!(!DropOperation::Table.accepts_catalog_kind(CatalogDropKind::Dictionary));
         assert!(DropOperation::View.accepts_catalog_kind(CatalogDropKind::PlainView));
         assert!(DropOperation::Dictionary.accepts_catalog_kind(CatalogDropKind::Dictionary));
     }
@@ -234,6 +248,36 @@ mod tests {
                 sql.find("`outside`").unwrap()
             )))
         );
+    }
+
+    #[test]
+    fn refuses_if_empty_before_catalog_inspection() {
+        for sql in [
+            "DROP TABLE IF EMPTY t",
+            "DROP TABLE IF EXISTS IF /* note */ EMPTY t",
+            "DROP VIEW IF EMPTY v",
+            "DROP DICTIONARY IF EMPTY d",
+            "TRUNCATE TABLE IF EMPTY t",
+        ] {
+            assert_eq!(
+                check_drop_syntax(sql, "events-db", "custom_history"),
+                Err(DropSyntaxError::IfEmpty(sql.rfind("IF").unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_duplicate_normalized_targets() {
+        for (sql, second) in [
+            ("DROP TABLE t, t", "t"),
+            ("DROP VIEW `v`, \"events-db\".\"v\"", "\"events-db\""),
+            ("DROP DICTIONARY `d``x`, \"d`x\"", "\"d`x\""),
+        ] {
+            assert_eq!(
+                check_drop_syntax(sql, "events-db", "custom_history"),
+                Err(DropSyntaxError::DuplicateTarget(sql.rfind(second).unwrap()))
+            );
+        }
     }
 
     #[test]
