@@ -1,9 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    num::{NonZeroU32, NonZeroUsize},
-    time::Duration,
-};
+use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -854,8 +849,9 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
             MarkerScenario::FormattingPinForbidden => {
                 assert!(matches!(
                     result,
-                    Err(CatalogMarkerError::Response(ResponseError::QueryException { code }))
-                        if code == NonZeroU32::new(452)
+                    Err(CatalogMarkerError::Response(ResponseError::Unexpected {
+                        status: 500
+                    }))
                 ));
             }
             _ => assert!(matches!(result, Err(CatalogMarkerError::Collision))),
@@ -918,13 +914,10 @@ async fn serve_marker_definition(
         .map_or("DoubleQuotes", Cow::as_ref);
     if matches!(scenario, MarkerScenario::FormattingPinForbidden) {
         assert_eq!(quoting_style, "Backticks");
+        // HTTP settings errors precede the result callback that echoes the query ID.
         socket
             .write_all(
-                format!(
-                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {}\r\nX-ClickHouse-Exception-Code: 452\r\n\r\n",
-                    parameters["query_id"]
-                )
-                .as_bytes(),
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 452\r\n\r\n",
             )
             .await
             .unwrap();
@@ -979,7 +972,7 @@ async fn send_marker_absence(
     use serde_json::json;
 
     let code = if matches!(scenario, MarkerScenario::UnexpectedException) {
-        "60"
+        "452"
     } else {
         "390"
     };
