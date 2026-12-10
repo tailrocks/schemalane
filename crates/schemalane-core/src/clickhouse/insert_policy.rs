@@ -1,6 +1,7 @@
-use std::borrow::Cow;
 use std::fmt;
+use std::{borrow::Cow, collections::HashSet};
 
+use super::history_definition::LiveHistoryColumn;
 use super::scanner::{ScanError, Scanner, Token, TokenKind};
 use super::sql_name::{
     LocalTable, TableTargetError, identifier, is_keyword, is_symbol, read_local_table,
@@ -167,6 +168,8 @@ impl InsertPrefix<'_> {
 pub(super) struct LiteralInsert<'sql> {
     pub(super) table: Cow<'sql, str>,
     suffix: String,
+    columns: Option<Vec<Cow<'sql, str>>>,
+    rows: Vec<Vec<ScalarLiteral<'sql>>>,
 }
 
 impl LiteralInsert<'_> {
@@ -179,6 +182,104 @@ impl LiteralInsert<'_> {
             backquoted(&self.table),
             self.suffix,
         )
+    }
+
+    /// Verify the streaming parser receives only exact values for the native input column types.
+    pub(super) fn validate_column_types(
+        &self,
+        columns: &[LiveHistoryColumn],
+    ) -> Result<(), LiteralTypeError> {
+        let ordered = match &self.columns {
+            None => columns.iter().collect::<Vec<_>>(),
+            Some(names) => {
+                let distinct: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
+                if distinct.len() != columns.len() || distinct.len() != names.len() {
+                    return Err(LiteralTypeError::Columns);
+                }
+                names
+                    .iter()
+                    .map(|name| {
+                        columns
+                            .iter()
+                            .find(|column| column.name() == name.as_ref())
+                            .ok_or(LiteralTypeError::Columns)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.len() != ordered.len() {
+                return Err(LiteralTypeError::Columns);
+            }
+            for (value, column) in row.iter().zip(&ordered) {
+                if !value.fits_type(column.type_name()) {
+                    return Err(LiteralTypeError::Value {
+                        row: index + 1,
+                        column: column.name().to_owned(),
+                        type_name: column.type_name().to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LiteralTypeError {
+    #[error("ClickHouse literal VALUES must supply every live column exactly once")]
+    Columns,
+    #[error(
+        "ClickHouse literal VALUES row {row} cannot exactly encode column {column:?} of type {type_name}"
+    )]
+    Value {
+        row: usize,
+        column: String,
+        type_name: String,
+    },
+}
+
+enum ScalarLiteral<'sql> {
+    Integer(&'sql str),
+    String(&'sql str),
+    Bool(bool),
+    Null,
+}
+
+impl ScalarLiteral<'_> {
+    fn as_sql(&self) -> &str {
+        match self {
+            Self::Integer(text) | Self::String(text) => text,
+            Self::Bool(true) => "true",
+            Self::Bool(false) => "false",
+            Self::Null => "NULL",
+        }
+    }
+
+    fn fits_type(&self, type_name: &str) -> bool {
+        let nullable = type_name
+            .strip_prefix("Nullable(")
+            .and_then(|inner| inner.strip_suffix(')'));
+        let base = nullable.unwrap_or(type_name);
+        match (self, base) {
+            (Self::Integer(text), "Int8") => text.parse::<i8>().is_ok(),
+            (Self::Integer(text), "Int16") => text.parse::<i16>().is_ok(),
+            (Self::Integer(text), "Int32") => text.parse::<i32>().is_ok(),
+            (Self::Integer(text), "Int64") => text.parse::<i64>().is_ok(),
+            (Self::Integer(text), "Int128") => text.parse::<i128>().is_ok(),
+            (Self::Integer(text), "UInt8") => text.parse::<u8>().is_ok(),
+            (Self::Integer(text), "UInt16") => text.parse::<u16>().is_ok(),
+            (Self::Integer(text), "UInt32") => text.parse::<u32>().is_ok(),
+            (Self::Integer(text), "UInt64") => text.parse::<u64>().is_ok(),
+            (Self::Integer(text), "UInt128") => text.parse::<u128>().is_ok(),
+            (Self::String(_), "String") | (Self::Bool(_), "Bool") => true,
+            (
+                Self::Null,
+                "Int8" | "Int16" | "Int32" | "Int64" | "Int128" | "UInt8" | "UInt16" | "UInt32"
+                | "UInt64" | "UInt128" | "Bool" | "String",
+            ) => nullable.is_some(),
+            _ => false,
+        }
     }
 }
 
@@ -210,20 +311,22 @@ impl<'sql> InsertPrefix<'sql> {
             suffix.push_str(") ");
         }
         suffix.push_str("VALUES");
+        let mut rows = Vec::new();
         loop {
             let open = self.next_literal_token(&mut scanner)?;
             if !is_symbol(self.sql, &open, "(") {
                 return Err(InsertPrefixError::NonLiteralValues(open.range.start));
             }
             suffix.push_str(" (");
-            let mut columns_in_row = 0;
+            let mut row = Vec::new();
             loop {
                 let value = self.next_literal_token(&mut scanner)?;
-                suffix.push_str(self.scalar_literal(&value, &mut scanner)?);
-                columns_in_row += 1;
+                let value = self.scalar_literal(&value, &mut scanner)?;
+                suffix.push_str(value.as_sql());
+                row.push(value);
                 let separator = self.next_literal_token(&mut scanner)?;
                 if is_symbol(self.sql, &separator, ")") {
-                    if *arity.get_or_insert(columns_in_row) != columns_in_row {
+                    if *arity.get_or_insert(row.len()) != row.len() {
                         return Err(InsertPrefixError::NonLiteralValues(separator.range.start));
                     }
                     suffix.push(')');
@@ -234,10 +337,13 @@ impl<'sql> InsertPrefix<'sql> {
                 }
                 suffix.push_str(", ");
             }
+            rows.push(row);
             let Some(next) = scanner.next_token()? else {
                 return Ok(LiteralInsert {
                     table: self.table,
                     suffix,
+                    columns: self.columns,
+                    rows,
                 });
             };
             if !is_symbol(self.sql, &next, ",") {
@@ -257,23 +363,28 @@ impl<'sql> InsertPrefix<'sql> {
         &self,
         value: &Token,
         scanner: &mut Scanner<'_>,
-    ) -> Result<&str, InsertPrefixError> {
+    ) -> Result<ScalarLiteral<'sql>, InsertPrefixError> {
+        let text = &self.sql[value.range.clone()];
         if is_symbol(self.sql, value, "-") {
             let number = self.next_literal_token(scanner)?;
             if value.range.end == number.range.start
                 && self.is_canonical_unsigned_integer(&number)
                 && &self.sql[number.range.clone()] != "0"
             {
-                return Ok(&self.sql[value.range.start..number.range.end]);
+                return Ok(ScalarLiteral::Integer(
+                    &self.sql[value.range.start..number.range.end],
+                ));
             }
-        } else if self.is_canonical_unsigned_integer(value)
-            || (value.kind == TokenKind::StringLiteral
-                && self.sql[value.range.clone()].starts_with('\''))
-            || ["NULL", "true", "false"]
-                .iter()
-                .any(|word| is_keyword(self.sql, value, word))
-        {
-            return Ok(&self.sql[value.range.clone()]);
+        } else if self.is_canonical_unsigned_integer(value) {
+            return Ok(ScalarLiteral::Integer(text));
+        } else if value.kind == TokenKind::StringLiteral && text.starts_with('\'') {
+            return Ok(ScalarLiteral::String(text));
+        } else if is_keyword(self.sql, value, "NULL") {
+            return Ok(ScalarLiteral::Null);
+        } else if is_keyword(self.sql, value, "true") {
+            return Ok(ScalarLiteral::Bool(true));
+        } else if is_keyword(self.sql, value, "false") {
+            return Ok(ScalarLiteral::Bool(false));
         }
         Err(InsertPrefixError::NonLiteralValues(value.range.start))
     }
@@ -585,4 +696,75 @@ fn scoped_values_compiler_accepts_only_scalar_literal_rows() {
                 | InsertPrefixError::Lexical(ScanError::InvalidNumber(_)))
         ));
     }
+}
+
+#[test]
+fn literal_values_are_checked_against_exact_native_column_types() {
+    let types =
+        |columns: &[(&str, &str)]| {
+            let rows = columns.iter().map(|(name, type_name)| serde_json::json!({
+            "name": name, "type": type_name, "default_type": "", "default_expression": "",
+            "comment": "", "codec_expression": "", "ttl_expression": "",
+        })).collect::<Vec<_>>();
+            serde_json::from_value::<Vec<LiveHistoryColumn>>(serde_json::Value::Array(rows))
+                .unwrap()
+        };
+    let check = |sql: &str, columns: &[(&str, &str)]| {
+        check_insert_prefix(sql, "events", "history")
+            .unwrap()
+            .into_literal_values()
+            .unwrap()
+            .validate_column_types(&types(columns))
+    };
+
+    let uint8 = &[("value", "UInt8")];
+    assert!(check("INSERT INTO metrics VALUES (0), (255)", uint8).is_ok());
+    for sql in [
+        "INSERT INTO metrics VALUES (256)",
+        "INSERT INTO metrics VALUES (-1)",
+        "INSERT INTO metrics VALUES (NULL)",
+        "INSERT INTO metrics VALUES ('0')",
+    ] {
+        assert!(matches!(
+            check(sql, uint8),
+            Err(LiteralTypeError::Value { row: 1, .. })
+        ));
+    }
+    assert!(
+        check(
+            "INSERT INTO metrics VALUES (-128), (127)",
+            &[("value", "Int8")]
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            "INSERT INTO metrics VALUES (NULL), (255)",
+            &[("value", "Nullable(UInt8)")]
+        )
+        .is_ok()
+    );
+    let columns = &[("value", "UInt8"), ("note", "Nullable(String)")];
+    assert!(
+        check(
+            "INSERT INTO metrics (note, value) VALUES ('literal', 255), (NULL, 0)",
+            columns
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        check("INSERT INTO metrics (value) VALUES (1)", columns),
+        Err(LiteralTypeError::Columns)
+    ));
+    assert!(matches!(
+        check("INSERT INTO metrics (value, value) VALUES (1, 2)", columns),
+        Err(LiteralTypeError::Columns)
+    ));
+    assert!(matches!(
+        check(
+            "INSERT INTO metrics (value, missing) VALUES (1, 2)",
+            columns
+        ),
+        Err(LiteralTypeError::Columns)
+    ));
 }

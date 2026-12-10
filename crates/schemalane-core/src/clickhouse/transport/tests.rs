@@ -3728,6 +3728,8 @@ enum WriteTargetProbe {
     ColumnExpression,
     StoredProjection,
     MemoryRetention,
+    UnsignedOverflow,
+    NonnullableNull,
     TriggeredView,
 }
 
@@ -3768,6 +3770,8 @@ async fn serve_storage_target(
             | WriteTargetProbe::ColumnExpression
             | WriteTargetProbe::StoredProjection
             | WriteTargetProbe::MemoryRetention
+            | WriteTargetProbe::UnsignedOverflow
+            | WriteTargetProbe::NonnullableNull
             | WriteTargetProbe::TriggeredView
     );
     let (dependency_databases, dependency_tables) =
@@ -3846,6 +3850,9 @@ async fn serve_storage_target(
             layout["rows"] = json!(1);
             layout["data"] = json!([first]);
             layout["data"][0]["name"] = json!("value");
+            if matches!(probe, WriteTargetProbe::UnsignedOverflow) {
+                layout["data"][0]["type"] = json!("UInt8");
+            }
             if matches!(probe, WriteTargetProbe::ColumnExpression) {
                 layout["data"][0]["default_type"] = json!("DEFAULT");
                 layout["data"][0]["default_expression"] = json!("1");
@@ -3903,6 +3910,7 @@ async fn storage_target_observation(probe: WriteTargetProbe) {
                 uuid,
                 has_triggered_views,
                 has_column_expressions,
+                ..
             } = result.unwrap()
             else {
                 panic!("expected local storage target");
@@ -3952,10 +3960,7 @@ fn storage_target_checks_metadata_visibility_and_direct_object_state() {
 async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetProbe) {
     use crate::{
         checksum::calculate_checksum,
-        clickhouse::{
-            history_contents::MigrationHistoryEntry,
-            marker_lock::{StorageWriteError, acquire_marker},
-        },
+        clickhouse::{history_contents::MigrationHistoryEntry, marker_lock::acquire_marker},
     };
 
     let insert = matches!(
@@ -3963,6 +3968,8 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
         WriteTargetProbe::ColumnExpression
             | WriteTargetProbe::StoredProjection
             | WriteTargetProbe::MemoryRetention
+            | WriteTargetProbe::UnsignedOverflow
+            | WriteTargetProbe::NonnullableNull
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
@@ -4005,6 +4012,8 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
         let definition = match probe {
             WriteTargetProbe::StoredProjection => Some(InsertDefinitionProbe::Projection),
             WriteTargetProbe::MemoryRetention => Some(InsertDefinitionProbe::Memory),
+            WriteTargetProbe::UnsignedOverflow => Some(InsertDefinitionProbe::Unsigned8),
+            WriteTargetProbe::NonnullableNull => Some(InsertDefinitionProbe::Plain),
             _ => None,
         };
         if let Some(definition) = definition {
@@ -4023,10 +4032,11 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
     let cancel = CancelToken::new();
     let marker = acquire_marker(bound, &cancel).await.unwrap();
     let script = "V1__drop_changes.sql";
-    let source = if insert {
-        "INSERT INTO changes VALUES (1)"
-    } else {
-        "DROP TABLE changes"
+    let source = match probe {
+        WriteTargetProbe::UnsignedOverflow => "INSERT INTO changes VALUES (256)",
+        WriteTargetProbe::NonnullableNull => "INSERT INTO changes VALUES (NULL)",
+        _ if insert => "INSERT INTO changes VALUES (1)",
+        _ => "DROP TABLE changes",
     };
     let result = marker
         .prepare_local_storage_migration(
@@ -4043,24 +4053,55 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
             &cancel,
         )
         .await;
-    if matches!(probe, WriteTargetProbe::ColumnExpression) {
-        assert!(matches!(
-            result,
-            Err(StorageWriteError::TargetChanged { ordinal: 1, .. })
-        ));
-    } else {
-        assert!(matches!(
-            result,
-            Err(StorageWriteError::Catalog {
-                ordinal: 1,
-                source: TransportError::WriteCatalogTarget
-            })
-        ));
-    }
+    let Err(error) = result else {
+        panic!("expected the checked storage preflight to refuse");
+    };
+    assert_unsafe_storage_error(probe, error);
     tokio::time::timeout(Duration::from_secs(4), server)
         .await
         .unwrap()
         .unwrap();
+}
+
+fn assert_unsafe_storage_error(
+    probe: WriteTargetProbe,
+    error: crate::clickhouse::marker_lock::StorageWriteError,
+) {
+    use crate::clickhouse::marker_lock::StorageWriteError;
+
+    match probe {
+        WriteTargetProbe::ColumnExpression => {
+            assert!(matches!(
+                error,
+                StorageWriteError::TargetChanged { ordinal: 1, .. }
+            ));
+        }
+        WriteTargetProbe::UnsignedOverflow | WriteTargetProbe::NonnullableNull => {
+            use crate::clickhouse::insert_policy::LiteralTypeError;
+
+            let expected = if matches!(probe, WriteTargetProbe::UnsignedOverflow) {
+                "UInt8"
+            } else {
+                "Int32"
+            };
+            assert!(matches!(
+                error,
+                StorageWriteError::LiteralTypes {
+                    ordinal: 1,
+                    source: LiteralTypeError::Value { row: 1, column, type_name }
+                } if column == "value" && type_name == expected
+            ));
+        }
+        _ => {
+            assert!(matches!(
+                error,
+                StorageWriteError::Catalog {
+                    ordinal: 1,
+                    source: TransportError::WriteCatalogTarget
+                }
+            ));
+        }
+    }
 }
 
 #[test]
@@ -4071,6 +4112,8 @@ fn unsafe_local_storage_targets_refuse_before_pending_history() {
             WriteTargetProbe::ColumnExpression,
             WriteTargetProbe::StoredProjection,
             WriteTargetProbe::MemoryRetention,
+            WriteTargetProbe::UnsignedOverflow,
+            WriteTargetProbe::NonnullableNull,
         ] {
             unsafe_storage_target_never_records_pending_history(probe).await;
         }
@@ -4317,6 +4360,7 @@ async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, seque
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
     assert_eq!(parameters["deduplicate_insert"], "disable");
+    assert_eq!(parameters["input_format_null_as_default"], "0");
     assert_eq!(parameters["deduplicate_insert_select"], "disable");
     assert_eq!(parameters["output_format"], "JSON");
     assert_eq!(parameters["input_format_values_interpret_expressions"], "0");
@@ -4332,6 +4376,7 @@ async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, seque
 
 enum InsertDefinitionProbe {
     Plain,
+    Unsigned8,
     Projection,
     Memory,
 }
@@ -4352,6 +4397,7 @@ async fn serve_literal_insert_definition(
             "(`value` Int32, PROJECTION copied (SELECT value)) ENGINE = MergeTree ORDER BY value"
         }
         InsertDefinitionProbe::Memory => "(`value` Int32) ENGINE = Memory",
+        InsertDefinitionProbe::Unsigned8 => "(`value` UInt8) ENGINE = MergeTree ORDER BY value",
     };
     let body = json!({
         "meta": [{"name": "statement", "type": "String"}],
@@ -4378,6 +4424,7 @@ async fn serve_literal_insert(listener: &TcpListener, work: &str) {
     assert_eq!(parameters["session_id"], work);
     assert_eq!(parameters["session_check"], "1");
     assert_eq!(parameters["deduplicate_insert"], "disable");
+    assert_eq!(parameters["input_format_null_as_default"], "0");
     assert_eq!(parameters["deduplicate_insert_select"], "disable");
     assert_eq!(parameters["async_insert"], "0");
     assert_eq!(parameters["input_format_values_interpret_expressions"], "0");

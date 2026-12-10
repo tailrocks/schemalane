@@ -12,7 +12,8 @@ use crate::clickhouse::{
     drop_policy::{DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
-    insert_policy::InsertPrefixError,
+    history_definition::LiveHistoryColumn,
+    insert_policy::{InsertPrefixError, LiteralTypeError},
     marker_catalog::backquoted,
     response::ResponseError,
     transport::{StorageObservation, StoragePrivilege, TransportError},
@@ -32,7 +33,13 @@ struct StorageWrite<'sql> {
 
 struct ExpectedStorageTarget<'sql> {
     name: Cow<'sql, str>,
-    expected: Option<ProtocolUuid>,
+    expected: Option<StorageTargetEvidence>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StorageTargetEvidence {
+    uuid: ProtocolUuid,
+    columns: Vec<LiveHistoryColumn>,
 }
 
 impl<'target> HeldMarker<'target> {
@@ -71,7 +78,7 @@ impl<'target> HeldMarker<'target> {
                             name: insert.table.into_owned(),
                         });
                     }
-                    let expected = self
+                    let Some(expected) = self
                         .preflight_storage_target(
                             &insert.table,
                             history,
@@ -79,19 +86,22 @@ impl<'target> HeldMarker<'target> {
                             StoragePrivilege::Insert,
                             cancel,
                         )
-                        .await?;
-                    if expected.is_none() {
+                        .await?
+                    else {
                         return Err(StorageWriteError::TargetChanged {
                             ordinal,
                             name: insert.table.into_owned(),
                         });
-                    }
+                    };
+                    insert
+                        .validate_column_types(&expected.columns)
+                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
                     StorageWrite {
                         ordinal,
                         sql: insert.qualified_sql(self.bound.database()),
                         targets: vec![ExpectedStorageTarget {
                             name: insert.table,
-                            expected,
+                            expected: Some(expected),
                         }],
                         privilege: StoragePrivilege::Insert,
                     }
@@ -166,7 +176,7 @@ impl<'target> HeldMarker<'target> {
         ordinal: u32,
         privilege: StoragePrivilege,
         cancel: &CancelToken,
-    ) -> Result<Option<ProtocolUuid>, StorageWriteError> {
+    ) -> Result<Option<StorageTargetEvidence>, StorageWriteError> {
         let grant = self
             .bound
             .require_storage_write_grant(name, privilege, ordinal);
@@ -205,7 +215,7 @@ impl<'target> HeldMarker<'target> {
         ordinal: u32,
         privilege: StoragePrivilege,
         cancel: &CancelToken,
-    ) -> Result<Option<ProtocolUuid>, StorageWriteError> {
+    ) -> Result<Option<StorageTargetEvidence>, StorageWriteError> {
         let observation = match select(
             pin!(cancel.cancelled()),
             pin!(
@@ -226,8 +236,9 @@ impl<'target> HeldMarker<'target> {
                 uuid,
                 has_triggered_views: false,
                 has_column_expressions,
+                columns,
             } if !matches!(privilege, StoragePrivilege::Insert) || !has_column_expressions => {
-                Ok(Some(uuid))
+                Ok(Some(StorageTargetEvidence { uuid, columns }))
             }
             StorageObservation::Local { .. } => Err(StorageWriteError::TargetChanged {
                 ordinal,
@@ -325,6 +336,14 @@ pub(in crate::clickhouse) enum StorageWriteError {
         ordinal: u32,
         #[source]
         source: InsertPrefixError,
+    },
+    #[error(
+        "ClickHouse INSERT statement {ordinal} has values incompatible with its verified columns"
+    )]
+    LiteralTypes {
+        ordinal: u32,
+        #[source]
+        source: LiteralTypeError,
     },
     #[error("ClickHouse local storage migration was cancelled")]
     Cancelled,

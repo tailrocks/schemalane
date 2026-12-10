@@ -89,7 +89,7 @@ pub(super) struct LiveHistoryTable {
     sampling_key: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 pub(super) struct LiveHistoryColumn {
     name: String,
     #[serde(rename = "type")]

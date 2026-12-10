@@ -20,6 +20,7 @@ pub(in crate::clickhouse) enum StorageObservation {
         uuid: ProtocolUuid,
         has_triggered_views: bool,
         has_column_expressions: bool,
+        columns: Vec<LiveHistoryColumn>,
     },
 }
 
@@ -176,6 +177,7 @@ impl<'target> BoundTransport<'target> {
             uuid,
             has_triggered_views,
             has_column_expressions,
+            columns,
         })
     }
 
@@ -223,6 +225,7 @@ fn apply_storage_write_pins(post: &mut CheckedPost<'_, '_>, privilege: StoragePr
         post.request.request_target.push_str(concat!(
             "&input_format_values_interpret_expressions=0",
             "&input_format_values_deduce_templates_of_expressions=0",
+            "&input_format_null_as_default=0",
         ));
     }
 }
