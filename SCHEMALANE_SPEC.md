@@ -79,6 +79,8 @@ Take the expected server UUID from deployment configuration established through
 a trusted administrative connection. Keep the same UUID across retries and
 runners for the target database. Schemalane never learns a new UUID from the
 migration endpoint.
+The migration role must have an empty, constant `filter` setting. Schemalane
+checks both HTTP sessions before writing.
 ClickHouse rejects explicit PostgreSQL schema, lock, delegation and deferral
 options before writing. It supports the common history name, installed-by
 and output options.
