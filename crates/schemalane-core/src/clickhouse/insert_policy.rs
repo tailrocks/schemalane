@@ -119,6 +119,7 @@ pub(super) fn check_insert_prefix<'a>(
 impl InsertPrefix<'_> {
     /// Check boundaries and inline input in the exact statement used to resolve this prefix.
     /// Clause, source, and catalog policy are still required.
+    /// Use `map(...)` when a map literal starts with a bare word and a colon.
     pub(super) fn check_body_boundaries(&self) -> Result<(), InsertPrefixError> {
         let mut lexer = Scanner::at_statement_body(self.sql, self.data_offset)
             .ok_or(InsertPrefixError::Unsupported(self.data_offset))?;
@@ -141,8 +142,13 @@ impl InsertPrefix<'_> {
                         closers.push((")", offset));
                     }
                     "[" => closers.push(("]", offset)),
-                    "{" | "}" => return Err(InsertPrefixError::DynamicParameter(offset)),
-                    closing @ (")" | "]") => {
+                    "{" => {
+                        if starts_parameter(self.sql, &lexer)? {
+                            return Err(InsertPrefixError::DynamicParameter(offset));
+                        }
+                        closers.push(("}", offset));
+                    }
+                    closing @ (")" | "]" | "}") => {
                         if closers
                             .pop()
                             .is_none_or(|(expected, _)| closing != expected)
@@ -160,6 +166,19 @@ impl InsertPrefix<'_> {
         }
         Ok(())
     }
+}
+
+fn starts_parameter(sql: &str, lexer: &Scanner<'_>) -> Result<bool, ScanError> {
+    let mut lookahead = lexer.clone();
+    if !lookahead
+        .next_token()?
+        .is_some_and(|token| token.kind == TokenKind::Word)
+    {
+        return Ok(false);
+    }
+    Ok(lookahead
+        .next_token()?
+        .is_some_and(|token| is_symbol(sql, &token, ":")))
 }
 
 fn next(lexer: &mut Scanner<'_>, end: usize) -> Result<Token, InsertPrefixError> {
@@ -405,5 +424,38 @@ mod tests {
                 Err(error(sql.find(fragment).unwrap()))
             );
         }
+    }
+
+    #[test]
+    fn accepts_balanced_map_literals_and_still_refuses_nested_parameters() {
+        let sql =
+            "INSERT INTO ticks VALUES ({'key':1}), ({2:'two'}), ({}), ({'nested':{3:'value'}})";
+        let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+        assert_eq!(prefix.check_body_boundaries(), Ok(()));
+
+        for (sql, marker) in [
+            ("INSERT INTO ticks SELECT {value:UInt64}", "{value"),
+            (
+                "INSERT INTO ticks VALUES ({'key': { /* typed */ value:UInt64}})",
+                "{ /* typed",
+            ),
+        ] {
+            let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+            assert_eq!(
+                prefix.check_body_boundaries(),
+                Err(InsertPrefixError::DynamicParameter(
+                    sql.find(marker).unwrap()
+                ))
+            );
+        }
+
+        let sql = "INSERT INTO ticks VALUES ({'key':1])";
+        let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+        assert_eq!(
+            prefix.check_body_boundaries(),
+            Err(InsertPrefixError::UnbalancedDelimiter(
+                sql.find(']').unwrap()
+            ))
+        );
     }
 }
