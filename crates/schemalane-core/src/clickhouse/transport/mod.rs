@@ -37,6 +37,7 @@ use super::{
     database_catalog::proves_eager_atomic,
     marker_catalog::backquoted,
     response::{CompletedResponse, ResponseError},
+    row_policy_catalog::{affects_history, policy_listing_column},
     target::{ClickHouseEndpoint, ClickHouseTarget},
 };
 
@@ -73,6 +74,12 @@ pub(super) enum TransportError {
     UnknownWorkQuery,
     #[error("ClickHouse system catalog has row policies that may hide work")]
     SystemRowPolicies,
+    #[error("invalid ClickHouse history table name")]
+    InvalidHistoryName,
+    #[error("ClickHouse history may be filtered by a row policy")]
+    HistoryRowPolicy,
+    #[error("ClickHouse history requires full SELECT and metadata visibility")]
+    HistoryVisibility,
     #[error("ClickHouse process check returned an invalid count")]
     InvalidProcessCount,
     #[error("ClickHouse mutation observation requires database-wide SHOW TABLES access")]
@@ -372,6 +379,58 @@ impl<'target> BoundTransport<'target> {
         }
     }
 
+    /// Check row-level visibility for a future history read under fixed role and policies.
+    /// The history definition and target identity still need their own checks.
+    pub(super) async fn require_unfiltered_history(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        if history.is_empty()
+            || history == "__schemalane_lock"
+            || history.chars().any(char::is_control)
+        {
+            return Err(TransportError::InvalidHistoryName);
+        }
+        timeout(self.transport.request_timeout, async {
+            let database = self.database().to_owned();
+            let quoted_database = backquoted(&database);
+            let sql = format!("SHOW CREATE ROW POLICIES ON {quoted_database}.*");
+            let column = policy_listing_column(&database);
+            let control = self.prepare_json_control(ordinal)?;
+            let (response, id) = control.send_once(&sql).await?;
+            let policies = response
+                .completed()
+                .read_rows::<serde_json::Value>(&id, &[(&column, "String")])?;
+            for row in policies {
+                let scope = row
+                    .get(&column)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|statement| affects_history(statement, &database, history));
+                if scope != Some(false) {
+                    return Err(TransportError::HistoryRowPolicy);
+                }
+            }
+
+            let show = format!(
+                "CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON {quoted_database}.{}",
+                backquoted(history),
+            );
+            let control = self.prepare_json_control(ordinal)?;
+            let (response, id) = control.send_once(&show).await?;
+            let grants = response
+                .completed()
+                .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+            if matches!(grants.as_slice(), [CatalogGrant { result: 1 }]) {
+                Ok(())
+            } else {
+                Err(TransportError::HistoryVisibility)
+            }
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
+    }
+
     /// Read pending mutations only after proving system policy and table visibility.
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(
@@ -387,8 +446,8 @@ impl<'target> BoundTransport<'target> {
             let (grant, id) = control.send_once(&grant_sql).await?;
             let rows = grant
                 .completed()
-                .read_rows::<MutationGrant>(&id, &[("result", "UInt8")])?;
-            if !matches!(rows.as_slice(), [MutationGrant { result: 1 }]) {
+                .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+            if !matches!(rows.as_slice(), [CatalogGrant { result: 1 }]) {
                 return Err(TransportError::MutationVisibility);
             }
 
@@ -585,7 +644,7 @@ struct DatabaseDefinition {
 }
 
 #[derive(Deserialize)]
-struct MutationGrant {
+struct CatalogGrant {
     result: u8,
 }
 

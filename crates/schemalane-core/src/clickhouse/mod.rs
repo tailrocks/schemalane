@@ -11,6 +11,8 @@ mod policy;
 #[cfg(test)]
 mod response;
 #[cfg(test)]
+mod row_policy_catalog;
+#[cfg(test)]
 mod scanner;
 mod target;
 #[cfg(test)]
