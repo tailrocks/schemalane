@@ -269,9 +269,30 @@ fn earlier_failure_context(earlier_failures: &[String]) -> String {
     if earlier_failures.is_empty() {
         String::new()
     } else {
-        format!(
-            ". Earlier migrations are still failed ({})",
-            earlier_failures.join(", ")
-        )
+        format!(". Earlier failed migrations {earlier_failures:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadOnlyError;
+
+    #[test]
+    fn in_progress_diagnostic_escapes_and_quotes_each_failed_script() {
+        let display = ReadOnlyError::InProgress {
+            script: "V3__active\n.sql".to_owned(),
+            run_id: "run-id".to_owned(),
+            earlier_failures: vec![
+                "V1__data,\t\u{1b}[31m\n.sql".to_owned(),
+                "V2__previous.sql".to_owned(),
+            ],
+        }
+        .to_string();
+
+        assert_eq!(
+            display,
+            r#"ClickHouse migration "V3__active\n.sql" may be in progress under marker run-id. Earlier failed migrations ["V1__data,\t\u{1b}[31m\n.sql", "V2__previous.sql"]"#,
+        );
+        assert!(!display.chars().any(char::is_control));
     }
 }
