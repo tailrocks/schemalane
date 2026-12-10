@@ -1888,7 +1888,16 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
             "data": [{"result": result}],
         });
         send_ok(&mut socket, &parameters["query_id"], &grant.to_string()).await;
-        if result == 1 && serve_live_mutation_inventory(&listener, &control, probe, 6, true).await {
+        if result == 1
+            && serve_live_mutation_inventory(
+                &listener,
+                &control,
+                probe,
+                6,
+                MutationInventory::ChangesOnly,
+            )
+            .await
+        {
             serve_pending_mutation_rows(&listener, &control, probe, 7).await;
         }
     }
@@ -1936,12 +1945,17 @@ async fn serve_mutation_database_definition(
     send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
 }
 
+enum MutationInventory {
+    ChangesOnly,
+    WithHistory { changes_present: bool },
+}
+
 async fn serve_live_mutation_inventory(
     listener: &TcpListener,
     control: &str,
     probe: MutationProbe,
     sequence: u32,
-    changes_present: bool,
+    objects: MutationInventory,
 ) -> bool {
     use serde_json::json;
 
@@ -1963,13 +1977,21 @@ async fn serve_live_mutation_inventory(
         MutationProbe::UnknownEngine => "UnexpectedProxy",
         _ => "MergeTree",
     };
-    let mut rows = if changes_present {
-        vec![json!({"table_name": "changes", "engine": engine, "table_uuid": CHANGES_UUID})]
-    } else {
-        vec![
+    let mut rows = Vec::new();
+    if matches!(objects, MutationInventory::WithHistory { .. }) {
+        rows.push(
             json!({"table_name": "history", "engine": "MergeTree", "table_uuid": OTHER_MARKER_RUN}),
-        ]
-    };
+        );
+    }
+    if matches!(
+        objects,
+        MutationInventory::ChangesOnly
+            | MutationInventory::WithHistory {
+                changes_present: true
+            }
+    ) {
+        rows.push(json!({"table_name": "changes", "engine": engine, "table_uuid": CHANGES_UUID}));
+    }
     if !matches!(probe, MutationProbe::MissingMarker) {
         rows.push(json!({
             "table_name": "__schemalane_lock",
@@ -3406,7 +3428,7 @@ async fn serve_pending_history_mutations(
         control,
         MutationProbe::Empty,
         start + 3,
-        changes_present,
+        MutationInventory::WithHistory { changes_present },
     )
     .await;
     serve_pending_mutation_rows(listener, control, MutationProbe::Empty, start + 4).await;
@@ -3420,7 +3442,11 @@ async fn serve_pending_history_preflight(
 ) {
     use serde_json::json;
 
-    serve_pending_history_mutations(listener, control, start, true).await;
+    let changes_present = match probe {
+        PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.changes_before_work(),
+        _ => true,
+    };
+    serve_pending_history_mutations(listener, control, start, changes_present).await;
     serve_system_policy_probe(listener, control, start + 5, PolicyProbe::Empty).await;
     let target = json!({
         "meta": [
@@ -3558,14 +3584,10 @@ async fn serve_history_success(
     start: u32,
     probe: PendingInsertProbe,
 ) {
-    let changes_present = !matches!(
-        probe,
-        PendingInsertProbe::StorageWriteLifecycle(
-            StorageScriptFixture::Drop
-                | StorageScriptFixture::InsertAndDrop
-                | StorageScriptFixture::CreateInsertDrop
-        )
-    );
+    let changes_present = match probe {
+        PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.changes_after_work(),
+        _ => true,
+    };
     serve_pending_history_snapshot(listener, control, start, probe, HistoryFixtureRow::Pending)
         .await;
     serve_history_settlement(listener, control, pending_id, start + 12, changes_present).await;
@@ -4157,6 +4179,14 @@ impl StorageScriptFixture {
                 "INSERT INTO changes (value) VALUES (0), (-2); DROP TABLE changes"
             }
         }
+    }
+
+    fn changes_before_work(self) -> bool {
+        matches!(self, Self::Drop | Self::InsertAndDrop)
+    }
+
+    fn changes_after_work(self) -> bool {
+        matches!(self, Self::Create)
     }
 
     fn checksum(self) -> i32 {
