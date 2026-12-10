@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod bootstrap;
+#[cfg(test)]
 mod response;
 mod target;
 
