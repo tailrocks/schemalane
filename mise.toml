@@ -2,7 +2,7 @@ min_version = "2026.11.10"
 
 [tools]
 hk = "2.16.0"
-kingfisher = "v2.21.0"
+kingfisher = "v2.22.0"
 betterleaks = "v1.10.1"
 gitleaks = "8.30.1"
 rust = { version = "1.100.1", profile = "minimal", components = [
@@ -15,7 +15,7 @@ rust = { version = "1.100.1", profile = "minimal", components = [
 mr-boxington = "1.32.0"
 cargo-binstall = "1.29.0"
 cargo-deny = { version = "0.22.3", os = ["linux/arm64", "linux/x64", "macos/arm64", "windows/x64"] }
-rumdl = "v0.3.11"
+rumdl = "v0.4.1"
 # jactionlint shells out to shellcheck for `run:` steps; shellcheck also lints the repo's shell scripts.
 jactionlint = "v2.7.1"
 shellcheck = "0.12.0"
@@ -29,7 +29,7 @@ shellcheck = "0.12.0"
 "github:tailrocks/velnor-new" = { version = "tools-v0.1.116", os = ["linux"], matching = "velnor-gen-" }
 "cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:5e3c38d6eca734106e0f2b0e677f9191be26c012", crate = "velnor-gen", os = ["macos"] }
 # pg_query (the SQL parser behind schemalane) needs a system protoc
-protoc = "36.2"
+protoc = "37.0"
 
 [settings]
 cargo.binstall = true

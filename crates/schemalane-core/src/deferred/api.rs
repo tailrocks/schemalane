@@ -913,7 +913,8 @@ fn select_key_resume_index<'a>(
     match (recorded, named) {
         (Some(recorded), _) if recorded.name == index_name => Ok(Some(recorded)),
         (None, Some(named)) if index_oid.is_none() => Ok(Some(named)),
-        (None, None) if index_oid.is_none() => Ok(None),
+        // Nothing is left to adopt or drop, whether or not an OID was recorded.
+        (None, None) => Ok(None),
         _ => Err(()),
     }
 }
@@ -957,6 +958,9 @@ async fn resume_key_constraint(
     let index = match select_key_resume_index(&indexes, index_oid, index_name) {
         Ok(Some(index)) => index,
         Ok(None) => {
+            repository
+                .forget_index_build(&transaction, entry.seq)
+                .await?;
             transaction.commit().await?;
             return Ok(KeyResume::Rebuild(format!(
                 "leftover index {index_name} for deferred entry {} is missing",
@@ -976,7 +980,7 @@ async fn resume_key_constraint(
             .batch_execute(&format!("DROP INDEX {qualified}"))
             .await?;
         repository
-            .reset_dropped_index(&transaction, entry.seq)
+            .forget_index_build(&transaction, entry.seq)
             .await?;
         transaction.commit().await?;
         return Ok(KeyResume::Rebuild(format!(

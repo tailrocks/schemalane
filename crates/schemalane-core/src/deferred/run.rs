@@ -1,13 +1,16 @@
 //! Execution of deferred statements and the per-migration deferral state.
 
 use pg_query::NodeEnum;
-use pg_query::protobuf::{ConstrType, Constraint, CreateStmt, IndexElem, IndexStmt, Node};
+use pg_query::protobuf::{
+    ColumnDef, ConstrType, Constraint, CreateStmt, IndexElem, IndexStmt, Node,
+};
 use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{
-    Classified, NewEntry, classify, create_key_column_type, defers_index, generated_table_key,
-    plain_create_table, simple_index_syntax,
+    Classified, NewEntry, classify, defers_index, defined_columns, defined_key_column_type,
+    generated_table_key, not_null_columns, plain_create_table, simple_index_syntax,
+    stated_constraint_names,
 };
 use super::comments::{
     Work, attached_comments, classify_comment, finish_work, is_existing_unrelated_constraint,
@@ -253,6 +256,9 @@ async fn stable_table_names(
     {
         return Ok(false);
     }
+    if named_not_null && !stable_not_null_names(client, create, &schema, pending).await? {
+        return Ok(false);
+    }
     let Some(key) = key else {
         return Ok(true);
     };
@@ -266,6 +272,48 @@ async fn stable_table_names(
     let live = live.allocate_key(&relation.relname, key.primary, &key.columns);
     let with_pending = with_pending.allocate_key(&relation.relname, key.primary, &key.columns);
     Ok(matches!(live, NameDecision::Assigned(_)) && live == with_pending)
+}
+
+/// PostgreSQL 18 draws each `NOT NULL` constraint name from the schema's constraint
+/// names. A pending constraint is not in the catalog yet, and a pending primary key
+/// names the `NOT NULL` constraints of its columns only when it is built.
+async fn stable_not_null_names(
+    client: &impl GenericClient,
+    create: &CreateStmt,
+    schema: &str,
+    pending: &[DeferredEntry],
+) -> Result<bool, SchemalaneError> {
+    let Some(relation) = &create.relation else {
+        return Ok(false);
+    };
+    let mut live = load_namespace(client, schema, &[], None).await?;
+    let mut with_pending = live.clone();
+    reserve_pending_names(&mut with_pending, schema, pending, None);
+    let mut built_later = Vec::new();
+    for entry in pending
+        .iter()
+        .filter(|entry| entry.kind == DeferredKind::PrimaryKey && entry.target_schema == schema)
+    {
+        for column in constraint_of(&entry.sql)?.keys.iter().filter_map(key_name) {
+            let NameDecision::Assigned(name) =
+                with_pending.allocate_not_null(&entry.relation_name, column)
+            else {
+                return Ok(false);
+            };
+            built_later.push(name);
+        }
+    }
+    if stated_constraint_names(create)
+        .iter()
+        .any(|name| built_later.contains(name))
+    {
+        return Ok(false);
+    }
+    Ok(not_null_columns(create).into_iter().all(|column| {
+        let plain = live.allocate_not_null(&relation.relname, column);
+        matches!(plain, NameDecision::Assigned(_))
+            && plain == with_pending.allocate_not_null(&relation.relname, column)
+    }))
 }
 
 // A regular BEFORE UPDATE trigger cannot observe an INSERT or constraint installation.
@@ -729,9 +777,10 @@ impl Deferral<'_> {
                 || quote_ident(&first.relation_name),
                 |schema| crate::ident::qualified_table(schema, &first.relation_name),
             );
-            let target = match node {
-                Some(NodeEnum::CreateStmt(create)) => KeyTarget::Creating(create),
-                _ => KeyTarget::Existing(&relation),
+            let target = KeyTarget {
+                existing: (!matches!(node, Some(NodeEnum::CreateStmt(_))))
+                    .then_some(relation.as_str()),
+                defined: node.map(defined_columns).unwrap_or_default(),
             };
             if !keys_still_eligible(client, &classified, target).await? {
                 let mut policy = self.policy;
@@ -2381,9 +2430,12 @@ async fn key_conflicts_with_catalog(
     Ok(false)
 }
 
-enum KeyTarget<'a> {
-    Existing(&'a str),
-    Creating(&'a CreateStmt),
+/// Where the columns of a deferred key come from: the definitions of a statement
+/// that has not run yet, and otherwise the table in the catalog.
+struct KeyTarget<'a> {
+    /// `None` when the statement creates the table.
+    existing: Option<&'a str>,
+    defined: Vec<&'a ColumnDef>,
 }
 
 async fn keys_still_eligible(
@@ -2392,7 +2444,8 @@ async fn keys_still_eligible(
     target: KeyTarget<'_>,
 ) -> Result<bool, SchemalaneError> {
     let version = server_version_num(client).await?;
-    let mut column_or_type_names = Vec::new();
+    let mut defined_types = Vec::new();
+    let mut existing_columns = Vec::new();
     for entry in classified
         .deferred
         .iter()
@@ -2406,22 +2459,47 @@ async fn keys_still_eligible(
             let Some(name) = key_name(node) else {
                 return Ok(false);
             };
-            column_or_type_names.push(match target {
-                KeyTarget::Existing(_) => name.to_owned(),
-                KeyTarget::Creating(create) => {
-                    let Some(type_name) = create_key_column_type(create, name) else {
-                        return Ok(false);
-                    };
-                    type_name
-                }
-            });
+            if let Some(column) = target.defined.iter().find(|column| column.colname == name) {
+                let Some(type_name) = defined_key_column_type(column) else {
+                    return Ok(false);
+                };
+                defined_types.push(type_name);
+            } else if target.existing.is_some() {
+                existing_columns.push(name.to_owned());
+            } else {
+                return Ok(false);
+            }
         }
     }
-    let relation = match target {
-        KeyTarget::Existing(relation) => Some(relation),
-        KeyTarget::Creating(_) => None,
-    };
-    ordinary_key_columns(client, relation, &column_or_type_names).await
+    if let Some(relation) = target.existing
+        && !ordinary_table(client, relation).await?
+    {
+        return Ok(false);
+    }
+    if defined_types.is_empty() && existing_columns.is_empty() {
+        return Ok(false);
+    }
+    Ok(
+        (defined_types.is_empty() || ordinary_key_columns(client, None, &defined_types).await?)
+            && (existing_columns.is_empty()
+                || ordinary_key_columns(client, target.existing, &existing_columns).await?),
+    )
+}
+
+/// A plain table that is not a partition.
+async fn ordinary_table(
+    client: &impl GenericClient,
+    relation: &str,
+) -> Result<bool, SchemalaneError> {
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+             WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) \
+             AND c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition)",
+            &[&relation],
+        )
+        .await?
+        .get(0))
 }
 
 async fn ordinary_key_columns(
@@ -2429,9 +2507,6 @@ async fn ordinary_key_columns(
     relation: Option<&str>,
     column_or_type_names: &[String],
 ) -> Result<bool, SchemalaneError> {
-    if column_or_type_names.is_empty() {
-        return Ok(false);
-    }
     Ok(client
         .query_one(
             "SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($2::pg_catalog.text[]) AS k(name) \
@@ -2500,7 +2575,10 @@ pub(crate) async fn validate_key_replay(
         || !keys_still_eligible(
             client,
             &classified,
-            KeyTarget::Existing(&relation_expression(entry)),
+            KeyTarget {
+                existing: Some(&relation_expression(entry)),
+                defined: Vec::new(),
+            },
         )
         .await?
     {

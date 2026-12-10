@@ -305,7 +305,10 @@ parent. Other execution failures can still leave earlier entries applied.
 Concurrent indexes are built one at a time. A retry can resume a captured, valid
 index. If a build fails before its identity is captured, or leaves an invalid or
 missing index, it stops for manual inspection; it does not adopt or drop an object
-based on catalog differences.
+based on catalog differences. A deferred primary key or unique constraint differs,
+because its name is recorded at deferral: a retry rebuilds a missing leftover and
+drops and rebuilds an invalid one. It stops when the captured index was renamed or
+another index took its name.
 
 ### 2.5 `init` Scaffold Output
 

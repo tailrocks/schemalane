@@ -4282,6 +4282,104 @@ ALTER TABLE alter_keys ADD CONSTRAINT alter_pk PRIMARY KEY (id), ADD CONSTRAINT 
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn alters_defer_keys_on_columns_defined_in_the_same_statement() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    for (sql, plain, bulk) in [
+        (
+            "CREATE TABLE parent (base int);
+             ALTER TABLE parent ADD COLUMN id int CONSTRAINT parent_pk PRIMARY KEY;",
+            "plain_pk",
+            "bulk_pk",
+        ),
+        (
+            "CREATE TABLE child (base int);
+             ALTER TABLE child ADD COLUMN id int, ADD CONSTRAINT child_key UNIQUE (base, id);",
+            "plain_unique",
+            "bulk_unique",
+        ),
+    ] {
+        let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+        runtime.block_on(async {
+            let pool = create_pool(&db_url, 4)?;
+            migrator(&dir, plain).up(&pool).await?;
+            let deferred = migrator(&dir, bulk);
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 1, "{sql}");
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert_eq!(
+                constraint_definitions(&pool, bulk).await?,
+                constraint_definitions(&pool, plain).await?,
+                "{sql}"
+            );
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn pending_key_preserves_a_later_not_null_constraint_name() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__names.sql",
+        "CREATE TABLE parent (id int CONSTRAINT u_id_not_null PRIMARY KEY);
+         CREATE TABLE u (id int NOT NULL);
+         ALTER TABLE u DROP CONSTRAINT u_id_not_null1;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url, 4)?;
+        migrator(&dir, "plain").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &key_policy()).await?;
+        assert_eq!(
+            constraint_definitions(&pool, "bulk").await?,
+            constraint_definitions(&pool, "plain").await?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferral_does_not_move_unique_enforcement_to_a_check_constraint() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__invalid_enforcement.sql",
+        "CREATE TABLE t (id int CHECK (id > 0) UNIQUE NOT ENFORCED);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url, 4)?;
+        let native = migrator(&dir, "plain")
+            .up(&pool)
+            .await
+            .expect_err("invalid UNIQUE");
+        let deferred = migrator(&dir, "bulk")
+            .up_deferred(&pool, &key_policy())
+            .await
+            .expect_err("deferral must not rewrite invalid UNIQUE into a valid CHECK");
+        let SchemalaneError::MigrationExecution { source: native, .. } = native else {
+            panic!("expected native migration execution failure");
+        };
+        let SchemalaneError::MigrationExecution {
+            source: deferred, ..
+        } = deferred
+        else {
+            panic!("expected deferred migration execution failure");
+        };
+        assert_eq!(deferred.code(), native.code());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn new_key_columns_use_resolved_postgresql_type_identity() -> TestResult {
     let sql = r#"
 CREATE DOMAIN "UUID" AS pg_catalog.uuid;
