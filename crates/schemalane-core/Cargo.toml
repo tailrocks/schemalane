@@ -34,7 +34,15 @@ tokio-util = { workspace = true }
 url = "2.5.9"
 
 [dev-dependencies]
+base64 = { workspace = true }
+getrandom = { workspace = true }
+http-body-util = { workspace = true }
+httparse = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+tokio-rustls = { workspace = true }
 tempfile = "=3.27.0"
 testcontainers = { version = "=0.28.0", default-features = false, features = ["blocking", "aws-lc-rs"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
 tokio-postgres = { workspace = true }
