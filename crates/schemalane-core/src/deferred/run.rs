@@ -780,7 +780,7 @@ impl Deferral<'_> {
             let target = KeyTarget {
                 existing: (!matches!(node, Some(NodeEnum::CreateStmt(_))))
                     .then_some(relation.as_str()),
-                defined: node.map(defined_columns).unwrap_or_default(),
+                defined: node.map_or_default(defined_columns),
             };
             if !keys_still_eligible(client, &classified, target).await? {
                 let mut policy = self.policy;
