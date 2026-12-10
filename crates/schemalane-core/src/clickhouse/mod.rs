@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod insert_policy;
+#[cfg(test)]
 mod policy;
 #[cfg(test)]
 mod response;
