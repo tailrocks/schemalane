@@ -654,6 +654,15 @@ impl<'target> BoundTransport<'target> {
         ))
     }
 
+    pub(super) async fn observe_work_idle(&mut self, ordinal: u32) -> Result<bool, TransportError> {
+        timeout(self.transport.request_timeout, async {
+            self.require_no_system_row_policies(ordinal).await?;
+            self.work_processes_empty(ordinal).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
+    }
+
     /// Read pending mutations only after proving system policy and table visibility.
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(

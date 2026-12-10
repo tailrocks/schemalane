@@ -3261,9 +3261,19 @@ fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
 #[derive(Clone, Copy)]
 enum PendingInsertProbe {
     Confirmed,
+    SuccessMutation,
+    UnconfirmedSuccess,
+    LostSuccessAcknowledgement,
     ChangedRow,
     TriggeredView,
     LostAcknowledgement,
+}
+
+#[derive(Clone, Copy)]
+enum HistoryFixtureRow {
+    Absent,
+    Pending,
+    Successful,
 }
 
 async fn serve_pending_history_snapshot(
@@ -3271,7 +3281,7 @@ async fn serve_pending_history_snapshot(
     control: &str,
     start: u32,
     probe: PendingInsertProbe,
-    after_insert: bool,
+    row_state: HistoryFixtureRow,
 ) {
     use serde_json::{Value, json};
 
@@ -3288,14 +3298,15 @@ async fn serve_pending_history_snapshot(
     assert_eq!(uuid, OTHER_MARKER_RUN);
     let mut envelope: Value =
         serde_json::from_str(&history_content_envelope(HistoryContentsProbe::Empty)).unwrap();
-    if after_insert {
+    if !matches!(row_state, HistoryFixtureRow::Absent) {
         envelope["rows"] = json!(1);
         envelope["data"] = json!([{
             "installed_rank": 1, "version_hex": "31", "description_hex": history_hex("it's ready"),
             "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
             "checksum": if matches!(probe, PendingInsertProbe::ChangedRow) { 43 } else { 42 },
             "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
-            "execution_time": 0, "row_success": 0,
+            "execution_time": if matches!(row_state, HistoryFixtureRow::Successful) { 150 } else { 0 },
+            "row_success": u8::from(matches!(row_state, HistoryFixtureRow::Successful)),
         }]);
     }
     send_ok(&mut socket, &query_id, &envelope.to_string()).await;
@@ -3311,15 +3322,9 @@ async fn serve_pending_history_snapshot(
     ).await;
 }
 
-async fn serve_pending_history_preflight(
-    listener: &TcpListener,
-    control: &str,
-    probe: PendingInsertProbe,
-) {
-    use serde_json::json;
-
-    serve_system_policy_probe(listener, control, 37, PolicyProbe::Empty).await;
-    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 38).await;
+async fn serve_pending_history_mutations(listener: &TcpListener, control: &str, start: u32) {
+    serve_system_policy_probe(listener, control, start, PolicyProbe::Empty).await;
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, start + 1).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -3329,8 +3334,18 @@ async fn serve_pending_history_preflight(
     assert_eq!(body, b"CHECK GRANT SHOW TABLES ON `events`.*");
     let grant = r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#;
     send_ok(&mut socket, &parameters["query_id"], grant).await;
-    serve_live_mutation_inventory(listener, control, MutationProbe::Empty, 40).await;
-    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 41).await;
+    serve_live_mutation_inventory(listener, control, MutationProbe::Empty, start + 3).await;
+    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, start + 4).await;
+}
+
+async fn serve_pending_history_preflight(
+    listener: &TcpListener,
+    control: &str,
+    probe: PendingInsertProbe,
+) {
+    use serde_json::json;
+
+    serve_pending_history_mutations(listener, control, 37).await;
     serve_system_policy_probe(listener, control, 42, PolicyProbe::Empty).await;
     let target = json!({
         "meta": [
@@ -3382,7 +3397,7 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 16).await;
     serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
     serve_write_history_observation(&listener, &control, 19, OTHER_MARKER_RUN, true).await;
-    serve_pending_history_snapshot(&listener, &control, 25, probe, false).await;
+    serve_pending_history_snapshot(&listener, &control, 25, probe, HistoryFixtureRow::Absent).await;
     serve_pending_history_preflight(&listener, &control, probe).await;
     if !matches!(probe, PendingInsertProbe::TriggeredView) {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -3416,7 +3431,22 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
             .await;
         } else {
             send_ok(&mut socket, query_id, "").await;
-            serve_pending_history_snapshot(&listener, &control, 44, probe, true).await;
+            serve_pending_history_snapshot(
+                &listener,
+                &control,
+                44,
+                probe,
+                HistoryFixtureRow::Pending,
+            )
+            .await;
+            if matches!(
+                probe,
+                PendingInsertProbe::SuccessMutation
+                    | PendingInsertProbe::UnconfirmedSuccess
+                    | PendingInsertProbe::LostSuccessAcknowledgement
+            ) {
+                serve_history_success(&listener, &work, &control, query_id, probe).await;
+            }
         }
     }
     assert!(
@@ -3426,10 +3456,73 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
     );
 }
 
+async fn serve_history_settlement(
+    listener: &TcpListener,
+    control: &str,
+    work_id: &str,
+    start: u32,
+) {
+    serve_pending_history_mutations(listener, control, start).await;
+    serve_system_policy_probe(listener, control, start + 5, PolicyProbe::Empty).await;
+    let prefix = work_id.trim_end_matches(|character: char| character.is_ascii_digit());
+    let work_query = format!(
+        "SELECT toString(count()) AS active_work FROM system.processes \
+         WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+    );
+    let idle = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
+    serve_history_durability_read(listener, control, start + 6, &work_query, idle).await;
+}
+
+async fn serve_history_success(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    pending_id: &str,
+    probe: PendingInsertProbe,
+) {
+    serve_pending_history_snapshot(listener, control, 56, probe, HistoryFixtureRow::Pending).await;
+    serve_history_settlement(listener, control, pending_id, 68).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert!(query_id.ends_with("-w4"));
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["mutations_sync"], "1");
+    assert_eq!(parameters["alter_update_mode"], "heavy");
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(
+        sql,
+        b"ALTER TABLE `events`.`history` UPDATE success = true, execution_time = 150 \
+          WHERE installed_rank = 1 AND success = false"
+    );
+    if matches!(probe, PendingInsertProbe::LostSuccessAcknowledgement) {
+        socket.shutdown().await.unwrap();
+        serve_marker_settlement(
+            listener,
+            control,
+            query_id,
+            AcquisitionScenario::LostAcknowledgement,
+            &CancelToken::new(),
+            75,
+        )
+        .await;
+        return;
+    }
+    send_ok(&mut socket, query_id, "").await;
+    serve_history_settlement(listener, control, pending_id, 75).await;
+    let state = if matches!(probe, PendingInsertProbe::UnconfirmedSuccess) {
+        HistoryFixtureRow::Pending
+    } else {
+        HistoryFixtureRow::Successful
+    };
+    serve_pending_history_snapshot(listener, control, 82, probe, state).await;
+}
+
 async fn pending_history_insert(probe: PendingInsertProbe) {
     use crate::clickhouse::{
         history_contents::MigrationHistoryEntry,
-        marker_lock::{RecordPendingError, acquire_marker},
+        marker_lock::{RecordPendingError, RecordSuccessError, acquire_marker},
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3475,6 +3568,26 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
             assert_eq!(pending.installed_rank(), 1);
             assert_eq!(pending.history_uuid().as_str(), OTHER_MARKER_RUN);
         }
+        PendingInsertProbe::SuccessMutation
+        | PendingInsertProbe::UnconfirmedSuccess
+        | PendingInsertProbe::LostSuccessAcknowledgement => {
+            let pending = result.unwrap().simulate_completed_work_for_fixture();
+            let success = pending
+                .record_success(Duration::from_millis(150), &cancel)
+                .await;
+            match probe {
+                PendingInsertProbe::SuccessMutation => {
+                    assert_eq!(success.unwrap().table_uuid().as_str(), OTHER_MARKER_RUN);
+                }
+                PendingInsertProbe::UnconfirmedSuccess => {
+                    assert!(matches!(success, Err(RecordSuccessError::HistoryChanged)));
+                }
+                PendingInsertProbe::LostSuccessAcknowledgement => {
+                    assert!(matches!(success, Err(RecordSuccessError::Write(_))));
+                }
+                _ => unreachable!(),
+            }
+        }
         PendingInsertProbe::ChangedRow => {
             assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
         }
@@ -3499,6 +3612,19 @@ fn pending_history_insert_requires_exact_readback_and_keeps_uncertain_marker() {
             PendingInsertProbe::ChangedRow,
             PendingInsertProbe::TriggeredView,
             PendingInsertProbe::LostAcknowledgement,
+        ] {
+            pending_history_insert(probe).await;
+        }
+    });
+}
+
+#[test]
+fn history_success_requires_settlement_and_exact_durable_readback() {
+    run(async {
+        for probe in [
+            PendingInsertProbe::SuccessMutation,
+            PendingInsertProbe::UnconfirmedSuccess,
+            PendingInsertProbe::LostSuccessAcknowledgement,
         ] {
             pending_history_insert(probe).await;
         }

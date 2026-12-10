@@ -204,6 +204,21 @@ impl HistorySnapshot {
                 .is_some_and(|(last, previous)| last == row && previous == self.rows.as_slice())
     }
 
+    pub(super) fn confirms_success(&self, observed: &Self, expected: &HistoryRecord) -> bool {
+        self.table_uuid() == observed.table_uuid()
+            && self
+                .rows
+                .split_last()
+                .zip(observed.rows.split_last())
+                .is_some_and(|((_, prior), (last, observed_prior))| {
+                    last == expected && observed_prior == prior
+                })
+    }
+
+    pub(super) fn same_contents(&self, observed: &Self) -> bool {
+        self.table_uuid() == observed.table_uuid() && self.rows == observed.rows
+    }
+
     pub(super) fn table_uuid(&self) -> &super::bootstrap::ProtocolUuid {
         self.layout.table_uuid()
     }

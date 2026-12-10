@@ -60,12 +60,12 @@ impl<'target> DurableHistory<'target> {
             return Err(RecordPendingError::HistoryChanged);
         }
         let expected = before.next_pending(entry)?;
-        let marker_uuid = self.marker.table_uuid.clone();
+        let marker_uuid = &self.marker.table_uuid;
         let expected_uuid = self.layout.table_uuid();
         let proof = async {
             let bound = &mut self.marker.bound;
             let pending = bound
-                .observe_pending_mutations(&marker_uuid, 0)
+                .observe_pending_mutations(marker_uuid, 0)
                 .await
                 .map_err(RecordPendingError::Preflight)?;
             if !pending.is_empty() {
@@ -118,6 +118,7 @@ impl<'target> DurableHistory<'target> {
         Ok(RecordedPendingHistory {
             durable: self,
             row: expected,
+            snapshot: after,
         })
     }
 }
@@ -125,9 +126,15 @@ impl<'target> DurableHistory<'target> {
 pub(super) struct RecordedPendingHistory<'target> {
     durable: DurableHistory<'target>,
     row: HistoryRecord,
+    snapshot: HistorySnapshot,
 }
 
-impl RecordedPendingHistory<'_> {
+impl<'target> RecordedPendingHistory<'target> {
+    #[cfg(test)]
+    pub(super) fn simulate_completed_work_for_fixture(self) -> ExecutedMigration<'target> {
+        ExecutedMigration { pending: self }
+    }
+
     pub(super) fn installed_rank(&self) -> i32 {
         self.row.installed_rank
     }
@@ -135,6 +142,129 @@ impl RecordedPendingHistory<'_> {
     pub(super) fn history_uuid(&self) -> &ProtocolUuid {
         self.durable.table_uuid()
     }
+}
+
+/// A completed statement sequence and its pending history row on the verified server.
+/// Only the executor in this module can construct this state after execution settles.
+pub(super) struct ExecutedMigration<'target> {
+    pending: RecordedPendingHistory<'target>,
+}
+
+impl<'target> ExecutedMigration<'target> {
+    pub(super) async fn record_success(
+        self,
+        elapsed: std::time::Duration,
+        cancel: &CancelToken,
+    ) -> Result<DurableHistory<'target>, RecordSuccessError> {
+        let RecordedPendingHistory {
+            mut durable,
+            mut row,
+            snapshot,
+        } = self.pending;
+        let elapsed_ms =
+            i32::try_from(elapsed.as_millis()).map_err(|_| RecordSuccessError::ExecutionTime)?;
+        let before = durable
+            .marker
+            .read_history_snapshot(&durable.table, cancel)
+            .await
+            .map_err(RecordSuccessError::Read)?;
+        if !snapshot.same_contents(&before) {
+            return Err(RecordSuccessError::HistoryChanged);
+        }
+        confirm_idle_history(&mut durable.marker, cancel).await?;
+
+        let sql = format!(
+            "ALTER TABLE {}.{} UPDATE success = true, execution_time = {} \
+             WHERE installed_rank = {} AND success = false",
+            backquoted(durable.marker.bound.database()),
+            backquoted(&durable.table),
+            elapsed_ms,
+            row.installed_rank,
+        );
+        let post = durable
+            .marker
+            .bound
+            .prepare_checked(RequestClass::Work, 0)
+            .map_err(RecordSuccessError::Prepare)?;
+        let work_id = post.query_id().to_owned();
+        match send_marker_write(post, &sql, cancel).await {
+            Ok(()) => {}
+            Err(error @ MarkerWriteError::Response(ResponseError::QueryException { .. })) => {
+                return Err(RecordSuccessError::Write(error));
+            }
+            Err(error) => {
+                durable
+                    .marker
+                    .bound
+                    .cancel_and_observe_empty_work(&work_id, 0)
+                    .await
+                    .map_err(RecordSuccessError::Cancellation)?;
+                return Err(RecordSuccessError::Write(error));
+            }
+        }
+
+        confirm_idle_history(&mut durable.marker, cancel).await?;
+        let after = durable
+            .marker
+            .read_history_snapshot(&durable.table, cancel)
+            .await
+            .map_err(RecordSuccessError::Read)?;
+        row.success = true;
+        row.execution_time = elapsed_ms;
+        if !before.confirms_success(&after, &row) {
+            return Err(RecordSuccessError::HistoryChanged);
+        }
+        Ok(durable)
+    }
+}
+
+async fn confirm_idle_history(
+    marker: &mut HeldMarker<'_>,
+    cancel: &CancelToken,
+) -> Result<(), RecordSuccessError> {
+    let check = async {
+        let pending = marker
+            .bound
+            .observe_pending_mutations(&marker.table_uuid, 0)
+            .await
+            .map_err(RecordSuccessError::Observe)?;
+        if !pending.is_empty()
+            || !marker
+                .bound
+                .observe_work_idle(0)
+                .await
+                .map_err(RecordSuccessError::Observe)?
+        {
+            return Err(RecordSuccessError::Unsettled);
+        }
+        Ok(())
+    };
+    match select(pin!(cancel.cancelled()), pin!(check)).await {
+        Either::Right((result, _)) if !cancel.is_cancelled() => result,
+        _ => Err(RecordSuccessError::Cancelled),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum RecordSuccessError {
+    #[error("ClickHouse history execution time does not fit Int32 milliseconds")]
+    ExecutionTime,
+    #[error("ClickHouse history changed or failed exact success readback")]
+    HistoryChanged,
+    #[error("could not read ClickHouse history around the success mutation")]
+    Read(#[source] LockedHistoryError),
+    #[error("ClickHouse history settlement was cancelled")]
+    Cancelled,
+    #[error("could not verify ClickHouse mutation or work settlement")]
+    Observe(#[source] TransportError),
+    #[error("ClickHouse still reports active work or pending mutations")]
+    Unsettled,
+    #[error("could not prepare the ClickHouse history success mutation")]
+    Prepare(#[source] TransportError),
+    #[error("could not confirm the ClickHouse history success mutation")]
+    Write(#[source] MarkerWriteError),
+    #[error("could not cancel the ClickHouse history success mutation")]
+    Cancellation(#[source] TransportError),
 }
 
 #[derive(Debug, thiserror::Error)]
