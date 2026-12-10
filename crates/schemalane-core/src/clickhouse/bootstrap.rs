@@ -215,6 +215,21 @@ impl<'a> PendingBootstrap<'a> {
 }
 
 impl VerifiedSessions<'_> {
+    pub(super) fn work_prefix(&self) -> String {
+        format!("schemalane-{}-w", self.sessions.run_id.0)
+    }
+
+    pub(super) fn owns_work_query(&self, query_id: &str) -> bool {
+        query_id
+            .strip_prefix(&self.work_prefix())
+            .and_then(|sequence| sequence.parse::<u64>().ok())
+            .is_some_and(|sequence| {
+                sequence > 0
+                    && sequence <= self.work_queries
+                    && query_id == self.sessions.query_id(RequestClass::Work, sequence)
+            })
+    }
+
     pub(super) fn expected_server(&self) -> &ProtocolUuid {
         &self.expected_server
     }

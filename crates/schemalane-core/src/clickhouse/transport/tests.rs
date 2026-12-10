@@ -445,16 +445,50 @@ async fn control_recovers_work(end: WorkEnd) {
             body,
             format!("KILL QUERY WHERE query_id = '{work_id}' SYNC").as_bytes()
         );
+        let killed = format!("finished\t{work_id}\tdefault\tSELECT 1\n");
         control_socket
             .write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {control_id}\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {control_id}\r\n\r\n{killed}",
+                    killed.len()
                 )
                 .as_bytes(),
             )
             .await
             .unwrap();
         control_socket.shutdown().await.unwrap();
+
+        let prefix = work_id.strip_suffix('1').unwrap();
+        for (sequence, count) in [(4, 1), (5, 0)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, query) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            let query_id = &parameters["query_id"];
+            assert_eq!(&parameters["session_id"], &control_session);
+            assert_eq!(parameters["session_check"], "1");
+            assert!(query_id.ends_with(&format!("-c{sequence}")));
+            assert_eq!(
+                query,
+                format!(
+                    "SELECT toString(count()) AS active_work FROM system.processes WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+                )
+                .as_bytes()
+            );
+            let body = format!(
+                r#"{{"meta":[{{"name":"active_work","type":"String"}}],"rows":1,"data":[{{"active_work":"{count}"}}]}}"#
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(250), listener.accept())
                 .await
@@ -485,10 +519,13 @@ async fn control_recovers_work(end: WorkEnd) {
             }
         }
     }
-    let control = bound.prepare_checked(RequestClass::Control, 1).unwrap();
-    let kill = format!("KILL QUERY WHERE query_id = '{work_id}' SYNC");
-    let (response, query_id) = control.send(&kill).await.unwrap();
-    response.completed().acknowledge_write(&query_id).unwrap();
+    assert!(matches!(
+        bound.cancel_work("unissued-query-id", 1).await,
+        Err(TransportError::UnknownWorkQuery)
+    ));
+    bound.cancel_work(&work_id, 1).await.unwrap();
+    assert!(!bound.work_processes_empty(1).await.unwrap());
+    assert!(bound.work_processes_empty(1).await.unwrap());
     tokio::time::timeout(Duration::from_secs(4), server)
         .await
         .unwrap()

@@ -17,6 +17,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use rustls_platform_verifier::BuilderVerifierExt;
+use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -32,7 +33,7 @@ use super::{
     bootstrap::{
         Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
     },
-    response::CompletedResponse,
+    response::{CompletedResponse, ResponseError},
     target::{ClickHouseEndpoint, ClickHouseTarget},
 };
 
@@ -63,6 +64,12 @@ pub(super) enum TransportError {
     Tls,
     #[error("ClickHouse request exceeded its time budget")]
     Timeout,
+    #[error(transparent)]
+    ControlResponse(#[from] ResponseError),
+    #[error("ClickHouse cancellation requires an issued work query ID from this run")]
+    UnknownWorkQuery,
+    #[error("ClickHouse process check returned an invalid count")]
+    InvalidProcessCount,
     #[error("the verified ClickHouse session was lost")]
     SessionLost,
     #[error("could not encode ClickHouse HTTP request")]
@@ -262,6 +269,50 @@ impl<'a> HttpTransport<'a> {
 }
 
 impl<'target> BoundTransport<'target> {
+    /// Send the cancellation for one issued work query. The process check separately
+    /// determines whether any work in this run remains.
+    pub(super) async fn cancel_work(
+        &mut self,
+        work_id: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
+        if !sessions.owns_work_query(work_id) {
+            return Err(TransportError::UnknownWorkQuery);
+        }
+        let sql = format!("KILL QUERY WHERE query_id = '{work_id}' SYNC");
+        let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        let (response, query_id) = control.send(&sql).await?;
+        response.completed().validate(&query_id)?;
+        Ok(())
+    }
+
+    /// Read the run's work processes. The control query has a separate ID prefix.
+    pub(super) async fn work_processes_empty(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<bool, TransportError> {
+        let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
+        let prefix = sessions.work_prefix();
+        let sql = format!(
+            "SELECT toString(count()) AS active_work FROM system.processes \
+             WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+        );
+        let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        let (response, query_id) = control.send(&sql).await?;
+        let rows = response
+            .completed()
+            .read_rows::<ProcessCount>(&query_id, &[("active_work", "String")])?;
+        let [row] = rows.as_slice() else {
+            return Err(TransportError::InvalidProcessCount);
+        };
+        let count = row
+            .active_work
+            .parse::<u64>()
+            .map_err(|_| TransportError::InvalidProcessCount)?;
+        Ok(count == 0)
+    }
+
     pub(super) fn prepare_checked(
         &mut self,
         class: RequestClass,
@@ -274,6 +325,11 @@ impl<'target> BoundTransport<'target> {
             request,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct ProcessCount {
+    active_work: String,
 }
 
 /// A single checked POST tied to its bound transport. Retain its query ID before
