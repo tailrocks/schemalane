@@ -1,0 +1,232 @@
+use serde::Deserialize;
+
+use super::{
+    bootstrap::{ProtocolUuid, RequestClass},
+    response::ResponseError,
+    transport::{BoundTransport, TransportError},
+};
+
+const CATALOG_SQL: &str = "SELECT toString(serverUUID()) AS server_uuid, \
+    toString(currentDatabase()) AS database_name, \
+    (SELECT groupArray(toString(engine)) FROM system.databases \
+        WHERE name = currentDatabase()) AS database_engines, \
+    (SELECT groupArray([toString(engine), toString(engine_full), toString(uuid), toString(comment)]) \
+        FROM system.tables WHERE database = currentDatabase() AND name = '__schemalane_lock') AS marker_objects, \
+    (SELECT groupArray([toString(name), toString(type), toString(default_kind), toString(default_expression)]) \
+        FROM system.columns WHERE database = currentDatabase() AND table = '__schemalane_lock') AS marker_columns \
+    FORMAT JSON";
+const CATALOG_COLUMNS: &[(&str, &str)] = &[
+    ("server_uuid", "String"),
+    ("database_name", "String"),
+    ("database_engines", "Array(String)"),
+    ("marker_objects", "Array(Array(String))"),
+    ("marker_columns", "Array(Array(String))"),
+];
+
+pub(super) enum CatalogMarker {
+    Absent,
+    Owned { table_uuid: ProtocolUuid },
+    Busy { run_id: ProtocolUuid },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CatalogMarkerError {
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    #[error(transparent)]
+    Response(#[from] ResponseError),
+    #[error("ClickHouse marker catalog did not return exactly one snapshot")]
+    Snapshot,
+    #[error("ClickHouse marker catalog answered from another server")]
+    WrongServer,
+    #[error("ClickHouse marker catalog answered for another database")]
+    WrongDatabase,
+    #[error("ClickHouse marker requires one visible Atomic database")]
+    NonAtomic,
+    #[error("unexpected object at the reserved ClickHouse marker name")]
+    Collision,
+}
+
+#[derive(Deserialize)]
+struct CatalogSnapshot {
+    server_uuid: String,
+    database_name: String,
+    database_engines: Vec<String>,
+    marker_objects: Vec<[String; 4]>,
+    marker_columns: Vec<[String; 4]>,
+}
+
+/// Read catalog identity and marker shape through the checked control session.
+/// An absent marker is a catalog observation. Acquisition still needs verified creation.
+pub(super) async fn inspect_marker(
+    bound: &mut BoundTransport<'_>,
+) -> Result<CatalogMarker, CatalogMarkerError> {
+    let control = bound.prepare_checked(RequestClass::Control, 0)?;
+    let (response, id) = control.send(CATALOG_SQL).await?;
+    let snapshots = response
+        .completed()
+        .read_rows::<CatalogSnapshot>(&id, CATALOG_COLUMNS)?;
+    let [snapshot] = snapshots.as_slice() else {
+        return Err(CatalogMarkerError::Snapshot);
+    };
+    let sessions = bound.verified_sessions()?;
+    snapshot.classify(
+        bound.database(),
+        sessions.expected_server(),
+        sessions.run_id(),
+    )
+}
+
+impl CatalogSnapshot {
+    fn classify(
+        &self,
+        database: &str,
+        expected_server: &ProtocolUuid,
+        current_run: &ProtocolUuid,
+    ) -> Result<CatalogMarker, CatalogMarkerError> {
+        let server =
+            ProtocolUuid::parse(&self.server_uuid).map_err(|_| CatalogMarkerError::WrongServer)?;
+        if &server != expected_server {
+            return Err(CatalogMarkerError::WrongServer);
+        }
+        if self.database_name != database {
+            return Err(CatalogMarkerError::WrongDatabase);
+        }
+        if self.database_engines != ["Atomic"] {
+            return Err(CatalogMarkerError::NonAtomic);
+        }
+        if self.marker_objects.is_empty() && self.marker_columns.is_empty() {
+            return Ok(CatalogMarker::Absent);
+        }
+
+        let [[engine, engine_full, uuid, comment]] = self.marker_objects.as_slice() else {
+            return Err(CatalogMarkerError::Collision);
+        };
+        if engine != "Null"
+            || !matches!(engine_full.as_str(), "Null" | "Null()")
+            || self.marker_columns != [["marker", "UInt8", "", ""]]
+        {
+            return Err(CatalogMarkerError::Collision);
+        }
+        let table_uuid = ProtocolUuid::parse(uuid).map_err(|_| CatalogMarkerError::Collision)?;
+        let mut fields = comment.split(':');
+        let (Some("schemalane"), Some("v1"), Some(run_id), Some(server_uuid), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(CatalogMarkerError::Collision);
+        };
+        let owner = ProtocolUuid::parse(run_id).map_err(|_| CatalogMarkerError::Collision)?;
+        let recorded_server =
+            ProtocolUuid::parse(server_uuid).map_err(|_| CatalogMarkerError::Collision)?;
+        if recorded_server != server {
+            return Err(CatalogMarkerError::Collision);
+        }
+        if &owner == current_run {
+            Ok(CatalogMarker::Owned { table_uuid })
+        } else {
+            Ok(CatalogMarker::Busy { run_id: owner })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CatalogMarker, CatalogMarkerError, CatalogSnapshot, ProtocolUuid};
+
+    const SERVER: &str = "851b95f7-4867-40fc-8108-f8960f468233";
+    const RUN: &str = "1460ab4f-3717-444a-aa0f-b02b6bfa87ff";
+    const OTHER_RUN: &str = "b0a5482d-9040-422e-a497-44af54c67a13";
+    const OBJECT: &str = "07fdfc78-cafa-47e0-91b3-2c493c8f6773";
+
+    fn snapshot() -> CatalogSnapshot {
+        CatalogSnapshot {
+            server_uuid: SERVER.to_owned(),
+            database_name: "events".to_owned(),
+            database_engines: vec!["Atomic".to_owned()],
+            marker_objects: vec![[
+                "Null".to_owned(),
+                "Null".to_owned(),
+                OBJECT.to_owned(),
+                format!("schemalane:v1:{RUN}:{SERVER}"),
+            ]],
+            marker_columns: vec![["marker", "UInt8", "", ""].map(str::to_owned)],
+        }
+    }
+
+    fn classify(snapshot: &CatalogSnapshot) -> Result<CatalogMarker, CatalogMarkerError> {
+        snapshot.classify(
+            "events",
+            &ProtocolUuid::parse(SERVER).unwrap(),
+            &ProtocolUuid::parse(RUN).unwrap(),
+        )
+    }
+
+    #[test]
+    fn marker_classification_is_scoped_to_the_verified_server_and_run() {
+        let mut snapshot = snapshot();
+        let CatalogMarker::Owned { table_uuid } = classify(&snapshot).unwrap() else {
+            panic!("expected a marker owned by the current run");
+        };
+        assert!(table_uuid == ProtocolUuid::parse(OBJECT).unwrap());
+
+        snapshot.marker_objects[0][3] = format!("schemalane:v1:{OTHER_RUN}:{SERVER}");
+        let CatalogMarker::Busy { run_id } = classify(&snapshot).unwrap() else {
+            panic!("expected a marker owned by the other run");
+        };
+        assert!(run_id == ProtocolUuid::parse(OTHER_RUN).unwrap());
+
+        snapshot.marker_objects.clear();
+        assert!(matches!(
+            classify(&snapshot),
+            Err(CatalogMarkerError::Collision)
+        ));
+        snapshot.marker_columns.clear();
+        assert!(matches!(classify(&snapshot), Ok(CatalogMarker::Absent)));
+    }
+
+    #[test]
+    fn marker_classification_requires_complete_atomic_catalog_metadata() {
+        let mut view = snapshot();
+        view.marker_objects[0][0] = "View".to_owned();
+        let mut wrong_comment = snapshot();
+        wrong_comment.marker_objects[0][3] = format!("schemalane:v1:{RUN}:{OTHER_RUN}");
+        let mut bad_uuid = snapshot();
+        bad_uuid.marker_objects[0][2] = "00000000-0000-0000-0000-000000000000".to_owned();
+        let mut duplicate = snapshot();
+        duplicate
+            .marker_objects
+            .push(duplicate.marker_objects[0].clone());
+        let mut bad_columns = snapshot();
+        bad_columns.marker_columns[0][2] = "DEFAULT".to_owned();
+
+        for invalid in [view, wrong_comment, bad_uuid, duplicate, bad_columns] {
+            assert!(matches!(
+                classify(&invalid),
+                Err(CatalogMarkerError::Collision)
+            ));
+        }
+
+        let mut wrong_root = snapshot();
+        wrong_root.server_uuid = OTHER_RUN.to_owned();
+        assert!(matches!(
+            classify(&wrong_root),
+            Err(CatalogMarkerError::WrongServer)
+        ));
+        let mut wrong_database = snapshot();
+        wrong_database.database_name = "elsewhere".to_owned();
+        assert!(matches!(
+            classify(&wrong_database),
+            Err(CatalogMarkerError::WrongDatabase)
+        ));
+        let mut replicated = snapshot();
+        replicated.database_engines = vec!["Replicated".to_owned()];
+        assert!(matches!(
+            classify(&replicated),
+            Err(CatalogMarkerError::NonAtomic)
+        ));
+    }
+}

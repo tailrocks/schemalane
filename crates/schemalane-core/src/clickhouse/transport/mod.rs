@@ -273,6 +273,14 @@ impl<'a> HttpTransport<'a> {
 }
 
 impl<'target> BoundTransport<'target> {
+    pub(super) fn database(&self) -> &str {
+        self.transport.target.database()
+    }
+
+    pub(super) fn verified_sessions(&self) -> Result<&VerifiedSessions<'target>, TransportError> {
+        self.sessions.as_ref().ok_or(TransportError::SessionLost)
+    }
+
     /// Send the cancellation and poll under one deadline. An empty process snapshot
     /// cannot establish mutation settlement or the outcome of a delayed work request.
     pub(super) async fn cancel_and_observe_empty_work(

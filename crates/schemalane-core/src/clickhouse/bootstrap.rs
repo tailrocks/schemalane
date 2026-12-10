@@ -231,6 +231,10 @@ impl VerifiedSessions<'_> {
             })
     }
 
+    pub(super) fn run_id(&self) -> &ProtocolUuid {
+        &self.sessions.run_id
+    }
+
     pub(super) fn expected_server(&self) -> &ProtocolUuid {
         &self.expected_server
     }

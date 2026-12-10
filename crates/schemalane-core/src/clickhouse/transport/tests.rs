@@ -704,3 +704,72 @@ fn the_process_poll_uses_the_remaining_cancellation_budget() {
 fn cancellation_can_outlast_the_ordinary_request_timeout() {
     run(control_with_budget(ControlScenario::SlowKill));
 }
+
+#[test]
+fn marker_catalog_reads_use_the_verified_control_session() {
+    use crate::clickhouse::marker_catalog::{CatalogMarker, inspect_marker};
+    use serde_json::json;
+
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let [_, control] = serve_bootstrap(&listener, 5).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert_eq!(parameters["session_check"], "1");
+            assert_eq!(&parameters["session_id"], &control);
+            let query_id = &parameters["query_id"];
+            assert!(query_id.ends_with("-c3"));
+            let sql = std::str::from_utf8(&body).unwrap();
+            assert!(sql.starts_with("SELECT toString(serverUUID())"));
+            assert!(sql.contains("system.databases"));
+            assert!(sql.contains("system.tables"));
+            assert!(sql.contains("system.columns"));
+            let result = json!({
+                "meta": [
+                    {"name": "server_uuid", "type": "String"},
+                    {"name": "database_name", "type": "String"},
+                    {"name": "database_engines", "type": "Array(String)"},
+                    {"name": "marker_objects", "type": "Array(Array(String))"},
+                    {"name": "marker_columns", "type": "Array(Array(String))"},
+                ],
+                "rows": 1,
+                "data": [{
+                    "server_uuid": EXPECTED_UUID,
+                    "database_name": "events",
+                    "database_engines": ["Atomic"],
+                    "marker_objects": [],
+                    "marker_columns": [],
+                }],
+            });
+            send_ok(&mut socket, query_id, &result.to_string()).await;
+        });
+
+        let mut bound = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            inspect_marker(&mut bound).await.unwrap(),
+            CatalogMarker::Absent
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
