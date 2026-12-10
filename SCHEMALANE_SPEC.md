@@ -23,14 +23,13 @@ Schemalane v1 is a forward-only migration toolkit for PostgreSQL and single-node
   - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - PostgreSQL uses tokio-postgres and supports all the formats, modes and commands listed above.
-- ClickHouse 26.8 LTS uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate` and `fresh` on a provisioned single-node Atomic database. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
+- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Every command checks `SELECT version()` and accepts only the 26.8 LTS line (`26.8.x`); another line, including a newer non-LTS release, fails with exit code 1 before any write. Clusters, replicated databases and endpoints that route across nodes are not supported, and the backend refuses them. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
 
 ### 1.2 Out of Scope (v1)
 
 - MySQL and SQLite support
 - `down`, `undo`, `reset`, or `refresh`
 - Repeatable (`R`), baseline (`B`), or undo (`U`) migration types
-- Multi-node targets: clusters, replicated databases, and endpoints that route across nodes (the ClickHouse backend is single-node)
 
 ## 2. Command Surface
 
@@ -73,6 +72,7 @@ ClickHouse URLs use `clickhouse+https://[user[:password]@]host[:port]/database`
 or `clickhouse+http://…`. The database path selects the target and the default
 database for statements. HTTPS verifies the certificate and host name with the
 system trust store. Plain HTTP is intended for loopback and isolated tests.
+When the URL has no port, HTTPS uses 8443 and HTTP uses 8123.
 ClickHouse rejects explicit PostgreSQL schema, lock, delegation and deferral
 options before writing. It supports the common history name, installed-by
 and output options.
@@ -343,6 +343,11 @@ Startup validation errors (hard fail):
 - Duplicate versions across SQL and Rust migrations
 - Duplicate script names
 - Unsupported database URL scheme or a malformed URL for the selected PostgreSQL or ClickHouse backend
+- A ClickHouse file whose first nonblank line starts with `-- schemalane:` but is not exactly the repeat-safe directive of §3.4
+
+### 3.4 Repeat-safe Directive
+
+A ClickHouse versioned SQL file may declare itself safe to rerun from its first statement after any applied prefix. The directive is the first nonblank line of the file, read as UTF-8 after removing one leading byte order mark. The line, ignoring leading and trailing whitespace, must be exactly `-- schemalane: repeat-safe`: lowercase, with one space after each `--` and `:`. Only this `--` form counts. A `#`, `//` or block comment with the same words, and a directive on any later line, is an ordinary comment and declares nothing. A first nonblank line that starts with `-- schemalane:` in any other spelling is a validation error (§3.3), so a near miss never silently fails to declare. The line is part of the file, so the checksum covers it as computed by §6.3, unchanged for ClickHouse. For PostgreSQL the line is an ordinary SQL comment with no effect, and the PostgreSQL checksum and execution are unchanged. A Rust migration cannot carry the directive.
 
 ## 4. Execution Model
 
@@ -379,7 +384,7 @@ and non-transactional statements in one file is rejected with exit code 7,
 matching Flyway's `mixed=false` default.
 
 ClickHouse SQL migrations are non-transactional. Schemalane splits the file with
-a ClickHouse lexer and validates supported statement forms before execution. It
+a ClickHouse lexer and checks every statement against a closed allow-list of statement and `ALTER` kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`. It
 confirms an unsuccessful history row before the first statement and confirms
 success after every statement completes. A failed or interrupted file can
 leave an applied prefix. A later `up` may replay an unchanged file declared
@@ -535,12 +540,12 @@ wait for the configured deadline.
 
 ### 5.2 ClickHouse
 
-ClickHouse `up` and `fresh` require a database-wide, durable catalog marker.
+ClickHouse `up`, `fresh` and `repair` require a database-wide, durable catalog marker.
 Only a runner that successfully creates and verifies the reserved marker may
 write. It holds the marker across the entire operation, regardless of the
 configured history table. It drops the marker once every submitted write has
 a confirmed outcome and the run has settled. Cancellation or ambiguous writes
-leave the marker for operator reconciliation. Stale markers are never expired
+leave the marker for operator reconciliation. The marker records the run ID and `serverUUID()`, and every access asserts that the answering server has that UUID. The backend also refuses a target database that is not Atomic and any replicated history or marker table. Stale markers are never expired
 or stolen automatically. See the [ClickHouse design](plans/designs/clickhouse.md).
 
 ## 6. History Table (Flyway-Compatible)
@@ -658,7 +663,7 @@ Transactional SQL, and a Rust migration that runs in a transaction, commit that 
 
 A non-transactional SQL migration, and a Rust migration that does not use a transaction, inserts `success = false` after the failure. Statements before the failure may already have committed. That failed row blocks a later `up`, `validate`, or `fresh` with exit code 4.
 
-`repair` deletes every history row with `success = false`, leaves `installed_rank` gaps, and does not change application objects or successful rows. It does not realign checksums or mark missing migrations deleted. After `repair`, the next `up` retries a removed migration. A failed row already stored in an older history table still blocks until `repair` removes it.
+On PostgreSQL, `repair` deletes every history row with `success = false`, leaves `installed_rank` gaps, and does not change application objects or successful rows. It does not realign checksums or mark missing migrations deleted. After `repair`, the next `up` retries a removed migration. A failed row already stored in an older history table still blocks until `repair` removes it.
 
 Failed rows are surfaced in `status`.
 
@@ -680,7 +685,7 @@ the same default table name, Flyway columns, rank ordering, and checksum
 algorithm. Reads and writers validate the table layout. One unsuccessful row
 records the start of a version. The runner confirms the synchronous insert
 before executing any SQL and confirms the synchronous success update after all
-statements. The runner pins synchronous execution settings for history writes.
+statements. The history table is created with `fsync_after_insert`, `fsync_part_directory`, `min_rows_to_fsync_after_merge = 1` and `number_of_free_entries_in_pool_to_execute_mutation = 0`, so that a mutated part is durable and the success update is not postponed by a busy background pool. Every open validates the engine, columns, sorting key and these settings. The runner pins synchronous execution settings for all writes.
 If the success mutation returns an error or its acknowledgement is uncertain,
 the runner retains the catalog marker until the mutation has settled on the
 server.
@@ -691,7 +696,7 @@ when its unchanged versioned file declares `-- schemalane: repeat-safe` on
 the first nonblank line, the schema and history are reconciled after any
 ambiguous execution, and no later rank exists. The declaration is covered
 by the checksum and promises safe execution from any applied prefix.
-ClickHouse does not support automatic `repair`.
+`repair` on ClickHouse acquires the marker and deletes the one trailing unsuccessful row, only when it is the single unsuccessful row and has the highest rank. It synchronously deletes that row, waits for the mutation to settle, rereads the history and releases the marker. It refuses any other history shape, a held marker, or a later rank. It does not change application objects or successful rows and does not undo the applied prefix: the next `up` retries the file from its first statement, so an operator must first reverse or accept that prefix. The design note gives the manual procedure for when `repair` cannot run. A running migration is not a failed one: while a marker is present, `status` reports the trailing unsuccessful row as `InProgress` with the marker's run ID and `validate` exits 1. With no marker the row is `Failed` and `validate` exits 4.
 
 ## 7. Status State Model
 
@@ -706,6 +711,9 @@ ClickHouse does not support automatic `repair`.
   - Its version is not below the highest successfully applied version
 - `Failed`:
   - History row exists with `success = false`
+- `InProgress` (ClickHouse only):
+  - Trailing history row with `success = false` while the reserved catalog marker exists
+  - Reports the marker's run ID; a live runner or a stale marker both look like this
 - `Missing`:
   - Successful versioned history row has no corresponding local migration
   - Its version is absent, unparseable, or not newer than the highest local version
@@ -788,8 +796,10 @@ target object. Synchronously drop only supported objects and migration history
 inside the dedicated database, then recreate history and apply the files.
 Refuse unsupported or external dependencies and unfinished history before any
 drop. If cleanup starts and the command fails, retain the marker for explicit
-recovery. The [ClickHouse design](plans/designs/clickhouse.md) lists supported
-objects and cleanup order.
+recovery. Views, dictionaries and tables drop in the topological order of the
+dependencies that `system.tables` reports. A cycle or a dependency outside the
+database refuses the command before any drop. The [ClickHouse design](plans/designs/clickhouse.md) lists supported
+objects.
 
 ## 10. Programmatic API
 
