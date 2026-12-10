@@ -29,7 +29,9 @@ use tokio_rustls::{
 use url::{Host, Position, Url};
 
 use super::{
-    bootstrap::{Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, VerifiedSessions},
+    bootstrap::{
+        Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
+    },
     response::CompletedResponse,
     target::{ClickHouseEndpoint, ClickHouseTarget},
 };
@@ -38,9 +40,12 @@ mod framing;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(target_os = "android")))]
+mod tls_tests;
 
 const QUERY_ID: HeaderName = HeaderName::from_static("x-clickhouse-query-id");
 const EXCEPTION_CODE: HeaderName = HeaderName::from_static("x-clickhouse-exception-code");
+const SESSION_NOT_FOUND: &[u8] = b"372";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum TransportError {
@@ -58,6 +63,8 @@ pub(super) enum TransportError {
     Tls,
     #[error("ClickHouse request exceeded its time budget")]
     Timeout,
+    #[error("the verified ClickHouse session was lost")]
+    SessionLost,
     #[error("could not encode ClickHouse HTTP request")]
     Request,
     #[error("could not read a complete ClickHouse HTTP response")]
@@ -85,6 +92,11 @@ pub(super) struct HttpTransport<'a> {
     max_body: NonZeroUsize,
 }
 
+pub(super) struct BoundTransport<'a> {
+    transport: HttpTransport<'a>,
+    sessions: Option<VerifiedSessions<'a>>,
+}
+
 struct HttpResponse {
     status: u16,
     query_id: Option<HeaderValue>,
@@ -93,6 +105,14 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
+    fn reports_session_loss(&self, query_id: &str) -> bool {
+        (400..=599).contains(&self.status)
+            && self
+                .exception_code
+                .as_ref()
+                .is_some_and(|code| code.as_bytes() == SESSION_NOT_FOUND)
+            && self.query_id.as_ref().is_none_or(|id| id == query_id)
+    }
     fn completed(&self) -> CompletedResponse<'_> {
         CompletedResponse {
             status: self.status,
@@ -150,9 +170,9 @@ impl<'a> HttpTransport<'a> {
 
     /// Bootstrap both roles before giving the caller a checked request capability.
     pub(super) async fn bootstrap(
-        &self,
+        self,
         expected_server: ProtocolUuid,
-    ) -> Result<VerifiedSessions<'a>, TransportError> {
+    ) -> Result<BoundTransport<'a>, TransportError> {
         let ([work, control], pending) = Bootstrap::new(
             self.target,
             expected_server,
@@ -164,7 +184,12 @@ impl<'a> HttpTransport<'a> {
         .start();
         let work_response = self.post(&work.request, work.sql).await?;
         let control_response = self.post(&control.request, control.sql).await?;
-        Ok(pending.confirm([work_response.completed(), control_response.completed()])?)
+        let sessions =
+            pending.confirm([work_response.completed(), control_response.completed()])?;
+        Ok(BoundTransport {
+            transport: self,
+            sessions: Some(sessions),
+        })
     }
 
     async fn post(
@@ -233,6 +258,27 @@ impl<'a> HttpTransport<'a> {
         builder
             .body(Full::new(Bytes::copy_from_slice(sql.as_bytes())))
             .map_err(|_| TransportError::Request)
+    }
+}
+
+impl BoundTransport<'_> {
+    async fn post_checked(
+        &mut self,
+        class: RequestClass,
+        ordinal: u32,
+        sql: &str,
+    ) -> Result<(HttpResponse, String), TransportError> {
+        let sessions = self.sessions.as_mut().ok_or(TransportError::SessionLost)?;
+        let request = sessions.prepare(class, ordinal)?;
+        let response = self.transport.post(&request, sql).await?;
+
+        // ClickHouse checks the named session before assigning the query ID.
+        // A framed 372 can end this run even when it omits that header.
+        if response.reports_session_loss(&request.query_id) {
+            self.sessions = None;
+            return Err(TransportError::SessionLost);
+        }
+        Ok((response, request.query_id))
     }
 }
 
