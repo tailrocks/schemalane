@@ -68,6 +68,8 @@ pub(super) enum TransportError {
     ControlResponse(#[from] ResponseError),
     #[error("ClickHouse cancellation requires an issued work query ID from this run")]
     UnknownWorkQuery,
+    #[error("ClickHouse system catalog has row policies that may hide work")]
+    SystemRowPolicies,
     #[error("ClickHouse process check returned an invalid count")]
     InvalidProcessCount,
     #[error("the verified ClickHouse session was lost")]
@@ -319,6 +321,7 @@ impl<'target> BoundTransport<'target> {
             .ok_or(TransportError::TimeoutConfig)?;
         timeout_at(deadline, async {
             self.cancel_work(work_id, ordinal).await?;
+            self.require_no_system_row_policies(ordinal).await?;
             while !self.work_processes_empty(ordinal).await? {
                 sleep(Duration::from_millis(50)).await;
             }
@@ -339,6 +342,23 @@ impl<'target> BoundTransport<'target> {
         let (response, query_id) = control.send_once(&sql).await?;
         response.completed().validate(&query_id)?;
         Ok(())
+    }
+
+    /// Direct access-entity lookup bypasses row policies on system tables.
+    async fn require_no_system_row_policies(&mut self, ordinal: u32) -> Result<(), TransportError> {
+        let control = self.prepare_json_control(ordinal)?;
+        let (response, query_id) = control
+            .send_once("SHOW CREATE ROW POLICIES ON system.*")
+            .await?;
+        let rows = response.completed().read_rows::<serde_json::Value>(
+            &query_id,
+            &[("CREATE ROW POLICIES ON system.*", "String")],
+        )?;
+        if rows.is_empty() {
+            Ok(())
+        } else {
+            Err(TransportError::SystemRowPolicies)
+        }
     }
 
     /// Read the run's work processes. The control query has a separate ID prefix.

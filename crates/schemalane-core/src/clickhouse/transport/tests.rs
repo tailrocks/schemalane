@@ -470,8 +470,9 @@ async fn control_recovers_work(end: WorkEnd) {
             .unwrap();
         control_socket.shutdown().await.unwrap();
 
+        serve_system_policy_probe(&listener, &control_session, 4, PolicyProbe::Empty).await;
         let prefix = work_id.strip_suffix('1').unwrap();
-        for (sequence, count) in [(4, 1), (5, 0)] {
+        for (sequence, count) in [(5, 1), (6, 0)] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (headers, query) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
@@ -611,6 +612,68 @@ async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str)
     socket.shutdown().await.unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum PolicyProbe {
+    Empty,
+    TablePolicy,
+    DatabasePolicy,
+    AccessDenied,
+    InvalidMetadata,
+    Stalled,
+}
+
+async fn serve_system_policy_probe(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    probe: PolicyProbe,
+) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["output_format"], "JSON");
+    let query_id = &parameters["query_id"];
+    assert!(query_id.ends_with(&format!("-c{sequence}")));
+    assert_eq!(body, b"SHOW CREATE ROW POLICIES ON system.*");
+    if matches!(probe, PolicyProbe::Stalled) {
+        expect_marker_socket_closed(&mut socket).await;
+        return;
+    }
+    if matches!(probe, PolicyProbe::AccessDenied) {
+        socket
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 497\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+        return;
+    }
+    let column = "CREATE ROW POLICIES ON system.*";
+    let data = match probe {
+        PolicyProbe::TablePolicy => serde_json::json!([
+            {(column): "CREATE ROW POLICY conceal ON system.processes AS RESTRICTIVE FOR SELECT USING 0 TO ALL"}
+        ]),
+        PolicyProbe::DatabasePolicy => serde_json::json!([
+            {(column): "CREATE ROW POLICY conceal_all ON system.* AS RESTRICTIVE FOR SELECT USING 0 TO ALL"}
+        ]),
+        _ => serde_json::json!([]),
+    };
+    let meta_name = if matches!(probe, PolicyProbe::InvalidMetadata) {
+        "name"
+    } else {
+        column
+    };
+    let result = serde_json::json!({
+        "meta": [{"name": meta_name, "type": "String"}],
+        "rows": data.as_array().unwrap().len(),
+        "data": data,
+    });
+    send_ok(&mut socket, query_id, &result.to_string()).await;
+}
+
 async fn control_with_budget(scenario: ControlScenario) {
     use tokio::time::{Instant, sleep};
 
@@ -647,6 +710,7 @@ async fn control_with_budget(scenario: ControlScenario) {
         if !matches!(scenario, ControlScenario::StalledKill) {
             sleep(Duration::from_millis(650)).await;
             send_ok(&mut socket, &parameters["query_id"], "").await;
+            serve_system_policy_probe(&listener, &control_session, 4, PolicyProbe::Empty).await;
             (socket, _) = listener.accept().await.unwrap();
             let (headers, body) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
@@ -1249,7 +1313,8 @@ async fn serve_marker_settlement(
     )
     .await;
 
-    let mut sequence = first_sequence + 1;
+    serve_system_policy_probe(listener, control, first_sequence + 1, PolicyProbe::Empty).await;
+    let mut sequence = first_sequence + 2;
     let work_prefix = work_id.trim_end_matches(|character: char| character.is_ascii_digit());
     let counts: &[u8] = if matches!(scenario, AcquisitionScenario::TimedOut) {
         &[1, 0]
@@ -1689,5 +1754,78 @@ fn release_refuses_changed_ownership_and_never_retries_an_ambiguous_drop() {
     run(async {
         marker_release(MarkerReleaseScenario::UuidChangedBeforeDrop).await;
         marker_release(MarkerReleaseScenario::LostAcknowledgement).await;
+    });
+}
+
+async fn prove_unsafe_system_policy_stops_work_settlement(probe: PolicyProbe) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let serve = tokio::spawn(async move {
+        let [_, control] = serve_bootstrap(&listener, 5).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_id"], control);
+        assert!(body.starts_with(b"KILL QUERY WHERE query_id = 'schemalane-"));
+        send_ok(&mut socket, &parameters["query_id"], "").await;
+        serve_system_policy_probe(&listener, &control, 4, probe).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let work_id = bound
+        .prepare_checked(RequestClass::Work, 0)
+        .unwrap()
+        .query_id()
+        .to_owned();
+    let result = bound.cancel_and_observe_empty_work(&work_id, 0).await;
+    match probe {
+        PolicyProbe::TablePolicy | PolicyProbe::DatabasePolicy => {
+            assert!(matches!(result, Err(TransportError::SystemRowPolicies)));
+        }
+        PolicyProbe::AccessDenied | PolicyProbe::InvalidMetadata => {
+            assert!(matches!(result, Err(TransportError::ControlResponse(_))));
+        }
+        PolicyProbe::Stalled => {
+            assert!(matches!(result, Err(TransportError::CancellationTimeout)));
+        }
+        PolicyProbe::Empty => panic!("expected a scenario without visibility proof"),
+    }
+    tokio::time::timeout(Duration::from_secs(4), serve)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn settlement_refuses_a_filtered_or_unverified_system_catalog() {
+    run(async {
+        for probe in [
+            PolicyProbe::TablePolicy,
+            PolicyProbe::DatabasePolicy,
+            PolicyProbe::AccessDenied,
+            PolicyProbe::InvalidMetadata,
+            PolicyProbe::Stalled,
+        ] {
+            prove_unsafe_system_policy_stops_work_settlement(probe).await;
+        }
     });
 }
