@@ -31,6 +31,8 @@ pub(in crate::clickhouse) enum StoragePrivilege {
     DropTable,
     CreateTable,
     AlterComment,
+    RenameSource,
+    RenameDestination,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +165,7 @@ impl<'target> BoundTransport<'target> {
             StoragePrivilege::Insert
                 | StoragePrivilege::CreateTable
                 | StoragePrivilege::AlterComment
+                | StoragePrivilege::RenameSource
         ) && !has_triggered_views
             && !has_column_expressions
         {
@@ -207,6 +210,12 @@ impl<'target> BoundTransport<'target> {
         let sql = match privilege {
             StoragePrivilege::Insert => format!("CHECK GRANT INSERT ON {qualified}"),
             StoragePrivilege::DropTable => format!("CHECK GRANT DROP TABLE ON {qualified}"),
+            StoragePrivilege::RenameSource => {
+                format!("CHECK GRANT SELECT, DROP TABLE ON {qualified}")
+            }
+            StoragePrivilege::RenameDestination => {
+                format!("CHECK GRANT CREATE TABLE, INSERT, SHOW COLUMNS ON {qualified}")
+            }
             StoragePrivilege::AlterComment => {
                 format!("CHECK GRANT ALTER MODIFY COMMENT ON {qualified}")
             }

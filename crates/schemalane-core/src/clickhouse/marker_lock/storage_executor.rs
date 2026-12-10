@@ -18,6 +18,7 @@ use crate::clickhouse::{
     insert_policy::{InsertPrefixError, LiteralInsert, LiteralTypeError},
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
+    rename_policy::{MoveOperation, TableMove},
     response::ResponseError,
     transport::{StorageObservation, StoragePrivilege, TransportError},
 };
@@ -39,6 +40,7 @@ enum StorageEffect<'sql> {
     Drop,
     Create(PlainCreate<'sql>),
     Comment(String),
+    Rename,
 }
 
 impl StorageEffect<'_> {
@@ -48,6 +50,7 @@ impl StorageEffect<'_> {
             Self::Drop => StoragePrivilege::DropTable,
             Self::Create(_) => StoragePrivilege::CreateTable,
             Self::Comment(_) => StoragePrivilege::AlterComment,
+            Self::Rename => StoragePrivilege::RenameSource,
         }
     }
 }
@@ -138,46 +141,15 @@ impl<'target> HeldMarker<'target> {
                         .await?
                 }
                 OperationShape::Create(create) => {
-                    let privilege = StoragePrivilege::CreateTable;
-                    self.require_storage_write_access(&create.table, ordinal, privilege, cancel)
-                        .await?;
-                    let vacant = match projected.get(&create.table) {
-                        Some(ProjectedName::Vacant) => true,
-                        Some(ProjectedName::Created { .. }) => false,
-                        None => self
-                            .observe_write_target(
-                                &create.table,
-                                history,
-                                ordinal,
-                                privilege,
-                                cancel,
-                            )
-                            .await?
-                            .is_none(),
-                    };
-                    if !vacant {
-                        return Err(StorageWriteError::TargetChanged {
-                            ordinal,
-                            name: create.table.into_owned(),
-                        });
-                    }
-                    projected.insert(
-                        create.table.clone(),
-                        ProjectedName::Created {
-                            index: statements.len(),
-                            ordinal,
-                        },
-                    );
-                    let sql = create.qualified_sql(self.bound.database());
-                    StorageWrite {
+                    self.plan_plain_create(
+                        create,
+                        &mut projected,
+                        history,
                         ordinal,
-                        sql,
-                        targets: vec![ExpectedStorageTarget {
-                            name: create.table.clone(),
-                            expected: TargetExpectation::Vacant,
-                        }],
-                        effect: StorageEffect::Create(create),
-                    }
+                        statements.len(),
+                        cancel,
+                    )
+                    .await?
                 }
                 OperationShape::Comment(comment) => {
                     let projection = projected.get(&comment.table).copied();
@@ -199,6 +171,10 @@ impl<'target> HeldMarker<'target> {
                     )
                     .await?
                 }
+                OperationShape::Move(moves) => {
+                    self.plan_created_rename(moves, &mut projected, history, ordinal, cancel)
+                        .await?
+                }
                 _ => return Err(StorageWriteError::Unsupported(shape.ordinal)),
             };
             statements.push(statement);
@@ -214,6 +190,125 @@ impl<'target> HeldMarker<'target> {
         Ok(PendingStorageWrites {
             pending,
             statements,
+        })
+    }
+
+    async fn plan_plain_create<'sql>(
+        &mut self,
+        create: PlainCreate<'sql>,
+        projected: &mut HashMap<Cow<'sql, str>, ProjectedName>,
+        history: &str,
+        ordinal: u32,
+        statement_index: usize,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let privilege = StoragePrivilege::CreateTable;
+        self.require_storage_write_access(&create.table, ordinal, privilege, cancel)
+            .await?;
+        let vacant = match projected.get(&create.table) {
+            Some(ProjectedName::Vacant) => true,
+            Some(ProjectedName::Created { .. }) => false,
+            None => self
+                .observe_write_target(&create.table, history, ordinal, privilege, cancel)
+                .await?
+                .is_none(),
+        };
+        if !vacant {
+            return Err(StorageWriteError::TargetChanged {
+                ordinal,
+                name: create.table.into_owned(),
+            });
+        }
+        projected.insert(
+            create.table.clone(),
+            ProjectedName::Created {
+                index: statement_index,
+                ordinal,
+            },
+        );
+        let sql = create.qualified_sql(self.bound.database());
+        Ok(StorageWrite {
+            ordinal,
+            sql,
+            targets: vec![ExpectedStorageTarget {
+                name: create.table.clone(),
+                expected: TargetExpectation::Vacant,
+            }],
+            effect: StorageEffect::Create(create),
+        })
+    }
+
+    async fn plan_created_rename<'sql>(
+        &mut self,
+        moves: Vec<TableMove<'sql>>,
+        projected: &mut HashMap<Cow<'sql, str>, ProjectedName>,
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let [movement] = moves.as_slice() else {
+            return Err(StorageWriteError::Unsupported(ordinal as usize));
+        };
+        if movement.operation != MoveOperation::Rename {
+            return Err(StorageWriteError::Unsupported(ordinal as usize));
+        }
+        let source = &movement.source;
+        let destination = &movement.destination;
+        let Some(
+            binding @ ProjectedName::Created {
+                ordinal: creation, ..
+            },
+        ) = projected.get(source).copied()
+        else {
+            return Err(StorageWriteError::Unsupported(ordinal as usize));
+        };
+
+        let privilege = StoragePrivilege::RenameSource;
+        self.require_storage_write_access(source, ordinal, privilege, cancel)
+            .await?;
+        self.require_storage_write_access(
+            destination,
+            ordinal,
+            StoragePrivilege::RenameDestination,
+            cancel,
+        )
+        .await?;
+        let vacant = match projected.get(destination) {
+            Some(ProjectedName::Vacant) => true,
+            Some(ProjectedName::Created { .. }) => false,
+            None => self
+                .observe_write_target(destination, history, ordinal, privilege, cancel)
+                .await?
+                .is_none(),
+        };
+        if !vacant {
+            return Err(StorageWriteError::TargetChanged {
+                ordinal,
+                name: destination.to_string(),
+            });
+        }
+
+        projected.insert(source.clone(), ProjectedName::Vacant);
+        projected.insert(destination.clone(), binding);
+        let database = backquoted(self.bound.database());
+        Ok(StorageWrite {
+            ordinal,
+            sql: format!(
+                "RENAME TABLE {database}.{} TO {database}.{}",
+                backquoted(source),
+                backquoted(destination),
+            ),
+            targets: vec![
+                ExpectedStorageTarget {
+                    name: source.clone(),
+                    expected: TargetExpectation::CreatedBy(creation),
+                },
+                ExpectedStorageTarget {
+                    name: destination.clone(),
+                    expected: TargetExpectation::Vacant,
+                },
+            ],
+            effect: StorageEffect::Rename,
         })
     }
 
@@ -423,6 +518,25 @@ impl<'target> HeldMarker<'target> {
                         return Err(StorageWriteError::TargetChanged {
                             ordinal,
                             name: target.name.into_owned(),
+                        });
+                    }
+                }
+            }
+            StorageEffect::Rename => {
+                let [source, destination] = statement.targets.as_slice() else {
+                    return Err(StorageWriteError::Unsupported(ordinal as usize));
+                };
+                for (target, expected) in [
+                    (source, &destination.expected),
+                    (destination, &source.expected),
+                ] {
+                    let observed = self
+                        .observe_write_target(&target.name, history, ordinal, privilege, cancel)
+                        .await?;
+                    if !expected.matches(observed.as_ref(), created, privilege) {
+                        return Err(StorageWriteError::TargetChanged {
+                            ordinal,
+                            name: target.name.to_string(),
                         });
                     }
                 }

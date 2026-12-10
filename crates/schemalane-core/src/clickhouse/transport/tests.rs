@@ -3602,7 +3602,9 @@ async fn serve_history_success(
             | StorageScriptFixture::Drop,
         ) => "-w5",
         PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::InsertAndDrop) => "-w6",
-        PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::CreateInsertDrop) => "-w7",
+        PendingInsertProbe::StorageWriteLifecycle(
+            StorageScriptFixture::CreateInsertDrop | StorageScriptFixture::CreateRenameRoundTrip,
+        ) => "-w7",
         _ => "-w4",
     };
     assert!(query_id.ends_with(suffix));
@@ -3774,6 +3776,16 @@ async fn serve_storage_target(
     start: u32,
     probe: WriteTargetProbe,
 ) {
+    serve_named_storage_target(listener, control, start, probe, "changes").await;
+}
+
+async fn serve_named_storage_target(
+    listener: &TcpListener,
+    control: &str,
+    start: u32,
+    probe: WriteTargetProbe,
+    name: &str,
+) {
     use serde_json::{Value, json};
 
     serve_system_policy_probe(listener, control, start, PolicyProbe::Empty).await;
@@ -3844,7 +3856,7 @@ async fn serve_storage_target(
     });
     serve_history_durability_read(
         listener, control, start + 3,
-        "SELECT toString(uuid) AS table_uuid, engine, dependencies_database, dependencies_table FROM system.tables WHERE database = currentDatabase() AND name = 'changes' FORMAT JSON",
+        &format!("SELECT toString(uuid) AS table_uuid, engine, dependencies_database, dependencies_table FROM system.tables WHERE database = currentDatabase() AND name = '{name}' FORMAT JSON"),
         &catalog.to_string(),
     ).await;
     let rows = if matches!(probe, WriteTargetProbe::Detached) {
@@ -3858,7 +3870,7 @@ async fn serve_storage_target(
     });
     serve_history_durability_read(
         listener, control, start + 4,
-        "SELECT toString(uuid) AS table_uuid FROM system.detached_tables WHERE database = currentDatabase() AND table = 'changes' FORMAT JSON",
+        &format!("SELECT toString(uuid) AS table_uuid FROM system.detached_tables WHERE database = currentDatabase() AND table = '{name}' FORMAT JSON"),
         &detached.to_string(),
     ).await;
     if matches!(probe, WriteTargetProbe::Detached) {
@@ -3869,7 +3881,7 @@ async fn serve_storage_target(
         listener,
         control,
         start + 5,
-        "EXISTS TABLE `events`.`changes` FORMAT JSON",
+        &format!("EXISTS TABLE `events`.`{name}` FORMAT JSON"),
         &grant_response(exists),
     )
     .await;
@@ -3878,7 +3890,7 @@ async fn serve_storage_target(
             listener,
             control,
             start + 6,
-            "CHECK GRANT SHOW COLUMNS ON `events`.`changes`",
+            &format!("CHECK GRANT SHOW COLUMNS ON `events`.`{name}`"),
             &grant_response(1),
         )
         .await;
@@ -3903,7 +3915,7 @@ async fn serve_storage_target(
             listener,
             control,
             start + 7,
-            "DESCRIBE TABLE `events`.`changes` FORMAT JSON",
+            &format!("DESCRIBE TABLE `events`.`{name}` FORMAT JSON"),
             &layout.to_string(),
         )
         .await;
@@ -4166,6 +4178,7 @@ enum StorageScriptFixture {
     AlterComment,
     Create,
     CreateInsertDrop,
+    CreateRenameRoundTrip,
     Drop,
     InsertAndDrop,
 }
@@ -4177,6 +4190,9 @@ impl StorageScriptFixture {
             Self::Create => "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value",
             Self::CreateInsertDrop => {
                 "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value; INSERT INTO changes (value) VALUES (0), (-2); DROP TABLE changes"
+            }
+            Self::CreateRenameRoundTrip => {
+                "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value; RENAME TABLE changes TO renamed; RENAME TABLE renamed TO changes"
             }
             Self::Drop => "DROP TABLE changes",
             Self::InsertAndDrop => {
@@ -4190,7 +4206,10 @@ impl StorageScriptFixture {
     }
 
     fn changes_after_work(self) -> bool {
-        matches!(self, Self::AlterComment | Self::Create)
+        matches!(
+            self,
+            Self::AlterComment | Self::Create | Self::CreateRenameRoundTrip
+        )
     }
 
     fn checksum(self) -> i32 {
@@ -4446,6 +4465,16 @@ async fn serve_literal_insert_definition(
     sequence: u32,
     probe: InsertDefinitionProbe,
 ) {
+    serve_named_insert_definition(listener, control, sequence, probe, "changes").await;
+}
+
+async fn serve_named_insert_definition(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    probe: InsertDefinitionProbe,
+    name: &str,
+) {
     use serde_json::json;
 
     let definition = match probe {
@@ -4470,14 +4499,14 @@ async fn serve_literal_insert_definition(
         "meta": [{"name": "statement", "type": "String"}],
         "rows": 1,
         "data": [{"statement": format!(
-            "CREATE TABLE `events`.`changes` UUID '{uuid}' {definition}"
+            "CREATE TABLE `events`.`{name}` UUID '{uuid}' {definition}"
         )}],
     });
     serve_history_durability_read(
         listener,
         control,
         sequence,
-        "SHOW CREATE TABLE `events`.`changes` FORMAT JSON",
+        &format!("SHOW CREATE TABLE `events`.`{name}` FORMAT JSON"),
         &body.to_string(),
     )
     .await;
@@ -4522,6 +4551,8 @@ enum PlainCreateProbe {
     EngineDenied,
     FileCatalog,
     ReplacedBeforeInsert,
+    RenameRoundTrip,
+    RenameWrongUuid,
 }
 
 impl PlainCreateProbe {
@@ -4529,6 +4560,9 @@ impl PlainCreateProbe {
         match self {
             Self::FileCatalog | Self::ReplacedBeforeInsert => {
                 StorageScriptFixture::CreateInsertDrop
+            }
+            Self::RenameRoundTrip | Self::RenameWrongUuid => {
+                StorageScriptFixture::CreateRenameRoundTrip
             }
             _ => StorageScriptFixture::Create,
         }
@@ -4608,6 +4642,11 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 130).await;
         serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 6).await;
         serve_marker_observation(&listener, &control, MarkerScenario::Absent, 133).await;
+    } else if matches!(
+        probe,
+        PlainCreateProbe::RenameRoundTrip | PlainCreateProbe::RenameWrongUuid
+    ) {
+        serve_projected_rename_round_trip(&listener, &work, &control, probe, history_probe).await;
     } else if offset > 0 {
         serve_projected_insert_and_drop(&listener, &work, &control, probe, history_probe).await;
     }
@@ -4646,6 +4685,16 @@ async fn serve_plain_create_preflight(
         return None;
     }
     serve_storage_target(listener, control, 14, WriteTargetProbe::Vacant).await;
+    if matches!(
+        probe,
+        PlainCreateProbe::RenameRoundTrip | PlainCreateProbe::RenameWrongUuid
+    ) {
+        serve_rename_grants(listener, control, 20, "changes", "renamed").await;
+        serve_named_storage_target(listener, control, 22, WriteTargetProbe::Vacant, "renamed")
+            .await;
+        serve_rename_grants(listener, control, 28, "renamed", "changes").await;
+        return Some(10);
+    }
     let projected = matches!(
         probe,
         PlainCreateProbe::FileCatalog | PlainCreateProbe::ReplacedBeforeInsert
@@ -4704,6 +4753,136 @@ async fn serve_projected_insert_and_drop(
     serve_marker_observation(listener, control, MarkerScenario::Owned, 161).await;
     serve_marker_drop(listener, work, MarkerReleaseScenario::Removed, 8).await;
     serve_marker_observation(listener, control, MarkerScenario::Absent, 164).await;
+}
+
+async fn serve_rename_grants(
+    listener: &TcpListener,
+    control: &str,
+    start: u32,
+    source: &str,
+    destination: &str,
+) {
+    serve_history_durability_read(
+        listener,
+        control,
+        start,
+        &format!("CHECK GRANT SELECT, DROP TABLE ON `events`.`{source}`"),
+        &grant_response(1),
+    )
+    .await;
+    serve_history_durability_read(
+        listener,
+        control,
+        start + 1,
+        &format!("CHECK GRANT CREATE TABLE, INSERT, SHOW COLUMNS ON `events`.`{destination}`"),
+        &grant_response(1),
+    )
+    .await;
+}
+
+async fn serve_projected_rename_round_trip(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    probe: PlainCreateProbe,
+    history_probe: PendingInsertProbe,
+) {
+    let wrong_uuid = matches!(probe, PlainCreateProbe::RenameWrongUuid);
+    let _ = serve_rename_step(
+        listener,
+        work,
+        control,
+        95,
+        2,
+        ["changes", "renamed"],
+        wrong_uuid,
+    )
+    .await;
+    if wrong_uuid {
+        return;
+    }
+    let query_id = serve_rename_step(
+        listener,
+        work,
+        control,
+        128,
+        3,
+        ["renamed", "changes"],
+        false,
+    )
+    .await;
+    serve_history_success(listener, work, control, &query_id, 161, history_probe).await;
+    serve_history_settlement(listener, control, &query_id, 199, true).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 206).await;
+    serve_marker_drop(listener, work, MarkerReleaseScenario::Removed, 8).await;
+    serve_marker_observation(listener, control, MarkerScenario::Absent, 209).await;
+}
+
+async fn serve_rename_step(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    start: u32,
+    ordinal: u32,
+    [source, destination]: [&str; 2],
+    wrong_uuid: bool,
+) -> String {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, start).await;
+    serve_named_storage_target(
+        listener,
+        control,
+        start + 3,
+        WriteTargetProbe::Local,
+        source,
+    )
+    .await;
+    serve_named_insert_definition(
+        listener,
+        control,
+        start + 11,
+        InsertDefinitionProbe::Plain,
+        source,
+    )
+    .await;
+    serve_named_storage_target(
+        listener,
+        control,
+        start + 12,
+        WriteTargetProbe::Vacant,
+        destination,
+    )
+    .await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert!(query_id.ends_with(&format!("-w{}", ordinal + 3)));
+    assert_eq!(
+        sql,
+        format!("RENAME TABLE `events`.`{source}` TO `events`.`{destination}`").as_bytes()
+    );
+    send_ok(&mut socket, query_id, "").await;
+
+    serve_named_storage_target(
+        listener,
+        control,
+        start + 18,
+        WriteTargetProbe::Vacant,
+        source,
+    )
+    .await;
+    let (catalog, definition) = if wrong_uuid {
+        (
+            WriteTargetProbe::ReplacementUuid,
+            InsertDefinitionProbe::ReplacementUuid,
+        )
+    } else {
+        (WriteTargetProbe::Local, InsertDefinitionProbe::Plain)
+    };
+    serve_named_storage_target(listener, control, start + 24, catalog, destination).await;
+    serve_named_insert_definition(listener, control, start + 32, definition, destination).await;
+    query_id.clone()
 }
 
 async fn plain_create_lifecycle(probe: PlainCreateProbe) {
@@ -4766,7 +4945,9 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
     let result = pending.execute(&cancel).await;
     if matches!(
         probe,
-        PlainCreateProbe::Created | PlainCreateProbe::FileCatalog
+        PlainCreateProbe::Created
+            | PlainCreateProbe::FileCatalog
+            | PlainCreateProbe::RenameRoundTrip
     ) {
         result
             .unwrap()
@@ -4776,7 +4957,10 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
             .release(&cancel)
             .await
             .unwrap();
-    } else if matches!(probe, PlainCreateProbe::ReplacedBeforeInsert) {
+    } else if matches!(
+        probe,
+        PlainCreateProbe::ReplacedBeforeInsert | PlainCreateProbe::RenameWrongUuid
+    ) {
         assert!(matches!(
             result,
             Err(StorageWriteError::TargetChanged { ordinal: 2, .. })
@@ -4799,6 +4983,14 @@ fn plain_local_create_requires_exact_layout_before_success() {
         plain_create_lifecycle(PlainCreateProbe::Created).await;
         plain_create_lifecycle(PlainCreateProbe::WrongLayout).await;
         plain_create_lifecycle(PlainCreateProbe::EngineDenied).await;
+    });
+}
+
+#[test]
+fn same_file_rename_moves_the_verified_creation_and_refuses_replacement() {
+    run(async {
+        plain_create_lifecycle(PlainCreateProbe::RenameRoundTrip).await;
+        plain_create_lifecycle(PlainCreateProbe::RenameWrongUuid).await;
     });
 }
 
