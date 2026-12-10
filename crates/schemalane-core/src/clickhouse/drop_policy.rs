@@ -11,6 +11,30 @@ pub(super) enum DropOperation {
     TruncateTable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CatalogDropKind {
+    LocalStorage,
+    PlainView,
+    IncrementalMaterializedView,
+    Dictionary,
+}
+
+impl DropOperation {
+    /// Check the operation against an object that passed the local engine and layout checks.
+    pub(super) fn accepts_catalog_kind(self, kind: CatalogDropKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Table, _)
+                | (
+                    Self::View,
+                    CatalogDropKind::PlainView | CatalogDropKind::IncrementalMaterializedView
+                )
+                | (Self::Dictionary, CatalogDropKind::Dictionary)
+                | (Self::TruncateTable, CatalogDropKind::LocalStorage)
+        )
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct DropSyntax<'a> {
     pub(super) operation: DropOperation,
@@ -60,14 +84,23 @@ pub(super) fn check_drop_syntax<'a>(
     let mut if_exists = false;
     let mut if_empty = false;
     while is_keyword(sql, &target, "IF") {
-        let option = next(&mut lexer, sql.len())?;
-        if is_keyword(sql, &option, "EXISTS") && !if_exists && !if_empty {
+        let mut lookahead = lexer.clone();
+        let Some(option) = lookahead.next_token()? else {
+            break;
+        };
+        let exists = is_keyword(sql, &option, "EXISTS");
+        let empty = is_keyword(sql, &option, "EMPTY");
+        if !exists && !empty {
+            break;
+        }
+        if exists && !if_exists && !if_empty {
             if_exists = true;
-        } else if is_keyword(sql, &option, "EMPTY") && !if_empty {
+        } else if empty && !if_empty {
             if_empty = true;
         } else {
             return Err(DropSyntaxError::Unsupported(option.range.start));
         }
+        lexer = lookahead;
         target = next(&mut lexer, sql.len())?;
     }
 
@@ -81,14 +114,21 @@ pub(super) fn check_drop_syntax<'a>(
         };
         if is_symbol(sql, &tail, ",") && operation != DropOperation::TruncateTable {
             target = next(&mut lexer, sql.len())?;
-        } else if is_keyword(sql, &tail, "SYNC") {
-            if let Some(extra) = lexer.next_token()? {
-                return Err(DropSyntaxError::Unsupported(extra.range.start));
-            }
-            break true;
-        } else {
-            return Err(DropSyntaxError::Unsupported(tail.range.start));
+            continue;
         }
+        if !is_keyword(sql, &tail, "SYNC") {
+            if !is_keyword(sql, &tail, "NO") {
+                return Err(DropSyntaxError::Unsupported(tail.range.start));
+            }
+            let delay = next(&mut lexer, sql.len())?;
+            if !is_keyword(sql, &delay, "DELAY") {
+                return Err(DropSyntaxError::Unsupported(delay.range.start));
+            }
+        }
+        if let Some(extra) = lexer.next_token()? {
+            return Err(DropSyntaxError::Unsupported(extra.range.start));
+        }
+        break true;
     };
 
     Ok(DropSyntax {
@@ -106,7 +146,9 @@ fn next(lexer: &mut Scanner<'_>, end: usize) -> Result<Token, DropSyntaxError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DropOperation, DropSyntaxError, TableTargetError, check_drop_syntax};
+    use super::{
+        CatalogDropKind, DropOperation, DropSyntaxError, TableTargetError, check_drop_syntax,
+    };
 
     #[test]
     fn resolves_all_drop_targets_and_the_closed_options() {
@@ -133,6 +175,42 @@ mod tests {
             assert_eq!(syntax.targets.len(), 1);
             assert!(!syntax.if_exists && !syntax.if_empty && !syntax.sync);
         }
+    }
+
+    #[test]
+    fn recognizes_complete_if_phrases_and_both_sync_spellings() {
+        for (sql, sync, if_exists) in [
+            ("DROP TABLE if", false, false),
+            ("DROP TABLE if SYNC", true, false),
+            ("DROP TABLE IF EXISTS if", false, true),
+            ("DROP TABLE IF EXISTS if NO DELAY", true, true),
+            ("DROP TABLE if NO /* note */ DeLaY", true, false),
+        ] {
+            let syntax = check_drop_syntax(sql, "events-db", "custom_history").unwrap();
+            assert_eq!(syntax.targets, ["if"]);
+            assert_eq!(syntax.if_exists, if_exists);
+            assert_eq!(syntax.sync, sync);
+        }
+    }
+
+    #[test]
+    fn truncate_requires_a_local_storage_target() {
+        let syntax = check_drop_syntax("TRUNCATE TABLE t", "events-db", "custom_history").unwrap();
+        assert!(
+            syntax
+                .operation
+                .accepts_catalog_kind(CatalogDropKind::LocalStorage)
+        );
+        for kind in [
+            CatalogDropKind::PlainView,
+            CatalogDropKind::IncrementalMaterializedView,
+            CatalogDropKind::Dictionary,
+        ] {
+            assert!(!syntax.operation.accepts_catalog_kind(kind));
+            assert!(DropOperation::Table.accepts_catalog_kind(kind));
+        }
+        assert!(DropOperation::View.accepts_catalog_kind(CatalogDropKind::PlainView));
+        assert!(DropOperation::Dictionary.accepts_catalog_kind(CatalogDropKind::Dictionary));
     }
 
     #[test]
@@ -167,6 +245,9 @@ mod tests {
             "DROP TABLE first ON CLUSTER cluster",
             "DROP TABLE first UUID '00000000-0000-0000-0000-000000000000'",
             "DROP TABLE first SYNC SETTINGS database = 'other'",
+            "DROP TABLE first NO",
+            "DROP TABLE first NO SYNC",
+            "DROP TABLE first NO DELAY SYNC",
             "DROP TABLE IF EMPTY IF EXISTS first",
             "DROP TABLE first,",
             "DROP TABLE first; DROP TABLE other",
