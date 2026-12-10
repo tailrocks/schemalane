@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 
 use super::scanner::{ScanError, Scanner, Token, TokenKind};
 
@@ -8,11 +9,23 @@ pub(super) enum InsertSource {
     Select,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct InsertPrefix<'a> {
     pub(super) table: Cow<'a, str>,
     pub(super) data: InsertSource,
-    pub(super) data_offset: usize,
+    data_offset: usize,
+    sql: &'a str,
+}
+
+impl fmt::Debug for InsertPrefix<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InsertPrefix")
+            .field("table", &self.table)
+            .field("data", &self.data)
+            .field("data_offset", &self.data_offset)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -25,11 +38,18 @@ pub(super) enum InsertPrefixError {
     OutsideDatabase(usize),
     #[error("INSERT target is reserved at byte {0}")]
     Reserved(usize),
+    #[error("unbalanced delimiter in INSERT body at byte {0}")]
+    UnbalancedDelimiter(usize),
+    #[error("unexpected separator in INSERT body at byte {0}")]
+    UnexpectedSeparator(usize),
+    #[error("parameter placeholders are not allowed in INSERT bodies at byte {0}")]
+    DynamicParameter(usize),
+    #[error("inline INSERT input is not allowed at byte {0}")]
+    InlineInput(usize),
 }
 
 /// Resolve the direct target and input introducer of a single `INSERT`.
 /// Statement-body validation and catalog checks are required before execution.
-/// The body validator must refuse inline data introduced by `input(...) FORMAT`.
 pub(super) fn check_insert_prefix<'a>(
     sql: &'a str,
     database: &str,
@@ -92,7 +112,54 @@ pub(super) fn check_insert_prefix<'a>(
         table: name,
         data,
         data_offset,
+        sql,
     })
+}
+
+impl InsertPrefix<'_> {
+    /// Check boundaries and inline input in the exact statement used to resolve this prefix.
+    /// Clause, source, and catalog policy are still required.
+    pub(super) fn check_body_boundaries(&self) -> Result<(), InsertPrefixError> {
+        let mut lexer = Scanner::at_statement_body(self.sql, self.data_offset)
+            .ok_or(InsertPrefixError::Unsupported(self.data_offset))?;
+        let mut closers = Vec::new();
+        let mut previous: Option<Token> = None;
+        while let Some(token) = lexer.next_token()? {
+            let offset = token.range.start;
+            if token.kind == TokenKind::Separator {
+                return Err(InsertPrefixError::UnexpectedSeparator(offset));
+            }
+            if token.kind == TokenKind::Symbol {
+                match &self.sql[token.range.clone()] {
+                    "(" => {
+                        if let Some(name) = previous.as_ref().filter(|token| {
+                            matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                        }) && identifier(self.sql, name)?.eq_ignore_ascii_case("input")
+                        {
+                            return Err(InsertPrefixError::InlineInput(name.range.start));
+                        }
+                        closers.push((")", offset));
+                    }
+                    "[" => closers.push(("]", offset)),
+                    "{" | "}" => return Err(InsertPrefixError::DynamicParameter(offset)),
+                    closing @ (")" | "]") => {
+                        if closers
+                            .pop()
+                            .is_none_or(|(expected, _)| closing != expected)
+                        {
+                            return Err(InsertPrefixError::UnbalancedDelimiter(offset));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            previous = Some(token);
+        }
+        if let Some((_, offset)) = closers.pop() {
+            return Err(InsertPrefixError::UnbalancedDelimiter(offset));
+        }
+        Ok(())
+    }
 }
 
 fn next(lexer: &mut Scanner<'_>, end: usize) -> Result<Token, InsertPrefixError> {
@@ -151,6 +218,15 @@ fn identifier<'a>(sql: &'a str, token: &Token) -> Result<Cow<'a, str>, InsertPre
     match token.kind {
         TokenKind::Word => Ok(Cow::Borrowed(raw)),
         TokenKind::QuotedIdentifier => {
+            if let Some(inner) = raw
+                .strip_prefix('“')
+                .and_then(|text| text.strip_suffix('”'))
+            {
+                if inner.is_empty() || inner.chars().any(char::is_control) {
+                    return Err(invalid);
+                }
+                return Ok(Cow::Borrowed(inner));
+            }
             let quote = match raw.as_bytes().first() {
                 Some(b'"') => '"',
                 Some(b'`') => '`',
@@ -266,6 +342,67 @@ mod tests {
                     Err(InsertPrefixError::Unsupported(_))
                 ),
                 "unexpected result for {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_inline_input_in_nested_selects_and_ctes() {
+        for (sql, function) in [
+            (
+                "INSERT INTO ticks SELECT n FROM input('n UInt32') FORMAT CSV",
+                "input",
+            ),
+            (
+                "INSERT INTO ticks WITH src AS (SELECT n FROM `input` /* note */ ('n UInt32')) SELECT n FROM src FORMAT CSV",
+                "`input`",
+            ),
+            (
+                "INSERT INTO ticks ((SELECT n FROM “input” ('n UInt32'))) FORMAT CSV",
+                "“input”",
+            ),
+        ] {
+            let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+            assert_eq!(
+                prefix.check_body_boundaries(),
+                Err(InsertPrefixError::InlineInput(sql.find(function).unwrap()))
+            );
+        }
+    }
+
+    #[test]
+    fn checks_statement_boundaries_without_inspecting_literal_contents() {
+        let sql = "INSERT INTO ticks SELECT input, ['input(opaque;{body})'] FROM source";
+        let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+        assert_eq!(prefix.check_body_boundaries(), Ok(()));
+        assert!(!format!("{prefix:?}").contains("opaque"));
+
+        for (sql, fragment, error) in [
+            (
+                "INSERT INTO ticks SELECT [n) FROM source",
+                ")",
+                InsertPrefixError::UnbalancedDelimiter as fn(usize) -> InsertPrefixError,
+            ),
+            (
+                "INSERT INTO ticks SELECT [n FROM source",
+                "[",
+                InsertPrefixError::UnbalancedDelimiter,
+            ),
+            (
+                "INSERT INTO ticks SELECT n FROM {source:Identifier}",
+                "{",
+                InsertPrefixError::DynamicParameter,
+            ),
+            (
+                "INSERT INTO ticks SELECT n FROM source; SELECT 2",
+                ";",
+                InsertPrefixError::UnexpectedSeparator,
+            ),
+        ] {
+            let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+            assert_eq!(
+                prefix.check_body_boundaries(),
+                Err(error(sql.find(fragment).unwrap()))
             );
         }
     }

@@ -63,6 +63,13 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    pub(super) fn at_statement_body(source: &'a str, offset: usize) -> Option<Self> {
+        source.is_char_boundary(offset).then_some(Self {
+            offset,
+            ..Self::new(source)
+        })
+    }
+
     pub(super) fn next_token(&mut self) -> Result<Option<Token>, ScanError> {
         while let Some(first) = self.source[self.offset..].chars().next() {
             let start = self.offset;
