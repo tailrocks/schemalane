@@ -2133,6 +2133,12 @@ enum HistoryVisibilityProbe {
     InspectDefinition,
     DefinitionWithTtl,
     DefinitionWithoutVisibility,
+    LiveLayout,
+    LiveLayoutChangedUuid,
+    LiveLayoutChangedKey,
+    LiveLayoutColumnTtl,
+    LiveLayoutExtraColumn,
+    LiveLayoutSystemPolicy,
 }
 
 async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVisibilityProbe) {
@@ -2190,6 +2196,12 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
             | HistoryVisibilityProbe::GrantMissing
             | HistoryVisibilityProbe::InspectDefinition
             | HistoryVisibilityProbe::DefinitionWithTtl
+            | HistoryVisibilityProbe::LiveLayout
+            | HistoryVisibilityProbe::LiveLayoutChangedUuid
+            | HistoryVisibilityProbe::LiveLayoutChangedKey
+            | HistoryVisibilityProbe::LiveLayoutColumnTtl
+            | HistoryVisibilityProbe::LiveLayoutExtraColumn
+            | HistoryVisibilityProbe::LiveLayoutSystemPolicy
     ) {
         let (mut socket, _) = listener.accept().await.unwrap();
         let (headers, sql) = read_request(&mut socket).await;
@@ -2212,9 +2224,27 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
     }
     if matches!(
         probe,
-        HistoryVisibilityProbe::InspectDefinition | HistoryVisibilityProbe::DefinitionWithTtl
+        HistoryVisibilityProbe::InspectDefinition
+            | HistoryVisibilityProbe::DefinitionWithTtl
+            | HistoryVisibilityProbe::LiveLayout
+            | HistoryVisibilityProbe::LiveLayoutChangedUuid
+            | HistoryVisibilityProbe::LiveLayoutChangedKey
+            | HistoryVisibilityProbe::LiveLayoutColumnTtl
+            | HistoryVisibilityProbe::LiveLayoutExtraColumn
+            | HistoryVisibilityProbe::LiveLayoutSystemPolicy
     ) {
         serve_persisted_history_definition(&listener, &control, probe).await;
+    }
+    if matches!(
+        probe,
+        HistoryVisibilityProbe::LiveLayout
+            | HistoryVisibilityProbe::LiveLayoutChangedUuid
+            | HistoryVisibilityProbe::LiveLayoutChangedKey
+            | HistoryVisibilityProbe::LiveLayoutColumnTtl
+            | HistoryVisibilityProbe::LiveLayoutExtraColumn
+            | HistoryVisibilityProbe::LiveLayoutSystemPolicy
+    ) {
+        serve_live_history_layout(&listener, &control, probe).await;
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
@@ -2273,6 +2303,144 @@ async fn serve_persisted_history_definition(
     send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
 }
 
+async fn serve_live_history_layout(
+    listener: &TcpListener,
+    control: &str,
+    probe: HistoryVisibilityProbe,
+) {
+    use serde_json::json;
+
+    if matches!(probe, HistoryVisibilityProbe::LiveLayoutSystemPolicy) {
+        serve_system_policy_probe(listener, control, 6, PolicyProbe::DatabasePolicy).await;
+        return;
+    }
+    serve_system_policy_probe(listener, control, 6, PolicyProbe::Empty).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with("-c7"));
+    assert_eq!(
+        sql,
+        b"SELECT toString(uuid) AS table_uuid, toString(engine) AS engine, \
+          toString(sorting_key) AS sorting_key, toString(primary_key) AS primary_key, \
+          toString(partition_key) AS partition_key, toString(sampling_key) AS sampling_key \
+          FROM system.tables WHERE database = currentDatabase() AND name = 'history` table' FORMAT JSON"
+    );
+    let uuid = if matches!(probe, HistoryVisibilityProbe::LiveLayoutChangedUuid) {
+        NEW_MARKER_UUID
+    } else {
+        EXPECTED_UUID
+    };
+    let sorting_key = if matches!(probe, HistoryVisibilityProbe::LiveLayoutChangedKey) {
+        "installed_on"
+    } else {
+        "installed_rank"
+    };
+    let response = json!({
+        "meta": [
+            {"name": "table_uuid", "type": "String"},
+            {"name": "engine", "type": "String"},
+            {"name": "sorting_key", "type": "String"},
+            {"name": "primary_key", "type": "String"},
+            {"name": "partition_key", "type": "String"},
+            {"name": "sampling_key", "type": "String"},
+        ],
+        "rows": 1,
+        "data": [{
+            "table_uuid": uuid, "engine": "MergeTree", "sorting_key": sorting_key,
+            "primary_key": "installed_rank", "partition_key": "", "sampling_key": "",
+        }],
+    });
+    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
+    if !matches!(
+        probe,
+        HistoryVisibilityProbe::LiveLayoutChangedUuid
+            | HistoryVisibilityProbe::LiveLayoutChangedKey
+    ) {
+        serve_live_history_columns(listener, control, probe).await;
+    }
+}
+
+async fn serve_live_history_columns(
+    listener: &TcpListener,
+    control: &str,
+    probe: HistoryVisibilityProbe,
+) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with("-c8"));
+    for pin in [
+        "describe_compact_output",
+        "describe_include_subcolumns",
+        "describe_include_virtual_columns",
+        "print_pretty_type_names",
+    ] {
+        assert_eq!(parameters[pin], "0");
+    }
+    assert_eq!(
+        sql,
+        br"DESCRIBE TABLE `tick\` db`.`history\` table` FORMAT JSON"
+    );
+    let mut columns = vec![
+        ("installed_rank", "Int32"),
+        ("version", "Nullable(String)"),
+        ("description", "String"),
+        ("type", "String"),
+        ("script", "String"),
+        ("checksum", "Nullable(Int32)"),
+        ("installed_by", "String"),
+        ("installed_on", "DateTime64(3, 'UTC')"),
+        ("execution_time", "Int32"),
+        ("success", "Bool"),
+    ];
+    if matches!(probe, HistoryVisibilityProbe::LiveLayoutExtraColumn) {
+        columns.push(("extra", "UInt8"));
+    }
+    let data: Vec<_> = columns
+        .iter()
+        .map(|(name, column_type)| {
+            let (default_type, default_expression) = if *name == "installed_on" {
+                ("DEFAULT", "now64(3)")
+            } else {
+                ("", "")
+            };
+            let ttl = if *name == "description"
+                && matches!(probe, HistoryVisibilityProbe::LiveLayoutColumnTtl)
+            {
+                "installed_on"
+            } else {
+                ""
+            };
+            json!({
+                "name": name, "type": column_type, "default_type": default_type,
+                "default_expression": default_expression, "comment": "", "codec_expression": "",
+                "ttl_expression": ttl,
+            })
+        })
+        .collect();
+    let metadata: Vec<_> = [
+        "name",
+        "type",
+        "default_type",
+        "default_expression",
+        "comment",
+        "codec_expression",
+        "ttl_expression",
+    ]
+    .iter()
+    .map(|name| json!({"name": name, "type": "String"}))
+    .collect();
+    let response = json!({"meta": metadata, "rows": data.len(), "data": data});
+    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
+}
+
 async fn history_visibility(probe: HistoryVisibilityProbe) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let path = if matches!(probe, HistoryVisibilityProbe::KeywordDatabase) {
@@ -2315,6 +2483,43 @@ async fn history_visibility(probe: HistoryVisibilityProbe) {
             assert!(matches!(
                 bound.inspect_persisted_history(name, 0).await,
                 Err(TransportError::HistoryRowPolicy)
+            ));
+        }
+        HistoryVisibilityProbe::LiveLayout => {
+            let layout = bound.inspect_history_layout(name, 0).await.unwrap();
+            assert_eq!(layout.table_uuid().as_str(), EXPECTED_UUID);
+        }
+        HistoryVisibilityProbe::LiveLayoutChangedUuid
+        | HistoryVisibilityProbe::LiveLayoutChangedKey
+        | HistoryVisibilityProbe::LiveLayoutColumnTtl
+        | HistoryVisibilityProbe::LiveLayoutExtraColumn => {
+            use crate::clickhouse::history_definition::HistoryDefinitionError;
+
+            let result = bound.inspect_history_layout(name, 0).await;
+            let Err(TransportError::HistoryDefinition(error)) = result else {
+                panic!("expected live history layout refusal");
+            };
+            assert!(matches!(
+                (probe, error),
+                (
+                    HistoryVisibilityProbe::LiveLayoutChangedUuid,
+                    HistoryDefinitionError::LiveIdentity
+                ) | (
+                    HistoryVisibilityProbe::LiveLayoutChangedKey,
+                    HistoryDefinitionError::Ordering
+                ) | (
+                    HistoryVisibilityProbe::LiveLayoutColumnTtl,
+                    HistoryDefinitionError::Ttl
+                ) | (
+                    HistoryVisibilityProbe::LiveLayoutExtraColumn,
+                    HistoryDefinitionError::Columns
+                )
+            ));
+        }
+        HistoryVisibilityProbe::LiveLayoutSystemPolicy => {
+            assert!(matches!(
+                bound.inspect_history_layout(name, 0).await,
+                Err(TransportError::SystemRowPolicies)
             ));
         }
         _ => {
@@ -2360,6 +2565,22 @@ fn persisted_history_definition_requires_visibility_and_matches_the_safe_layout(
             HistoryVisibilityProbe::InspectDefinition,
             HistoryVisibilityProbe::DefinitionWithTtl,
             HistoryVisibilityProbe::DefinitionWithoutVisibility,
+        ] {
+            history_visibility(probe).await;
+        }
+    });
+}
+
+#[test]
+fn history_layout_checks_live_keys_uuid_columns_and_system_policies() {
+    run(async {
+        for probe in [
+            HistoryVisibilityProbe::LiveLayout,
+            HistoryVisibilityProbe::LiveLayoutChangedUuid,
+            HistoryVisibilityProbe::LiveLayoutChangedKey,
+            HistoryVisibilityProbe::LiveLayoutColumnTtl,
+            HistoryVisibilityProbe::LiveLayoutExtraColumn,
+            HistoryVisibilityProbe::LiveLayoutSystemPolicy,
         ] {
             history_visibility(probe).await;
         }

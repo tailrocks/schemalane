@@ -36,7 +36,8 @@ use super::{
     },
     database_catalog::proves_eager_atomic,
     history_definition::{
-        HistoryDefinitionError, PersistedHistoryDefinition, parse_history_definition,
+        HistoryDefinitionError, LiveHistoryColumn, LiveHistoryTable, PersistedHistoryDefinition,
+        VerifiedHistoryLayout, parse_history_definition,
     },
     marker_catalog::backquoted,
     response::{CompletedResponse, ResponseError},
@@ -465,6 +466,64 @@ impl<'target> BoundTransport<'target> {
             &database,
             history,
         )?)
+    }
+
+    /// Corroborate the persisted definition with live storage metadata.
+    pub(super) async fn inspect_history_layout(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<VerifiedHistoryLayout, TransportError> {
+        timeout(self.transport.request_timeout, async {
+            let persisted = self.inspect_persisted_history(history, ordinal).await?;
+            self.require_no_system_row_policies(ordinal).await?;
+            let table_literal = history.replace('\\', "\\\\").replace('\'', "\\'");
+            let sql = format!(
+                "SELECT toString(uuid) AS table_uuid, toString(engine) AS engine, \
+                 toString(sorting_key) AS sorting_key, toString(primary_key) AS primary_key, \
+                 toString(partition_key) AS partition_key, toString(sampling_key) AS sampling_key \
+                 FROM system.tables WHERE database = currentDatabase() AND name = '{table_literal}' FORMAT JSON",
+            );
+            let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+            let (response, id) = control.send_once(&sql).await?;
+            let tables = response.completed().read_rows::<LiveHistoryTable>(
+                &id,
+                &[
+                    ("table_uuid", "String"),
+                    ("engine", "String"),
+                    ("sorting_key", "String"),
+                    ("primary_key", "String"),
+                    ("partition_key", "String"),
+                    ("sampling_key", "String"),
+                ],
+            )?;
+            let verified_table = persisted.verify_live_table(&tables)?;
+
+            let describe = format!("DESCRIBE TABLE {}.{} FORMAT JSON", backquoted(self.database()), backquoted(history));
+            let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
+            control.request.request_target.push_str(concat!(
+                "&describe_compact_output=0",
+                "&describe_include_subcolumns=0",
+                "&describe_include_virtual_columns=0",
+                "&print_pretty_type_names=0",
+            ));
+            let (response, id) = control.send_once(&describe).await?;
+            let columns = response.completed().read_rows::<LiveHistoryColumn>(
+                &id,
+                &[
+                    ("name", "String"),
+                    ("type", "String"),
+                    ("default_type", "String"),
+                    ("default_expression", "String"),
+                    ("comment", "String"),
+                    ("codec_expression", "String"),
+                    ("ttl_expression", "String"),
+                ],
+            )?;
+            Ok(verified_table.verify_columns(&columns)?)
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
     }
 
     /// Read pending mutations only after proving system policy and table visibility.

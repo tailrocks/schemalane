@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use serde::Deserialize;
+
 use super::{
     bootstrap::ProtocolUuid,
     marker_catalog::backquoted,
@@ -24,6 +26,19 @@ const COLUMN_NAMES: &[&str] = &[
     "success",
 ];
 
+const COLUMN_TYPES: &[&str] = &[
+    "Int32",
+    "Nullable(String)",
+    "String",
+    "String",
+    "String",
+    "Nullable(Int32)",
+    "String",
+    "DateTime64(3, 'UTC')",
+    "Int32",
+    "Bool",
+];
+
 type Lexeme<'a> = (TokenKind, &'a str);
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +61,8 @@ pub(super) enum HistoryDefinitionError {
     Ttl,
     #[error("the ClickHouse history table has missing or unsupported storage settings")]
     Settings,
+    #[error("the live ClickHouse history table is missing or its UUID or engine changed")]
+    LiveIdentity,
 }
 
 pub(super) struct PersistedHistoryDefinition {
@@ -56,6 +73,96 @@ impl PersistedHistoryDefinition {
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         &self.table_uuid
     }
+}
+
+#[derive(Deserialize)]
+pub(super) struct LiveHistoryTable {
+    table_uuid: String,
+    engine: String,
+    sorting_key: String,
+    primary_key: String,
+    partition_key: String,
+    sampling_key: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct LiveHistoryColumn {
+    name: String,
+    #[serde(rename = "type")]
+    type_name: String,
+    default_type: String,
+    default_expression: String,
+    comment: String,
+    codec_expression: String,
+    ttl_expression: String,
+}
+
+pub(super) struct VerifiedHistoryTable(PersistedHistoryDefinition);
+
+pub(super) struct VerifiedHistoryLayout(ProtocolUuid);
+
+impl PersistedHistoryDefinition {
+    pub(super) fn verify_live_table(
+        self,
+        tables: &[LiveHistoryTable],
+    ) -> Result<VerifiedHistoryTable, HistoryDefinitionError> {
+        let [table] = tables else {
+            return Err(HistoryDefinitionError::LiveIdentity);
+        };
+        if table.engine != "MergeTree" || table.table_uuid != self.table_uuid().as_str() {
+            return Err(HistoryDefinitionError::LiveIdentity);
+        }
+        if !table.partition_key.is_empty()
+            || !table.sampling_key.is_empty()
+            || !is_rank_key(&table.sorting_key)?
+            || !is_rank_key(&table.primary_key)?
+        {
+            return Err(HistoryDefinitionError::Ordering);
+        }
+        Ok(VerifiedHistoryTable(self))
+    }
+}
+
+impl VerifiedHistoryTable {
+    pub(super) fn verify_columns(
+        self,
+        columns: &[LiveHistoryColumn],
+    ) -> Result<VerifiedHistoryLayout, HistoryDefinitionError> {
+        if columns.len() != COLUMN_NAMES.len() {
+            return Err(HistoryDefinitionError::Columns);
+        }
+        for ((column, name), type_name) in columns.iter().zip(COLUMN_NAMES).zip(COLUMN_TYPES) {
+            if !column.ttl_expression.is_empty() {
+                return Err(HistoryDefinitionError::Ttl);
+            }
+            let (default_type, default_expression) = if *name == "installed_on" {
+                ("DEFAULT", "now64(3)")
+            } else {
+                ("", "")
+            };
+            if column.name != *name
+                || lexemes(&column.type_name)? != lexemes(type_name)?
+                || column.default_type != default_type
+                || lexemes(&column.default_expression)? != lexemes(default_expression)?
+                || !column.comment.is_empty()
+                || !column.codec_expression.is_empty()
+            {
+                return Err(HistoryDefinitionError::Columns);
+            }
+        }
+        Ok(VerifiedHistoryLayout(self.0.table_uuid))
+    }
+}
+
+impl VerifiedHistoryLayout {
+    pub(super) fn table_uuid(&self) -> &ProtocolUuid {
+        &self.0
+    }
+}
+
+fn is_rank_key(expression: &str) -> Result<bool, ScanError> {
+    let tokens = lexemes(expression)?;
+    Ok(matches!(after_rank_key(&tokens), Some([])))
 }
 
 pub(super) fn parse_history_definition(
