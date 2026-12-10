@@ -258,12 +258,15 @@ impl<'sql> InsertPrefix<'sql> {
         value: &Token,
         scanner: &mut Scanner<'_>,
     ) -> Result<&str, InsertPrefixError> {
-        if is_symbol(self.sql, value, "+") || is_symbol(self.sql, value, "-") {
+        if is_symbol(self.sql, value, "-") {
             let number = self.next_literal_token(scanner)?;
-            if value.range.end == number.range.start && self.is_decimal_literal(&number) {
+            if value.range.end == number.range.start
+                && self.is_canonical_unsigned_integer(&number)
+                && &self.sql[number.range.clone()] != "0"
+            {
                 return Ok(&self.sql[value.range.start..number.range.end]);
             }
-        } else if self.is_decimal_literal(value)
+        } else if self.is_canonical_unsigned_integer(value)
             || (value.kind == TokenKind::StringLiteral
                 && self.sql[value.range.clone()].starts_with('\''))
             || ["NULL", "true", "false"]
@@ -274,11 +277,14 @@ impl<'sql> InsertPrefix<'sql> {
         }
         Err(InsertPrefixError::NonLiteralValues(value.range.start))
     }
-    fn is_decimal_literal(&self, number: &Token) -> bool {
+
+    fn is_canonical_unsigned_integer(&self, number: &Token) -> bool {
         number.kind == TokenKind::Number
-            && self.sql[number.range.clone()]
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+            && match self.sql[number.range.clone()].as_bytes() {
+                [b'0'] => true,
+                [b'1'..=b'9', remainder @ ..] => remainder.iter().all(u8::is_ascii_digit),
+                _ => false,
+            }
     }
 }
 
@@ -540,15 +546,14 @@ mod tests {
 
 #[test]
 fn scoped_values_compiler_accepts_only_scalar_literal_rows() {
-    let sql =
-        "INSERT INTO metrics (`value`, note) VALUES (-12, /* safe */ 'quoted; text'), (+2, NULL)";
+    let sql = "INSERT INTO metrics (`value`, note) VALUES (-12, /* safe */ 'quoted; text'), (2, NULL), (0, NULL)";
     let insert = check_insert_prefix(sql, "events", "history")
         .unwrap()
         .into_literal_values()
         .unwrap();
     assert_eq!(
         insert.qualified_sql("events"),
-        "INSERT INTO `events`.`metrics` (`value`, `note`) VALUES (-12, 'quoted; text'), (+2, NULL)"
+        "INSERT INTO `events`.`metrics` (`value`, `note`) VALUES (-12, 'quoted; text'), (2, NULL), (0, NULL)"
     );
     for sql in [
         "INSERT INTO metrics VALUES (DEFAULT)",
@@ -558,6 +563,14 @@ fn scoped_values_compiler_accepts_only_scalar_literal_rows() {
         "INSERT INTO metrics VALUES (0b10)",
         "INSERT INTO metrics VALUES (10_000)",
         "INSERT INTO metrics VALUES (+10_000)",
+        "INSERT INTO metrics VALUES (+2)",
+        "INSERT INTO metrics VALUES (02)",
+        "INSERT INTO metrics VALUES (-02)",
+        "INSERT INTO metrics VALUES (-0)",
+        "INSERT INTO metrics VALUES (1.2)",
+        "INSERT INTO metrics VALUES (.2)",
+        "INSERT INTO metrics VALUES (1e3)",
+        "INSERT INTO metrics VALUES (1e+)",
         "INSERT INTO metrics VALUES (now())",
         "INSERT INTO metrics VALUES ([1])",
         "INSERT INTO metrics VALUES (1) SETTINGS async_insert = 1",
@@ -568,7 +581,8 @@ fn scoped_values_compiler_accepts_only_scalar_literal_rows() {
         let parsed = check_insert_prefix(sql, "events", "history").unwrap();
         assert!(matches!(
             parsed.into_literal_values(),
-            Err(InsertPrefixError::NonLiteralValues(_))
+            Err(InsertPrefixError::NonLiteralValues(_)
+                | InsertPrefixError::Lexical(ScanError::InvalidNumber(_)))
         ));
     }
 }

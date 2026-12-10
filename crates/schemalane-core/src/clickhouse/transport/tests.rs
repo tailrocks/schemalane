@@ -3727,6 +3727,7 @@ enum WriteTargetProbe {
     HistoryLayout,
     ColumnExpression,
     StoredProjection,
+    MemoryRetention,
     TriggeredView,
 }
 
@@ -3766,6 +3767,7 @@ async fn serve_storage_target(
             | WriteTargetProbe::HistoryLayout
             | WriteTargetProbe::ColumnExpression
             | WriteTargetProbe::StoredProjection
+            | WriteTargetProbe::MemoryRetention
             | WriteTargetProbe::TriggeredView
     );
     let (dependency_databases, dependency_tables) =
@@ -3774,9 +3776,14 @@ async fn serve_storage_target(
         } else {
             (vec![], vec![])
         };
+    let engine = if matches!(probe, WriteTargetProbe::MemoryRetention) {
+        "Memory"
+    } else {
+        "MergeTree"
+    };
     let rows = if local {
         vec![json!({
-            "table_uuid": CHANGES_UUID, "engine": "MergeTree",
+            "table_uuid": CHANGES_UUID, "engine": engine,
             "dependencies_database": dependency_databases, "dependencies_table": dependency_tables,
         })]
     } else {
@@ -3953,7 +3960,9 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
 
     let insert = matches!(
         probe,
-        WriteTargetProbe::ColumnExpression | WriteTargetProbe::StoredProjection
+        WriteTargetProbe::ColumnExpression
+            | WriteTargetProbe::StoredProjection
+            | WriteTargetProbe::MemoryRetention
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
@@ -3993,8 +4002,13 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
             .await;
         }
         serve_storage_target(&listener, &control, 14, probe).await;
-        if matches!(probe, WriteTargetProbe::StoredProjection) {
-            serve_literal_insert_definition(&listener, &control, 22, true).await;
+        let definition = match probe {
+            WriteTargetProbe::StoredProjection => Some(InsertDefinitionProbe::Projection),
+            WriteTargetProbe::MemoryRetention => Some(InsertDefinitionProbe::Memory),
+            _ => None,
+        };
+        if let Some(definition) = definition {
+            serve_literal_insert_definition(&listener, &control, 22, definition).await;
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
@@ -4052,9 +4066,14 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
 #[test]
 fn unsafe_local_storage_targets_refuse_before_pending_history() {
     run(async {
-        unsafe_storage_target_never_records_pending_history(WriteTargetProbe::HistoryLayout).await;
-        unsafe_storage_target_never_records_pending_history(WriteTargetProbe::ColumnExpression)
-            .await;
+        for probe in [
+            WriteTargetProbe::HistoryLayout,
+            WriteTargetProbe::ColumnExpression,
+            WriteTargetProbe::StoredProjection,
+            WriteTargetProbe::MemoryRetention,
+        ] {
+            unsafe_storage_target_never_records_pending_history(probe).await;
+        }
     });
 }
 
@@ -4069,7 +4088,7 @@ impl StorageScriptFixture {
         match self {
             Self::Drop => "DROP TABLE changes",
             Self::InsertAndDrop => {
-                "INSERT INTO changes (value) VALUES (1), (2); DROP TABLE changes"
+                "INSERT INTO changes (value) VALUES (0), (-2); DROP TABLE changes"
             }
         }
     }
@@ -4099,7 +4118,8 @@ async fn serve_storage_drop_lifecycle(
     let offset = if mixed {
         serve_literal_insert_grant(&listener, &control, 13).await;
         serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
-        serve_literal_insert_definition(&listener, &control, 22, false).await;
+        serve_literal_insert_definition(&listener, &control, 22, InsertDefinitionProbe::Plain)
+            .await;
         10
     } else {
         0
@@ -4152,7 +4172,13 @@ async fn serve_storage_drop_lifecycle(
     let offset = if mixed {
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 69 + offset).await;
         serve_storage_target(&listener, &control, 72 + offset, WriteTargetProbe::Local).await;
-        serve_literal_insert_definition(&listener, &control, 80 + offset, false).await;
+        serve_literal_insert_definition(
+            &listener,
+            &control,
+            80 + offset,
+            InsertDefinitionProbe::Plain,
+        )
+        .await;
         serve_literal_insert(&listener, &work).await;
         offset + 12
     } else {
@@ -4304,24 +4330,34 @@ async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, seque
     send_ok(&mut socket, query_id, grant).await;
 }
 
+enum InsertDefinitionProbe {
+    Plain,
+    Projection,
+    Memory,
+}
+
 async fn serve_literal_insert_definition(
     listener: &TcpListener,
     control: &str,
     sequence: u32,
-    projection: bool,
+    probe: InsertDefinitionProbe,
 ) {
     use serde_json::json;
 
-    let projection = if projection {
-        ", PROJECTION copied (SELECT value)"
-    } else {
-        ""
+    let definition = match probe {
+        InsertDefinitionProbe::Plain => {
+            "(`value` Int32) ENGINE = MergeTree ORDER BY value SETTINGS non_replicated_deduplication_window = 100"
+        }
+        InsertDefinitionProbe::Projection => {
+            "(`value` Int32, PROJECTION copied (SELECT value)) ENGINE = MergeTree ORDER BY value"
+        }
+        InsertDefinitionProbe::Memory => "(`value` Int32) ENGINE = Memory",
     };
     let body = json!({
         "meta": [{"name": "statement", "type": "String"}],
         "rows": 1,
         "data": [{"statement": format!(
-            "CREATE TABLE `events`.`changes` UUID '{CHANGES_UUID}' (`value` Int32{projection}) ENGINE = MergeTree ORDER BY value SETTINGS non_replicated_deduplication_window = 100"
+            "CREATE TABLE `events`.`changes` UUID '{CHANGES_UUID}' {definition}"
         )}],
     });
     serve_history_durability_read(
@@ -4352,7 +4388,7 @@ async fn serve_literal_insert(listener: &TcpListener, work: &str) {
     assert!(query_id.ends_with("-w4"));
     assert_eq!(
         sql,
-        b"INSERT INTO `events`.`changes` (`value`) VALUES (1), (2)"
+        b"INSERT INTO `events`.`changes` (`value`) VALUES (0), (-2)"
     );
     send_ok(&mut socket, query_id, "").await;
 }

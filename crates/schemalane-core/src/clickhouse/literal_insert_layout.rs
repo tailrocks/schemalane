@@ -82,7 +82,7 @@ fn prove_layout(
         .strip_prefix(&[(Symbol, "("), (Symbol, ")")])
         .unwrap_or(storage);
     match engine {
-        "Memory" | "Null" | "Log" | "TinyLog" | "StripeLog" => storage.is_empty().then_some(()),
+        "Null" | "Log" | "TinyLog" | "StripeLog" => storage.is_empty().then_some(()),
         "MergeTree" => {
             let [(Word, "ORDER"), (Word, "BY"), order @ ..] = storage else {
                 return None;
@@ -162,6 +162,14 @@ mod tests {
         ] {
             assert!(!prove(unsupported), "{unsupported}");
         }
+        let memory = format!("{prefix} (value Int32) ENGINE = Memory");
+        assert!(!proves_plain_insert_layout(
+            &memory, "events", "changes", &uuid, "Memory", &columns,
+        ));
+        let log = format!("{prefix} (value Int32) ENGINE = Log");
+        assert!(proves_plain_insert_layout(
+            &log, "events", "changes", &uuid, "Log", &columns,
+        ));
         let wrong_uuid = ProtocolUuid::parse("795d1180-e51c-4d1a-8396-eb181f34bf63").unwrap();
         let sql = format!("{prefix} (value Int32) ENGINE = MergeTree ORDER BY tuple()");
         assert!(!proves_plain_insert_layout(
