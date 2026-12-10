@@ -1,0 +1,159 @@
+use super::{
+    drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
+    insert_policy::{InsertPrefix, InsertPrefixError, check_insert_prefix},
+    policy::{FamilyError, StatementFamily, classify_families},
+    rename_policy::{RenameSyntaxError, TableMove, check_rename_syntax},
+};
+
+pub(super) struct StatementShape<'sql> {
+    pub(super) ordinal: usize,
+    pub(super) offset: usize,
+    pub(super) sql: &'sql str,
+    pub(super) operation: OperationShape<'sql>,
+}
+
+pub(super) enum OperationShape<'sql> {
+    Insert(InsertPrefix<'sql>),
+    Drop(DropSyntax<'sql>),
+    Move(Vec<TableMove<'sql>>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ShapeError {
+    #[error(transparent)]
+    Family(#[from] FamilyError),
+    #[error("unsupported ClickHouse write shape in statement {ordinal} at byte {offset}")]
+    Unsupported { ordinal: usize, offset: usize },
+    #[error("invalid ClickHouse INSERT in statement {ordinal} at byte {offset}")]
+    Insert {
+        ordinal: usize,
+        offset: usize,
+        #[source]
+        source: InsertPrefixError,
+    },
+    #[error("invalid ClickHouse DROP or TRUNCATE in statement {ordinal} at byte {offset}")]
+    Drop {
+        ordinal: usize,
+        offset: usize,
+        #[source]
+        source: DropSyntaxError,
+    },
+    #[error("invalid ClickHouse table move in statement {ordinal} at byte {offset}")]
+    Move {
+        ordinal: usize,
+        offset: usize,
+        #[source]
+        source: RenameSyntaxError,
+    },
+}
+
+/// Parse an entire file using only implemented statement shapes.
+/// Clause, source, and live catalog proofs must precede any write.
+pub(super) fn parse_known_write_shapes<'sql>(
+    script: &'sql str,
+    database: &str,
+    history: &str,
+) -> Result<Vec<StatementShape<'sql>>, ShapeError> {
+    classify_families(script)?
+        .into_iter()
+        .map(|classified| {
+            let ordinal = classified.statement.ordinal;
+            let offset = classified.statement.range.start;
+            let sql = &script[classified.statement.range];
+            let operation = match classified.family {
+                StatementFamily::Insert => {
+                    let insert_error = |source| ShapeError::Insert {
+                        ordinal,
+                        offset,
+                        source,
+                    };
+                    let insert =
+                        check_insert_prefix(sql, database, history).map_err(insert_error)?;
+                    insert.check_body_boundaries().map_err(insert_error)?;
+                    OperationShape::Insert(insert)
+                }
+                StatementFamily::DropTable
+                | StatementFamily::DropView
+                | StatementFamily::DropDictionary
+                | StatementFamily::TruncateTable => {
+                    OperationShape::Drop(check_drop_syntax(sql, database, history).map_err(
+                        |source| ShapeError::Drop {
+                            ordinal,
+                            offset,
+                            source,
+                        },
+                    )?)
+                }
+                StatementFamily::RenameTable | StatementFamily::ExchangeTables => {
+                    OperationShape::Move(check_rename_syntax(sql, database, history).map_err(
+                        |source| ShapeError::Move {
+                            ordinal,
+                            offset,
+                            source,
+                        },
+                    )?)
+                }
+                StatementFamily::AlterTable
+                | StatementFamily::CreateDictionary
+                | StatementFamily::CreateMaterializedView
+                | StatementFamily::CreateTable
+                | StatementFamily::CreateView => {
+                    return Err(ShapeError::Unsupported { ordinal, offset });
+                }
+            };
+            Ok(StatementShape {
+                ordinal,
+                offset,
+                sql,
+                operation,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OperationShape, ShapeError, parse_known_write_shapes};
+
+    #[test]
+    fn keeps_each_shape_bound_to_its_original_sql_and_resolved_targets() {
+        let script =
+            "INSERT INTO events.new VALUES (3);\nDROP TABLE old SYNC;\nRENAME TABLE new TO main;";
+        let parsed = parse_known_write_shapes(script, "events", "history").unwrap();
+        let [insert, drop, rename] = parsed.as_slice() else {
+            panic!("expected three parsed statements");
+        };
+        assert_eq!(insert.ordinal, 1);
+        assert_eq!(drop.ordinal, 2);
+        assert_eq!(rename.ordinal, 3);
+        assert_eq!(rename.offset, script.find("RENAME").unwrap());
+        assert_eq!(rename.sql, "RENAME TABLE new TO main");
+        assert!(
+            matches!(&insert.operation, OperationShape::Insert(insert) if insert.table == "new")
+        );
+        assert!(matches!(&drop.operation, OperationShape::Drop(drop) if drop.targets == ["old"]));
+        assert!(
+            matches!(&rename.operation, OperationShape::Move(moves) if moves[0].destination == "main")
+        );
+    }
+
+    #[test]
+    fn refuses_the_entire_file_if_a_later_shape_is_unsupported_or_outside_scope() {
+        let insert = "INSERT INTO new VALUES (3);";
+        for suffix in [
+            "DROP TABLE events.history",
+            "RENAME TABLE new TO external.new",
+            "INSERT INTO new SELECT * FROM input('v UInt8') FORMAT JSON",
+            "ALTER TABLE new ADD COLUMN v String",
+        ] {
+            let script = format!("{insert}\n{suffix}");
+            assert!(matches!(
+                parse_known_write_shapes(&script, "events", "history"),
+                Err(ShapeError::Drop { ordinal: 2, .. }
+                    | ShapeError::Move { ordinal: 2, .. }
+                    | ShapeError::Insert { ordinal: 2, .. }
+                    | ShapeError::Unsupported { ordinal: 2, .. })
+            ));
+        }
+    }
+}

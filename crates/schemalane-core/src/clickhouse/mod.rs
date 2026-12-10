@@ -5,6 +5,8 @@ mod database_catalog;
 #[cfg(test)]
 mod drop_policy;
 #[cfg(test)]
+mod execution_policy;
+#[cfg(test)]
 mod history_contents;
 #[cfg(test)]
 mod history_definition;
