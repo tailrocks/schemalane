@@ -2415,11 +2415,18 @@ dependencies = [
 name = "schemalane-core"
 version = "0.5.1"
 dependencies = [
+ "base64 0.23.1",
  "crc32fast",
  "deadpool-postgres",
  "futures-util",
+ "getrandom 0.4.4",
+ "http-body-util",
+ "httparse",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "pg_query",
+ "rustls-platform-verifier",
  "schemalane-macros",
  "schemalane-version",
  "serde",
@@ -2429,6 +2436,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tokio-util",
  "url",
 ]

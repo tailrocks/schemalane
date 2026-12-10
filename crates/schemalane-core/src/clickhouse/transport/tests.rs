@@ -1,0 +1,237 @@
+use std::{num::NonZeroUsize, time::Duration};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    runtime::Builder,
+};
+
+use super::{HttpResponse, HttpTransport, TransportError};
+use crate::clickhouse::{
+    bootstrap::{PreparedRequest, ProtocolUuid, RequestClass},
+    target::ClickHouseTarget,
+};
+
+const BOOTSTRAP_PATH: &str = "/?database=events&query_id=test";
+
+fn run(test: impl Future<Output = ()>) {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+async fn read_request(socket: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        assert!(headers.len() < 4_096);
+        headers.push(socket.read_u8().await.unwrap());
+    }
+    let headers = String::from_utf8(headers).unwrap();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await.unwrap();
+    (headers, body)
+}
+
+async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpResponse, TransportError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://user:password@{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(max_body).unwrap(),
+    )
+    .unwrap();
+    let request = PreparedRequest {
+        request_target: BOOTSTRAP_PATH.to_owned(),
+        query_id: "test".to_owned(),
+    };
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        assert!(headers.starts_with(&format!("POST {BOOTSTRAP_PATH} HTTP/1.1\r\n")));
+        assert!(headers.contains("\r\nauthorization: Basic dXNlcjpwYXNzd29yZA==\r\n"));
+        assert!(headers.contains("\r\nconnection: close\r\n"));
+        assert_eq!(body, b"SELECT 1");
+        socket.write_all(reply).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let response = transport.post(&request, "SELECT 1").await;
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+#[test]
+fn direct_loopback_post_requires_an_explicit_final_frame() {
+    run(async {
+        let response = round_trip(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\n\r\n",
+            32,
+        )
+        .await
+        .unwrap();
+        response.completed().acknowledge_write("test").unwrap();
+
+        let response = round_trip(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n0\r\n\r\n",
+            32,
+        )
+        .await
+        .unwrap();
+        response.completed().acknowledge_write("test").unwrap();
+
+        for reply in [
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-ClickHouse-Query-Id: test\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-ClickHouse-Query-Id: test\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n3\r\nabc\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-ClickHouse-Exception-Code\r\nX-ClickHouse-Query-Id: test\r\n\r\n0\r\nX-ClickHouse-Exception-Code: 42\r\n\r\n",
+        ] {
+            assert!(round_trip(reply, 32).await.is_err());
+        }
+    });
+}
+
+#[test]
+fn refuses_duplicate_identity_headers_and_oversize_bodies() {
+    run(async {
+        assert!(matches!(
+            round_trip(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\nx-clickhouse-query-id: test\r\n\r\n",
+                32
+            )
+            .await,
+            Err(TransportError::AmbiguousResponse)
+        ));
+        assert!(matches!(
+            round_trip(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n5\r\n12345\r\n0\r\n\r\n",
+                4
+            )
+            .await,
+            Err(TransportError::BodyLimit)
+        ));
+    });
+}
+
+#[test]
+fn bootstraps_two_distinct_server_sessions_through_direct_http() {
+    run(async {
+        const EXPECTED_UUID: &str = "d4ce9cb6-988a-4771-82d0-df1d0fa7b59f";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let mut observed_ids = Vec::new();
+            for sequence in 1..=2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (headers, request_body) = read_request(&mut socket).await;
+                assert!(request_body.starts_with(b"SELECT "));
+                let request_target = headers.lines().next().unwrap().split(' ').nth(1).unwrap();
+                let query = request_target.strip_prefix("/?").unwrap();
+                let parameters: std::collections::HashMap<_, _> =
+                    url::form_urlencoded::parse(query.as_bytes()).collect();
+                assert_eq!(parameters["database"], "events");
+                assert_eq!(parameters["session_timeout"], "5");
+                assert_eq!(parameters["ignore_drop_queries_probability"], "0");
+                assert!(!parameters.contains_key("session_check"));
+                let session_id = parameters["session_id"].as_ref();
+                assert!(ProtocolUuid::parse(session_id).is_ok());
+                observed_ids.push(session_id.to_owned());
+                let query_id = parameters["query_id"].as_ref();
+                assert!(query_id.ends_with(&format!("-c{sequence}")));
+                let body = format!(
+                    r#"{{"meta":[{{"name":"server_version","type":"String"}},{{"name":"server_uuid","type":"String"}},{{"name":"database_name","type":"String"}},{{"name":"filter_value","type":"String"}},{{"name":"filter_readonly","type":"UInt8"}}],"rows":1,"data":[{{"server_version":"26.8.3.1","server_uuid":"{EXPECTED_UUID}","database_name":"events","filter_value":"","filter_readonly":1}}]}}"#
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            assert_ne!(observed_ids[0], observed_ids[1]);
+        });
+
+        let mut sessions = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let work = sessions.prepare(RequestClass::Work, 1).unwrap();
+        assert!(work.request_target.contains("&session_check=1&"));
+        assert!(work.query_id.ends_with("-w1"));
+    });
+}
+
+#[test]
+fn https_handshake_failure_never_sends_plaintext_or_retries() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+https://user:password@{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(1024).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+            socket.shutdown().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let request = PreparedRequest {
+            request_target: BOOTSTRAP_PATH.to_owned(),
+            query_id: "test".to_owned(),
+        };
+        assert!(matches!(
+            transport.post(&request, "SELECT 1").await,
+            Err(TransportError::Tls)
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}

@@ -1,0 +1,354 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    num::{NonZeroU32, NonZeroUsize},
+    pin::pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::future::{Either, select};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Method, Request, Response,
+    body::{Bytes, Incoming},
+    client::conn::http1,
+    header::{self, HeaderName, HeaderValue},
+};
+use hyper_util::rt::TokioIo;
+use rustls_platform_verifier::BuilderVerifierExt;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, crypto::aws_lc_rs, pki_types::ServerName},
+};
+use url::{Host, Position, Url};
+
+use super::{
+    bootstrap::{Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, VerifiedSessions},
+    response::CompletedResponse,
+    target::{ClickHouseEndpoint, ClickHouseTarget},
+};
+
+mod framing;
+
+#[cfg(test)]
+mod tests;
+
+const QUERY_ID: HeaderName = HeaderName::from_static("x-clickhouse-query-id");
+const EXCEPTION_CODE: HeaderName = HeaderName::from_static("x-clickhouse-exception-code");
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum TransportError {
+    #[error(transparent)]
+    Bootstrap(#[from] BootstrapError),
+    #[error("invalid ClickHouse request or session timeout")]
+    TimeoutConfig,
+    #[error("could not create secure ClickHouse run identifiers")]
+    Entropy,
+    #[error("could not configure ClickHouse certificate verification")]
+    TlsConfig,
+    #[error("could not connect to ClickHouse")]
+    Connect,
+    #[error("could not verify ClickHouse TLS connection")]
+    Tls,
+    #[error("ClickHouse request exceeded its time budget")]
+    Timeout,
+    #[error("could not encode ClickHouse HTTP request")]
+    Request,
+    #[error("could not read a complete ClickHouse HTTP response")]
+    Response,
+    #[error("ambiguous ClickHouse HTTP response")]
+    AmbiguousResponse,
+    #[error("ClickHouse response exceeds the body limit")]
+    BodyLimit,
+}
+
+enum Destination<'a> {
+    Loopback(SocketAddr),
+    Https {
+        endpoint: &'a Url,
+        connector: TlsConnector,
+    },
+}
+
+pub(super) struct HttpTransport<'a> {
+    target: &'a ClickHouseTarget,
+    destination: Destination<'a>,
+    authorization: Option<HeaderValue>,
+    request_timeout: Duration,
+    session_timeout: NonZeroU32,
+    max_body: NonZeroUsize,
+}
+
+struct HttpResponse {
+    status: u16,
+    query_id: Option<HeaderValue>,
+    exception_code: Option<HeaderValue>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn completed(&self) -> CompletedResponse<'_> {
+        CompletedResponse {
+            status: self.status,
+            query_id: self.query_id.as_ref().and_then(|value| value.to_str().ok()),
+            exception_code: self.exception_code.as_ref().map(HeaderValue::as_bytes),
+            body: &self.body,
+        }
+    }
+}
+
+impl<'a> HttpTransport<'a> {
+    pub(super) fn new(
+        target: &'a ClickHouseTarget,
+        request_timeout: Duration,
+        cancellation_timeout: Duration,
+        max_body: NonZeroUsize,
+    ) -> Result<Self, TransportError> {
+        let session_timeout = session_timeout(request_timeout, cancellation_timeout)?;
+        let destination = match target.endpoint() {
+            ClickHouseEndpoint::HttpLoopback(socket) => Destination::Loopback(*socket),
+            ClickHouseEndpoint::Https(endpoint) => {
+                let provider = Arc::new(aws_lc_rs::default_provider());
+                let config = ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .and_then(BuilderVerifierExt::with_platform_verifier)
+                    .map_err(|_| TransportError::TlsConfig)?
+                    .with_no_client_auth();
+                Destination::Https {
+                    endpoint,
+                    connector: TlsConnector::from(Arc::new(config)),
+                }
+            }
+        };
+
+        let authorization = target
+            .auth
+            .as_ref()
+            .map(|(user, password)| {
+                let encoded = STANDARD.encode(format!("{user}:{password}"));
+                let mut header = HeaderValue::from_str(&format!("Basic {encoded}"))
+                    .map_err(|_| TransportError::Request)?;
+                header.set_sensitive(true);
+                Ok::<_, TransportError>(header)
+            })
+            .transpose()?;
+        Ok(Self {
+            target,
+            destination,
+            authorization,
+            request_timeout,
+            session_timeout,
+            max_body,
+        })
+    }
+
+    /// Bootstrap both roles before giving the caller a checked request capability.
+    pub(super) async fn bootstrap(
+        &self,
+        expected_server: ProtocolUuid,
+    ) -> Result<VerifiedSessions<'a>, TransportError> {
+        let ([work, control], pending) = Bootstrap::new(
+            self.target,
+            expected_server,
+            random_uuid()?,
+            random_uuid()?,
+            random_uuid()?,
+            self.session_timeout,
+        )?
+        .start();
+        let work_response = self.post(&work.request, work.sql).await?;
+        let control_response = self.post(&control.request, control.sql).await?;
+        Ok(pending.confirm([work_response.completed(), control_response.completed()])?)
+    }
+
+    async fn post(
+        &self,
+        request: &PreparedRequest,
+        sql: &str,
+    ) -> Result<HttpResponse, TransportError> {
+        timeout(self.request_timeout, self.round_trip(request, sql))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn round_trip(
+        &self,
+        request: &PreparedRequest,
+        sql: &str,
+    ) -> Result<HttpResponse, TransportError> {
+        match &self.destination {
+            Destination::Loopback(socket) => {
+                let message = self.request(request, sql, &socket.to_string())?;
+                let io = TcpStream::connect(socket)
+                    .await
+                    .map_err(|_| TransportError::Connect)?;
+                send_once(io, message, self.max_body).await
+            }
+            Destination::Https {
+                endpoint,
+                connector,
+            } => {
+                let message = self.request(
+                    request,
+                    sql,
+                    &endpoint[Position::BeforeHost..Position::AfterPort],
+                )?;
+                let (host, name) = tls_host(endpoint)?;
+                let port = endpoint
+                    .port_or_known_default()
+                    .ok_or(TransportError::TlsConfig)?;
+                let tcp = TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map_err(|_| TransportError::Connect)?;
+                let tls = connector
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|_| TransportError::Tls)?;
+                send_once(tls, message, self.max_body).await
+            }
+        }
+    }
+
+    fn request(
+        &self,
+        request: &PreparedRequest,
+        sql: &str,
+        host: &str,
+    ) -> Result<Request<Full<Bytes>>, TransportError> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&request.request_target)
+            .header(header::HOST, host)
+            .header(header::CONNECTION, "close")
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+        if let Some(authorization) = &self.authorization {
+            builder = builder.header(header::AUTHORIZATION, authorization);
+        }
+        builder
+            .body(Full::new(Bytes::copy_from_slice(sql.as_bytes())))
+            .map_err(|_| TransportError::Request)
+    }
+}
+
+async fn send_once<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: I,
+    request: Request<Full<Bytes>>,
+    max_body: NonZeroUsize,
+) -> Result<HttpResponse, TransportError> {
+    let io = TokioIo::new(framing::CheckedHead::new(io));
+    let (mut sender, connection) = http1::handshake(io)
+        .await
+        .map_err(|_| TransportError::Response)?;
+    let response = pin!(async {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| TransportError::Response)?;
+        read_response(response, max_body).await
+    });
+    // Keep IO and reply in the same cancellable future. Never pool or retry.
+    match select(pin!(connection), response).await {
+        Either::Left((connection_result, response)) => {
+            connection_result.map_err(|_| TransportError::Response)?;
+            response.await
+        }
+        Either::Right((response, _)) => response,
+    }
+}
+
+async fn read_response(
+    response: Response<Incoming>,
+    max_body: NonZeroUsize,
+) -> Result<HttpResponse, TransportError> {
+    let (parts, mut incoming) = response.into_parts();
+    let singleton = |name: HeaderName| {
+        let all = parts.headers.get_all(name);
+        let mut values = all.iter();
+        let first = values.next().cloned();
+        if values.next().is_some() {
+            return Err(TransportError::AmbiguousResponse);
+        }
+        Ok(first)
+    };
+    let query_id = singleton(QUERY_ID)?;
+    if query_id
+        .as_ref()
+        .is_some_and(|value| value.to_str().is_err())
+    {
+        return Err(TransportError::AmbiguousResponse);
+    }
+    let exception_code = singleton(EXCEPTION_CODE)?;
+    if singleton(header::CONTENT_ENCODING)?
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(TransportError::AmbiguousResponse);
+    }
+    let mut body = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let data = frame
+            .map_err(|_| TransportError::Response)?
+            .into_data()
+            .map_err(|_| TransportError::AmbiguousResponse)?;
+        if data.len() > max_body.get() - body.len() {
+            return Err(TransportError::BodyLimit);
+        }
+        body.extend_from_slice(&data);
+    }
+    Ok(HttpResponse {
+        status: parts.status.as_u16(),
+        query_id,
+        exception_code,
+        body,
+    })
+}
+
+fn tls_host(endpoint: &Url) -> Result<(String, ServerName<'static>), TransportError> {
+    let address = match endpoint.host().ok_or(TransportError::TlsConfig)? {
+        Host::Domain(domain) => {
+            let name =
+                ServerName::try_from(domain.to_owned()).map_err(|_| TransportError::TlsConfig)?;
+            return Ok((domain.to_owned(), name));
+        }
+        Host::Ipv4(address) => IpAddr::V4(address),
+        Host::Ipv6(address) => IpAddr::V6(address),
+    };
+    Ok((address.to_string(), ServerName::IpAddress(address.into())))
+}
+
+fn session_timeout(
+    request: Duration,
+    cancellation: Duration,
+) -> Result<NonZeroU32, TransportError> {
+    if request.is_zero() || cancellation.is_zero() {
+        return Err(TransportError::TimeoutConfig);
+    }
+    request
+        .checked_add(cancellation)
+        .and_then(|budget| budget.as_secs().checked_add(1))
+        .and_then(|seconds| u32::try_from(seconds).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(TransportError::TimeoutConfig)
+}
+
+fn random_uuid() -> Result<ProtocolUuid, TransportError> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| TransportError::Entropy)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let digits = format!("{:032x}", u128::from_be_bytes(bytes));
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &digits[..8],
+        &digits[8..12],
+        &digits[12..16],
+        &digits[16..20],
+        &digits[20..]
+    );
+    Ok(ProtocolUuid::parse(&uuid)?)
+}
