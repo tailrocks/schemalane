@@ -40,13 +40,14 @@ pub(super) struct Token {
     pub(super) range: Range<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Scanner<'a> {
     source: &'a str,
     offset: usize,
     previous: PreviousToken,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PreviousToken {
     Dot,
     Operand,
@@ -60,6 +61,13 @@ impl<'a> Scanner<'a> {
             offset: 0,
             previous: PreviousToken::Other,
         }
+    }
+
+    pub(super) fn at_statement_body(source: &'a str, offset: usize) -> Option<Self> {
+        source.is_char_boundary(offset).then_some(Self {
+            offset,
+            ..Self::new(source)
+        })
     }
 
     pub(super) fn next_token(&mut self) -> Result<Option<Token>, ScanError> {
