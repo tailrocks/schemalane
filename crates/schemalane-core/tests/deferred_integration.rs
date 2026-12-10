@@ -4328,7 +4328,7 @@ fn pending_key_preserves_a_later_not_null_constraint_name() -> TestResult {
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[(
         "V1__names.sql",
-        "CREATE TABLE parent (id int CONSTRAINT u_id_not_null PRIMARY KEY);
+        "CREATE TABLE parent (id int CONSTRAINT u_id_not_null UNIQUE);
          CREATE TABLE u (id int NOT NULL);
          ALTER TABLE u DROP CONSTRAINT u_id_not_null1;",
     )])?;
@@ -4357,6 +4357,8 @@ fn deferral_preserves_native_rejection_of_incompatible_key_attributes() -> TestR
          ALTER TABLE t ADD COLUMN id int NOT NULL NO INHERIT PRIMARY KEY;",
         "CREATE TABLE t (base int);
          ALTER TABLE t ADD COLUMN id int CONSTRAINT t_id_not_null PRIMARY KEY;",
+        "CREATE TABLE t (base int);
+         ALTER TABLE t ADD COLUMN a int PRIMARY KEY, ADD COLUMN b int PRIMARY KEY;",
     ] {
         let (_temp, dir) = migrations(&[("V1__invalid_key.sql", sql)])?;
         runtime.block_on(async {
@@ -4842,6 +4844,45 @@ fn deferred_key_retries_after_its_invalid_index_is_dropped() -> TestResult {
             .apply_deferred(&pool, &ApplyDeferredOptions::new())
             .await?;
         assert!(migrator.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_key_recovery_refuses_the_recorded_index_on_a_renamed_table() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__t.sql",
+        "CREATE TABLE t (id int CONSTRAINT t_pk PRIMARY KEY);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url, 4)?;
+        let runner = migrator(&dir, "app");
+        runner.up_deferred(&pool, &key_policy()).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE UNIQUE INDEX t_pk ON app.t (id);
+                 UPDATE app.flyway_schema_history_deferred
+                 SET index_started = TRUE, resolved_name = 't_pk',
+                     index_oid = 'app.t_pk'::regclass WHERE kind = 'PRIMARY_KEY';
+                 ALTER TABLE app.t RENAME TO old_t;
+                 ALTER INDEX app.t_pk RENAME TO old_t_pk;
+                 CREATE TABLE app.t (id int);",
+            )
+            .await?;
+        let error = runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("retry must preserve ownership of the recorded build");
+        assert!(
+            error
+                .to_string()
+                .contains("belongs to a different relation")
+        );
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
         Ok(())
     })
 }

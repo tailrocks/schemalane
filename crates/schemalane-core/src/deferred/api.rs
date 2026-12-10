@@ -958,6 +958,21 @@ async fn resume_key_constraint(
     let index = match select_key_resume_index(&indexes, index_oid, index_name) {
         Ok(Some(index)) => index,
         Ok(None) => {
+            if let Some(oid) = index_oid
+                && transaction
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class
+                         WHERE oid OPERATOR(pg_catalog.=) $1)",
+                        &[&oid],
+                    )
+                    .await?
+                    .get::<_, bool>(0)
+            {
+                return Err(SchemalaneError::Validation(format!(
+                    "leftover index {index_name} for deferred entry {} belongs to a different relation",
+                    entry.seq
+                )));
+            }
             repository
                 .forget_index_build(&transaction, entry.seq)
                 .await?;
