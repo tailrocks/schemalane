@@ -23,7 +23,7 @@ Schemalane v1 is a forward-only migration toolkit for PostgreSQL and single-node
   - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - PostgreSQL uses tokio-postgres and supports all the formats, modes and commands listed above.
-- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Every command checks `SELECT version()` and accepts only the 26.8 LTS line (`26.8.x`); another line, including a newer non-LTS release, fails with exit code 1 before any write. Clusters, replicated databases and endpoints that route across nodes are not supported, and the backend refuses them. User tables use only local table engines from a closed list. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
+- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Each command opens work and control HTTP sessions on the same server. It checks `SELECT version(), serverUUID()` in both and refuses a UUID mismatch or a version outside 26.8 LTS (`26.8.x`) before any write. Every later request requires its verified session. Clusters, replicated databases, and routing across server processes are unsupported. User tables use only local table engines from a closed list. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
 
 ### 1.2 Out of Scope (v1)
 
@@ -546,7 +546,11 @@ Only a runner that successfully creates and verifies the reserved marker may
 write. It holds the marker across the entire operation, regardless of the
 configured history table. It drops the marker once every submitted write has
 a confirmed outcome and the run has settled. Cancellation or ambiguous writes
-leave the marker for operator reconciliation. The marker records the run ID and `serverUUID()`, and every access asserts that the answering server has that UUID. The backend also refuses a target database that is not Atomic and any replicated history or marker table. Stale markers are never expired
+leave the marker for operator reconciliation. Every write, including release,
+requires the verified work session. The marker records the run ID and
+`serverUUID()`. Every marker access checks that UUID. The backend also refuses a
+target database that is not Atomic and any replicated history or marker table.
+Stale markers are never expired
 or stolen automatically. See the [ClickHouse design](plans/designs/clickhouse.md).
 
 ## 6. History Table (Flyway-Compatible)
