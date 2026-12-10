@@ -85,9 +85,9 @@ All notable changes to Schemalane are documented here.
   non-superuser role, including a DBA or database-owner role the runner has no
   `SET` membership in, is refused: transfer it to a superuser, or grant `SET`
   membership, which also lets the runner alter and drop the table.
-- Change the history owner outside a migration. If a transactional migration
-  moves ownership away from the runner, the history write refuses the change
-  and the migration rolls back.
+- Change the history owner outside a migration. If a migration transfers
+  ownership away from the runner in the same transaction as the history
+  write, the write is refused and that transaction rolls back.
 
 ### Changed
 

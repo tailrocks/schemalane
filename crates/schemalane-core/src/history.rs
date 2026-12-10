@@ -405,8 +405,8 @@ impl HistoryRepository {
                 self.untrusted("the table does not match the Schemalane history table structure")
             );
         }
-        // A migration that moves the history table away from the runner ends here: its write
-        // took the owner's lock. Ownership has to be moved outside a migration.
+        // A migration that transfers ownership before its history write in the same
+        // transaction took the owner's lock, which cannot stabilize the new owner's ACL.
         if !is_owner && lock_mode != "AccessExclusiveLock" {
             return Err(self.untrusted("ownership changed while acquiring the history lock. Retry"));
         }
@@ -543,9 +543,9 @@ impl HistoryRepository {
     /// owns the table takes SHARE UPDATE EXCLUSIVE. Only a delegated owner needs ACCESS
     /// EXCLUSIVE, because GRANT takes only ACCESS SHARE and the checked ACL must stay stable.
     ///
-    /// A transactional migration is not probed again before its history write, so history
-    /// ownership must be moved outside a migration. A migration that moves it away from the
-    /// runner is refused under the weaker lock and rolls back.
+    /// History ownership must stay with the runner in a transaction that obtained the
+    /// owner's lock for the history write. A transfer in that transaction is refused
+    /// under the weaker lock and rolls back.
     fn write_lock_mode(&self) -> (&'static str, &'static str) {
         let owned = match self.owner_seen.load(Ordering::Relaxed) {
             OWNER_IS_RUNNER => true,
