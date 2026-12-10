@@ -10,7 +10,7 @@ use super::{
 use crate::clickhouse::{
     bootstrap::{ProtocolUuid, RequestClass},
     history_definition::history_column_names,
-    literal_insert_layout::proves_plain_insert_layout,
+    literal_insert_layout::{PlainStorageOrder, verify_plain_storage},
     marker_catalog::backquoted,
 };
 
@@ -21,6 +21,7 @@ pub(in crate::clickhouse) enum StorageObservation {
         has_triggered_views: bool,
         has_column_expressions: bool,
         columns: Vec<LiveHistoryColumn>,
+        order: Option<PlainStorageOrder>,
     },
 }
 
@@ -28,6 +29,7 @@ pub(in crate::clickhouse) enum StorageObservation {
 pub(in crate::clickhouse) enum StoragePrivilege {
     Insert,
     DropTable,
+    CreateTable,
 }
 
 #[derive(Deserialize)]
@@ -155,8 +157,10 @@ impl<'target> BoundTransport<'target> {
         }
         let has_triggered_views = !row.dependencies_table.is_empty();
         let has_column_expressions = columns.iter().any(LiveHistoryColumn::has_expression);
-        if matches!(privilege, StoragePrivilege::Insert)
-            && !has_triggered_views
+        let order = if matches!(
+            privilege,
+            StoragePrivilege::Insert | StoragePrivilege::CreateTable
+        ) && !has_triggered_views
             && !has_column_expressions
         {
             let sql = format!("SHOW CREATE TABLE {qualified} FORMAT JSON");
@@ -164,20 +168,29 @@ impl<'target> BoundTransport<'target> {
             let definitions = response
                 .completed()
                 .read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
-            if !matches!(
-                definitions.as_slice(),
-                [definition] if proves_plain_insert_layout(
-                    &definition.statement, self.database(), target, &uuid, &row.engine, &columns,
-                )
-            ) {
+            let [definition] = definitions.as_slice() else {
                 return Err(TransportError::WriteCatalogTarget);
-            }
-        }
+            };
+            Some(
+                verify_plain_storage(
+                    &definition.statement,
+                    self.database(),
+                    target,
+                    &uuid,
+                    &row.engine,
+                    &columns,
+                )
+                .ok_or(TransportError::WriteCatalogTarget)?,
+            )
+        } else {
+            None
+        };
         Ok(StorageObservation::Local {
             uuid,
             has_triggered_views,
             has_column_expressions,
             columns,
+            order,
         })
     }
 
@@ -190,6 +203,7 @@ impl<'target> BoundTransport<'target> {
         let action = match privilege {
             StoragePrivilege::Insert => "INSERT",
             StoragePrivilege::DropTable => "DROP TABLE",
+            StoragePrivilege::CreateTable => "CREATE TABLE, SHOW COLUMNS",
         };
         let sql = format!(
             "CHECK GRANT {action} ON {}.{}",

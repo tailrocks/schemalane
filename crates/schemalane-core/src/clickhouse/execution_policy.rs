@@ -1,4 +1,5 @@
 use super::{
+    create_policy::{CreateError, PlainCreate, check_plain_create},
     drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
     insert_policy::{InsertPrefix, InsertPrefixError, check_insert_prefix},
     policy::{FamilyError, StatementFamily, classify_families},
@@ -14,6 +15,7 @@ pub(super) struct StatementShape<'sql> {
 
 pub(super) enum OperationShape<'sql> {
     Insert(InsertPrefix<'sql>),
+    Create(PlainCreate<'sql>),
     Drop(DropSyntax<'sql>),
     Move(Vec<TableMove<'sql>>),
 }
@@ -24,6 +26,13 @@ pub(super) enum ShapeError {
     Family(#[from] FamilyError),
     #[error("unsupported ClickHouse write shape in statement {ordinal} at byte {offset}")]
     Unsupported { ordinal: usize, offset: usize },
+    #[error("invalid ClickHouse CREATE TABLE in statement {ordinal} at byte {offset}")]
+    Create {
+        ordinal: usize,
+        offset: usize,
+        #[source]
+        source: CreateError,
+    },
     #[error("invalid ClickHouse INSERT in statement {ordinal} at byte {offset}")]
     Insert {
         ordinal: usize,
@@ -72,6 +81,15 @@ pub(super) fn parse_known_write_shapes<'sql>(
                     insert.check_body_boundaries().map_err(insert_error)?;
                     OperationShape::Insert(insert)
                 }
+                StatementFamily::CreateTable => {
+                    OperationShape::Create(check_plain_create(sql, database, history).map_err(
+                        |source| ShapeError::Create {
+                            ordinal,
+                            offset,
+                            source,
+                        },
+                    )?)
+                }
                 StatementFamily::DropTable
                 | StatementFamily::DropView
                 | StatementFamily::DropDictionary
@@ -96,7 +114,6 @@ pub(super) fn parse_known_write_shapes<'sql>(
                 StatementFamily::AlterTable
                 | StatementFamily::CreateDictionary
                 | StatementFamily::CreateMaterializedView
-                | StatementFamily::CreateTable
                 | StatementFamily::CreateView => {
                     return Err(ShapeError::Unsupported { ordinal, offset });
                 }

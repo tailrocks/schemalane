@@ -9,11 +9,13 @@ use super::{
 };
 use crate::CancelToken;
 use crate::clickhouse::{
+    create_policy::PlainCreate,
     drop_policy::{DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
     history_definition::LiveHistoryColumn,
     insert_policy::{InsertPrefixError, LiteralTypeError},
+    literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
     response::ResponseError,
     transport::{StorageObservation, StoragePrivilege, TransportError},
@@ -29,6 +31,7 @@ struct StorageWrite<'sql> {
     sql: String,
     targets: Vec<ExpectedStorageTarget<'sql>>,
     privilege: StoragePrivilege,
+    created: Option<PlainCreate<'sql>>,
 }
 
 struct ExpectedStorageTarget<'sql> {
@@ -40,6 +43,7 @@ struct ExpectedStorageTarget<'sql> {
 struct StorageTargetEvidence {
     uuid: ProtocolUuid,
     columns: Vec<LiveHistoryColumn>,
+    order: Option<PlainStorageOrder>,
 }
 
 impl<'target> HeldMarker<'target> {
@@ -58,6 +62,7 @@ impl<'target> HeldMarker<'target> {
         }
         let shapes = parse_known_write_shapes(source, self.bound.database(), history)?;
         let mut names_removed = HashSet::new();
+        let mut names_created = HashSet::new();
         let mut statements = Vec::with_capacity(shapes.len());
         self.require_storage_write_marker(cancel).await?;
         for shape in shapes {
@@ -65,13 +70,56 @@ impl<'target> HeldMarker<'target> {
                 .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
             let statement = match shape.operation {
                 OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
+                    if syntax
+                        .targets
+                        .iter()
+                        .any(|target| names_created.contains(target))
+                    {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    }
                     self.plan_storage_drop(syntax, &mut names_removed, history, ordinal, cancel)
                         .await?
+                }
+                OperationShape::Create(create) => {
+                    if names_removed.contains(&create.table)
+                        || !names_created.insert(create.table.clone())
+                    {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    }
+                    let expected = self
+                        .preflight_storage_target(
+                            &create.table,
+                            history,
+                            ordinal,
+                            StoragePrivilege::CreateTable,
+                            cancel,
+                        )
+                        .await?;
+                    if expected.is_some() {
+                        return Err(StorageWriteError::TargetChanged {
+                            ordinal,
+                            name: create.table.into_owned(),
+                        });
+                    }
+                    let sql = create.qualified_sql(self.bound.database());
+                    StorageWrite {
+                        ordinal,
+                        sql,
+                        targets: vec![ExpectedStorageTarget {
+                            name: create.table.clone(),
+                            expected: None,
+                        }],
+                        privilege: StoragePrivilege::CreateTable,
+                        created: Some(create),
+                    }
                 }
                 OperationShape::Insert(insert) => {
                     let insert = insert
                         .into_literal_values()
                         .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+                    if names_created.contains(&insert.table) {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    }
                     if names_removed.contains(&insert.table) {
                         return Err(StorageWriteError::TargetChanged {
                             ordinal,
@@ -104,6 +152,7 @@ impl<'target> HeldMarker<'target> {
                             expected: Some(expected),
                         }],
                         privilege: StoragePrivilege::Insert,
+                        created: None,
                     }
                 }
                 _ => return Err(StorageWriteError::Unsupported(shape.ordinal)),
@@ -166,6 +215,7 @@ impl<'target> HeldMarker<'target> {
             sql: format!("DROP TABLE {condition}{names} SYNC"),
             targets,
             privilege: StoragePrivilege::DropTable,
+            created: None,
         })
     }
 
@@ -237,8 +287,13 @@ impl<'target> HeldMarker<'target> {
                 has_triggered_views: false,
                 has_column_expressions,
                 columns,
-            } if !matches!(privilege, StoragePrivilege::Insert) || !has_column_expressions => {
-                Ok(Some(StorageTargetEvidence { uuid, columns }))
+                order,
+            } if matches!(privilege, StoragePrivilege::DropTable) || !has_column_expressions => {
+                Ok(Some(StorageTargetEvidence {
+                    uuid,
+                    columns,
+                    order,
+                }))
             }
             StorageObservation::Local { .. } => Err(StorageWriteError::TargetChanged {
                 ordinal,
@@ -294,6 +349,28 @@ impl<'target> PendingStorageWrites<'target, '_> {
                         .await
                         .map_err(|source| StorageWriteError::Settlement { ordinal, source })?;
                     return Err(StorageWriteError::Write { ordinal, source });
+                }
+            }
+            if let Some(create) = statement.created {
+                let observed = marker
+                    .observe_write_target(
+                        &create.table,
+                        history,
+                        ordinal,
+                        StoragePrivilege::CreateTable,
+                        cancel,
+                    )
+                    .await?;
+                if !observed.as_ref().is_some_and(|target| {
+                    target
+                        .order
+                        .as_ref()
+                        .is_some_and(|order| create.confirms_layout(&target.columns, order))
+                }) {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: create.table.into_owned(),
+                    });
                 }
             }
             if matches!(statement.privilege, StoragePrivilege::DropTable) {

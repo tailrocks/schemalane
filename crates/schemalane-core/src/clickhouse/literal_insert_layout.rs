@@ -6,8 +6,15 @@ use super::{
     scanner::TokenKind::{Number, StringLiteral, Symbol, Word},
 };
 
-/// Prove that the persisted object matches live columns and admits no stored write expressions.
-pub(super) fn proves_plain_insert_layout(
+#[derive(PartialEq, Eq)]
+pub(super) enum PlainStorageOrder {
+    NoOrder,
+    Empty,
+    Column(String),
+}
+
+#[cfg(test)]
+fn proves_plain_insert_layout(
     sql: &str,
     database: &str,
     target: &str,
@@ -15,17 +22,18 @@ pub(super) fn proves_plain_insert_layout(
     engine: &str,
     columns: &[LiveHistoryColumn],
 ) -> bool {
-    prove_layout(sql, database, target, uuid, engine, columns).is_some()
+    verify_plain_storage(sql, database, target, uuid, engine, columns).is_some()
 }
 
-fn prove_layout(
+/// Verify the persisted object, live columns and closed storage layout for a checked write.
+pub(super) fn verify_plain_storage(
     sql: &str,
     database: &str,
     target: &str,
     uuid: &ProtocolUuid,
     engine: &str,
     columns: &[LiveHistoryColumn],
-) -> Option<()> {
+) -> Option<PlainStorageOrder> {
     let tokens = lexemes(sql).ok()?;
     let [
         (Word, "CREATE"),
@@ -82,23 +90,27 @@ fn prove_layout(
         .strip_prefix(&[(Symbol, "("), (Symbol, ")")])
         .unwrap_or(storage);
     match engine {
-        "Null" | "Log" | "TinyLog" | "StripeLog" => storage.is_empty().then_some(()),
+        "Null" | "Log" | "TinyLog" | "StripeLog" => {
+            storage.is_empty().then_some(PlainStorageOrder::NoOrder)
+        }
         "MergeTree" => {
             let [(Word, "ORDER"), (Word, "BY"), order @ ..] = storage else {
                 return None;
             };
-            let remaining = match order {
-                [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..] => rest,
-                [key, rest @ ..]
-                    if columns
+            let (key, remaining) = match order {
+                [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..] => {
+                    (PlainStorageOrder::Empty, rest)
+                }
+                [key, rest @ ..] => {
+                    let column = columns
                         .iter()
-                        .any(|column| identifier_is(*key, column.name())) =>
-                {
-                    rest
+                        .find(|column| identifier_is(*key, column.name()))?;
+                    (PlainStorageOrder::Column(column.name().to_owned()), rest)
                 }
                 _ => return None,
             };
-            check_storage_settings(remaining)
+            check_storage_settings(remaining)?;
+            Some(key)
         }
         _ => None,
     }

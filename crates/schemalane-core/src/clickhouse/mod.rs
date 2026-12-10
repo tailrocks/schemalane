@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod bootstrap;
 #[cfg(test)]
+mod create_policy;
+#[cfg(test)]
 mod database_catalog;
 #[cfg(test)]
 mod drop_policy;
