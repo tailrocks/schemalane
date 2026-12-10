@@ -23,7 +23,7 @@ Schemalane v1 is a forward-only migration toolkit for PostgreSQL and single-node
   - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - PostgreSQL uses tokio-postgres and supports all the formats, modes and commands listed above.
-- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Every command checks `SELECT version()` and accepts only the 26.8 LTS line (`26.8.x`); another line, including a newer non-LTS release, fails with exit code 1 before any write. Clusters, replicated databases and endpoints that route across nodes are not supported, and the backend refuses them. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
+- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Every command checks `SELECT version()` and accepts only the 26.8 LTS line (`26.8.x`); another line, including a newer non-LTS release, fails with exit code 1 before any write. Clusters, replicated databases and endpoints that route across nodes are not supported, and the backend refuses them. User tables use only local table engines from a closed list. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
 
 ### 1.2 Out of Scope (v1)
 
@@ -385,7 +385,7 @@ and non-transactional statements in one file is rejected with exit code 7,
 matching Flyway's `mixed=false` default.
 
 ClickHouse SQL migrations are non-transactional. Schemalane splits the file with
-a ClickHouse lexer and checks every statement against a closed allow-list of statement and `ALTER` kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`. Any `ALTER` can queue a mutation, so the run waits for every `ALTER` to settle before the next statement. It
+a ClickHouse lexer and checks every statement against a closed allow-list of statement, `ALTER` and table-engine kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`. Any `ALTER` can queue a mutation, so the run waits for every `ALTER` to settle before the next statement. It
 confirms an unsuccessful history row before the first statement and confirms
 success after every statement completes. A failed or interrupted file can
 leave an applied prefix. A later `up` may replay an unchanged file declared
@@ -686,7 +686,7 @@ the same default table name, Flyway columns, rank ordering, and checksum
 algorithm. Reads and writers validate the table layout. One unsuccessful row
 records the start of a version. The runner confirms the synchronous insert
 before executing any SQL and confirms the synchronous success update after all
-statements. The history table is created with `fsync_after_insert`, `fsync_part_directory`, `min_rows_to_fsync_after_merge = 1` and `number_of_free_entries_in_pool_to_execute_mutation = 0`, so that a mutated part is durable and the success update is not postponed by a busy background pool. Every open validates the engine, columns, sorting key and these settings. The runner pins synchronous execution settings for all writes.
+statements. The history table is created with `fsync_after_insert`, `fsync_part_directory`, `min_rows_to_fsync_after_merge = 1` and `number_of_free_entries_in_pool_to_execute_mutation = 0`, so that a mutated part is durable and the success update is not postponed by a busy background pool. Every open validates the engine, columns, sorting key and these settings, and refuses a table or column TTL. The runner pins synchronous execution settings for all writes.
 If the success mutation returns an error or its acknowledgement is uncertain,
 the runner retains the catalog marker until the mutation has settled on the
 server.
@@ -796,7 +796,8 @@ ClickHouse `fresh` keeps the target database and its catalog marker in place.
 Under the same lock as `up`, validate history and preflight every file and
 target object. Synchronously drop only supported objects and migration history
 inside the dedicated database, then recreate history and apply the files.
-Refuse unsupported or external dependencies and unfinished history before any
+Refuse unsupported or external dependencies, including objects in other
+databases that read the target database, and unfinished history before any
 drop. If cleanup starts and the command fails, retain the marker for explicit
 recovery. Views, dictionaries and tables drop in the topological order of the
 dependencies that `system.tables` reports. A cycle or a dependency outside the
