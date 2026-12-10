@@ -53,9 +53,20 @@ pub(super) enum InsertPrefixError {
     NonLiteralValues(usize),
 }
 
+/// Check a local INSERT target and body boundaries without a catalog lookup.
+pub(super) fn check_insert_boundaries<'a>(
+    sql: &'a str,
+    database: &str,
+    history_table: &str,
+) -> Result<InsertPrefix<'a>, InsertPrefixError> {
+    let insert = check_insert_prefix(sql, database, history_table)?;
+    insert.check_body_boundaries()?;
+    Ok(insert)
+}
+
 /// Resolve the direct target and input introducer of a single `INSERT`.
 /// Statement-body validation and catalog checks are required before execution.
-pub(super) fn check_insert_prefix<'a>(
+fn check_insert_prefix<'a>(
     sql: &'a str,
     database: &str,
     history_table: &str,
@@ -118,7 +129,7 @@ impl InsertPrefix<'_> {
     /// Check boundaries and inline input in the exact statement used to resolve this prefix.
     /// Clause, source, and catalog policy are still required.
     /// Use `map(...)` when a map literal starts with a bare word and a colon.
-    pub(super) fn check_body_boundaries(&self) -> Result<(), InsertPrefixError> {
+    fn check_body_boundaries(&self) -> Result<(), InsertPrefixError> {
         let mut lexer = Scanner::at_statement_body(self.sql, self.data_offset)
             .ok_or(InsertPrefixError::Unsupported(self.data_offset))?;
         let mut closers = Vec::new();

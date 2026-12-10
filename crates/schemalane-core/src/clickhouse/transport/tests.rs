@@ -6395,6 +6395,7 @@ fn assert_read_only_storage(
             assert_eq!(first.family, StatementFamily::CreateTable);
             assert_eq!(first.statement.ordinal, 1);
             assert_eq!(&file.sql[first.statement.range.clone()], sql);
+            assert_dry_run_insert_boundaries(&observation, &migrations[0]);
         }
         StorageReadOnlyProbe::Busy | StorageReadOnlyProbe::BusyWithEarlierFailure => {
             let observation = result.unwrap();
@@ -6406,11 +6407,21 @@ fn assert_read_only_storage(
                 assert_eq!(in_progress.version.as_deref(), Some("2"));
                 assert_eq!(in_progress.script, "V2__drop.sql");
                 assert_eq!(status.report.summary.failed, 1);
-                assert!(
-                    matches!(observation.validate(migrations), Err(ReadOnlyError::Validation(
-                    SchemalaneError::FailedHistory(script)
-                )) if script == "V1__ready.sql")
-                );
+                let validation = observation.validate(migrations).unwrap_err();
+                assert!(matches!(
+                    &validation,
+                    ReadOnlyError::InProgress { script, run_id, earlier_failures }
+                    if script == "V2__drop.sql" && run_id == OTHER_MARKER_RUN
+                        && earlier_failures == &["V1__ready.sql"]
+                ));
+                let message = validation.to_string();
+                assert!(message.contains(OTHER_MARKER_RUN));
+                assert!(message.contains("V1__ready.sql"));
+                assert!(matches!(
+                    observation.dry_run(migrations),
+                    Err(ReadOnlyError::InProgress { run_id, earlier_failures, .. })
+                    if run_id == OTHER_MARKER_RUN && earlier_failures == ["V1__ready.sql"]
+                ));
             } else {
                 assert_eq!(in_progress.installed_rank, 1);
                 assert_eq!(in_progress.version.as_deref(), Some("1"));
@@ -6437,6 +6448,62 @@ fn assert_read_only_storage(
             assert!(matches!(result, Err(ReadOnlyError::Changed)));
         }
     }
+}
+
+fn assert_dry_run_insert_boundaries(
+    observation: &crate::clickhouse::read_only::ReadOnlyObservation,
+    migration: &crate::discovery::DiscoveredMigration,
+) {
+    use crate::{
+        clickhouse::{insert_policy::InsertPrefixError, read_only::ReadOnlyError},
+        discovery::MigrationSource,
+    };
+
+    for (sql, inline_input) in [
+        (
+            "DROP TABLE changes;\nINSERT INTO changes FORMAT CSV\n1",
+            false,
+        ),
+        (
+            "DROP TABLE changes;\nINSERT INTO changes SELECT v FROM input('v UInt8') FORMAT CSV\n1",
+            true,
+        ),
+    ] {
+        let mut file = migration.clone();
+        let MigrationSource::SqlFile { content, .. } = &mut file.source else {
+            panic!("expected SQL fixture");
+        };
+        *content = sql.to_owned();
+        file.checksum =
+            Some(crate::checksum::calculate_checksum(&file.script, sql.as_bytes()).unwrap());
+        let inserted = sql.find("INSERT").unwrap();
+        assert!(matches!(
+            observation.dry_run(&[file]),
+            Err(ReadOnlyError::Insert { script, ordinal: 2, offset, source })
+            if script == "V1__ready.sql" && offset == inserted &&
+               if inline_input {
+                   matches!(source, InsertPrefixError::InlineInput(_))
+               } else {
+                   matches!(source, InsertPrefixError::Unsupported(_))
+               }
+        ));
+    }
+
+    let mut file = migration.clone();
+    let sql = "INSERT INTO changes VALUES ('FORMAT CSV;')";
+    let MigrationSource::SqlFile { content, .. } = &mut file.source else {
+        panic!("expected SQL fixture");
+    };
+    *content = sql.to_owned();
+    file.checksum =
+        Some(crate::checksum::calculate_checksum(&file.script, sql.as_bytes()).unwrap());
+    let files = [file];
+    let plan = observation.dry_run(&files).unwrap();
+    assert_eq!(plan[0].statements.len(), 1);
+    assert_eq!(
+        &plan[0].sql[plan[0].statements[0].statement.range.clone()],
+        sql
+    );
 }
 
 #[test]

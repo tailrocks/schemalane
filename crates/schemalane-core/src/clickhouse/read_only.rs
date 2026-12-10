@@ -5,8 +5,9 @@ use futures_util::future::{Either, select};
 use super::{
     bootstrap::ProtocolUuid,
     history_contents::{HistoryRecord, HistorySnapshot},
+    insert_policy::{InsertPrefixError, check_insert_boundaries},
     marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker},
-    policy::{ClassifiedStatement, FamilyError, classify_families},
+    policy::{ClassifiedStatement, FamilyError, StatementFamily, classify_families},
     reconciliation::{
         SelectedFile, local_sql_files, select_pending_files, shared_history_row,
         validate_applied_versions, validate_history_shape,
@@ -55,8 +56,15 @@ pub(super) enum ReadOnlyError {
     Read(#[source] TransportError),
     #[error("ClickHouse marker or history changed during the read")]
     Changed,
-    #[error("ClickHouse migration {script:?} may be in progress under marker {run_id}")]
-    InProgress { script: String, run_id: String },
+    #[error(
+        "ClickHouse migration {script:?} may be in progress under marker {run_id}{context}",
+        context = earlier_failure_context(.earlier_failures)
+    )]
+    InProgress {
+        script: String,
+        run_id: String,
+        earlier_failures: Vec<String>,
+    },
     #[error(transparent)]
     Validation(#[from] SchemalaneError),
     #[error("could not read ClickHouse statements in {script:?}")]
@@ -64,6 +72,14 @@ pub(super) enum ReadOnlyError {
         script: String,
         #[source]
         source: FamilyError,
+    },
+    #[error("invalid ClickHouse INSERT in {script:?}, statement {ordinal} at byte {offset}")]
+    Insert {
+        script: String,
+        ordinal: usize,
+        offset: usize,
+        #[source]
+        source: InsertPrefixError,
     },
 }
 
@@ -198,6 +214,22 @@ impl ReadOnlyObservation {
                         script: script.to_owned(),
                         source,
                     })?;
+                for statement in &statements {
+                    if statement.family == StatementFamily::Insert {
+                        let span = &statement.statement;
+                        check_insert_boundaries(
+                            &file.source[span.range.clone()],
+                            &self.database,
+                            &self.history_name,
+                        )
+                        .map_err(|source| ReadOnlyError::Insert {
+                            script: script.to_owned(),
+                            ordinal: span.ordinal,
+                            offset: span.range.start,
+                            source,
+                        })?;
+                    }
+                }
                 Ok(DryRunFile {
                     script,
                     sql: file.source,
@@ -212,15 +244,34 @@ impl ReadOnlyObservation {
         migrations: &'sql [DiscoveredMigration],
     ) -> Result<Vec<SelectedFile<'sql>>, ReadOnlyError> {
         let files = local_sql_files(migrations)?;
-        if let Some((row, run_id)) = self.active_row()
-            && self.rows().iter().filter(|row| !row.success).count() == 1
-        {
+        // A trailing in-progress row takes precedence in validation. Keep
+        // earlier failed scripts in the error and in the status report.
+        if let Some((row, run_id)) = self.active_row() {
             validate_history_shape(self.rows())?;
             return Err(ReadOnlyError::InProgress {
                 script: row.script.clone(),
                 run_id: run_id.as_str().to_owned(),
+                earlier_failures: self
+                    .rows()
+                    .iter()
+                    .filter(|earlier| {
+                        !earlier.success && earlier.installed_rank < row.installed_rank
+                    })
+                    .map(|earlier| earlier.script.clone())
+                    .collect(),
             });
         }
         Ok(select_pending_files(files, migrations, self.rows())?)
+    }
+}
+
+fn earlier_failure_context(earlier_failures: &[String]) -> String {
+    if earlier_failures.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". Earlier migrations are still failed ({})",
+            earlier_failures.join(", ")
+        )
     }
 }

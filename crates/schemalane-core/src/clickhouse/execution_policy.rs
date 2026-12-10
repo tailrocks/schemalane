@@ -2,7 +2,7 @@ use super::{
     alter_policy::{TableComment, TableCommentError, check_table_comment},
     create_policy::{CreateError, PlainCreate, check_plain_create},
     drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
-    insert_policy::{InsertPrefix, InsertPrefixError, check_insert_prefix},
+    insert_policy::{InsertPrefix, InsertPrefixError, check_insert_boundaries},
     policy::{FamilyError, StatementFamily, classify_families},
     rename_policy::{RenameSyntaxError, TableMove, check_rename_syntax},
 };
@@ -86,8 +86,7 @@ pub(super) fn parse_known_write_shapes<'sql>(
                         source,
                     };
                     let insert =
-                        check_insert_prefix(sql, database, history).map_err(insert_error)?;
-                    insert.check_body_boundaries().map_err(insert_error)?;
+                        check_insert_boundaries(sql, database, history).map_err(insert_error)?;
                     OperationShape::Insert(insert)
                 }
                 StatementFamily::AlterTable => {
