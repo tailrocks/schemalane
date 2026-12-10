@@ -4,11 +4,13 @@ use serde::Deserialize;
 use tokio::time::timeout;
 
 use super::{
-    BoundTransport, CatalogGrant, CheckedPost, HistoryIdentity, LiveHistoryColumn, TransportError,
+    BoundTransport, CatalogGrant, CheckedPost, CreateDefinition, HistoryIdentity,
+    LiveHistoryColumn, TransportError,
 };
 use crate::clickhouse::{
     bootstrap::{ProtocolUuid, RequestClass},
     history_definition::history_column_names,
+    literal_insert_layout::proves_plain_insert_layout,
     marker_catalog::backquoted,
 };
 
@@ -59,6 +61,7 @@ impl<'target> BoundTransport<'target> {
         &mut self,
         target: &str,
         history: &str,
+        privilege: StoragePrivilege,
         ordinal: u32,
     ) -> Result<StorageObservation, TransportError> {
         if target.is_empty()
@@ -106,7 +109,7 @@ impl<'target> BoundTransport<'target> {
             match (rows.as_slice(), exists.as_slice()) {
                 ([], [CatalogGrant { result: 0 }]) => Ok(StorageObservation::Vacant),
                 ([row], [CatalogGrant { result: 1 }]) => {
-                    self.prove_local_write_storage(row, target, &qualified, ordinal).await
+                    self.prove_local_write_storage(row, target, privilege, ordinal).await
                 }
                 _ => Err(TransportError::WriteCatalogTarget),
             }
@@ -117,7 +120,7 @@ impl<'target> BoundTransport<'target> {
         &mut self,
         row: &StorageCatalogRow,
         target: &str,
-        qualified: &str,
+        privilege: StoragePrivilege,
         ordinal: u32,
     ) -> Result<StorageObservation, TransportError> {
         if !is_local_storage_engine(&row.engine)
@@ -132,6 +135,7 @@ impl<'target> BoundTransport<'target> {
         }
         let uuid =
             ProtocolUuid::parse(&row.table_uuid).map_err(|_| TransportError::WriteCatalogTarget)?;
+        let qualified = format!("{}.{}", backquoted(self.database()), backquoted(target));
         self.require_write_catalog_grant(
             &format!("CHECK GRANT SHOW COLUMNS ON {qualified}"),
             ordinal,
@@ -148,10 +152,30 @@ impl<'target> BoundTransport<'target> {
         {
             return Err(TransportError::WriteCatalogTarget);
         }
+        let has_triggered_views = !row.dependencies_table.is_empty();
+        let has_column_expressions = columns.iter().any(LiveHistoryColumn::has_expression);
+        if matches!(privilege, StoragePrivilege::Insert)
+            && !has_triggered_views
+            && !has_column_expressions
+        {
+            let sql = format!("SHOW CREATE TABLE {qualified} FORMAT JSON");
+            let (response, id) = self.prepare_show_create(ordinal)?.send_once(&sql).await?;
+            let definitions = response
+                .completed()
+                .read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
+            if !matches!(
+                definitions.as_slice(),
+                [definition] if proves_plain_insert_layout(
+                    &definition.statement, self.database(), target, &uuid, &row.engine, &columns,
+                )
+            ) {
+                return Err(TransportError::WriteCatalogTarget);
+            }
+        }
         Ok(StorageObservation::Local {
             uuid,
-            has_triggered_views: !row.dependencies_table.is_empty(),
-            has_column_expressions: columns.iter().any(LiveHistoryColumn::has_expression),
+            has_triggered_views,
+            has_column_expressions,
         })
     }
 

@@ -208,7 +208,10 @@ impl<'target> HeldMarker<'target> {
     ) -> Result<Option<ProtocolUuid>, StorageWriteError> {
         let observation = match select(
             pin!(cancel.cancelled()),
-            pin!(self.bound.observe_storage_target(name, history, ordinal)),
+            pin!(
+                self.bound
+                    .observe_storage_target(name, history, privilege, ordinal)
+            ),
         )
         .await
         {

@@ -13,6 +13,8 @@ mod history_definition;
 #[cfg(test)]
 mod insert_policy;
 #[cfg(test)]
+mod literal_insert_layout;
+#[cfg(test)]
 mod marker_catalog;
 #[cfg(test)]
 mod marker_lock;

@@ -1,0 +1,176 @@
+use std::collections::HashSet;
+
+use super::{
+    bootstrap::ProtocolUuid,
+    history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
+    scanner::TokenKind::{Number, StringLiteral, Symbol, Word},
+};
+
+/// Prove that the persisted object matches live columns and admits no stored write expressions.
+pub(super) fn proves_plain_insert_layout(
+    sql: &str,
+    database: &str,
+    target: &str,
+    uuid: &ProtocolUuid,
+    engine: &str,
+    columns: &[LiveHistoryColumn],
+) -> bool {
+    prove_layout(sql, database, target, uuid, engine, columns).is_some()
+}
+
+fn prove_layout(
+    sql: &str,
+    database: &str,
+    target: &str,
+    uuid: &ProtocolUuid,
+    engine: &str,
+    columns: &[LiveHistoryColumn],
+) -> Option<()> {
+    let tokens = lexemes(sql).ok()?;
+    let [
+        (Word, "CREATE"),
+        (Word, "TABLE"),
+        db,
+        (Symbol, "."),
+        name,
+        (Word, "UUID"),
+        (StringLiteral, encoded_uuid),
+        (Symbol, "("),
+        rest @ ..,
+    ] = tokens.as_slice()
+    else {
+        return None;
+    };
+    let uuid_from_statement =
+        ProtocolUuid::parse(encoded_uuid.strip_prefix('\'')?.strip_suffix('\'')?).ok()?;
+    if !identifier_is(*db, database)
+        || !identifier_is(*name, target)
+        || &uuid_from_statement != uuid
+    {
+        return None;
+    }
+    let mut tail = rest;
+    let mut declared = columns.iter().peekable();
+    while let Some(column) = declared.next() {
+        let [declared_name, remainder @ ..] = tail else {
+            return None;
+        };
+        if !identifier_is(*declared_name, column.name()) || column.has_expression() {
+            return None;
+        }
+        let kind = lexemes(column.type_name()).ok()?;
+        tail = remainder.strip_prefix(kind.as_slice())?;
+        if declared.peek().is_some() {
+            tail = tail.strip_prefix(&[(Symbol, ",")])?;
+        }
+    }
+
+    let [
+        (Symbol, ")"),
+        (Word, "ENGINE"),
+        (Symbol, "="),
+        (Word, declared_engine),
+        storage @ ..,
+    ] = tail
+    else {
+        return None;
+    };
+    if *declared_engine != engine {
+        return None;
+    }
+    let storage = storage
+        .strip_prefix(&[(Symbol, "("), (Symbol, ")")])
+        .unwrap_or(storage);
+    match engine {
+        "Memory" | "Null" | "Log" | "TinyLog" | "StripeLog" => storage.is_empty().then_some(()),
+        "MergeTree" => {
+            let [(Word, "ORDER"), (Word, "BY"), order @ ..] = storage else {
+                return None;
+            };
+            let remaining = match order {
+                [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..] => rest,
+                [key, rest @ ..]
+                    if columns
+                        .iter()
+                        .any(|column| identifier_is(*key, column.name())) =>
+                {
+                    rest
+                }
+                _ => return None,
+            };
+            check_storage_settings(remaining)
+        }
+        _ => None,
+    }
+}
+
+fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
+    if tokens.is_empty() {
+        return Some(());
+    }
+    tokens = tokens.strip_prefix(&[(Word, "SETTINGS")])?;
+    let mut seen = HashSet::new();
+    loop {
+        let [(Word, name), (Symbol, "="), (Number, value), rest @ ..] = tokens else {
+            return None;
+        };
+        if !matches!(
+            *name,
+            "index_granularity" | "non_replicated_deduplication_window"
+        ) || !seen.insert(*name)
+            || value.parse::<u64>().ok().is_none()
+        {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some(());
+        }
+        tokens = rest.strip_prefix(&[(Symbol, ",")])?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveHistoryColumn, ProtocolUuid, proves_plain_insert_layout};
+
+    #[test]
+    fn verifies_exact_identity_and_refuses_stored_write_expressions() {
+        let uuid = ProtocolUuid::parse("851b95f7-4867-40fc-8108-f8960f468233").unwrap();
+        let columns: Vec<LiveHistoryColumn> = serde_json::from_value(serde_json::json!([{
+            "name": "value", "type": "Int32", "default_type": "", "default_expression": "",
+            "comment": "", "codec_expression": "", "ttl_expression": "",
+        }]))
+        .unwrap();
+        let prefix = "CREATE TABLE `events`.`changes` UUID '851b95f7-4867-40fc-8108-f8960f468233'";
+        let prove = |columns_and_storage| {
+            let sql = format!("{prefix} {columns_and_storage}");
+            proves_plain_insert_layout(&sql, "events", "changes", &uuid, "MergeTree", &columns)
+        };
+        assert!(prove(
+            "(`value` Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 100"
+        ));
+        for unsupported in [
+            "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",
+            "(value Int32, INDEX value_idx value TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY value",
+            "(value Int32, PROJECTION extra (SELECT value)) ENGINE = MergeTree ORDER BY value",
+            "(value Int32) ENGINE = MergeTree PARTITION BY value ORDER BY value",
+            "(value Int32) ENGINE = MergeTree ORDER BY abs(value)",
+            "(value Int32) ENGINE = MergeTree ORDER BY missing",
+            "(value Int32) ENGINE = MergeTree ORDER BY value TTL date + INTERVAL 1 DAY",
+            "(value Int32 DEFAULT 1) ENGINE = MergeTree ORDER BY value",
+            "(value Int64) ENGINE = MergeTree ORDER BY value",
+        ] {
+            assert!(!prove(unsupported), "{unsupported}");
+        }
+        let wrong_uuid = ProtocolUuid::parse("795d1180-e51c-4d1a-8396-eb181f34bf63").unwrap();
+        let sql = format!("{prefix} (value Int32) ENGINE = MergeTree ORDER BY tuple()");
+        assert!(!proves_plain_insert_layout(
+            &sql,
+            "events",
+            "changes",
+            &wrong_uuid,
+            "MergeTree",
+            &columns
+        ));
+    }
+}

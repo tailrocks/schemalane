@@ -37,6 +37,8 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("timeout_overflow_mode", "throw"),
     ("run_query_in_background", "0"),
     ("async_insert", "0"),
+    ("deduplicate_insert", "disable"),
+    ("deduplicate_insert_select", "disable"),
     ("parallel_distributed_insert_select", "0"),
     ("enable_parallel_replicas", "0"),
     ("automatic_parallel_replicas_mode", "0"),

@@ -43,7 +43,7 @@ const COLUMN_TYPES: &[&str] = &[
     "Bool",
 ];
 
-type Lexeme<'a> = (TokenKind, &'a str);
+pub(super) type Lexeme<'a> = (TokenKind, &'a str);
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum HistoryDefinitionError {
@@ -104,6 +104,10 @@ pub(super) struct LiveHistoryColumn {
 impl LiveHistoryColumn {
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn type_name(&self) -> &str {
+        &self.type_name
     }
 
     pub(super) fn has_expression(&self) -> bool {
@@ -342,12 +346,12 @@ fn check_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
     .then_some(())
 }
 
-fn identifier_is((kind, text): Lexeme<'_>, name: &str) -> bool {
+pub(super) fn identifier_is((kind, text): Lexeme<'_>, name: &str) -> bool {
     (kind == TokenKind::Word && text == name)
         || (kind == TokenKind::QuotedIdentifier && text == backquoted(name))
 }
 
-fn lexemes(source: &str) -> Result<Vec<Lexeme<'_>>, ScanError> {
+pub(super) fn lexemes(source: &str) -> Result<Vec<Lexeme<'_>>, ScanError> {
     let mut scanner = Scanner::new(source);
     let mut tokens = Vec::new();
     while let Some(token) = scanner.next_token()? {

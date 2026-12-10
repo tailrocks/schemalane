@@ -260,10 +260,10 @@ impl<'sql> InsertPrefix<'sql> {
     ) -> Result<&str, InsertPrefixError> {
         if is_symbol(self.sql, value, "+") || is_symbol(self.sql, value, "-") {
             let number = self.next_literal_token(scanner)?;
-            if number.kind == TokenKind::Number && value.range.end == number.range.start {
+            if value.range.end == number.range.start && self.is_decimal_literal(&number) {
                 return Ok(&self.sql[value.range.start..number.range.end]);
             }
-        } else if value.kind == TokenKind::Number
+        } else if self.is_decimal_literal(value)
             || (value.kind == TokenKind::StringLiteral
                 && self.sql[value.range.clone()].starts_with('\''))
             || ["NULL", "true", "false"]
@@ -273,6 +273,12 @@ impl<'sql> InsertPrefix<'sql> {
             return Ok(&self.sql[value.range.clone()]);
         }
         Err(InsertPrefixError::NonLiteralValues(value.range.start))
+    }
+    fn is_decimal_literal(&self, number: &Token) -> bool {
+        number.kind == TokenKind::Number
+            && self.sql[number.range.clone()]
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
     }
 }
 
@@ -547,6 +553,11 @@ fn scoped_values_compiler_accepts_only_scalar_literal_rows() {
     for sql in [
         "INSERT INTO metrics VALUES (DEFAULT)",
         "INSERT INTO metrics VALUES (1 + 2)",
+        "INSERT INTO metrics VALUES (0x10)",
+        "INSERT INTO metrics VALUES (-0x10)",
+        "INSERT INTO metrics VALUES (0b10)",
+        "INSERT INTO metrics VALUES (10_000)",
+        "INSERT INTO metrics VALUES (+10_000)",
         "INSERT INTO metrics VALUES (now())",
         "INSERT INTO metrics VALUES ([1])",
         "INSERT INTO metrics VALUES (1) SETTINGS async_insert = 1",

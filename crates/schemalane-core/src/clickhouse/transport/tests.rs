@@ -164,6 +164,8 @@ async fn serve_bootstrap_in_database(
         assert_eq!(parameters["apply_patch_parts"], "1");
         assert_eq!(parameters["apply_deleted_mask"], "1");
         assert_eq!(parameters["implicit_table_at_top_level"], "");
+        assert_eq!(parameters["deduplicate_insert"], "disable");
+        assert_eq!(parameters["deduplicate_insert_select"], "disable");
         assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
@@ -3724,6 +3726,7 @@ enum WriteTargetProbe {
     MissingGrant,
     HistoryLayout,
     ColumnExpression,
+    StoredProjection,
     TriggeredView,
 }
 
@@ -3762,6 +3765,7 @@ async fn serve_storage_target(
         WriteTargetProbe::Local
             | WriteTargetProbe::HistoryLayout
             | WriteTargetProbe::ColumnExpression
+            | WriteTargetProbe::StoredProjection
             | WriteTargetProbe::TriggeredView
     );
     let (dependency_databases, dependency_tables) =
@@ -3852,7 +3856,7 @@ async fn serve_storage_target(
 }
 
 async fn storage_target_observation(probe: WriteTargetProbe) {
-    use super::StorageObservation;
+    use super::{StorageObservation, StoragePrivilege};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
@@ -3880,7 +3884,9 @@ async fn storage_target_observation(probe: WriteTargetProbe) {
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
         .unwrap();
-    let result = bound.observe_storage_target("changes", "history", 1).await;
+    let result = bound
+        .observe_storage_target("changes", "history", StoragePrivilege::DropTable, 1)
+        .await;
     match probe {
         WriteTargetProbe::Vacant => assert!(matches!(result, Ok(StorageObservation::Vacant))),
         WriteTargetProbe::Local
@@ -3945,7 +3951,10 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
         },
     };
 
-    let insert = matches!(probe, WriteTargetProbe::ColumnExpression);
+    let insert = matches!(
+        probe,
+        WriteTargetProbe::ColumnExpression | WriteTargetProbe::StoredProjection
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+http://{}/events",
@@ -3984,6 +3993,9 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
             .await;
         }
         serve_storage_target(&listener, &control, 14, probe).await;
+        if matches!(probe, WriteTargetProbe::StoredProjection) {
+            serve_literal_insert_definition(&listener, &control, 22, true).await;
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                 .await
@@ -4017,7 +4029,7 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
             &cancel,
         )
         .await;
-    if insert {
+    if matches!(probe, WriteTargetProbe::ColumnExpression) {
         assert!(matches!(
             result,
             Err(StorageWriteError::TargetChanged { ordinal: 1, .. })
@@ -4087,7 +4099,8 @@ async fn serve_storage_drop_lifecycle(
     let offset = if mixed {
         serve_literal_insert_grant(&listener, &control, 13).await;
         serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
-        9
+        serve_literal_insert_definition(&listener, &control, 22, false).await;
+        10
     } else {
         0
     };
@@ -4139,8 +4152,9 @@ async fn serve_storage_drop_lifecycle(
     let offset = if mixed {
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 69 + offset).await;
         serve_storage_target(&listener, &control, 72 + offset, WriteTargetProbe::Local).await;
+        serve_literal_insert_definition(&listener, &control, 80 + offset, false).await;
         serve_literal_insert(&listener, &work).await;
-        offset + 11
+        offset + 12
     } else {
         offset
     };
@@ -4276,6 +4290,8 @@ async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, seque
     let query_id = &parameters["query_id"];
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["deduplicate_insert"], "disable");
+    assert_eq!(parameters["deduplicate_insert_select"], "disable");
     assert_eq!(parameters["output_format"], "JSON");
     assert_eq!(parameters["input_format_values_interpret_expressions"], "0");
     assert_eq!(
@@ -4288,6 +4304,36 @@ async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, seque
     send_ok(&mut socket, query_id, grant).await;
 }
 
+async fn serve_literal_insert_definition(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    projection: bool,
+) {
+    use serde_json::json;
+
+    let projection = if projection {
+        ", PROJECTION copied (SELECT value)"
+    } else {
+        ""
+    };
+    let body = json!({
+        "meta": [{"name": "statement", "type": "String"}],
+        "rows": 1,
+        "data": [{"statement": format!(
+            "CREATE TABLE `events`.`changes` UUID '{CHANGES_UUID}' (`value` Int32{projection}) ENGINE = MergeTree ORDER BY value SETTINGS non_replicated_deduplication_window = 100"
+        )}],
+    });
+    serve_history_durability_read(
+        listener,
+        control,
+        sequence,
+        "SHOW CREATE TABLE `events`.`changes` FORMAT JSON",
+        &body.to_string(),
+    )
+    .await;
+}
+
 async fn serve_literal_insert(listener: &TcpListener, work: &str) {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
@@ -4295,6 +4341,8 @@ async fn serve_literal_insert(listener: &TcpListener, work: &str) {
     let query_id = &parameters["query_id"];
     assert_eq!(parameters["session_id"], work);
     assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["deduplicate_insert"], "disable");
+    assert_eq!(parameters["deduplicate_insert_select"], "disable");
     assert_eq!(parameters["async_insert"], "0");
     assert_eq!(parameters["input_format_values_interpret_expressions"], "0");
     assert_eq!(
