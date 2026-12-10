@@ -5,14 +5,14 @@ use std::num::NonZeroU16;
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-/// A validated ClickHouse HTTP target with authentication kept outside the endpoint.
+/// A validated `ClickHouse` HTTP target with authentication kept outside the endpoint.
 pub struct ClickHouseTarget {
     endpoint: ClickHouseEndpoint,
     database: String,
     pub(super) auth: Option<(String, String)>,
 }
 
-/// The transport selected by a validated ClickHouse target.
+/// The transport selected by a validated `ClickHouse` target.
 #[derive(Debug)]
 pub enum ClickHouseEndpoint {
     /// A credential-free HTTPS URL whose host and certificate must be verified.
@@ -21,7 +21,7 @@ pub enum ClickHouseEndpoint {
     HttpLoopback(SocketAddr),
 }
 
-/// A ClickHouse URL rejected before any connection attempt.
+/// A `ClickHouse` URL rejected before any connection attempt.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum ClickHouseTargetError {
     /// An exact `clickhouse+http` or `clickhouse+https` scheme was required.
@@ -48,7 +48,7 @@ pub enum ClickHouseTargetError {
 }
 
 impl ClickHouseTarget {
-    /// Parse and validate a ClickHouse URL before creating a transport.
+    /// Parse and validate a `ClickHouse` URL before creating a transport.
     pub fn parse(input: &str) -> Result<Self, ClickHouseTargetError> {
         let (https, remainder) = if let Some(rest) = input.strip_prefix("clickhouse+https://") {
             (true, rest)
