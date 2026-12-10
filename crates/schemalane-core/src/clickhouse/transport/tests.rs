@@ -1857,7 +1857,7 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
         serve_system_policy_probe(&listener, &control, 3, PolicyProbe::DatabasePolicy).await;
     } else {
         serve_system_policy_probe(&listener, &control, 3, PolicyProbe::Empty).await;
-        serve_mutation_database_definition(&listener, &control, probe).await;
+        serve_mutation_database_definition(&listener, &control, probe, 4).await;
         if matches!(
             probe,
             MutationProbe::DeferredDatabase | MutationProbe::WrongDatabase
@@ -1883,8 +1883,10 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
             "data": [{"result": result}],
         });
         send_ok(&mut socket, &parameters["query_id"], &grant.to_string()).await;
-        if result == 1 && serve_live_mutation_inventory(&listener, &control, probe).await {
-            serve_pending_mutation_rows(&listener, &control, probe).await;
+        if result == 1
+            && serve_live_mutation_inventory(&listener, &control, probe, 6, EXPECTED_UUID).await
+        {
+            serve_pending_mutation_rows(&listener, &control, probe, 7).await;
         }
     }
     assert!(
@@ -1898,6 +1900,7 @@ async fn serve_mutation_database_definition(
     listener: &TcpListener,
     control: &str,
     probe: MutationProbe,
+    sequence: u32,
 ) {
     use serde_json::json;
 
@@ -1910,7 +1913,7 @@ async fn serve_mutation_database_definition(
         parameters["show_create_query_identifier_quoting_style"],
         "Backticks"
     );
-    assert!(parameters["query_id"].ends_with("-c4"));
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
     assert_eq!(body, b"SHOW CREATE DATABASE `events` FORMAT JSON");
     let definition = match probe {
         MutationProbe::DeferredDatabase => {
@@ -1934,6 +1937,8 @@ async fn serve_live_mutation_inventory(
     listener: &TcpListener,
     control: &str,
     probe: MutationProbe,
+    sequence: u32,
+    marker_uuid: &str,
 ) -> bool {
     use serde_json::json;
 
@@ -1942,7 +1947,7 @@ async fn serve_live_mutation_inventory(
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
-    assert!(parameters["query_id"].ends_with("-c6"));
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
     assert_eq!(
         query,
         b"SELECT toString(name) AS table_name, toString(engine) AS engine, \
@@ -1964,7 +1969,7 @@ async fn serve_live_mutation_inventory(
         rows.push(json!({
             "table_name": "__schemalane_lock",
             "engine": "Null",
-            "table_uuid": EXPECTED_UUID,
+            "table_uuid": marker_uuid,
         }));
     }
     let envelope = json!({
@@ -1986,7 +1991,12 @@ async fn serve_live_mutation_inventory(
     )
 }
 
-async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, probe: MutationProbe) {
+async fn serve_pending_mutation_rows(
+    listener: &TcpListener,
+    control: &str,
+    probe: MutationProbe,
+    sequence: u32,
+) {
     use serde_json::json;
 
     let (mut socket, _) = listener.accept().await.unwrap();
@@ -1994,7 +2004,7 @@ async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, prob
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
-    assert!(parameters["query_id"].ends_with("-c7"));
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
     assert_eq!(
         body,
         b"SELECT toString(table) AS table_name, toString(mutation_id) AS mutation_id, \
@@ -3246,6 +3256,239 @@ fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
             HistoryContentsProbe::InvalidVersionText,
         ] {
             history_contents(probe).await;
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum PendingInsertProbe {
+    Confirmed,
+    ChangedRow,
+    TriggeredView,
+    LostAcknowledgement,
+}
+
+async fn serve_pending_history_snapshot(
+    listener: &TcpListener,
+    control: &str,
+    start: u32,
+    probe: PendingInsertProbe,
+    after_insert: bool,
+) {
+    use serde_json::{Value, json};
+
+    serve_marker_observation(listener, control, MarkerScenario::Owned, start).await;
+    serve_write_history_observation(listener, control, start + 3, OTHER_MARKER_RUN, true).await;
+    let (mut socket, _, wrong_uuid) = read_history_uuid_request(listener, control, start + 9).await;
+    assert_ne!(wrong_uuid, OTHER_MARKER_RUN);
+    socket.write_all(
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 60\r\n\r\n"
+    ).await.unwrap();
+    socket.shutdown().await.unwrap();
+    let (mut socket, query_id, uuid) =
+        read_history_uuid_request(listener, control, start + 10).await;
+    assert_eq!(uuid, OTHER_MARKER_RUN);
+    let mut envelope: Value =
+        serde_json::from_str(&history_content_envelope(HistoryContentsProbe::Empty)).unwrap();
+    if after_insert {
+        envelope["rows"] = json!(1);
+        envelope["data"] = json!([{
+            "installed_rank": 1, "version_hex": "31", "description_hex": history_hex("it's ready"),
+            "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
+            "checksum": if matches!(probe, PendingInsertProbe::ChangedRow) { 43 } else { 42 },
+            "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
+            "execution_time": 0, "row_success": 0,
+        }]);
+    }
+    send_ok(&mut socket, &query_id, &envelope.to_string()).await;
+    let proof = json!({
+        "meta": [{"name": "table_uuid", "type": "String"}],
+        "rows": 1,
+        "data": [{"table_uuid": OTHER_MARKER_RUN}],
+    });
+    serve_history_durability_read(
+        listener, control, start + 11,
+        "SELECT toString(uuid) AS table_uuid FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
+        &proof.to_string(),
+    ).await;
+}
+
+async fn serve_pending_history_preflight(
+    listener: &TcpListener,
+    control: &str,
+    probe: PendingInsertProbe,
+) {
+    use serde_json::json;
+
+    serve_system_policy_probe(listener, control, 37, PolicyProbe::Empty).await;
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 38).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["output_format"], "JSON");
+    assert_eq!(body, b"CHECK GRANT SHOW TABLES ON `events`.*");
+    let grant = r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#;
+    send_ok(&mut socket, &parameters["query_id"], grant).await;
+    serve_live_mutation_inventory(listener, control, MutationProbe::Empty, 40, NEW_MARKER_UUID)
+        .await;
+    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 41).await;
+    serve_system_policy_probe(listener, control, 42, PolicyProbe::Empty).await;
+    let target = json!({
+        "meta": [
+            {"name": "table_uuid", "type": "String"}, {"name": "engine", "type": "String"},
+            {"name": "no_views", "type": "UInt8"},
+        ],
+        "rows": 1,
+        "data": [{
+            "table_uuid": OTHER_MARKER_RUN, "engine": "MergeTree",
+            "no_views": u8::from(!matches!(probe, PendingInsertProbe::TriggeredView)),
+        }],
+    });
+    serve_history_durability_read(
+        listener,
+        control,
+        43,
+        "SELECT toString(uuid) AS table_uuid, engine, \
+         toUInt8(empty(dependencies_database) AND empty(dependencies_table)) AS no_views \
+         FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
+        &target.to_string(),
+    )
+    .await;
+}
+
+async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInsertProbe) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
+    serve_write_history_observation(&listener, &control, 10, OTHER_MARKER_RUN, true).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 16).await;
+    serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
+    serve_write_history_observation(&listener, &control, 19, OTHER_MARKER_RUN, true).await;
+    serve_pending_history_snapshot(&listener, &control, 25, probe, false).await;
+    serve_pending_history_preflight(&listener, &control, probe).await;
+    if !matches!(probe, PendingInsertProbe::TriggeredView) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, sql) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_id"], work);
+        assert_eq!(parameters["session_check"], "1");
+        assert_eq!(parameters["async_insert"], "0");
+        let query_id = &parameters["query_id"];
+        assert!(query_id.ends_with("-w3"));
+        assert_eq!(
+            sql,
+            b"INSERT INTO `events`.`history` (installed_rank, version, description, type, script, checksum, \
+              installed_by, installed_on, execution_time, success) SELECT 1, unhex('31'), \
+              unhex('69742773207265616479'), unhex('53514C'), unhex('56315F5F72656164792E73716C'), \
+              42, unhex('72756E6E6572'), fromUnixTimestamp64Milli(725, 'UTC'), 0, false"
+        );
+        if matches!(probe, PendingInsertProbe::LostAcknowledgement) {
+            socket.shutdown().await.unwrap();
+            serve_marker_settlement(
+                &listener,
+                &control,
+                query_id,
+                AcquisitionScenario::LostAcknowledgement,
+                &CancelToken::new(),
+                44,
+            )
+            .await;
+        } else {
+            send_ok(&mut socket, query_id, "").await;
+            serve_pending_history_snapshot(&listener, &control, 44, probe, true).await;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn pending_history_insert(probe: PendingInsertProbe) {
+    use crate::clickhouse::{
+        history_contents::MigrationHistoryEntry,
+        marker_lock::{RecordPendingError, acquire_marker},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_pending_history_insert(listener, probe));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let cancel = CancelToken::new();
+    let held = acquire_marker(bound, &cancel).await.unwrap();
+    let durable = held
+        .prepare_durable_history("history", &cancel)
+        .await
+        .unwrap();
+    let result = durable
+        .record_pending(
+            MigrationHistoryEntry {
+                version: "1",
+                description: "it's ready",
+                script: "V1__ready.sql",
+                checksum: 42,
+                installed_by: "runner",
+                installed_on_ms: 725,
+            },
+            &cancel,
+        )
+        .await;
+    match probe {
+        PendingInsertProbe::Confirmed => {
+            let pending = result.unwrap();
+            assert_eq!(pending.installed_rank(), 1);
+            assert_eq!(pending.history_uuid().as_str(), OTHER_MARKER_RUN);
+        }
+        PendingInsertProbe::ChangedRow => {
+            assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
+        }
+        PendingInsertProbe::TriggeredView => {
+            assert!(matches!(result, Err(RecordPendingError::Target)))
+        }
+        PendingInsertProbe::LostAcknowledgement => {
+            assert!(matches!(result, Err(RecordPendingError::Write(_))))
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn pending_history_insert_requires_exact_readback_and_keeps_uncertain_marker() {
+    run(async {
+        for probe in [
+            PendingInsertProbe::Confirmed,
+            PendingInsertProbe::ChangedRow,
+            PendingInsertProbe::TriggeredView,
+            PendingInsertProbe::LostAcknowledgement,
+        ] {
+            pending_history_insert(probe).await;
         }
     });
 }

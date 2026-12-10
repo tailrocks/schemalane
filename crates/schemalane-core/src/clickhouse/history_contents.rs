@@ -38,6 +38,7 @@ pub(super) struct HistoryContentRow {
     success: u8,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct HistoryRecord {
     pub(super) installed_rank: i32,
     pub(super) version: Option<String>,
@@ -49,6 +50,51 @@ pub(super) struct HistoryRecord {
     pub(super) installed_on_ms: i64,
     pub(super) execution_time: i32,
     pub(super) success: bool,
+}
+
+pub(super) struct MigrationHistoryEntry<'a> {
+    pub(super) version: &'a str,
+    pub(super) description: &'a str,
+    pub(super) script: &'a str,
+    pub(super) checksum: i32,
+    pub(super) installed_by: &'a str,
+    pub(super) installed_on_ms: i64,
+}
+
+impl HistoryRecord {
+    pub(super) fn pending_insert_sql(&self, database: &str, history: &str) -> String {
+        use super::marker_catalog::backquoted;
+
+        fn text(value: &str) -> String {
+            use std::fmt::Write as _;
+
+            let mut encoded = String::with_capacity(value.len().saturating_mul(2));
+            for byte in value.bytes() {
+                let _ = write!(&mut encoded, "{byte:02X}");
+            }
+            format!("unhex('{encoded}')")
+        }
+
+        let version = self.version.as_deref().map_or_else(|| "NULL".into(), text);
+        let checksum = self
+            .checksum
+            .map_or_else(|| "NULL".into(), |value| value.to_string());
+        format!(
+            "INSERT INTO {}.{} (installed_rank, version, description, type, script, checksum, \
+             installed_by, installed_on, execution_time, success) SELECT {}, {}, {}, {}, {}, {}, \
+             {}, fromUnixTimestamp64Milli({}, 'UTC'), 0, false",
+            backquoted(database),
+            backquoted(history),
+            self.installed_rank,
+            version,
+            text(&self.description),
+            text(&self.migration_type),
+            text(&self.script),
+            checksum,
+            text(&self.installed_by),
+            self.installed_on_ms,
+        )
+    }
 }
 
 pub(super) struct HistorySnapshot {
@@ -115,6 +161,49 @@ impl HistorySnapshot {
         })
     }
 
+    pub(super) fn next_pending(
+        &self,
+        entry: MigrationHistoryEntry<'_>,
+    ) -> Result<HistoryRecord, PendingRowError> {
+        if self.rows.iter().any(|row| !row.success) {
+            return Err(PendingRowError::UnsuccessfulHistory);
+        }
+        let version = ParsedVersion::parse(entry.version).map_err(|_| PendingRowError::Version)?;
+        if self
+            .rows
+            .iter()
+            .filter_map(|row| row.version.as_deref())
+            .any(|prior| ParsedVersion::parse(prior).is_ok_and(|prior| prior == version))
+        {
+            return Err(PendingRowError::AlreadyPresent);
+        }
+        // Keep the value within ClickHouse DateTime64(3)'s documented UTC range.
+        if !(-2_208_988_800_000..10_413_792_000_000).contains(&entry.installed_on_ms) {
+            return Err(PendingRowError::Timestamp);
+        }
+        let rank = self.rows.last().map_or(0, |row| row.installed_rank);
+        Ok(HistoryRecord {
+            installed_rank: rank.checked_add(1).ok_or(PendingRowError::RankLimit)?,
+            version: Some(entry.version.to_owned()),
+            description: entry.description.to_owned(),
+            migration_type: "SQL".to_owned(),
+            script: entry.script.to_owned(),
+            checksum: Some(entry.checksum),
+            installed_by: entry.installed_by.to_owned(),
+            installed_on_ms: entry.installed_on_ms,
+            execution_time: 0,
+            success: false,
+        })
+    }
+
+    pub(super) fn confirms_append(&self, observed: &Self, row: &HistoryRecord) -> bool {
+        self.table_uuid() == observed.table_uuid()
+            && observed
+                .rows
+                .split_last()
+                .is_some_and(|(last, previous)| last == row && previous == self.rows.as_slice())
+    }
+
     pub(super) fn table_uuid(&self) -> &super::bootstrap::ProtocolUuid {
         self.layout.table_uuid()
     }
@@ -160,4 +249,18 @@ pub(super) enum HistoryContentError {
     Success,
     #[error("ClickHouse history returned invalid UTF-8 or noncanonical text encoding")]
     Text,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PendingRowError {
+    #[error("ClickHouse history already contains an unsuccessful row")]
+    UnsuccessfulHistory,
+    #[error("the pending ClickHouse migration has an invalid version")]
+    Version,
+    #[error("the pending ClickHouse migration version already exists in history")]
+    AlreadyPresent,
+    #[error("ClickHouse history has exhausted its installed ranks")]
+    RankLimit,
+    #[error("the pending ClickHouse migration timestamp is outside the DateTime64 range")]
+    Timestamp,
 }

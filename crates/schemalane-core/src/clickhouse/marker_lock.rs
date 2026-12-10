@@ -6,7 +6,7 @@ use crate::CancelToken;
 
 use super::{
     bootstrap::{ProtocolUuid, RequestClass},
-    history_contents::HistorySnapshot,
+    history_contents::{HistoryRecord, HistorySnapshot, MigrationHistoryEntry, PendingRowError},
     history_definition::VerifiedHistoryLayout,
     marker_catalog::{
         CatalogMarker, CatalogMarkerError, backquoted, inspect_marker, qualified_marker,
@@ -28,7 +28,7 @@ pub(super) struct DurableHistory<'target> {
     layout: VerifiedHistoryLayout,
 }
 
-impl DurableHistory<'_> {
+impl<'target> DurableHistory<'target> {
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         self.layout.table_uuid()
     }
@@ -44,6 +44,121 @@ impl DurableHistory<'_> {
     pub(super) fn database(&self) -> &str {
         self.marker.bound.database()
     }
+
+    /// Record the failure-by-default row and verify it before returning the run capability.
+    pub(super) async fn record_pending(
+        mut self,
+        entry: MigrationHistoryEntry<'_>,
+        cancel: &CancelToken,
+    ) -> Result<RecordedPendingHistory<'target>, RecordPendingError> {
+        let before = self
+            .marker
+            .read_history_snapshot(&self.table, cancel)
+            .await
+            .map_err(RecordPendingError::Read)?;
+        if before.table_uuid() != self.layout.table_uuid() {
+            return Err(RecordPendingError::HistoryChanged);
+        }
+        let expected = before.next_pending(entry)?;
+        let marker_uuid = self.marker.table_uuid.clone();
+        let expected_uuid = self.layout.table_uuid();
+        let proof = async {
+            let bound = &mut self.marker.bound;
+            let pending = bound
+                .observe_pending_mutations(&marker_uuid, 0)
+                .await
+                .map_err(RecordPendingError::Preflight)?;
+            if !pending.is_empty() {
+                return Err(RecordPendingError::Unsettled);
+            }
+            if !bound
+                .history_has_no_triggered_views(&self.table, expected_uuid)
+                .await
+                .map_err(RecordPendingError::Preflight)?
+            {
+                return Err(RecordPendingError::Target);
+            }
+            Ok(())
+        };
+        match select(pin!(cancel.cancelled()), pin!(proof)).await {
+            Either::Right((result, _)) if !cancel.is_cancelled() => result?,
+            _ => return Err(RecordPendingError::Cancelled),
+        }
+
+        let sql = expected.pending_insert_sql(self.marker.bound.database(), &self.table);
+        let post = self
+            .marker
+            .bound
+            .prepare_checked(RequestClass::Work, 0)
+            .map_err(RecordPendingError::Prepare)?;
+        let work_id = post.query_id().to_owned();
+        match send_marker_write(post, &sql, cancel).await {
+            Ok(()) => {}
+            Err(error @ MarkerWriteError::Response(ResponseError::QueryException { .. })) => {
+                return Err(RecordPendingError::Write(error));
+            }
+            Err(error) => {
+                self.marker
+                    .bound
+                    .cancel_and_observe_empty_work(&work_id, 0)
+                    .await
+                    .map_err(RecordPendingError::Settlement)?;
+                return Err(RecordPendingError::Write(error));
+            }
+        }
+
+        let after = self
+            .marker
+            .read_history_snapshot(&self.table, cancel)
+            .await
+            .map_err(RecordPendingError::Read)?;
+        if !before.confirms_append(&after, &expected) {
+            return Err(RecordPendingError::HistoryChanged);
+        }
+        Ok(RecordedPendingHistory {
+            durable: self,
+            row: expected,
+        })
+    }
+}
+
+pub(super) struct RecordedPendingHistory<'target> {
+    durable: DurableHistory<'target>,
+    row: HistoryRecord,
+}
+
+impl RecordedPendingHistory<'_> {
+    pub(super) fn installed_rank(&self) -> i32 {
+        self.row.installed_rank
+    }
+
+    pub(super) fn history_uuid(&self) -> &ProtocolUuid {
+        self.durable.table_uuid()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum RecordPendingError {
+    #[error("ClickHouse pending history preparation was cancelled")]
+    Cancelled,
+    #[error("could not read ClickHouse history around the pending write")]
+    Read(#[source] LockedHistoryError),
+    #[error(transparent)]
+    Row(#[from] PendingRowError),
+    #[error("could not verify ClickHouse mutation or history target state")]
+    Preflight(#[source] TransportError),
+    #[error("the ClickHouse target has pending mutations")]
+    Unsettled,
+    #[error("the ClickHouse history is not the verified MergeTree or has triggered views")]
+    Target,
+    #[error("could not prepare the ClickHouse pending INSERT")]
+    Prepare(#[source] TransportError),
+    #[error("could not confirm the ClickHouse pending INSERT")]
+    Write(#[source] MarkerWriteError),
+    #[error("could not settle the ClickHouse pending INSERT")]
+    Settlement(#[source] TransportError),
+    #[error("ClickHouse history failed exact pending-row readback")]
+    HistoryChanged,
 }
 
 #[derive(Debug, thiserror::Error)]

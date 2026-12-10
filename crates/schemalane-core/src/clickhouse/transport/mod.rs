@@ -616,6 +616,44 @@ impl<'target> BoundTransport<'target> {
         control.send_once(&sql).await
     }
 
+    pub(super) async fn history_has_no_triggered_views(
+        &mut self,
+        history: &str,
+        expected_uuid: &ProtocolUuid,
+    ) -> Result<bool, TransportError> {
+        #[derive(Deserialize)]
+        struct HistoryTarget {
+            table_uuid: String,
+            engine: String,
+            no_views: u8,
+        }
+
+        self.require_no_system_row_policies(0).await?;
+        let history_literal = history.replace('\\', "\\\\").replace('\'', "\\'");
+        let sql = format!(
+            "SELECT toString(uuid) AS table_uuid, engine, \
+             toUInt8(empty(dependencies_database) AND empty(dependencies_table)) AS no_views \
+             FROM system.tables WHERE database = currentDatabase() AND name = '{history_literal}' FORMAT JSON"
+        );
+        let (answer, id) = self
+            .prepare_checked(RequestClass::Control, 0)?
+            .send(&sql)
+            .await?;
+        let rows = answer.completed().read_rows::<HistoryTarget>(
+            &id,
+            &[
+                ("table_uuid", "String"),
+                ("engine", "String"),
+                ("no_views", "UInt8"),
+            ],
+        )?;
+        Ok(matches!(
+            rows.as_slice(),
+            [target] if target.table_uuid == expected_uuid.as_str()
+                && target.engine == "MergeTree" && target.no_views == 1
+        ))
+    }
+
     /// Read pending mutations only after proving system policy and table visibility.
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(
