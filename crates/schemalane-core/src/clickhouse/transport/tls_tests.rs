@@ -44,9 +44,10 @@ fn fixture_acceptor() -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
-fn fixture_connector(extra_root: Option<CertificateDer<'static>>) -> TlsConnector {
+fn fixture_connector() -> TlsConnector {
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let verifier = Verifier::new_with_extra_roots(extra_root, provider.clone()).unwrap();
+    let verifier =
+        Verifier::new_with_extra_roots([CertificateDer::from(CA)], provider.clone()).unwrap();
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -78,10 +79,12 @@ fn https_requires_a_trusted_certificate_matching_the_url_host() {
                 NonZeroUsize::new(1_024).unwrap(),
             )
             .unwrap();
-            let Destination::Https { connector, .. } = &mut transport.destination else {
-                panic!("expected an HTTPS destination");
-            };
-            *connector = fixture_connector(trust_fixture.then(|| CertificateDer::from(CA)));
+            if trust_fixture {
+                let Destination::Https { connector, .. } = &mut transport.destination else {
+                    panic!("expected an HTTPS destination");
+                };
+                *connector = fixture_connector();
+            }
 
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();

@@ -139,7 +139,7 @@ fn request_parameters(headers: &str) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
     url::form_urlencoded::parse(query.as_bytes()).collect()
 }
 
-async fn serve_bootstrap(listener: &TcpListener) -> [String; 2] {
+async fn serve_bootstrap(listener: &TcpListener, idle_seconds: u32) -> [String; 2] {
     let mut observed_ids = [String::new(), String::new()];
     for (index, id) in observed_ids.iter_mut().enumerate() {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -147,7 +147,7 @@ async fn serve_bootstrap(listener: &TcpListener) -> [String; 2] {
         assert!(request_body.starts_with(b"SELECT "));
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["database"], "events");
-        assert_eq!(parameters["session_timeout"], "5");
+        assert_eq!(parameters["session_timeout"], idle_seconds.to_string());
         assert_eq!(parameters["ignore_drop_queries_probability"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
@@ -194,7 +194,7 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            let [work, _] = serve_bootstrap(&listener).await;
+            let [work, _] = serve_bootstrap(&listener, 5).await;
             let (mut socket, _) = listener.accept().await.unwrap();
             let (headers, body) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
@@ -217,10 +217,10 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
             .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
             .await
             .unwrap();
-        let (response, query_id) = bound
-            .post_checked(RequestClass::Work, 1, "SELECT 1")
-            .await
-            .unwrap();
+        let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+        let observed_id = work.query_id().to_owned();
+        let (response, query_id) = work.send("SELECT 1").await.unwrap();
+        assert_eq!(observed_id, query_id);
         response.completed().acknowledge_write(&query_id).unwrap();
         tokio::time::timeout(Duration::from_secs(4), server)
             .await
@@ -246,7 +246,7 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            let [_, control] = serve_bootstrap(&listener).await;
+            let [_, control] = serve_bootstrap(&listener, 5).await;
             let (mut socket, _) = listener.accept().await.unwrap();
             let (headers, body) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
@@ -269,13 +269,14 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
             .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
             .await
             .unwrap();
-        for class in [
-            RequestClass::Control,
-            RequestClass::Work,
-            RequestClass::Control,
-        ] {
+        let control = bound.prepare_checked(RequestClass::Control, 1).unwrap();
+        assert!(matches!(
+            control.send("SELECT 1").await,
+            Err(TransportError::SessionLost)
+        ));
+        for class in [RequestClass::Work, RequestClass::Control] {
             assert!(matches!(
-                bound.post_checked(class, 1, "SELECT 1").await,
+                bound.prepare_checked(class, 1),
                 Err(TransportError::SessionLost)
             ));
         }
@@ -381,4 +382,125 @@ fn a_stalled_response_times_out_and_closes_its_only_connection() {
             .unwrap()
             .unwrap();
     });
+}
+
+#[derive(Clone, Copy)]
+enum WorkEnd {
+    TimedOut,
+    Cancelled,
+}
+
+async fn control_recovers_work(end: WorkEnd) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let (started, on_started) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let [work_session, control_session] = serve_bootstrap(&listener, 3).await;
+        let (mut work_socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut work_socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(body, b"SELECT 1");
+        assert_eq!(&parameters["session_id"], &work_session);
+        assert_eq!(parameters["session_check"], "1");
+        let work_id = &parameters["query_id"];
+        assert!(work_id.ends_with("-w1"));
+        work_socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-ClickHouse-Query-Id: {work_id}\r\n\r\nabc"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let _ = started.send(());
+        let mut buffer = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(3), work_socket.read(&mut buffer))
+            .await
+            .expect("work socket must close before recovery");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+
+        let (mut control_socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut control_socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(&parameters["session_id"], &control_session);
+        assert_eq!(parameters["session_check"], "1");
+        let control_id = &parameters["query_id"];
+        assert!(control_id.ends_with("-c3"));
+        assert_eq!(
+            body,
+            format!("KILL QUERY WHERE query_id = '{work_id}' SYNC").as_bytes()
+        );
+        control_socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {control_id}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        control_socket.shutdown().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+    let work_id = work.query_id().to_owned();
+    let send_work = work.send("SELECT 1");
+    match end {
+        WorkEnd::TimedOut => {
+            assert!(matches!(send_work.await, Err(TransportError::Timeout)));
+        }
+        WorkEnd::Cancelled => {
+            match futures_util::future::select(Box::pin(send_work), Box::pin(on_started)).await {
+                futures_util::future::Either::Right((signal, in_flight)) => {
+                    signal.unwrap();
+                    drop(in_flight);
+                }
+                futures_util::future::Either::Left(_) => {
+                    panic!("work returned before cancellation")
+                }
+            }
+        }
+    }
+    let control = bound.prepare_checked(RequestClass::Control, 1).unwrap();
+    let kill = format!("KILL QUERY WHERE query_id = '{work_id}' SYNC");
+    let (response, query_id) = control.send(&kill).await.unwrap();
+    response.completed().acknowledge_write(&query_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn control_kills_the_prepared_work_id_after_a_timeout() {
+    run(control_recovers_work(WorkEnd::TimedOut));
+}
+
+#[test]
+fn control_kills_the_prepared_work_id_after_cancellation() {
+    run(control_recovers_work(WorkEnd::Cancelled));
 }

@@ -97,7 +97,7 @@ pub(super) struct BoundTransport<'a> {
     sessions: Option<VerifiedSessions<'a>>,
 }
 
-struct HttpResponse {
+pub(super) struct HttpResponse {
     status: u16,
     query_id: Option<HeaderValue>,
     exception_code: Option<HeaderValue>,
@@ -113,7 +113,7 @@ impl HttpResponse {
                 .is_some_and(|code| code.as_bytes() == SESSION_NOT_FOUND)
             && self.query_id.as_ref().is_none_or(|id| id == query_id)
     }
-    fn completed(&self) -> CompletedResponse<'_> {
+    pub(super) fn completed(&self) -> CompletedResponse<'_> {
         CompletedResponse {
             status: self.status,
             query_id: self.query_id.as_ref().and_then(|value| value.to_str().ok()),
@@ -261,24 +261,44 @@ impl<'a> HttpTransport<'a> {
     }
 }
 
-impl BoundTransport<'_> {
-    async fn post_checked(
+impl<'target> BoundTransport<'target> {
+    pub(super) fn prepare_checked(
         &mut self,
         class: RequestClass,
         ordinal: u32,
-        sql: &str,
-    ) -> Result<(HttpResponse, String), TransportError> {
+    ) -> Result<CheckedPost<'_, 'target>, TransportError> {
         let sessions = self.sessions.as_mut().ok_or(TransportError::SessionLost)?;
         let request = sessions.prepare(class, ordinal)?;
-        let response = self.transport.post(&request, sql).await?;
+        Ok(CheckedPost {
+            bound: self,
+            request,
+        })
+    }
+}
+
+/// A single checked POST tied to its bound transport. Retain its query ID before
+/// sending so a control request can settle work after timeout or cancellation.
+#[must_use]
+pub(super) struct CheckedPost<'bound, 'target> {
+    bound: &'bound mut BoundTransport<'target>,
+    request: PreparedRequest,
+}
+
+impl CheckedPost<'_, '_> {
+    pub(super) fn query_id(&self) -> &str {
+        &self.request.query_id
+    }
+
+    pub(super) async fn send(self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
+        let response = self.bound.transport.post(&self.request, sql).await?;
 
         // ClickHouse checks the named session before assigning the query ID.
         // A framed 372 can end this run even when it omits that header.
-        if response.reports_session_loss(&request.query_id) {
-            self.sessions = None;
+        if response.reports_session_loss(self.query_id()) {
+            self.bound.sessions = None;
             return Err(TransportError::SessionLost);
         }
-        Ok((response, request.query_id))
+        Ok((response, self.request.query_id))
     }
 }
 
