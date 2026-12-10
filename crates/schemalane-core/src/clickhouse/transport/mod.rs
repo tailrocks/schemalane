@@ -273,6 +273,19 @@ impl<'a> HttpTransport<'a> {
 }
 
 impl<'target> BoundTransport<'target> {
+    /// Choose the output format for a control statement without a SQL FORMAT clause.
+    pub(super) fn prepare_json_control(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<CheckedPost<'_, 'target>, TransportError> {
+        let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        control
+            .request
+            .request_target
+            .push_str("&output_format=JSON");
+        Ok(control)
+    }
+
     pub(super) fn database(&self) -> &str {
         self.transport.target.database()
     }

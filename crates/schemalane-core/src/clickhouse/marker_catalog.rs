@@ -6,6 +6,8 @@ use super::{
     transport::{BoundTransport, TransportError},
 };
 
+const GRANT_SQL: &str = "CHECK GRANT SHOW TABLES, SHOW COLUMNS ON __schemalane_lock";
+
 const CATALOG_SQL: &str = "SELECT toString(serverUUID()) AS server_uuid, \
     toString(currentDatabase()) AS database_name, \
     (SELECT groupArray(toString(engine)) FROM system.databases \
@@ -13,7 +15,9 @@ const CATALOG_SQL: &str = "SELECT toString(serverUUID()) AS server_uuid, \
     (SELECT groupArray([toString(engine), toString(engine_full), toString(uuid), toString(comment)]) \
         FROM system.tables WHERE database = currentDatabase() AND name = '__schemalane_lock') AS marker_objects, \
     (SELECT groupArray([toString(name), toString(type), toString(default_kind), toString(default_expression)]) \
-        FROM system.columns WHERE database = currentDatabase() AND table = '__schemalane_lock') AS marker_columns \
+        FROM system.columns WHERE database = currentDatabase() AND table = '__schemalane_lock') AS marker_columns, \
+    (SELECT groupArray(toString(uuid)) FROM system.detached_tables \
+        WHERE database = currentDatabase() AND table = '__schemalane_lock') AS detached_markers \
     FORMAT JSON";
 const CATALOG_COLUMNS: &[(&str, &str)] = &[
     ("server_uuid", "String"),
@@ -21,12 +25,18 @@ const CATALOG_COLUMNS: &[(&str, &str)] = &[
     ("database_engines", "Array(String)"),
     ("marker_objects", "Array(Array(String))"),
     ("marker_columns", "Array(Array(String))"),
+    ("detached_markers", "Array(String)"),
 ];
 
 pub(super) enum CatalogMarker {
     Absent,
-    Owned { table_uuid: ProtocolUuid },
-    Busy { run_id: ProtocolUuid },
+    Owned {
+        table_uuid: ProtocolUuid,
+    },
+    Busy {
+        run_id: ProtocolUuid,
+        table_uuid: ProtocolUuid,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +45,8 @@ pub(super) enum CatalogMarkerError {
     Transport(#[from] TransportError),
     #[error(transparent)]
     Response(#[from] ResponseError),
+    #[error("ClickHouse marker requires table-level SHOW TABLES and SHOW COLUMNS privileges")]
+    Visibility,
     #[error("ClickHouse marker catalog did not return exactly one snapshot")]
     Snapshot,
     #[error("ClickHouse marker catalog answered from another server")]
@@ -48,12 +60,18 @@ pub(super) enum CatalogMarkerError {
 }
 
 #[derive(Deserialize)]
+struct GrantResult {
+    result: u8,
+}
+
+#[derive(Deserialize)]
 struct CatalogSnapshot {
     server_uuid: String,
     database_name: String,
     database_engines: Vec<String>,
     marker_objects: Vec<[String; 4]>,
     marker_columns: Vec<[String; 4]>,
+    detached_markers: Vec<String>,
 }
 
 /// Read catalog identity and marker shape through the checked control session.
@@ -61,6 +79,15 @@ struct CatalogSnapshot {
 pub(super) async fn inspect_marker(
     bound: &mut BoundTransport<'_>,
 ) -> Result<CatalogMarker, CatalogMarkerError> {
+    let control = bound.prepare_json_control(0)?;
+    let (response, id) = control.send(GRANT_SQL).await?;
+    let grants = response
+        .completed()
+        .read_rows::<GrantResult>(&id, &[("result", "UInt8")])?;
+    if !matches!(grants.as_slice(), [GrantResult { result: 1 }]) {
+        return Err(CatalogMarkerError::Visibility);
+    }
+
     let control = bound.prepare_checked(RequestClass::Control, 0)?;
     let (response, id) = control.send(CATALOG_SQL).await?;
     let snapshots = response
@@ -95,6 +122,9 @@ impl CatalogSnapshot {
         if self.database_engines != ["Atomic"] {
             return Err(CatalogMarkerError::NonAtomic);
         }
+        if !self.detached_markers.is_empty() {
+            return Err(CatalogMarkerError::Collision);
+        }
         if self.marker_objects.is_empty() && self.marker_columns.is_empty() {
             return Ok(CatalogMarker::Absent);
         }
@@ -128,7 +158,10 @@ impl CatalogSnapshot {
         if &owner == current_run {
             Ok(CatalogMarker::Owned { table_uuid })
         } else {
-            Ok(CatalogMarker::Busy { run_id: owner })
+            Ok(CatalogMarker::Busy {
+                run_id: owner,
+                table_uuid,
+            })
         }
     }
 }
@@ -154,6 +187,7 @@ mod tests {
                 format!("schemalane:v1:{RUN}:{SERVER}"),
             ]],
             marker_columns: vec![["marker", "UInt8", "", ""].map(str::to_owned)],
+            detached_markers: Vec::new(),
         }
     }
 
@@ -174,10 +208,11 @@ mod tests {
         assert!(table_uuid == ProtocolUuid::parse(OBJECT).unwrap());
 
         snapshot.marker_objects[0][3] = format!("schemalane:v1:{OTHER_RUN}:{SERVER}");
-        let CatalogMarker::Busy { run_id } = classify(&snapshot).unwrap() else {
+        let CatalogMarker::Busy { run_id, table_uuid } = classify(&snapshot).unwrap() else {
             panic!("expected a marker owned by the other run");
         };
         assert!(run_id == ProtocolUuid::parse(OTHER_RUN).unwrap());
+        assert!(table_uuid == ProtocolUuid::parse(OBJECT).unwrap());
 
         snapshot.marker_objects.clear();
         assert!(matches!(
@@ -186,6 +221,11 @@ mod tests {
         ));
         snapshot.marker_columns.clear();
         assert!(matches!(classify(&snapshot), Ok(CatalogMarker::Absent)));
+        snapshot.detached_markers.push(OBJECT.to_owned());
+        assert!(matches!(
+            classify(&snapshot),
+            Err(CatalogMarkerError::Collision)
+        ));
     }
 
     #[test]
