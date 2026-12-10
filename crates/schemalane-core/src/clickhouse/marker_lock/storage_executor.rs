@@ -9,6 +9,7 @@ use super::{
 };
 use crate::CancelToken;
 use crate::clickhouse::{
+    alter_policy::TableComment,
     create_policy::PlainCreate,
     drop_policy::{DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
@@ -30,8 +31,25 @@ struct StorageWrite<'sql> {
     ordinal: u32,
     sql: String,
     targets: Vec<ExpectedStorageTarget<'sql>>,
-    privilege: StoragePrivilege,
-    created: Option<PlainCreate<'sql>>,
+    effect: StorageEffect<'sql>,
+}
+
+enum StorageEffect<'sql> {
+    Insert,
+    Drop,
+    Create(PlainCreate<'sql>),
+    Comment(String),
+}
+
+impl StorageEffect<'_> {
+    fn privilege(&self) -> StoragePrivilege {
+        match self {
+            Self::Insert => StoragePrivilege::Insert,
+            Self::Drop => StoragePrivilege::DropTable,
+            Self::Create(_) => StoragePrivilege::CreateTable,
+            Self::Comment(_) => StoragePrivilege::AlterComment,
+        }
+    }
 }
 
 struct ExpectedStorageTarget<'sql> {
@@ -52,6 +70,17 @@ enum TargetExpectation {
 }
 
 impl TargetExpectation {
+    fn expected_uuid<'a>(
+        &'a self,
+        created: &'a HashMap<u32, StorageTargetEvidence>,
+    ) -> Option<&'a ProtocolUuid> {
+        match self {
+            Self::Vacant => None,
+            Self::Live(evidence) => Some(&evidence.uuid),
+            Self::CreatedBy(ordinal) => Some(&created.get(ordinal)?.uuid),
+        }
+    }
+
     fn matches(
         &self,
         observed: Option<&StorageTargetEvidence>,
@@ -147,9 +176,13 @@ impl<'target> HeldMarker<'target> {
                             name: create.table.clone(),
                             expected: TargetExpectation::Vacant,
                         }],
-                        privilege,
-                        created: Some(create),
+                        effect: StorageEffect::Create(create),
                     }
+                }
+                OperationShape::Comment(comment) => {
+                    let projection = projected.get(&comment.table).copied();
+                    self.plan_table_comment(comment, projection, history, ordinal, cancel)
+                        .await?
                 }
                 OperationShape::Insert(insert) => {
                     let insert = insert
@@ -184,6 +217,43 @@ impl<'target> HeldMarker<'target> {
         })
     }
 
+    async fn plan_table_comment<'sql>(
+        &mut self,
+        comment: TableComment<'sql>,
+        projection: Option<ProjectedName>,
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let privilege = StoragePrivilege::AlterComment;
+        self.require_storage_write_access(&comment.table, ordinal, privilege, cancel)
+            .await?;
+        let expected = match projection {
+            Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
+            Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(ordinal),
+            None => self
+                .observe_write_target(&comment.table, history, ordinal, privilege, cancel)
+                .await?
+                .map_or(TargetExpectation::Vacant, TargetExpectation::Live),
+        };
+        if matches!(expected, TargetExpectation::Vacant) {
+            return Err(StorageWriteError::TargetChanged {
+                ordinal,
+                name: comment.table.into_owned(),
+            });
+        }
+        let sql = comment.qualified_sql(self.bound.database());
+        Ok(StorageWrite {
+            ordinal,
+            sql,
+            targets: vec![ExpectedStorageTarget {
+                name: comment.table,
+                expected,
+            }],
+            effect: StorageEffect::Comment(comment.comment),
+        })
+    }
+
     async fn plan_storage_insert<'sql>(
         &mut self,
         insert: LiteralInsert<'sql>,
@@ -209,7 +279,10 @@ impl<'target> HeldMarker<'target> {
             }) => {
                 let declaration = statements
                     .get(index)
-                    .and_then(|statement| statement.created.as_ref())
+                    .and_then(|statement| match &statement.effect {
+                        StorageEffect::Create(declaration) => Some(declaration),
+                        _ => None,
+                    })
                     .ok_or(StorageWriteError::TargetChanged {
                         ordinal,
                         name: insert.table.to_string(),
@@ -242,8 +315,7 @@ impl<'target> HeldMarker<'target> {
                 name: insert.table,
                 expected,
             }],
-            privilege,
-            created: None,
+            effect: StorageEffect::Insert,
         })
     }
 
@@ -290,8 +362,7 @@ impl<'target> HeldMarker<'target> {
             ordinal,
             sql: format!("DROP TABLE {condition}{names} SYNC"),
             targets,
-            privilege: StoragePrivilege::DropTable,
-            created: None,
+            effect: StorageEffect::Drop,
         })
     }
 
@@ -312,6 +383,107 @@ impl<'target> HeldMarker<'target> {
             _ => return Err(StorageWriteError::Cancelled),
         }
         Ok(())
+    }
+
+    async fn verify_storage_effect(
+        &mut self,
+        statement: StorageWrite<'_>,
+        history: &str,
+        created: &mut HashMap<u32, StorageTargetEvidence>,
+        cancel: &CancelToken,
+    ) -> Result<(), StorageWriteError> {
+        let ordinal = statement.ordinal;
+        let privilege = statement.effect.privilege();
+        match statement.effect {
+            StorageEffect::Insert => {}
+            StorageEffect::Create(create) => {
+                let observed = self
+                    .observe_write_target(&create.table, history, ordinal, privilege, cancel)
+                    .await?;
+                let Some(observed) = observed.filter(|target| {
+                    target
+                        .order
+                        .as_ref()
+                        .is_some_and(|order| create.confirms_layout(&target.columns, order))
+                }) else {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: create.table.into_owned(),
+                    });
+                };
+                created.insert(ordinal, observed);
+            }
+            StorageEffect::Drop => {
+                for target in statement.targets {
+                    if self
+                        .observe_write_target(&target.name, history, ordinal, privilege, cancel)
+                        .await?
+                        .is_some()
+                    {
+                        return Err(StorageWriteError::TargetChanged {
+                            ordinal,
+                            name: target.name.into_owned(),
+                        });
+                    }
+                }
+            }
+            StorageEffect::Comment(comment) => {
+                let [target] = statement.targets.as_slice() else {
+                    return Err(StorageWriteError::Unsupported(ordinal as usize));
+                };
+                let Some(uuid) = target.expected.expected_uuid(created) else {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: target.name.to_string(),
+                    });
+                };
+                self.verify_comment_after_alter(&target.name, uuid, &comment, ordinal, cancel)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_comment_after_alter(
+        &mut self,
+        target: &str,
+        expected_uuid: &ProtocolUuid,
+        comment: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<(), StorageWriteError> {
+        let inspect = async {
+            let mutations = self
+                .bound
+                .observe_pending_mutations(&self.table_uuid, ordinal)
+                .await
+                .map_err(|source| StorageWriteError::Catalog { ordinal, source })?;
+            let work_idle = self
+                .bound
+                .observe_work_idle(ordinal)
+                .await
+                .map_err(|source| StorageWriteError::Catalog { ordinal, source })?;
+            if !mutations.is_empty() || !work_idle {
+                return Err(StorageWriteError::UnsettledAlter { ordinal });
+            }
+            self.bound
+                .confirms_table_comment(target, expected_uuid, comment, ordinal)
+                .await
+                .map_err(|source| StorageWriteError::Catalog { ordinal, source })
+        };
+        match select(pin!(cancel.cancelled()), pin!(inspect)).await {
+            Either::Right((result, _)) if !cancel.is_cancelled() => {
+                if result? {
+                    Ok(())
+                } else {
+                    Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: target.to_owned(),
+                    })
+                }
+            }
+            _ => Err(StorageWriteError::Cancelled),
+        }
     }
 
     async fn require_storage_write_marker(
@@ -363,6 +535,17 @@ impl<'target> HeldMarker<'target> {
                 columns,
                 order,
             } if matches!(privilege, StoragePrivilege::DropTable) || !has_column_expressions => {
+                if matches!(privilege, StoragePrivilege::AlterComment)
+                    && !matches!(
+                        order,
+                        Some(PlainStorageOrder::Empty | PlainStorageOrder::Column(_))
+                    )
+                {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: name.to_owned(),
+                    });
+                }
                 Ok(Some(StorageTargetEvidence {
                     uuid,
                     columns,
@@ -390,19 +573,14 @@ impl<'target> PendingStorageWrites<'target, '_> {
         for statement in self.statements {
             marker.require_storage_write_marker(cancel).await?;
             let ordinal = statement.ordinal;
+            let privilege = statement.effect.privilege();
             for target in &statement.targets {
                 let observed = marker
-                    .observe_write_target(
-                        &target.name,
-                        history,
-                        ordinal,
-                        statement.privilege,
-                        cancel,
-                    )
+                    .observe_write_target(&target.name, history, ordinal, privilege, cancel)
                     .await?;
                 if !target
                     .expected
-                    .matches(observed.as_ref(), &created, statement.privilege)
+                    .matches(observed.as_ref(), &created, privilege)
                 {
                     return Err(StorageWriteError::TargetChanged {
                         ordinal,
@@ -412,7 +590,7 @@ impl<'target> PendingStorageWrites<'target, '_> {
             }
             let post = marker
                 .bound
-                .prepare_local_storage_work(statement.privilege, ordinal)
+                .prepare_local_storage_work(privilege, ordinal)
                 .map_err(|source| StorageWriteError::Catalog { ordinal, source })?;
             let work_id = post.query_id().to_owned();
             match send_marker_write(post, &statement.sql, cancel).await {
@@ -429,49 +607,9 @@ impl<'target> PendingStorageWrites<'target, '_> {
                     return Err(StorageWriteError::Write { ordinal, source });
                 }
             }
-            if let Some(create) = statement.created {
-                let observed = marker
-                    .observe_write_target(
-                        &create.table,
-                        history,
-                        ordinal,
-                        StoragePrivilege::CreateTable,
-                        cancel,
-                    )
-                    .await?;
-                let Some(observed) = observed.filter(|target| {
-                    target
-                        .order
-                        .as_ref()
-                        .is_some_and(|order| create.confirms_layout(&target.columns, order))
-                }) else {
-                    return Err(StorageWriteError::TargetChanged {
-                        ordinal,
-                        name: create.table.into_owned(),
-                    });
-                };
-                created.insert(ordinal, observed);
-            }
-            if matches!(statement.privilege, StoragePrivilege::DropTable) {
-                for target in statement.targets {
-                    if marker
-                        .observe_write_target(
-                            &target.name,
-                            history,
-                            ordinal,
-                            statement.privilege,
-                            cancel,
-                        )
-                        .await?
-                        .is_some()
-                    {
-                        return Err(StorageWriteError::TargetChanged {
-                            ordinal,
-                            name: target.name.into_owned(),
-                        });
-                    }
-                }
-            }
+            marker
+                .verify_storage_effect(statement, history, &mut created, cancel)
+                .await?;
         }
         Ok(ExecutedMigration {
             pending: self.pending,
@@ -519,6 +657,8 @@ pub(in crate::clickhouse) enum StorageWriteError {
     Durability(#[source] HistoryDurabilityError),
     #[error("could not record pending ClickHouse history before a migration write")]
     Pending(#[source] RecordPendingError),
+    #[error("ClickHouse statement {ordinal} still has active work or pending mutations")]
+    UnsettledAlter { ordinal: u32 },
     #[error("could not confirm ClickHouse statement {ordinal}")]
     Write {
         ordinal: u32,

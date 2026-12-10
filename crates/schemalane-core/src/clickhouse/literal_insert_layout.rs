@@ -86,6 +86,10 @@ pub(super) fn verify_plain_storage(
     if *declared_engine != engine {
         return None;
     }
+    let storage = match storage {
+        [rest @ .., (Word, "COMMENT"), (StringLiteral, _)] => rest,
+        _ => storage,
+    };
     let storage = storage
         .strip_prefix(&[(Symbol, "("), (Symbol, ")")])
         .unwrap_or(storage);
@@ -160,6 +164,9 @@ mod tests {
         };
         assert!(prove(
             "(`value` Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 100"
+        ));
+        assert!(prove(
+            "(value Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
         ));
         for unsupported in [
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",

@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod alter_policy;
+#[cfg(test)]
 mod bootstrap;
 #[cfg(test)]
 mod create_policy;

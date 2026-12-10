@@ -3597,7 +3597,9 @@ async fn serve_history_success(
     let query_id = &parameters["query_id"];
     let suffix = match probe {
         PendingInsertProbe::StorageWriteLifecycle(
-            StorageScriptFixture::Create | StorageScriptFixture::Drop,
+            StorageScriptFixture::AlterComment
+            | StorageScriptFixture::Create
+            | StorageScriptFixture::Drop,
         ) => "-w5",
         PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::InsertAndDrop) => "-w6",
         PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::CreateInsertDrop) => "-w7",
@@ -4161,6 +4163,7 @@ fn unsafe_local_storage_targets_refuse_before_pending_history() {
 
 #[derive(Clone, Copy)]
 enum StorageScriptFixture {
+    AlterComment,
     Create,
     CreateInsertDrop,
     Drop,
@@ -4170,6 +4173,7 @@ enum StorageScriptFixture {
 impl StorageScriptFixture {
     fn source(self) -> &'static str {
         match self {
+            Self::AlterComment => "ALTER TABLE changes MODIFY COMMENT 'Owner''s events'",
             Self::Create => "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value",
             Self::CreateInsertDrop => {
                 "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value; INSERT INTO changes (value) VALUES (0), (-2); DROP TABLE changes"
@@ -4182,11 +4186,11 @@ impl StorageScriptFixture {
     }
 
     fn changes_before_work(self) -> bool {
-        matches!(self, Self::Drop | Self::InsertAndDrop)
+        matches!(self, Self::AlterComment | Self::Drop | Self::InsertAndDrop)
     }
 
     fn changes_after_work(self) -> bool {
-        matches!(self, Self::Create)
+        matches!(self, Self::AlterComment | Self::Create)
     }
 
     fn checksum(self) -> i32 {
@@ -4803,5 +4807,169 @@ fn same_file_catalog_binds_verified_creation_to_later_inserts_and_drops() {
     run(async {
         plain_create_lifecycle(PlainCreateProbe::FileCatalog).await;
         plain_create_lifecycle(PlainCreateProbe::ReplacedBeforeInsert).await;
+    });
+}
+
+async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+    serve_history_durability_read(
+        &listener,
+        &control,
+        13,
+        "CHECK GRANT ALTER MODIFY COMMENT ON `events`.`changes`",
+        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
+    )
+    .await;
+    serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
+    serve_literal_insert_definition(&listener, &control, 22, InsertDefinitionProbe::Plain).await;
+    serve_write_history_observation(&listener, &control, 23, OTHER_MARKER_RUN, true).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 29).await;
+    serve_history_migration_grants(&listener, &control, 32, true).await;
+    serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
+    serve_write_history_observation(&listener, &control, 33, OTHER_MARKER_RUN, true).await;
+    let probe = PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::AlterComment);
+    serve_pending_history_snapshot(&listener, &control, 39, probe, HistoryFixtureRow::Absent).await;
+    serve_pending_history_preflight(&listener, &control, 51, probe).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], work);
+    assert!(parameters["query_id"].ends_with("-w3"));
+    assert!(sql.starts_with(b"INSERT INTO `events`.`history`"));
+    send_ok(&mut socket, &parameters["query_id"], "").await;
+    serve_pending_history_snapshot(&listener, &control, 58, probe, HistoryFixtureRow::Pending)
+        .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 70).await;
+    serve_storage_target(&listener, &control, 73, WriteTargetProbe::Local).await;
+    serve_literal_insert_definition(&listener, &control, 81, InsertDefinitionProbe::Plain).await;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["mutations_sync"], "1");
+    assert_eq!(parameters["alter_sync"], "1");
+    let run_id = query_id
+        .strip_prefix("schemalane-")
+        .unwrap()
+        .strip_suffix("-w4")
+        .unwrap();
+    assert_eq!(parameters["log_comment"], format!("schemalane:{run_id}:1"));
+    assert_eq!(
+        sql,
+        b"ALTER TABLE `events`.`changes` MODIFY COMMENT 'Owner''s events'"
+    );
+    send_ok(&mut socket, query_id, "").await;
+    serve_history_settlement(&listener, &control, query_id, 82, true).await;
+    serve_alter_comment_readback(&listener, &control, matches).await;
+    if matches {
+        serve_history_success(&listener, &work, &control, query_id, 90, probe).await;
+        serve_history_settlement(&listener, &control, query_id, 128, true).await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 135).await;
+        serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 6).await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Absent, 138).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn serve_alter_comment_readback(listener: &TcpListener, control: &str, matches: bool) {
+    let expected = history_hex("Owner's events");
+    let sql = format!(
+        "SELECT toString(uuid) AS table_uuid, toUInt8(comment = unhex('{expected}')) AS comment_matches \
+         FROM system.tables WHERE database = currentDatabase() AND name = 'changes' FORMAT JSON",
+    );
+    let envelope = serde_json::json!({
+        "meta": [{"name": "table_uuid", "type": "String"}, {"name": "comment_matches", "type": "UInt8"}],
+        "rows": 1,
+        "data": [{"table_uuid": CHANGES_UUID, "comment_matches": u8::from(matches)}],
+    });
+    serve_history_durability_read(listener, control, 89, &sql, &envelope.to_string()).await;
+}
+
+async fn checked_alter_comment_lifecycle(expected_match: bool) {
+    use crate::clickhouse::{
+        history_contents::MigrationHistoryEntry,
+        marker_lock::{StorageWriteError, acquire_marker},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_alter_comment_lifecycle(listener, expected_match));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let cancel = CancelToken::new();
+    let marker = acquire_marker(bound, &cancel).await.unwrap();
+    let fixture = StorageScriptFixture::AlterComment;
+    let pending = marker
+        .prepare_local_storage_migration(
+            fixture.source(),
+            "history",
+            MigrationHistoryEntry {
+                version: "1",
+                description: "it's ready",
+                script: "V1__ready.sql",
+                checksum: fixture.checksum(),
+                installed_by: "runner",
+                installed_on_ms: 725,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let result = pending.execute(&cancel).await;
+    if expected_match {
+        result
+            .unwrap()
+            .record_success(Duration::from_millis(150), &cancel)
+            .await
+            .unwrap()
+            .release(&cancel)
+            .await
+            .unwrap();
+    } else {
+        assert!(matches!(
+            result,
+            Err(StorageWriteError::TargetChanged { ordinal: 1, .. })
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn checked_alter_comment_must_settle_and_match_before_history_success() {
+    run(async {
+        checked_alter_comment_lifecycle(true).await;
+        checked_alter_comment_lifecycle(false).await;
     });
 }

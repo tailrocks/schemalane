@@ -30,6 +30,7 @@ pub(in crate::clickhouse) enum StoragePrivilege {
     Insert,
     DropTable,
     CreateTable,
+    AlterComment,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +160,9 @@ impl<'target> BoundTransport<'target> {
         let has_column_expressions = columns.iter().any(LiveHistoryColumn::has_expression);
         let order = if matches!(
             privilege,
-            StoragePrivilege::Insert | StoragePrivilege::CreateTable
+            StoragePrivilege::Insert
+                | StoragePrivilege::CreateTable
+                | StoragePrivilege::AlterComment
         ) && !has_triggered_views
             && !has_column_expressions
         {
@@ -204,6 +207,9 @@ impl<'target> BoundTransport<'target> {
         let sql = match privilege {
             StoragePrivilege::Insert => format!("CHECK GRANT INSERT ON {qualified}"),
             StoragePrivilege::DropTable => format!("CHECK GRANT DROP TABLE ON {qualified}"),
+            StoragePrivilege::AlterComment => {
+                format!("CHECK GRANT ALTER MODIFY COMMENT ON {qualified}")
+            }
             StoragePrivilege::CreateTable => {
                 format!(
                     "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON {qualified}, TABLE ENGINE ON MergeTree"
@@ -213,6 +219,43 @@ impl<'target> BoundTransport<'target> {
         let mut control = self.prepare_json_control(ordinal)?;
         apply_storage_write_pins(&mut control, privilege);
         verify_write_catalog_grant(control, &sql).await
+    }
+
+    pub(in crate::clickhouse) async fn confirms_table_comment(
+        &mut self,
+        target: &str,
+        uuid: &ProtocolUuid,
+        expected: &str,
+        ordinal: u32,
+    ) -> Result<bool, TransportError> {
+        use std::fmt::Write as _;
+
+        #[derive(Deserialize)]
+        struct CommentProof {
+            table_uuid: String,
+            comment_matches: u8,
+        }
+
+        let mut hex = String::with_capacity(expected.len().saturating_mul(2));
+        for byte in expected.bytes() {
+            let _ = write!(&mut hex, "{byte:02X}");
+        }
+        let name = target.replace('\\', "\\\\").replace('\'', "\\'");
+        let sql = format!(
+            "SELECT toString(uuid) AS table_uuid, toUInt8(comment = unhex('{hex}')) AS comment_matches \
+             FROM system.tables WHERE database = currentDatabase() AND name = '{name}' FORMAT JSON",
+        );
+        let (response, id) = self
+            .prepare_checked(RequestClass::Control, ordinal)?
+            .send(&sql)
+            .await?;
+        let rows = response.completed().read_rows::<CommentProof>(
+            &id,
+            &[("table_uuid", "String"), ("comment_matches", "UInt8")],
+        )?;
+        Ok(
+            matches!(rows.as_slice(), [row] if row.table_uuid == uuid.as_str() && row.comment_matches == 1),
+        )
     }
 
     pub(in crate::clickhouse) fn prepare_local_storage_work(

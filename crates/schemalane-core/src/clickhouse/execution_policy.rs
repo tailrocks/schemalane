@@ -1,4 +1,5 @@
 use super::{
+    alter_policy::{TableComment, TableCommentError, check_table_comment},
     create_policy::{CreateError, PlainCreate, check_plain_create},
     drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
     insert_policy::{InsertPrefix, InsertPrefixError, check_insert_prefix},
@@ -16,6 +17,7 @@ pub(super) struct StatementShape<'sql> {
 pub(super) enum OperationShape<'sql> {
     Insert(InsertPrefix<'sql>),
     Create(PlainCreate<'sql>),
+    Comment(TableComment<'sql>),
     Drop(DropSyntax<'sql>),
     Move(Vec<TableMove<'sql>>),
 }
@@ -26,6 +28,13 @@ pub(super) enum ShapeError {
     Family(#[from] FamilyError),
     #[error("unsupported ClickHouse write shape in statement {ordinal} at byte {offset}")]
     Unsupported { ordinal: usize, offset: usize },
+    #[error("invalid ClickHouse ALTER TABLE comment in statement {ordinal} at byte {offset}")]
+    Comment {
+        ordinal: usize,
+        offset: usize,
+        #[source]
+        source: TableCommentError,
+    },
     #[error("invalid ClickHouse CREATE TABLE in statement {ordinal} at byte {offset}")]
     Create {
         ordinal: usize,
@@ -81,6 +90,15 @@ pub(super) fn parse_known_write_shapes<'sql>(
                     insert.check_body_boundaries().map_err(insert_error)?;
                     OperationShape::Insert(insert)
                 }
+                StatementFamily::AlterTable => {
+                    OperationShape::Comment(check_table_comment(sql, database, history).map_err(
+                        |source| ShapeError::Comment {
+                            ordinal,
+                            offset,
+                            source,
+                        },
+                    )?)
+                }
                 StatementFamily::CreateTable => {
                     OperationShape::Create(check_plain_create(sql, database, history).map_err(
                         |source| ShapeError::Create {
@@ -111,8 +129,7 @@ pub(super) fn parse_known_write_shapes<'sql>(
                         },
                     )?)
                 }
-                StatementFamily::AlterTable
-                | StatementFamily::CreateDictionary
+                StatementFamily::CreateDictionary
                 | StatementFamily::CreateMaterializedView
                 | StatementFamily::CreateView => {
                     return Err(ShapeError::Unsupported { ordinal, offset });
@@ -169,7 +186,8 @@ mod tests {
                 Err(ShapeError::Drop { ordinal: 2, .. }
                     | ShapeError::Move { ordinal: 2, .. }
                     | ShapeError::Insert { ordinal: 2, .. }
-                    | ShapeError::Unsupported { ordinal: 2, .. })
+                    | ShapeError::Unsupported { ordinal: 2, .. }
+                    | ShapeError::Comment { ordinal: 2, .. })
             ));
         }
     }
