@@ -186,7 +186,13 @@ require the effective role to own the history table.
 
 For ordinary migrations, opt in to delegated history ownership with
 `schemalane migrate --allow-delegated-history-owner up` or
-`SchemalaneConfig::with_allow_delegated_history_owner(true)`. With delegated
+`SchemalaneConfig::with_allow_delegated_history_owner(true)`. The delegated owner
+must be a superuser, or a role the runner can `SET ROLE` to (before PostgreSQL
+16, is a member of). Any other owner is refused. For an append-only history, let a
+superuser own the table, in a schema the runner does not own, and give the runner
+only the grants below: it needs no membership in the owner role, so it cannot
+alter or drop the table. Change the owner of the history table outside a
+migration, never from migration SQL or a Rust migration. With delegated
 history, revoke `CREATE` from `PUBLIC` and from every role other than the schema
 owner and the effective role, including grants inherited through membership.
 Grant the runner `USAGE` on the schema and `SELECT` on the history table, plus
@@ -232,7 +238,7 @@ On history-table waits, this duration works alongside
 for waits that can still give up, the shortest active bound applies. If a SQL
 script has already committed possible database effects, including a prefix of
 read-only autocommit statements, its final history write temporarily sets
-`lock_timeout` to 0. Neither `with_lock_wait_timeout` nor the delegated-history
+`lock_timeout` to 0. Neither `with_lock_wait_timeout` nor the history
 timeout bounds that final lock wait, so the migration runner can wait
 indefinitely for the history lock; operators should account for that when
 handling scripts with a committed prefix. The history timeout bounds the waits for

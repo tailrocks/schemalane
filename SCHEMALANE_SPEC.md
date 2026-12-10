@@ -221,10 +221,15 @@ Deferred commands require a schema owned by the migration role, with no `CREATE`
 grant to other roles. The PostgreSQL `pg_database_owner` schema owner is accepted
 when the migration role owns the database. History and sidecar tables in every
 mode must be ordinary tables with no row security, user triggers, rewrite rules,
-or inherited children. The history owner is trusted when it is the current role
-or the current role can `SET ROLE` to it (`pg_has_role(..., 'SET')`); plain
-membership without the `SET` option is insufficient. Ordinary operations
-require `--allow-delegated-history-owner` to trust a SET-able history owner.
+or inherited children. The history owner is trusted when it is the current
+role. Ordinary operations with `--allow-delegated-history-owner` also trust a
+superuser, or a role the current role can `SET ROLE` to
+(`pg_has_role(..., 'SET')`; before PostgreSQL 16, any membership). On
+PostgreSQL 16 and newer, membership without the `SET` option is insufficient.
+No other owner is trusted. A superuser owner needs no membership, so the runner
+can hold append-only grants. Change the history owner outside a migration: a
+migration that moves it away from the effective role is refused at its history
+write.
 Deferred operations require the effective role to own both history and
 sidecar tables. Another role,
 including `PUBLIC`, may have table or column `SELECT` on the history table
@@ -442,9 +447,7 @@ migration role's privileges.
 Every schema on the migration `search_path`, including the target schema, must
 meet all of these requirements:
 
-1. It has an owner you trust. For the migration history table, the owner must
-   be the current role or a role the current role can assume with `SET ROLE`;
-   plain membership without the `SET` option does not qualify.
+1. It has an owner you trust.
 2. No role you do not trust has `CREATE` on it, including `PUBLIC` where that
    grant exists. Revoking `CREATE` stops new objects only, and the schema owner
    can grant it again.
@@ -631,10 +634,10 @@ A history table owned by
 the effective role is read under `ACCESS SHARE`, so `status`, `validate` and
 `plan_up` also work on a hot standby, and is written under `SHARE UPDATE
 EXCLUSIVE`. An `up` with nothing to repair takes no history lock; only the
-index repair takes `SHARE UPDATE EXCLUSIVE`. Before every transaction that takes a
-history lock, a catalog-only check refuses a relation the effective role may not trust,
-so a foreign owner or grantee cannot park a conflicting lock first. A foreign owner
-that the effective role can assume is rejected before any lock is requested
+index repair takes `SHARE UPDATE EXCLUSIVE`. Before every history
+lock request, a catalog-only check refuses a relation the effective role may not trust,
+so a foreign owner or grantee cannot park a conflicting lock first. A superuser owner,
+or one the effective role can assume, is rejected before any lock is requested
 unless delegation is enabled, and with delegation
 its history is read and written under `ACCESS EXCLUSIVE`, held through validation
 and use. That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the

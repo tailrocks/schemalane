@@ -79,7 +79,8 @@ pub(crate) struct CommonDbArgs {
     pub(crate) schema: String,
     #[arg(long, default_value = "flyway_schema_history")]
     pub(crate) history_table: String,
-    /// Allow a different PostgreSQL role to own an exact Schemalane history table.
+    /// Trust an exact Schemalane history table owned by a superuser, or by a role the
+    /// connection can SET ROLE to, instead of the effective role.
     #[arg(long)]
     pub(crate) allow_delegated_history_owner: bool,
     /// Bound the waits for locks on the history relation, except the history write after a

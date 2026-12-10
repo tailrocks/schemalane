@@ -98,19 +98,28 @@ struct RelationProbe {
     owner: String,
 }
 
+/// Whether delegation may trust an `owner` other than `actor`: a superuser, which already
+/// controls the database, or a role `actor` can `SET ROLE` to. A superuser-owned table lets
+/// the runner hold append-only grants and no membership in the owner.
+const DELEGABLE_OWNER: &str = "owner.rolsuper OR CASE
+    WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+        THEN pg_catalog.pg_has_role(actor.oid, owner.oid, 'SET')
+    ELSE pg_catalog.pg_has_role(actor.oid, owner.oid, 'MEMBER')
+END";
+
 #[derive(Clone, Copy)]
 enum HistoryOwnerRole {
     Effective,
-    Settable,
+    Delegable,
     Untrusted,
 }
 
 impl HistoryOwnerRole {
-    fn from_catalog(is_owner: bool, can_set_owner: bool) -> Self {
+    fn from_catalog(is_owner: bool, delegable_owner: bool) -> Self {
         if is_owner {
             Self::Effective
-        } else if can_set_owner {
-            Self::Settable
+        } else if delegable_owner {
+            Self::Delegable
         } else {
             Self::Untrusted
         }
@@ -135,7 +144,7 @@ fn history_owner_rejection(
             quote_ident(owner)
         ));
     }
-    if matches!(role, HistoryOwnerRole::Settable) && !allow_delegated_owner {
+    if matches!(role, HistoryOwnerRole::Delegable) && !allow_delegated_owner {
         return Some(
             "delegated history ownership requires --allow-delegated-history-owner".to_owned(),
         );
@@ -248,19 +257,14 @@ impl HistoryRepository {
         &self,
         client: &impl GenericClient,
     ) -> Result<Option<RelationProbe>, SchemalaneError> {
-        let row = client
-            .query_opt(
-                "SELECT c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
+        let sql = format!(
+            "SELECT c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
                             SELECT 1 FROM pg_catalog.pg_inherits i
                             WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid
                         ) AS ordinary,
                         owner.rolname::pg_catalog.text AS owner,
                         owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
-                        CASE
-                          WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 160000
-                            THEN pg_catalog.pg_has_role(actor.oid, owner.oid, 'SET')
-                          ELSE pg_catalog.pg_has_role(actor.oid, owner.oid, 'MEMBER')
-                        END AS can_set_owner,
+                        {DELEGABLE_OWNER} AS delegable_owner,
                         EXISTS (
                             SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
                             WHERE a.grantee OPERATOR(pg_catalog.<>) c.relowner
@@ -277,12 +281,11 @@ impl HistoryRepository {
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
-                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
-                &[&self.qualified],
-            )
-            .await?;
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)"
+        );
+        let row = client.query_opt(&sql, &[&self.qualified]).await?;
         let probe = row.map(|row| RelationProbe {
-            role: HistoryOwnerRole::from_catalog(row.get("is_owner"), row.get("can_set_owner")),
+            role: HistoryOwnerRole::from_catalog(row.get("is_owner"), row.get("delegable_owner")),
             ordinary: row.get("ordinary"),
             extra_grants: row.get("extra_grants"),
             owner: row.get("owner"),
@@ -307,9 +310,8 @@ impl HistoryRepository {
         lock_mode: &str,
         require_success_index: bool,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
-        let row = transaction
-            .query_opt(
-                "SELECT c.oid, c.relnamespace AS namespace,
+        let sql = format!(
+            "SELECT c.oid, c.relnamespace AS namespace,
                         pg_catalog.current_setting('server_version_num')::pg_catalog.int4 AS server_version,
                         c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
                             SELECT 1 FROM pg_catalog.pg_inherits i
@@ -317,11 +319,7 @@ impl HistoryRepository {
                         ) AS ordinary,
                         owner.rolname::pg_catalog.text AS owner,
                         owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
-                        CASE
-                          WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 160000
-                            THEN pg_catalog.pg_has_role(actor.oid, owner.oid, 'SET')
-                          ELSE pg_catalog.pg_has_role(actor.oid, owner.oid, 'MEMBER')
-                        END AS can_set_owner,
+                        {DELEGABLE_OWNER} AS delegable_owner,
                         EXISTS (
                             SELECT 1 FROM pg_catalog.pg_locks l
                             WHERE l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND l.relation OPERATOR(pg_catalog.=) c.oid
@@ -354,9 +352,10 @@ impl HistoryRepository {
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
-                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
-                &[&self.qualified, &lock_mode],
-            )
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)"
+        );
+        let row = transaction
+            .query_opt(&sql, &[&self.qualified, &lock_mode])
             .await?;
         let Some(row) = row else {
             return Err(self.untrusted(
@@ -406,6 +405,8 @@ impl HistoryRepository {
                 self.untrusted("the table does not match the Schemalane history table structure")
             );
         }
+        // A migration that moves the history table away from the runner ends here: its write
+        // took the owner's lock. Ownership has to be moved outside a migration.
         if !is_owner && lock_mode != "AccessExclusiveLock" {
             return Err(self.untrusted("ownership changed while acquiring the history lock. Retry"));
         }
@@ -454,7 +455,7 @@ impl HistoryRepository {
         }
         let owner: &str = row.get("owner");
         if let Some(rejection) = history_owner_rejection(
-            HistoryOwnerRole::from_catalog(is_owner, row.get("can_set_owner")),
+            HistoryOwnerRole::from_catalog(is_owner, row.get("delegable_owner")),
             self.deferred,
             self.allow_delegated_owner,
             owner,
@@ -539,8 +540,12 @@ impl HistoryRepository {
     }
 
     /// The write lock follows the owner seen by the last probe, not the opt-in flag. A runner that
-    /// owns the table takes SHARE UPDATE EXCLUSIVE. Only a different owner it can set needs ACCESS
+    /// owns the table takes SHARE UPDATE EXCLUSIVE. Only a delegated owner needs ACCESS
     /// EXCLUSIVE, because GRANT takes only ACCESS SHARE and the checked ACL must stay stable.
+    ///
+    /// A transactional migration is not probed again before its history write, so history
+    /// ownership must be moved outside a migration. A migration that moves it away from the
+    /// runner is refused under the weaker lock and rolls back.
     fn write_lock_mode(&self) -> (&'static str, &'static str) {
         let owned = match self.owner_seen.load(Ordering::Relaxed) {
             OWNER_IS_RUNNER => true,
@@ -588,8 +593,8 @@ impl HistoryRepository {
     }
 
     /// Refuses a relation this role may not trust from the catalog alone. It runs immediately
-    /// before each transaction that takes a history lock, because a foreign owner or grantee
-    /// can hold a conflicting lock, and waiting for it would delay the refusal or never reach it.
+    /// before each history lock request, because a foreign owner or grantee can hold a
+    /// conflicting lock, and waiting for it would delay the refusal or never reach it.
     pub(crate) async fn refuse_untrusted(
         &self,
         client: &impl GenericClient,
@@ -861,8 +866,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             if let Some(rejection) = self.probe_rejection(&probe) {
                 return Err(rejection);
             }
-            // The owner takes no lock here: nothing may need repair. A different owner the
-            // runner can set keeps its lock, since it can change the ACL under the check.
+            // The owner takes no lock here: nothing may need repair. A delegated owner keeps
+            // its lock, since it can change the ACL under the check.
             if !probe.is_owner() {
                 let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
                 self.require_valid_locked_relation(&transaction, catalog_mode, false)
@@ -999,8 +1004,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                     return Err(rejection);
                 }
                 // A read needs no more than ACCESS SHARE, the only lock a hot standby
-                // allows beside ROW SHARE and ROW EXCLUSIVE. A settable foreign owner
-                // may change the ACL under it, so that read keeps ACCESS EXCLUSIVE.
+                // allows beside ROW SHARE and ROW EXCLUSIVE. A delegated owner may change
+                // the ACL under it, so that read keeps ACCESS EXCLUSIVE.
                 let locked = if probe.is_owner() {
                     self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
                         .await?;
@@ -1085,11 +1090,12 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 error
             }
         };
-        self.refuse_untrusted(&*client)
-            .await
-            .map_err(not_recorded)?;
         let transaction = self
             .begin(client, LockWait::Unbounded)
+            .await
+            .map_err(not_recorded)?;
+        // Inside the transaction, so no inherited timeout can cancel the probe.
+        self.refuse_untrusted(&transaction)
             .await
             .map_err(not_recorded)?;
         let relation = self
@@ -1241,14 +1247,14 @@ mod owner_trust_tests {
     use super::{HistoryOwnerRole, history_owner_rejection};
 
     #[test]
-    fn history_owner_requires_effective_or_settable_role() {
+    fn history_owner_requires_effective_or_delegable_role() {
         assert!(matches!(
             HistoryOwnerRole::from_catalog(true, false),
             HistoryOwnerRole::Effective
         ));
         assert!(matches!(
             HistoryOwnerRole::from_catalog(false, true),
-            HistoryOwnerRole::Settable
+            HistoryOwnerRole::Delegable
         ));
         assert!(matches!(
             HistoryOwnerRole::from_catalog(false, false),
@@ -1259,8 +1265,8 @@ mod owner_trust_tests {
     #[test]
     fn deferred_history_requires_effective_role_ownership() {
         let rejection =
-            history_owner_rejection(HistoryOwnerRole::Settable, true, true, "history_owner")
-                .expect("deferred operation must reject a settable non-owner");
+            history_owner_rejection(HistoryOwnerRole::Delegable, true, true, "history_owner")
+                .expect("deferred operation must reject a delegable non-owner");
         assert!(rejection.contains("\"history_owner\""));
         assert!(
             rejection.contains(
@@ -1272,11 +1278,11 @@ mod owner_trust_tests {
     #[test]
     fn delegated_history_opt_in_remains_available_outside_deferred_mode() {
         assert_eq!(
-            history_owner_rejection(HistoryOwnerRole::Settable, false, false, "history_owner"),
+            history_owner_rejection(HistoryOwnerRole::Delegable, false, false, "history_owner"),
             Some("delegated history ownership requires --allow-delegated-history-owner".to_owned())
         );
         assert_eq!(
-            history_owner_rejection(HistoryOwnerRole::Settable, false, true, "history_owner"),
+            history_owner_rejection(HistoryOwnerRole::Delegable, false, true, "history_owner"),
             None
         );
     }

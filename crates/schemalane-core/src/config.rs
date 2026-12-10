@@ -9,7 +9,9 @@ pub struct SchemalaneConfig {
     pub schema: String,
     /// Unqualified history-table name created inside `schema`.
     pub history_table: String,
-    /// Permit an exact Schemalane history table owned by a different effective role.
+    /// Trust an exact Schemalane history table owned by a superuser, or by a role the effective
+    /// role can `SET ROLE` to (is a member of, before PostgreSQL 16). Deferred operations still
+    /// require the effective role to own the table.
     pub allow_delegated_history_owner: bool,
     /// PostgreSQL `lock_timeout` for the waits a run takes on the history relation, except the
     /// history write after a migration's effects have committed, which is unbounded.
@@ -61,7 +63,8 @@ impl SchemalaneConfig {
         self.history_table = value.into();
         self
     }
-    /// Opt in to using a canonical history table owned by another role outside deferred mode.
+    /// Opt in, outside deferred mode, to a canonical history table owned by a superuser or by a
+    /// role the effective role can `SET ROLE` to.
     #[must_use]
     pub const fn with_allow_delegated_history_owner(mut self, value: bool) -> Self {
         self.allow_delegated_history_owner = value;

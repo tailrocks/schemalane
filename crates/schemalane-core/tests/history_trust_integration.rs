@@ -91,6 +91,94 @@ fn history_row_security_is_rejected_by_plain_and_deferred_up() -> TestResult {
     run_case_on_both_versions(HistoryCase::RowSecurity)
 }
 
+/// The append-only setup: a superuser owns the schema and the history table, and the runner
+/// holds `USAGE`, `SELECT`, `INSERT` and `MAINTAIN` with no membership in the owner. The
+/// runner's `search_path` puts a planted `>=` ahead of `pg_catalog`, which no query may call.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn grants_only_runner_appends_to_superuser_owned_history() -> TestResult {
+    for version in ["18", "19"] {
+        let node = postgres(version).start()?;
+        let admin_url = connection_string(&node)?;
+        let admin = create_pool(admin_url.parse()?)?;
+        let mut runner_config: tokio_postgres::Config = admin_url.parse()?;
+        runner_config.user("history_runner").password("runner");
+        runner_config.options("-c search_path=public,pg_catalog");
+        let runner = create_pool(runner_config)?;
+        let temp = TempDir::new()?;
+        tokio::runtime::Runtime::new()?.block_on(append_with_grants_only(
+            &admin,
+            &runner,
+            temp.path(),
+        ))?;
+    }
+    Ok(())
+}
+
+async fn append_with_grants_only(admin: &Pool, runner: &Pool, dir: &Path) -> TestResult {
+    let schema = "append_only";
+    let config = || {
+        SchemalaneConfig::new()
+            .with_schema(schema)
+            .with_migrations_dir(dir)
+    };
+    let owner_only = SchemalaneMigrator::new(config());
+    let delegated = SchemalaneMigrator::new(
+        config()
+            .with_allow_delegated_history_owner(true)
+            .with_history_lock_timeout(Some("5s".to_owned())),
+    );
+    let client = admin.get().await?;
+    client
+        .batch_execute(
+            "CREATE ROLE history_runner LOGIN PASSWORD 'runner';
+             CREATE SCHEMA append_only",
+        )
+        .await?;
+    fs::write(dir.join("V1__base.sql"), "SELECT 1;")?;
+    owner_only.up(admin).await?;
+    client
+        .batch_execute(
+            "GRANT USAGE ON SCHEMA append_only TO history_runner;
+             GRANT SELECT, INSERT, MAINTAIN ON append_only.flyway_schema_history TO history_runner;
+             CREATE FUNCTION public.planted_ge(int4, int4) RETURNS boolean LANGUAGE plpgsql
+               AS $$ BEGIN RAISE EXCEPTION 'planted operator ran'; END $$;
+             CREATE OPERATOR public.>= (FUNCTION = public.planted_ge, LEFTARG = int4, RIGHTARG = int4)",
+        )
+        .await?;
+    // One transactional file and one that records its row after it ran.
+    fs::write(dir.join("V2__transactional.sql"), "SELECT 2;")?;
+    fs::write(
+        dir.join("V3__vacuum.sql"),
+        "VACUUM append_only.flyway_schema_history;",
+    )?;
+
+    let refused = |reason: &str| {
+        format!(
+            "\"append_only\".\"flyway_schema_history\" is not a trusted migration history relation: {reason}"
+        )
+    };
+    let without_opt_in = owner_only.up(runner).await;
+    let expected = refused("delegated history ownership requires --allow-delegated-history-owner");
+    assert!(
+        matches!(&without_opt_in, Err(SchemalaneError::Validation(message)) if *message == expected),
+        "expected {expected:?}, got {without_opt_in:?}"
+    );
+    let deferred = delegated.up_deferred(runner, &DeferPolicy::default()).await;
+    let expected = refused(
+        "owner \"postgres\" differs from the effective role. Deferred operations require the effective role to own the history table",
+    );
+    assert!(
+        matches!(&deferred, Err(SchemalaneError::Validation(message)) if *message == expected),
+        "expected {expected:?}, got {deferred:?}"
+    );
+
+    let report = delegated.up(runner).await?;
+    assert_eq!((report.applied.len(), report.skipped), (2, 1));
+    delegated.validate(runner).await?;
+    Ok(())
+}
+
 fn run_case_on_both_versions(case: HistoryCase) -> TestResult {
     for version in ["18", "19"] {
         let node = postgres(version).start()?;
