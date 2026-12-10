@@ -29,6 +29,7 @@ pub(super) enum InsertPrefixError {
 
 /// Resolve the direct target and input introducer of a single `INSERT`.
 /// Statement-body validation and catalog checks are required before execution.
+/// The body validator must refuse inline data introduced by `input(...) FORMAT`.
 pub(super) fn check_insert_prefix<'a>(
     sql: &'a str,
     database: &str,
@@ -65,26 +66,32 @@ pub(super) fn check_insert_prefix<'a>(
     }
 
     if is_symbol(sql, &tail, "(") {
-        tail = after_column_list(sql, &mut lexer)?;
+        let mut columns = lexer.clone();
+        match consume_column_list(sql, &mut columns) {
+            Ok(()) => {
+                lexer = columns;
+                tail = next(&mut lexer, sql.len())?;
+            }
+            Err(InsertPrefixError::Unsupported(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
+    let data_offset = tail.range.start;
     let data = if is_keyword(sql, &tail, "VALUES") {
+        let payload = next(&mut lexer, sql.len())?;
+        if !is_symbol(sql, &payload, "(") {
+            return Err(InsertPrefixError::Unsupported(payload.range.start));
+        }
         InsertSource::Values
-    } else if is_keyword(sql, &tail, "SELECT") {
-        InsertSource::Select
     } else {
-        return Err(InsertPrefixError::Unsupported(tail.range.start));
+        check_select_intro(sql, &mut lexer, tail)?;
+        InsertSource::Select
     };
-    let payload = next(&mut lexer, sql.len())?;
-    if payload.kind == TokenKind::Separator
-        || data == InsertSource::Values && !is_symbol(sql, &payload, "(")
-    {
-        return Err(InsertPrefixError::Unsupported(payload.range.start));
-    }
 
     Ok(InsertPrefix {
         table: name,
         data,
-        data_offset: tail.range.start,
+        data_offset,
     })
 }
 
@@ -94,18 +101,40 @@ fn next(lexer: &mut Scanner<'_>, end: usize) -> Result<Token, InsertPrefixError>
         .ok_or(InsertPrefixError::Unsupported(end))
 }
 
-fn after_column_list(sql: &str, lexer: &mut Scanner<'_>) -> Result<Token, InsertPrefixError> {
+fn consume_column_list(sql: &str, lexer: &mut Scanner<'_>) -> Result<(), InsertPrefixError> {
+    let mut column = next(lexer, sql.len())?;
     loop {
-        let column = next(lexer, sql.len())?;
         identifier(sql, &column)?;
         let separator = next(lexer, sql.len())?;
         if is_symbol(sql, &separator, ")") {
-            return next(lexer, sql.len());
+            return Ok(());
         }
         if !is_symbol(sql, &separator, ",") {
             return Err(InsertPrefixError::Unsupported(separator.range.start));
         }
+        column = next(lexer, sql.len())?;
+        if is_symbol(sql, &column, ")") {
+            return Ok(());
+        }
     }
+}
+
+fn check_select_intro(
+    sql: &str,
+    lexer: &mut Scanner<'_>,
+    mut token: Token,
+) -> Result<(), InsertPrefixError> {
+    while is_symbol(sql, &token, "(") {
+        token = next(lexer, sql.len())?;
+    }
+    if !is_keyword(sql, &token, "SELECT") && !is_keyword(sql, &token, "WITH") {
+        return Err(InsertPrefixError::Unsupported(token.range.start));
+    }
+    let payload = next(lexer, sql.len())?;
+    if payload.kind == TokenKind::Separator || is_symbol(sql, &payload, ")") {
+        return Err(InsertPrefixError::Unsupported(payload.range.start));
+    }
+    Ok(())
 }
 
 fn is_keyword(sql: &str, token: &Token, keyword: &str) -> bool {
@@ -168,6 +197,33 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_trailing_column_commas_and_select_variants() {
+        for (sql, data) in [
+            ("INSERT INTO ticks (SELECT,) SELECT 1", "SELECT 1"),
+            ("INSERT INTO ticks (SELECT 1)", "(SELECT 1)"),
+            ("INSERT INTO ticks ((SELECT 1))", "((SELECT 1))"),
+            ("INSERT INTO ticks (n,) (SELECT 1)", "(SELECT 1)"),
+            (
+                "INSERT INTO ticks WITH 1 AS n SELECT n",
+                "WITH 1 AS n SELECT n",
+            ),
+            (
+                "INSERT INTO ticks (WITH 1 AS n SELECT n)",
+                "(WITH 1 AS n SELECT n)",
+            ),
+        ] {
+            let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+            assert_eq!(prefix.data, InsertSource::Select);
+            assert_eq!(&sql[prefix.data_offset..], data);
+        }
+
+        let sql = "INSERT INTO ticks (n,) VALUES (1)";
+        let prefix = check_insert_prefix(sql, "events-db", "custom_history").unwrap();
+        assert_eq!(prefix.data, InsertSource::Values);
+        assert_eq!(&sql[prefix.data_offset..], "VALUES (1)");
+    }
+
+    #[test]
     fn refuses_reserved_targets_and_other_namespaces() {
         for name in [
             "__schemalane_lock",
@@ -200,6 +256,9 @@ mod tests {
             "INSERT INTO ticks VALUES",
             "INSERT INTO ticks VALUES 1",
             "INSERT INTO ticks SELECT",
+            "INSERT INTO ticks (SELECT)",
+            "INSERT INTO ticks (FORMAT JSONEachRow)",
+            "INSERT INTO ticks (,) SELECT 1",
         ] {
             assert!(
                 matches!(

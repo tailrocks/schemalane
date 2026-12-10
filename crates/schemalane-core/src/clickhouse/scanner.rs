@@ -40,13 +40,14 @@ pub(super) struct Token {
     pub(super) range: Range<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Scanner<'a> {
     source: &'a str,
     offset: usize,
     previous: PreviousToken,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PreviousToken {
     Dot,
     Operand,
