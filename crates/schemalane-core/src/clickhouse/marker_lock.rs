@@ -1,3 +1,8 @@
+mod drop_executor;
+
+#[cfg(test)]
+pub(super) use drop_executor::StorageDropError;
+
 use std::pin::pin;
 
 use futures_util::future::{Either, select};
