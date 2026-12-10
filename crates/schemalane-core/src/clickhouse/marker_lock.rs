@@ -6,7 +6,10 @@ use crate::CancelToken;
 
 use super::{
     bootstrap::{ProtocolUuid, RequestClass},
-    marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker, qualified_marker},
+    history_definition::VerifiedHistoryLayout,
+    marker_catalog::{
+        CatalogMarker, CatalogMarkerError, backquoted, inspect_marker, qualified_marker,
+    },
     response::ResponseError,
     transport::{BoundTransport, CheckedPost, TransportError},
 };
@@ -16,9 +19,126 @@ pub(super) struct HeldMarker<'target> {
     table_uuid: ProtocolUuid,
 }
 
+/// Evidence that the live durability settings were applied under this marker.
+/// Permission to run migrations also requires the history and settlement proofs.
+pub(super) struct DurableHistory<'target> {
+    marker: HeldMarker<'target>,
+    table: String,
+    layout: VerifiedHistoryLayout,
+}
+
+impl DurableHistory<'_> {
+    pub(super) fn table_uuid(&self) -> &ProtocolUuid {
+        self.layout.table_uuid()
+    }
+
+    pub(super) fn marker_uuid(&self) -> &ProtocolUuid {
+        self.marker.table_uuid()
+    }
+
+    pub(super) fn table(&self) -> &str {
+        &self.table
+    }
+
+    pub(super) fn database(&self) -> &str {
+        self.marker.bound.database()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HistoryDurabilityError {
+    #[error("ClickHouse history preparation was cancelled")]
+    Cancelled,
+    #[error("could not verify ClickHouse history before reasserting its durability settings")]
+    Before(#[source] TransportError),
+    #[error("could not verify the ClickHouse marker before changing history settings")]
+    Marker(#[source] CatalogMarkerError),
+    #[error("the ClickHouse marker changed before history settings could be reasserted")]
+    MarkerLost,
+    #[error("could not prepare the ClickHouse history settings write")]
+    Prepare(#[source] TransportError),
+    #[error("could not confirm the ClickHouse history settings write")]
+    Write(#[source] MarkerWriteError),
+    #[error("could not settle the ClickHouse history settings query")]
+    Settlement(#[source] TransportError),
+    #[error("could not verify ClickHouse history after reasserting its durability settings")]
+    After(#[source] TransportError),
+    #[error("the ClickHouse history UUID changed while reasserting durability settings")]
+    HistoryChanged,
+}
+
 impl<'target> HeldMarker<'target> {
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         &self.table_uuid
+    }
+
+    /// Confirm the four live settings on this already-acquired history table.
+    /// Any failure consumes this marker capability and leaves the marker on the server.
+    pub(super) async fn prepare_durable_history(
+        mut self,
+        history: &str,
+        cancel: &CancelToken,
+    ) -> Result<DurableHistory<'target>, HistoryDurabilityError> {
+        let before = inspect_history_until_cancelled(
+            &mut self.bound,
+            history,
+            cancel,
+            HistoryDurabilityError::Before,
+        )
+        .await?;
+        match inspect_until_cancelled(
+            &mut self.bound,
+            cancel,
+            HistoryDurabilityError::Marker,
+            HistoryDurabilityError::Cancelled,
+        )
+        .await?
+        {
+            CatalogMarker::Owned { table_uuid } if table_uuid == self.table_uuid => {}
+            _ => return Err(HistoryDurabilityError::MarkerLost),
+        }
+
+        let sql = format!(
+            "ALTER TABLE {}.{} MODIFY SETTING \
+             fsync_after_insert = 1, fsync_part_directory = 1, \
+             min_rows_to_fsync_after_merge = 1, number_of_free_entries_in_pool_to_execute_mutation = 0",
+            backquoted(self.bound.database()),
+            backquoted(history),
+        );
+        let post = self
+            .bound
+            .prepare_checked(RequestClass::Work, 0)
+            .map_err(HistoryDurabilityError::Prepare)?;
+        let work_id = post.query_id().to_owned();
+        match send_marker_write(post, &sql, cancel).await {
+            Ok(()) => {}
+            Err(error @ MarkerWriteError::Response(ResponseError::QueryException { .. })) => {
+                return Err(HistoryDurabilityError::Write(error));
+            }
+            Err(error) => {
+                self.bound
+                    .cancel_and_observe_empty_work(&work_id, 0)
+                    .await
+                    .map_err(HistoryDurabilityError::Settlement)?;
+                return Err(HistoryDurabilityError::Write(error));
+            }
+        }
+
+        let layout = inspect_history_until_cancelled(
+            &mut self.bound,
+            history,
+            cancel,
+            HistoryDurabilityError::After,
+        )
+        .await?;
+        if layout.table_uuid() != before.table_uuid() {
+            return Err(HistoryDurabilityError::HistoryChanged);
+        }
+        Ok(DurableHistory {
+            marker: self,
+            table: history.to_owned(),
+            layout,
+        })
     }
 
     /// Release after acquisition alone. The checked sessions stay private to this
@@ -234,5 +354,22 @@ async fn inspect_until_cancelled<E>(
     match select(pin!(cancel.cancelled()), pin!(inspect_marker(bound))).await {
         Either::Right((result, _)) if !cancel.is_cancelled() => result.map_err(on_error),
         _ => Err(cancelled),
+    }
+}
+
+async fn inspect_history_until_cancelled(
+    bound: &mut BoundTransport<'_>,
+    history: &str,
+    cancel: &CancelToken,
+    on_error: fn(TransportError) -> HistoryDurabilityError,
+) -> Result<VerifiedHistoryLayout, HistoryDurabilityError> {
+    match select(
+        pin!(cancel.cancelled()),
+        pin!(bound.inspect_history_layout(history, 0)),
+    )
+    .await
+    {
+        Either::Right((result, _)) if !cancel.is_cancelled() => result.map_err(on_error),
+        _ => Err(HistoryDurabilityError::Cancelled),
     }
 }

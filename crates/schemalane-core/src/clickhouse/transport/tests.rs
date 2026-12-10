@@ -2283,8 +2283,19 @@ async fn serve_persisted_history_definition(
     } else {
         ""
     };
-    let statement = format!(
-        r"CREATE TABLE `tick\` db`.`history\` table` UUID '{EXPECTED_UUID}'
+    let statement =
+        persisted_history_statement(r"`tick\` db`.`history\` table`", EXPECTED_UUID, ttl);
+    let response = json!({
+        "meta": [{"name": "statement", "type": "String"}],
+        "rows": 1,
+        "data": [{"statement": statement}],
+    });
+    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
+}
+
+fn persisted_history_statement(qualified: &str, uuid: &str, ttl: &str) -> String {
+    format!(
+        r"CREATE TABLE {qualified} UUID '{uuid}'
         (
             `installed_rank` Int32, `version` Nullable(String), `description` String,
             `type` String, `script` String, `checksum` Nullable(Int32),
@@ -2294,13 +2305,7 @@ async fn serve_persisted_history_definition(
         ENGINE = MergeTree ORDER BY installed_rank {ttl}
         SETTINGS fsync_after_insert = 1, fsync_part_directory = 1, min_rows_to_fsync_after_merge = 1,
         number_of_free_entries_in_pool_to_execute_mutation = 0, index_granularity = 8192"
-    );
-    let response = json!({
-        "meta": [{"name": "statement", "type": "String"}],
-        "rows": 1,
-        "data": [{"statement": statement}],
-    });
-    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
+    )
 }
 
 async fn serve_live_history_layout(
@@ -2308,8 +2313,6 @@ async fn serve_live_history_layout(
     control: &str,
     probe: HistoryVisibilityProbe,
 ) {
-    use serde_json::json;
-
     if matches!(probe, HistoryVisibilityProbe::LiveLayoutSystemPolicy) {
         serve_system_policy_probe(listener, control, 6, PolicyProbe::DatabasePolicy).await;
         return;
@@ -2338,6 +2341,24 @@ async fn serve_live_history_layout(
     } else {
         "installed_rank"
     };
+    send_ok(
+        &mut socket,
+        &parameters["query_id"],
+        &live_history_table_response(uuid, sorting_key),
+    )
+    .await;
+    if !matches!(
+        probe,
+        HistoryVisibilityProbe::LiveLayoutChangedUuid
+            | HistoryVisibilityProbe::LiveLayoutChangedKey
+    ) {
+        serve_live_history_columns(listener, control, probe).await;
+    }
+}
+
+fn live_history_table_response(uuid: &str, sorting_key: &str) -> String {
+    use serde_json::json;
+
     let response = json!({
         "meta": [
             {"name": "table_uuid", "type": "String"},
@@ -2353,14 +2374,7 @@ async fn serve_live_history_layout(
             "primary_key": "installed_rank", "partition_key": "", "sampling_key": "",
         }],
     });
-    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
-    if !matches!(
-        probe,
-        HistoryVisibilityProbe::LiveLayoutChangedUuid
-            | HistoryVisibilityProbe::LiveLayoutChangedKey
-    ) {
-        serve_live_history_columns(listener, control, probe).await;
-    }
+    response.to_string()
 }
 
 async fn serve_live_history_columns(
@@ -2368,8 +2382,6 @@ async fn serve_live_history_columns(
     control: &str,
     probe: HistoryVisibilityProbe,
 ) {
-    use serde_json::json;
-
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -2388,6 +2400,17 @@ async fn serve_live_history_columns(
         sql,
         br"DESCRIBE TABLE `tick\` db`.`history\` table` FORMAT JSON"
     );
+    send_ok(
+        &mut socket,
+        &parameters["query_id"],
+        &live_history_column_response(probe),
+    )
+    .await;
+}
+
+fn live_history_column_response(probe: HistoryVisibilityProbe) -> String {
+    use serde_json::json;
+
     let mut columns = vec![
         ("installed_rank", "Int32"),
         ("version", "Nullable(String)"),
@@ -2438,7 +2461,7 @@ async fn serve_live_history_columns(
     .map(|name| json!({"name": name, "type": "String"}))
     .collect();
     let response = json!({"meta": metadata, "rows": data.len(), "data": data});
-    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
+    response.to_string()
 }
 
 async fn history_visibility(probe: HistoryVisibilityProbe) {
@@ -2583,6 +2606,263 @@ fn history_layout_checks_live_keys_uuid_columns_and_system_policies() {
             HistoryVisibilityProbe::LiveLayoutSystemPolicy,
         ] {
             history_visibility(probe).await;
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum HistoryDurabilityProbe {
+    Acknowledged,
+    MetadataReplaceFailed,
+    LostAck,
+    ChangedHistory,
+    MissingDurabilityAfterWrite,
+    MarkerChanged,
+}
+
+async fn serve_history_durability_read(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    expected_sql: &str,
+    body: &str,
+) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
+    assert_eq!(sql, expected_sql.as_bytes());
+    send_ok(&mut socket, &parameters["query_id"], body).await;
+}
+
+async fn serve_write_history_observation(
+    listener: &TcpListener,
+    control: &str,
+    first_sequence: u32,
+    uuid: &str,
+    durability_ok: bool,
+) {
+    use serde_json::json;
+
+    let policy = r#"{"meta":[{"name":"CREATE ROW POLICIES ON events.*","type":"String"}],"rows":0,"data":[]}"#;
+    serve_history_durability_read(
+        listener,
+        control,
+        first_sequence,
+        "SHOW CREATE ROW POLICIES ON `events`.*",
+        policy,
+    )
+    .await;
+    let grant = r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#;
+    serve_history_durability_read(
+        listener,
+        control,
+        first_sequence + 1,
+        "CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON `events`.`history`",
+        grant,
+    )
+    .await;
+    let mut statement = persisted_history_statement("`events`.`history`", uuid, "");
+    if !durability_ok {
+        statement = statement.replace("fsync_after_insert = 1", "fsync_after_insert = 0");
+    }
+    let definition = json!({
+        "meta": [{"name": "statement", "type": "String"}],
+        "rows": 1,
+        "data": [{"statement": statement}],
+    });
+    serve_history_durability_read(
+        listener,
+        control,
+        first_sequence + 2,
+        "SHOW CREATE TABLE `events`.`history` FORMAT JSON",
+        &definition.to_string(),
+    )
+    .await;
+    if !durability_ok {
+        return;
+    }
+    serve_system_policy_probe(listener, control, first_sequence + 3, PolicyProbe::Empty).await;
+    serve_history_durability_read(
+        listener,
+        control,
+        first_sequence + 4,
+        "SELECT toString(uuid) AS table_uuid, toString(engine) AS engine, \
+         toString(sorting_key) AS sorting_key, toString(primary_key) AS primary_key, \
+         toString(partition_key) AS partition_key, toString(sampling_key) AS sampling_key \
+         FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
+        &live_history_table_response(uuid, "installed_rank"),
+    )
+    .await;
+    serve_history_durability_read(
+        listener,
+        control,
+        first_sequence + 5,
+        "DESCRIBE TABLE `events`.`history` FORMAT JSON",
+        &live_history_column_response(HistoryVisibilityProbe::LiveLayout),
+    )
+    .await;
+}
+
+async fn serve_history_settings_alter(
+    listener: &TcpListener,
+    work: &str,
+    probe: HistoryDurabilityProbe,
+) -> String {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["fsync_metadata"], "1");
+    assert_eq!(parameters["run_query_in_background"], "0");
+    let work_id = &parameters["query_id"];
+    assert!(work_id.ends_with("-w2"));
+    assert_eq!(
+        sql,
+        b"ALTER TABLE `events`.`history` MODIFY SETTING \
+          fsync_after_insert = 1, fsync_part_directory = 1, \
+          min_rows_to_fsync_after_merge = 1, number_of_free_entries_in_pool_to_execute_mutation = 0"
+    );
+    match probe {
+        HistoryDurabilityProbe::MetadataReplaceFailed => {
+            // The settings may already have changed in memory when persistence fails.
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {work_id}\r\nX-ClickHouse-Exception-Code: 76\r\n\r\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        HistoryDurabilityProbe::LostAck => socket.shutdown().await.unwrap(),
+        _ => send_ok(&mut socket, work_id, "").await,
+    }
+    work_id.to_string()
+}
+
+async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilityProbe) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
+    serve_write_history_observation(&listener, &control, 10, NEW_MARKER_UUID, true).await;
+    if matches!(probe, HistoryDurabilityProbe::MarkerChanged) {
+        serve_marker_observation(&listener, &control, MarkerScenario::ForeignReplacement, 16).await;
+    } else {
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 16).await;
+        let work_id = serve_history_settings_alter(&listener, &work, probe).await;
+        match probe {
+            HistoryDurabilityProbe::MetadataReplaceFailed => {}
+            HistoryDurabilityProbe::LostAck => {
+                serve_marker_settlement(
+                    &listener,
+                    &control,
+                    &work_id,
+                    AcquisitionScenario::LostAcknowledgement,
+                    &CancelToken::new(),
+                    19,
+                )
+                .await;
+            }
+            HistoryDurabilityProbe::ChangedHistory => {
+                serve_write_history_observation(&listener, &control, 19, OTHER_MARKER_RUN, true)
+                    .await;
+            }
+            HistoryDurabilityProbe::MissingDurabilityAfterWrite => {
+                serve_write_history_observation(&listener, &control, 19, NEW_MARKER_UUID, false)
+                    .await;
+            }
+            _ => {
+                serve_write_history_observation(&listener, &control, 19, NEW_MARKER_UUID, true)
+                    .await;
+            }
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn history_durability(probe: HistoryDurabilityProbe) {
+    use crate::clickhouse::marker_lock::{HistoryDurabilityError, acquire_marker};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_history_durability(listener, probe));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let cancel = CancelToken::new();
+    let held = acquire_marker(bound, &cancel).await.unwrap();
+    let result = held.prepare_durable_history("history", &cancel).await;
+    match probe {
+        HistoryDurabilityProbe::Acknowledged => {
+            let history = result.unwrap();
+            assert_eq!(history.marker_uuid().as_str(), EXPECTED_UUID);
+            assert_eq!(history.table_uuid().as_str(), NEW_MARKER_UUID);
+            assert_eq!(history.table(), "history");
+            assert_eq!(history.database(), "events");
+        }
+        HistoryDurabilityProbe::MetadataReplaceFailed | HistoryDurabilityProbe::LostAck => {
+            assert!(matches!(result, Err(HistoryDurabilityError::Write(_))));
+        }
+        HistoryDurabilityProbe::ChangedHistory => {
+            assert!(matches!(
+                result,
+                Err(HistoryDurabilityError::HistoryChanged)
+            ));
+        }
+        HistoryDurabilityProbe::MissingDurabilityAfterWrite => {
+            assert!(matches!(result, Err(HistoryDurabilityError::After(_))));
+        }
+        HistoryDurabilityProbe::MarkerChanged => {
+            assert!(matches!(result, Err(HistoryDurabilityError::MarkerLost)));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn durable_history_requires_an_acknowledged_settings_write_under_the_original_marker() {
+    run(async {
+        for probe in [
+            HistoryDurabilityProbe::Acknowledged,
+            HistoryDurabilityProbe::MetadataReplaceFailed,
+            HistoryDurabilityProbe::LostAck,
+            HistoryDurabilityProbe::ChangedHistory,
+            HistoryDurabilityProbe::MissingDurabilityAfterWrite,
+            HistoryDurabilityProbe::MarkerChanged,
+        ] {
+            history_durability(probe).await;
         }
     });
 }
