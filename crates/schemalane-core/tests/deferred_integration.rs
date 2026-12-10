@@ -4347,35 +4347,40 @@ fn pending_key_preserves_a_later_not_null_constraint_name() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn deferral_does_not_move_unique_enforcement_to_a_check_constraint() -> TestResult {
+fn deferral_preserves_native_rejection_of_incompatible_key_attributes() -> TestResult {
     let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
-    let (_temp, dir) = migrations(&[(
-        "V1__invalid_enforcement.sql",
+    let runtime = tokio::runtime::Runtime::new()?;
+    for sql in [
         "CREATE TABLE t (id int CHECK (id > 0) UNIQUE NOT ENFORCED);",
-    )])?;
-    tokio::runtime::Runtime::new()?.block_on(async {
-        let pool = create_pool(&db_url, 4)?;
-        let native = migrator(&dir, "plain")
-            .up(&pool)
-            .await
-            .expect_err("invalid UNIQUE");
-        let deferred = migrator(&dir, "bulk")
-            .up_deferred(&pool, &key_policy())
-            .await
-            .expect_err("deferral must not rewrite invalid UNIQUE into a valid CHECK");
-        let SchemalaneError::MigrationExecution { source: native, .. } = native else {
-            panic!("expected native migration execution failure");
-        };
-        let SchemalaneError::MigrationExecution {
-            source: deferred, ..
-        } = deferred
-        else {
-            panic!("expected deferred migration execution failure");
-        };
-        assert_eq!(deferred.code(), native.code());
-        Ok(())
-    })
+        "CREATE TABLE t (base int);
+         ALTER TABLE t ADD COLUMN id int NOT NULL NO INHERIT PRIMARY KEY;",
+    ] {
+        let (_temp, dir) = migrations(&[("V1__invalid_key.sql", sql)])?;
+        runtime.block_on(async {
+            let pool = create_pool(&db_url, 4)?;
+            let native = migrator(&dir, "plain")
+                .up(&pool)
+                .await
+                .expect_err("PostgreSQL rejects the incompatible key attributes");
+            let deferred = migrator(&dir, "bulk")
+                .up_deferred(&pool, &key_policy())
+                .await
+                .expect_err("deferral must preserve PostgreSQL key errors");
+            let SchemalaneError::MigrationExecution { source: native, .. } = native else {
+                panic!("expected native migration execution failure");
+            };
+            let SchemalaneError::MigrationExecution {
+                source: deferred, ..
+            } = deferred
+            else {
+                panic!("expected deferred migration execution failure");
+            };
+            assert_eq!(deferred.code(), native.code(), "{sql}");
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

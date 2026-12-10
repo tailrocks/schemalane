@@ -358,6 +358,10 @@ fn has_constraint_attribute(column: &ColumnDef) -> bool {
 fn column_key_blocked(column: &ColumnDef) -> bool {
     has_constraint_attribute(column)
         || column_has(column, |kind| kind == ConstrType::ConstrGenerated)
+        || column.constraints.iter().any(|node| {
+            matches!(node.node.as_ref(), Some(NodeEnum::Constraint(constraint))
+                if constraint.contype == ConstrType::ConstrNotnull as i32 && constraint.is_no_inherit)
+        })
 }
 
 fn column_key_type(column: &ColumnDef) -> Option<String> {
