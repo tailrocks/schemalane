@@ -20,7 +20,7 @@ pub(super) fn proves_eager_atomic(statement: &str, database: &str) -> bool {
 }
 
 fn eager_atomic_definition(tokens: &[Lexeme<'_>], database: &str) -> Option<()> {
-    use TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word};
+    use TokenKind::{QuotedIdentifier, StringLiteral, Symbol, Word};
 
     let [(Word, "CREATE"), (Word, "DATABASE"), rest @ ..] = tokens else {
         return None;
@@ -61,15 +61,13 @@ fn eager_atomic_definition(tokens: &[Lexeme<'_>], database: &str) -> Option<()> 
                     if !lazy_setting_seen =>
                 {
                     lazy_setting_seen = true;
-                    match value {
-                        [
-                            (Number, "0")
-                            | (Word, "false" | "DEFAULT")
-                            | (StringLiteral, "'0'" | "'false'"),
-                            tail @ ..,
-                        ] => tail,
-                        _ => return None,
+                    let [literal, tail @ ..] = value else {
+                        return None;
+                    };
+                    if !is_eager_loading_value(*literal) {
+                        return None;
                     }
+                    tail
                 }
                 (Word, "disk") | (QuotedIdentifier, "`disk`") if !disk_setting_seen => {
                     disk_setting_seen = true;
@@ -88,6 +86,17 @@ fn eager_atomic_definition(tokens: &[Lexeme<'_>], database: &str) -> Option<()> 
     };
 
     matches!(rest, [] | [(Word, "COMMENT"), (StringLiteral, _)]).then_some(())
+}
+
+fn is_eager_loading_value((kind, text): Lexeme<'_>) -> bool {
+    match kind {
+        TokenKind::Number => text == "0",
+        TokenKind::Word => {
+            text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("default")
+        }
+        TokenKind::StringLiteral => text == "'0'" || text.eq_ignore_ascii_case("'false'"),
+        _ => false,
+    }
 }
 
 fn after_disk_value<'a, 'statement>(
@@ -129,6 +138,9 @@ mod tests {
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = DEFAULT",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = '0'",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 'false'",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 'FALSE'",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 'FaLsE'",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = FALSE",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS disk = 'metadata', lazy_load_tables = false COMMENT 'lazy_load_tables=1'",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS disk = disk(type = 'local', path = concat('x', 'y'))",
             "CREATE DATABASE IF NOT EXISTS `events` UUID '851b95f7-4867-40fc-8108-f8960f468233' ENGINE = Atomic() COMMENT 'example'",
@@ -145,6 +157,9 @@ mod tests {
     fn refuses_lazy_or_inconclusive_database_metadata() {
         for definition in [
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 1",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 'TRUE'",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 'falsey'",
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = ' false '",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS disk = disk(type = 'local'), lazy_load_tables = 1",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 0, lazy_load_tables = 1",
             "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 0,",
