@@ -3349,6 +3349,7 @@ enum PendingInsertProbe {
     SecondStorageFile { changed_previous: bool },
     FacadeCreate,
     ReadOnlyTwoFailures,
+    ReplayStorageFile { checksum: i32, changed_row: bool },
     SuccessMutation,
     UnconfirmedSuccess,
     LostSuccessAcknowledgement,
@@ -3431,17 +3432,34 @@ async fn serve_history_content_without_marker(
             HistoryFixtureRow::SuccessfulMeasured(ms) => Some(ms),
             _ => None,
         };
+        let rank = if matches!(probe, PendingInsertProbe::ReplayStorageFile { .. }) {
+            7
+        } else {
+            1
+        };
+        let installed_on = if matches!(
+            probe,
+            PendingInsertProbe::ReplayStorageFile {
+                changed_row: true,
+                ..
+            }
+        ) {
+            "726"
+        } else {
+            "725"
+        };
         envelope["rows"] = json!(1);
         envelope["data"] = json!([{
-            "installed_rank": 1, "version_hex": "31", "description_hex": history_hex("it's ready"),
+            "installed_rank": rank, "version_hex": "31", "description_hex": history_hex("it's ready"),
             "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
             "checksum": match probe {
                 PendingInsertProbe::ChangedRow => 43,
+                PendingInsertProbe::ReplayStorageFile { checksum, .. } => checksum,
                 PendingInsertProbe::FacadeCreate => StorageScriptFixture::Create.checksum(),
                 PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.checksum(),
                 _ => 42,
             },
-            "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
+            "installed_by_hex": history_hex("runner"), "installed_on_ms": installed_on,
             "execution_time": execution_time.unwrap_or(0),
             "row_success": u8::from(execution_time.is_some()),
         }]);
@@ -3680,7 +3698,8 @@ async fn serve_history_success(
 ) {
     let changes_present = match probe {
         PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.changes_after_work(),
-        PendingInsertProbe::SecondStorageFile { .. } => false,
+        PendingInsertProbe::SecondStorageFile { .. }
+        | PendingInsertProbe::ReplayStorageFile { .. } => false,
         _ => true,
     };
     serve_pending_history_snapshot(listener, control, start, probe, HistoryFixtureRow::Pending)
@@ -3702,6 +3721,7 @@ async fn serve_history_success(
             StorageScriptFixture::CreateInsertDrop | StorageScriptFixture::CreateRenameRoundTrip,
         ) => "-w7",
         PendingInsertProbe::SecondStorageFile { .. } => "-w8",
+        PendingInsertProbe::ReplayStorageFile { .. } => "-w4",
         _ => "-w4",
     };
     assert!(query_id.ends_with(suffix));
@@ -3709,10 +3729,10 @@ async fn serve_history_success(
     assert_eq!(parameters["mutations_sync"], "1");
     assert_eq!(parameters["alter_update_mode"], "heavy");
     assert_eq!(parameters["session_check"], "1");
-    let rank = if matches!(probe, PendingInsertProbe::SecondStorageFile { .. }) {
-        2
-    } else {
-        1
+    let rank = match probe {
+        PendingInsertProbe::SecondStorageFile { .. } => 2,
+        PendingInsertProbe::ReplayStorageFile { .. } => 7,
+        _ => 1,
     };
     let prefix = "ALTER TABLE `events`.`history` UPDATE success = true, execution_time = ";
     let suffix = format!(" WHERE installed_rank = {rank} AND success = false");
@@ -3724,7 +3744,10 @@ async fn serve_history_success(
         .unwrap();
     let execution_time: i32 = wire_execution_time.parse().unwrap();
     assert_eq!(wire_execution_time, execution_time.to_string());
-    if matches!(probe, PendingInsertProbe::FacadeCreate) {
+    if matches!(
+        probe,
+        PendingInsertProbe::FacadeCreate | PendingInsertProbe::ReplayStorageFile { .. }
+    ) {
         assert!(execution_time >= 0);
     } else {
         assert_eq!(execution_time, 150);
@@ -3824,7 +3847,8 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
         PendingInsertProbe::StorageWriteLifecycle(_)
         | PendingInsertProbe::SecondStorageFile { .. }
         | PendingInsertProbe::FacadeCreate
-        | PendingInsertProbe::ReadOnlyTwoFailures => unreachable!(),
+        | PendingInsertProbe::ReadOnlyTwoFailures
+        | PendingInsertProbe::ReplayStorageFile { .. } => unreachable!(),
         PendingInsertProbe::ChangedRow => {
             assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
         }
@@ -6518,6 +6542,252 @@ fn read_only_clickhouse_checks_marker_and_history_without_work_requests() {
             StorageReadOnlyProbe::UnmarkedHistoryChanged,
         ] {
             storage_read_only(probe).await;
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum ReplayProbe {
+    Confirmed,
+    MissingDirective,
+    ChangedChecksum,
+    SnapshotChanged,
+    PreviousWorkActive,
+}
+
+impl ReplayProbe {
+    fn source(self) -> &'static str {
+        if matches!(self, Self::MissingDirective) {
+            "DROP TABLE IF EXISTS changes"
+        } else {
+            "-- schemalane: repeat-safe\nDROP TABLE IF EXISTS changes"
+        }
+    }
+
+    fn local_checksum(self) -> i32 {
+        crate::checksum::calculate_checksum("V1__ready.sql", self.source().as_bytes()).unwrap()
+    }
+
+    fn history(self, changed_row: bool) -> PendingInsertProbe {
+        let checksum = self.local_checksum();
+        PendingInsertProbe::ReplayStorageFile {
+            checksum: if matches!(self, Self::ChangedChecksum) {
+                checksum.wrapping_add(1)
+            } else {
+                checksum
+            },
+            changed_row,
+        }
+    }
+}
+
+async fn serve_storage_replay(listener: TcpListener, probe: ReplayProbe) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_history_durability_read(
+        &listener,
+        &control,
+        7,
+        "CHECK GRANT DROP TABLE ON `events`.__schemalane_lock",
+        &grant_response(1),
+    )
+    .await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 8).await;
+    serve_pending_history_snapshot(
+        &listener,
+        &control,
+        11,
+        probe.history(false),
+        HistoryFixtureRow::Pending,
+    )
+    .await;
+    let release = if matches!(
+        probe,
+        ReplayProbe::MissingDirective | ReplayProbe::ChangedChecksum
+    ) {
+        Some((23, 2))
+    } else {
+        serve_replay_planned_work(&listener, &work, &control, probe).await
+    };
+    if let Some((sequence, work_sequence)) = release {
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, sequence).await;
+        serve_marker_drop(
+            &listener,
+            &work,
+            MarkerReleaseScenario::Removed,
+            work_sequence,
+        )
+        .await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Absent, sequence + 3).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn serve_replay_planned_work(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    probe: ReplayProbe,
+) -> Option<(u32, u32)> {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 23).await;
+    serve_history_durability_read(
+        listener,
+        control,
+        26,
+        "CHECK GRANT DROP TABLE ON `events`.`changes`",
+        &grant_response(1),
+    )
+    .await;
+    serve_storage_target(listener, control, 27, WriteTargetProbe::Vacant).await;
+    serve_system_policy_probe(listener, control, 33, PolicyProbe::Empty).await;
+    let already_running = matches!(probe, ReplayProbe::PreviousWorkActive);
+    let count = serde_json::json!({
+        "meta": [{"name": "active_work", "type": "String"}],
+        "rows": 1,
+        "data": [{"active_work": if already_running { "1" } else { "0" }}],
+    });
+    serve_history_durability_read(
+        listener, control, 34,
+        "SELECT toString(count()) AS active_work FROM system.processes WHERE current_database = currentDatabase() AND match(query_id, '^schemalane-[0-9a-f-]{36}-w[0-9]+$') FORMAT JSON",
+        &count.to_string(),
+    ).await;
+    if already_running {
+        return Some((35, 2));
+    }
+
+    serve_write_history_observation(listener, control, 35, OTHER_MARKER_RUN, true).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 41).await;
+    serve_history_migration_grants(listener, control, 44, true).await;
+    let settings_id =
+        serve_history_settings_alter(listener, work, HistoryDurabilityProbe::Acknowledged).await;
+    serve_write_history_observation(listener, control, 45, OTHER_MARKER_RUN, true).await;
+    let changed = matches!(probe, ReplayProbe::SnapshotChanged);
+    serve_pending_history_snapshot(
+        listener,
+        control,
+        51,
+        probe.history(changed),
+        HistoryFixtureRow::Pending,
+    )
+    .await;
+    if changed {
+        return None;
+    }
+    serve_history_settlement(listener, control, &settings_id, 63, false).await;
+    serve_original_rank_replay(listener, work, control, probe).await;
+    Some((130, 5))
+}
+
+async fn serve_original_rank_replay(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    probe: ReplayProbe,
+) {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 70).await;
+    serve_storage_target(listener, control, 73, WriteTargetProbe::Vacant).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert!(query_id.ends_with("-w3"));
+    assert_eq!(sql, b"DROP TABLE IF EXISTS `events`.`changes` SYNC");
+    send_ok(&mut socket, query_id, "").await;
+    serve_storage_target(listener, control, 79, WriteTargetProbe::Vacant).await;
+    serve_history_success(listener, work, control, query_id, 85, probe.history(false)).await;
+    serve_history_settlement(listener, control, query_id, 123, false).await;
+}
+
+async fn storage_replay(probe: ReplayProbe) {
+    use crate::{
+        SchemalaneError,
+        clickhouse::marker_lock::{ResumePendingError, StorageUpError, run_storage_up},
+        discovery::{DiscoveredMigration, MigrationSource, MigrationType},
+        filename::ParsedVersion,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_storage_replay(listener, probe));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let migration = DiscoveredMigration {
+        version: ParsedVersion::parse("1").unwrap(),
+        version_text: "1".to_owned(),
+        script: "V1__ready.sql".to_owned(),
+        description_display: "it's ready".to_owned(),
+        checksum: Some(probe.local_checksum()),
+        migration_type: MigrationType::Sql,
+        source: MigrationSource::SqlFile {
+            path: "V1__ready.sql".into(),
+            content: probe.source().to_owned(),
+        },
+    };
+    let result = run_storage_up(
+        bound,
+        &[migration],
+        "history",
+        "new-runner",
+        875,
+        &CancelToken::new(),
+    )
+    .await;
+    match probe {
+        ReplayProbe::Confirmed => assert_eq!(result.unwrap(), 1),
+        ReplayProbe::MissingDirective | ReplayProbe::ChangedChecksum => assert!(matches!(
+            result,
+            Err(StorageUpError::Selection(SchemalaneError::FailedHistory(_))),
+        )),
+        ReplayProbe::SnapshotChanged => assert!(matches!(
+            result,
+            Err(StorageUpError::Replay(ResumePendingError::Changed)),
+        )),
+        ReplayProbe::PreviousWorkActive => assert!(matches!(
+            result,
+            Err(StorageUpError::Replay(ResumePendingError::ActiveWork)),
+        )),
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn checked_storage_replay_reuses_original_rank_and_requires_audited_source() {
+    run(async {
+        for probe in [
+            ReplayProbe::Confirmed,
+            ReplayProbe::MissingDirective,
+            ReplayProbe::ChangedChecksum,
+            ReplayProbe::SnapshotChanged,
+            ReplayProbe::PreviousWorkActive,
+        ] {
+            storage_replay(probe).await;
         }
     });
 }

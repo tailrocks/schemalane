@@ -69,6 +69,72 @@ pub(super) fn local_sql_files(
         .collect()
 }
 
+pub(super) struct ReplayRank(i32);
+
+impl ReplayRank {
+    pub(super) fn installed_rank(&self) -> i32 {
+        self.0
+    }
+}
+
+pub(super) struct UpSelection<'sql> {
+    pub(super) files: Vec<SelectedFile<'sql>>,
+    pub(super) replay: Option<ReplayRank>,
+}
+
+pub(super) fn select_files_for_up<'sql>(
+    files: Vec<SelectedFile<'sql>>,
+    migrations: &[DiscoveredMigration],
+    history: &[HistoryRecord],
+) -> Result<UpSelection<'sql>, SchemalaneError> {
+    let Some(failed) = history.iter().find(|row| !row.success) else {
+        return Ok(UpSelection {
+            files: select_pending_files(files, migrations, history)?,
+            replay: None,
+        });
+    };
+    let unavailable = || SchemalaneError::FailedHistory(format!("{:?}", failed.script));
+    let Some((last, successful_prefix)) = history.split_last() else {
+        return Err(unavailable());
+    };
+    if failed.installed_rank != last.installed_rank
+        || failed.migration_type != "SQL"
+        || failed.execution_time != 0
+    {
+        return Err(unavailable());
+    }
+    validate_history_shape(history)?;
+
+    let selected = select_pending_files(files, migrations, successful_prefix)?;
+    let replay = selected.first().filter(|file| {
+        let recorded_version = failed
+            .version
+            .as_deref()
+            .and_then(|version| ParsedVersion::parse(version).ok());
+        file.migration.script == failed.script
+            && recorded_version.as_ref() == Some(&file.migration.version)
+            && failed.checksum == Some(file.checksum)
+            && declares_repeat_safe(file.source)
+    });
+    if replay.is_none() {
+        return Err(unavailable());
+    }
+    Ok(UpSelection {
+        files: selected,
+        replay: Some(ReplayRank(failed.installed_rank)),
+    })
+}
+
+fn declares_repeat_safe(source: &str) -> bool {
+    source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(source)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        == Some("-- schemalane: repeat-safe")
+}
+
 pub(super) fn select_pending_files<'a>(
     files: Vec<SelectedFile<'a>>,
     migrations: &[DiscoveredMigration],
@@ -237,6 +303,56 @@ mod tests {
         assert!(matches!(
             reconcile(&[row]),
             Err(SchemalaneError::FailedHistory(_))
+        ));
+    }
+
+    #[test]
+    fn replay_requires_audited_first_pending_file_and_one_trailing_failure() {
+        let mut first = migration("1", "V1__first.sql", 10);
+        let MigrationSource::SqlFile { content, .. } = &mut first.source else {
+            panic!("expected SQL fixture");
+        };
+        *content = "\u{feff}\n\n-- schemalane: repeat-safe\r\nDROP TABLE IF EXISTS work".to_owned();
+        let second = migration("2", "V2__second.sql", 20);
+        let mut failed = applied("1", "V1__first.sql", 10);
+        failed.success = false;
+        failed.installed_rank = 7;
+        let migrations = [first.clone(), second];
+        let reconcile = |history: &[HistoryRecord]| {
+            select_files_for_up(local_sql_files(&migrations).unwrap(), &migrations, history)
+        };
+
+        let replay = reconcile(std::slice::from_ref(&failed)).unwrap();
+        assert_eq!(replay.replay.unwrap().installed_rank(), 7);
+        assert_eq!(replay.files[0].migration.script, "V1__first.sql");
+        assert_eq!(replay.files[1].migration.script, "V2__second.sql");
+
+        let mut changed = failed.clone();
+        changed.checksum = Some(99);
+        assert!(matches!(
+            reconcile(&[changed]),
+            Err(SchemalaneError::FailedHistory(_))
+        ));
+        let mut later = applied("2", "V2__second.sql", 20);
+        later.installed_rank = 8;
+        assert!(matches!(
+            reconcile(&[failed.clone(), later.clone()]),
+            Err(SchemalaneError::FailedHistory(_))
+        ));
+        later.success = false;
+        assert!(matches!(
+            reconcile(&[failed.clone(), later]),
+            Err(SchemalaneError::FailedHistory(_))
+        ));
+
+        let mut renamed = failed;
+        renamed.script = "V1__renamed.sql".to_owned();
+        assert!(matches!(
+            reconcile(&[renamed]),
+            Err(SchemalaneError::FailedHistory(_))
+        ));
+        assert!(!declares_repeat_safe(
+            "-- an earlier note\n-- schemalane: repeat-safe\nDROP TABLE IF EXISTS work"
         ));
     }
 }

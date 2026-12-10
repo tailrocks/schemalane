@@ -18,6 +18,7 @@ use super::{
     marker_catalog::{
         CatalogMarker, CatalogMarkerError, backquoted, inspect_marker, qualified_marker,
     },
+    reconciliation::ReplayRank,
     response::ResponseError,
     transport::{BoundTransport, CheckedPost, TransportError},
 };
@@ -50,6 +51,36 @@ impl<'target> DurableHistory<'target> {
 
     pub(super) fn database(&self) -> &str {
         self.marker.bound.database()
+    }
+
+    async fn resume_pending(
+        mut self,
+        replay: ReplayRank,
+        expected: &HistorySnapshot,
+        cancel: &CancelToken,
+    ) -> Result<RecordedPendingHistory<'target>, ResumePendingError> {
+        let snapshot = self
+            .marker
+            .read_history_snapshot(&self.table, cancel)
+            .await
+            .map_err(ResumePendingError::Read)?;
+        if snapshot.table_uuid() != self.layout.table_uuid() || !snapshot.same_contents(expected) {
+            return Err(ResumePendingError::Changed);
+        }
+        let row = snapshot
+            .rows()
+            .last()
+            .filter(|row| !row.success && row.installed_rank == replay.installed_rank())
+            .ok_or(ResumePendingError::Changed)?
+            .clone();
+        confirm_idle_history(&mut self.marker, cancel)
+            .await
+            .map_err(ResumePendingError::Settlement)?;
+        Ok(RecordedPendingHistory {
+            durable: self,
+            row,
+            snapshot,
+        })
     }
 
     /// Record the failure-by-default row and verify it before returning the run capability.
@@ -139,6 +170,22 @@ impl<'target> DurableHistory<'target> {
             snapshot: after,
         })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResumePendingError {
+    #[error("ClickHouse replay was cancelled")]
+    Cancelled,
+    #[error("could not inspect previous ClickHouse migration work in this database")]
+    Observe(#[source] TransportError),
+    #[error("an earlier ClickHouse migration request is still active in this database")]
+    ActiveWork,
+    #[error("could not verify the existing unsuccessful ClickHouse history row")]
+    Read(#[source] LockedHistoryError),
+    #[error("ClickHouse pending history changed before replay")]
+    Changed,
+    #[error("could not confirm settlement before ClickHouse replay")]
+    Settlement(#[source] RecordSuccessError),
 }
 
 pub(super) struct RecordedPendingHistory<'target> {
@@ -387,6 +434,23 @@ pub(super) enum LockedHistoryError {
 }
 
 impl<'target> HeldMarker<'target> {
+    async fn preflight_replay_work(
+        &mut self,
+        cancel: &CancelToken,
+    ) -> Result<(), ResumePendingError> {
+        let read = self.bound.observe_database_replay_idle(0);
+        match select(pin!(cancel.cancelled()), pin!(read)).await {
+            Either::Right((result, _)) if !cancel.is_cancelled() => {
+                if result.map_err(ResumePendingError::Observe)? {
+                    Ok(())
+                } else {
+                    Err(ResumePendingError::ActiveWork)
+                }
+            }
+            _ => Err(ResumePendingError::Cancelled),
+        }
+    }
+
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         &self.table_uuid
     }
