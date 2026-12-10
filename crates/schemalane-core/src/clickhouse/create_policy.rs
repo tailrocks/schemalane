@@ -38,6 +38,13 @@ impl PlainCreate<'_> {
         )
     }
 
+    pub(super) fn column_types(&self) -> Vec<(&str, &str)> {
+        self.columns
+            .iter()
+            .map(|column| (column.name.as_ref(), column.type_name.as_str()))
+            .collect()
+    }
+
     pub(super) fn confirms_layout(
         &self,
         observed: &[LiveHistoryColumn],

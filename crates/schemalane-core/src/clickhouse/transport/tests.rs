@@ -3561,7 +3561,9 @@ async fn serve_history_success(
     let changes_present = !matches!(
         probe,
         PendingInsertProbe::StorageWriteLifecycle(
-            StorageScriptFixture::Drop | StorageScriptFixture::InsertAndDrop
+            StorageScriptFixture::Drop
+                | StorageScriptFixture::InsertAndDrop
+                | StorageScriptFixture::CreateInsertDrop
         )
     );
     serve_pending_history_snapshot(listener, control, start, probe, HistoryFixtureRow::Pending)
@@ -3576,6 +3578,7 @@ async fn serve_history_success(
             StorageScriptFixture::Create | StorageScriptFixture::Drop,
         ) => "-w5",
         PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::InsertAndDrop) => "-w6",
+        PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::CreateInsertDrop) => "-w7",
         _ => "-w4",
     };
     assert!(query_id.ends_with(suffix));
@@ -3737,6 +3740,7 @@ enum WriteTargetProbe {
     MemoryRetention,
     UnsignedOverflow,
     NonnullableNull,
+    ReplacementUuid,
     TriggeredView,
 }
 
@@ -3779,6 +3783,7 @@ async fn serve_storage_target(
             | WriteTargetProbe::MemoryRetention
             | WriteTargetProbe::UnsignedOverflow
             | WriteTargetProbe::NonnullableNull
+            | WriteTargetProbe::ReplacementUuid
             | WriteTargetProbe::TriggeredView
     );
     let (dependency_databases, dependency_tables) =
@@ -3792,9 +3797,14 @@ async fn serve_storage_target(
     } else {
         "MergeTree"
     };
+    let uuid = if matches!(probe, WriteTargetProbe::ReplacementUuid) {
+        NEW_MARKER_UUID
+    } else {
+        CHANGES_UUID
+    };
     let rows = if local {
         vec![json!({
-            "table_uuid": CHANGES_UUID, "engine": engine,
+            "table_uuid": uuid, "engine": engine,
             "dependencies_database": dependency_databases, "dependencies_table": dependency_tables,
         })]
     } else {
@@ -4130,6 +4140,7 @@ fn unsafe_local_storage_targets_refuse_before_pending_history() {
 #[derive(Clone, Copy)]
 enum StorageScriptFixture {
     Create,
+    CreateInsertDrop,
     Drop,
     InsertAndDrop,
 }
@@ -4138,6 +4149,9 @@ impl StorageScriptFixture {
     fn source(self) -> &'static str {
         match self {
             Self::Create => "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value",
+            Self::CreateInsertDrop => {
+                "CREATE TABLE changes (value Int32) ENGINE = MergeTree ORDER BY value; INSERT INTO changes (value) VALUES (0), (-2); DROP TABLE changes"
+            }
             Self::Drop => "DROP TABLE changes",
             Self::InsertAndDrop => {
                 "INSERT INTO changes (value) VALUES (0), (-2); DROP TABLE changes"
@@ -4231,7 +4245,7 @@ async fn serve_storage_drop_lifecycle(
             InsertDefinitionProbe::Plain,
         )
         .await;
-        serve_literal_insert(&listener, &work).await;
+        serve_literal_insert(&listener, &work, 4).await;
         offset + 12
     } else {
         offset
@@ -4385,6 +4399,7 @@ async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, seque
 
 enum InsertDefinitionProbe {
     Plain,
+    ReplacementUuid,
     DifferentOrder,
     Unsigned8,
     Projection,
@@ -4400,7 +4415,7 @@ async fn serve_literal_insert_definition(
     use serde_json::json;
 
     let definition = match probe {
-        InsertDefinitionProbe::Plain => {
+        InsertDefinitionProbe::Plain | InsertDefinitionProbe::ReplacementUuid => {
             "(`value` Int32) ENGINE = MergeTree ORDER BY value SETTINGS non_replicated_deduplication_window = 100"
         }
         InsertDefinitionProbe::Projection => {
@@ -4412,11 +4427,16 @@ async fn serve_literal_insert_definition(
         }
         InsertDefinitionProbe::Unsigned8 => "(`value` UInt8) ENGINE = MergeTree ORDER BY value",
     };
+    let uuid = if matches!(probe, InsertDefinitionProbe::ReplacementUuid) {
+        NEW_MARKER_UUID
+    } else {
+        CHANGES_UUID
+    };
     let body = json!({
         "meta": [{"name": "statement", "type": "String"}],
         "rows": 1,
         "data": [{"statement": format!(
-            "CREATE TABLE `events`.`changes` UUID '{CHANGES_UUID}' {definition}"
+            "CREATE TABLE `events`.`changes` UUID '{uuid}' {definition}"
         )}],
     });
     serve_history_durability_read(
@@ -4429,7 +4449,7 @@ async fn serve_literal_insert_definition(
     .await;
 }
 
-async fn serve_literal_insert(listener: &TcpListener, work: &str) {
+async fn serve_literal_insert(listener: &TcpListener, work: &str, sequence: u32) {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -4445,7 +4465,7 @@ async fn serve_literal_insert(listener: &TcpListener, work: &str) {
         parameters["input_format_values_deduce_templates_of_expressions"],
         "0"
     );
-    assert!(query_id.ends_with("-w4"));
+    assert!(query_id.ends_with(&format!("-w{sequence}")));
     assert_eq!(
         sql,
         b"INSERT INTO `events`.`changes` (`value`) VALUES (0), (-2)"
@@ -4466,6 +4486,19 @@ enum PlainCreateProbe {
     Created,
     WrongLayout,
     EngineDenied,
+    FileCatalog,
+    ReplacedBeforeInsert,
+}
+
+impl PlainCreateProbe {
+    fn fixture(self) -> StorageScriptFixture {
+        match self {
+            Self::FileCatalog | Self::ReplacedBeforeInsert => {
+                StorageScriptFixture::CreateInsertDrop
+            }
+            _ => StorageScriptFixture::Create,
+        }
+    }
 }
 
 async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateProbe) {
@@ -4479,37 +4512,24 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
     )
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
-    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
-    let grant = if matches!(probe, PlainCreateProbe::EngineDenied) {
-        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":0}]}"#
-    } else {
-        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#
+    let Some(offset) = serve_plain_create_preflight(&listener, &control, probe).await else {
+        return;
     };
-    serve_history_durability_read(
+    serve_write_history_observation(&listener, &control, 20 + offset, OTHER_MARKER_RUN, true).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 26 + offset).await;
+    serve_history_migration_grants(&listener, &control, 29 + offset, true).await;
+    serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
+    serve_write_history_observation(&listener, &control, 30 + offset, OTHER_MARKER_RUN, true).await;
+    let history_probe = PendingInsertProbe::StorageWriteLifecycle(probe.fixture());
+    serve_pending_history_snapshot(
         &listener,
         &control,
-        13,
-        "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree",
-        grant,
+        36 + offset,
+        history_probe,
+        HistoryFixtureRow::Absent,
     )
     .await;
-    if matches!(probe, PlainCreateProbe::EngineDenied) {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        );
-        return;
-    }
-    serve_storage_target(&listener, &control, 14, WriteTargetProbe::Vacant).await;
-    serve_write_history_observation(&listener, &control, 20, OTHER_MARKER_RUN, true).await;
-    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 26).await;
-    serve_history_migration_grants(&listener, &control, 29, true).await;
-    serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
-    serve_write_history_observation(&listener, &control, 30, OTHER_MARKER_RUN, true).await;
-    let probe = PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create);
-    serve_pending_history_snapshot(&listener, &control, 36, probe, HistoryFixtureRow::Absent).await;
-    serve_pending_history_preflight(&listener, &control, 48, probe).await;
+    serve_pending_history_preflight(&listener, &control, 48 + offset, history_probe).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -4517,11 +4537,17 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
     assert!(parameters["query_id"].ends_with("-w3"));
     assert!(sql.starts_with(b"INSERT INTO `events`.`history`"));
     send_ok(&mut socket, &parameters["query_id"], "").await;
-    serve_pending_history_snapshot(&listener, &control, 55, probe, HistoryFixtureRow::Pending)
-        .await;
+    serve_pending_history_snapshot(
+        &listener,
+        &control,
+        55 + offset,
+        history_probe,
+        HistoryFixtureRow::Pending,
+    )
+    .await;
 
-    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 67).await;
-    serve_storage_target(&listener, &control, 70, WriteTargetProbe::Vacant).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 67 + offset).await;
+    serve_storage_target(&listener, &control, 70 + offset, WriteTargetProbe::Vacant).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -4534,25 +4560,116 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
         b"CREATE TABLE `events`.`changes` (`value` Int32) ENGINE = MergeTree ORDER BY `value`"
     );
     send_ok(&mut socket, query_id, "").await;
-    serve_storage_target(&listener, &control, 76, WriteTargetProbe::Local).await;
-    let definition = if matches!(probe, PlainCreateProbe::Created) {
-        InsertDefinitionProbe::Plain
-    } else {
+    serve_storage_target(&listener, &control, 76 + offset, WriteTargetProbe::Local).await;
+    let definition = if matches!(probe, PlainCreateProbe::WrongLayout) {
         InsertDefinitionProbe::DifferentOrder
+    } else {
+        InsertDefinitionProbe::Plain
     };
-    serve_literal_insert_definition(&listener, &control, 84, definition).await;
+    serve_literal_insert_definition(&listener, &control, 84 + offset, definition).await;
+
     if matches!(probe, PlainCreateProbe::Created) {
-        serve_history_success(&listener, &work, &control, query_id, 85, probe).await;
+        serve_history_success(&listener, &work, &control, query_id, 85, history_probe).await;
         serve_history_settlement(&listener, &control, query_id, 123, true).await;
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 130).await;
         serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 6).await;
         serve_marker_observation(&listener, &control, MarkerScenario::Absent, 133).await;
+    } else if offset > 0 {
+        serve_projected_insert_and_drop(&listener, &work, &control, probe, history_probe).await;
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
             .await
             .is_err()
     );
+}
+
+async fn serve_plain_create_preflight(
+    listener: &TcpListener,
+    control: &str,
+    probe: PlainCreateProbe,
+) -> Option<u32> {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 10).await;
+    let grant = if matches!(probe, PlainCreateProbe::EngineDenied) {
+        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":0}]}"#
+    } else {
+        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#
+    };
+    serve_history_durability_read(
+        listener,
+        control,
+        13,
+        "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree",
+        grant,
+    )
+    .await;
+    if matches!(probe, PlainCreateProbe::EngineDenied) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        return None;
+    }
+    serve_storage_target(listener, control, 14, WriteTargetProbe::Vacant).await;
+    let projected = matches!(
+        probe,
+        PlainCreateProbe::FileCatalog | PlainCreateProbe::ReplacedBeforeInsert
+    );
+    if projected {
+        serve_literal_insert_grant(listener, control, 20).await;
+        serve_history_durability_read(
+            listener,
+            control,
+            21,
+            "CHECK GRANT DROP TABLE ON `events`.`changes`",
+            r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
+        )
+        .await;
+        Some(2)
+    } else {
+        Some(0)
+    }
+}
+
+async fn serve_projected_insert_and_drop(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    probe: PlainCreateProbe,
+    history_probe: PendingInsertProbe,
+) {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 87).await;
+    if matches!(probe, PlainCreateProbe::ReplacedBeforeInsert) {
+        serve_storage_target(listener, control, 90, WriteTargetProbe::ReplacementUuid).await;
+        serve_literal_insert_definition(
+            listener,
+            control,
+            98,
+            InsertDefinitionProbe::ReplacementUuid,
+        )
+        .await;
+        return;
+    }
+    serve_storage_target(listener, control, 90, WriteTargetProbe::Local).await;
+    serve_literal_insert_definition(listener, control, 98, InsertDefinitionProbe::Plain).await;
+    serve_literal_insert(listener, work, 5).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 99).await;
+    serve_storage_target(listener, control, 102, WriteTargetProbe::Local).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert!(query_id.ends_with("-w6"));
+    assert_eq!(sql, b"DROP TABLE `events`.`changes` SYNC");
+    send_ok(&mut socket, query_id, "").await;
+    serve_storage_target(listener, control, 110, WriteTargetProbe::Vacant).await;
+    serve_history_success(listener, work, control, query_id, 116, history_probe).await;
+    serve_history_settlement(listener, control, query_id, 154, false).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 161).await;
+    serve_marker_drop(listener, work, MarkerReleaseScenario::Removed, 8).await;
+    serve_marker_observation(listener, control, MarkerScenario::Absent, 164).await;
 }
 
 async fn plain_create_lifecycle(probe: PlainCreateProbe) {
@@ -4581,7 +4698,7 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
         .unwrap();
     let cancel = CancelToken::new();
     let marker = acquire_marker(bound, &cancel).await.unwrap();
-    let fixture = StorageScriptFixture::Create;
+    let fixture = probe.fixture();
     let pending = marker
         .prepare_local_storage_migration(
             fixture.source(),
@@ -4613,7 +4730,10 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
     }
     let pending = pending.unwrap();
     let result = pending.execute(&cancel).await;
-    if matches!(probe, PlainCreateProbe::Created) {
+    if matches!(
+        probe,
+        PlainCreateProbe::Created | PlainCreateProbe::FileCatalog
+    ) {
         result
             .unwrap()
             .record_success(Duration::from_millis(150), &cancel)
@@ -4622,6 +4742,11 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
             .release(&cancel)
             .await
             .unwrap();
+    } else if matches!(probe, PlainCreateProbe::ReplacedBeforeInsert) {
+        assert!(matches!(
+            result,
+            Err(StorageWriteError::TargetChanged { ordinal: 2, .. })
+        ));
     } else {
         assert!(matches!(
             result,
@@ -4640,5 +4765,13 @@ fn plain_local_create_requires_exact_layout_before_success() {
         plain_create_lifecycle(PlainCreateProbe::Created).await;
         plain_create_lifecycle(PlainCreateProbe::WrongLayout).await;
         plain_create_lifecycle(PlainCreateProbe::EngineDenied).await;
+    });
+}
+
+#[test]
+fn same_file_catalog_binds_verified_creation_to_later_inserts_and_drops() {
+    run(async {
+        plain_create_lifecycle(PlainCreateProbe::FileCatalog).await;
+        plain_create_lifecycle(PlainCreateProbe::ReplacedBeforeInsert).await;
     });
 }

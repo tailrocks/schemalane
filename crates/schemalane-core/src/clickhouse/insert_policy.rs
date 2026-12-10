@@ -189,8 +189,19 @@ impl LiteralInsert<'_> {
         &self,
         columns: &[LiveHistoryColumn],
     ) -> Result<(), LiteralTypeError> {
+        let types = columns
+            .iter()
+            .map(|column| (column.name(), column.type_name()))
+            .collect::<Vec<_>>();
+        self.validate_type_pairs(&types)
+    }
+
+    pub(super) fn validate_type_pairs(
+        &self,
+        columns: &[(&str, &str)],
+    ) -> Result<(), LiteralTypeError> {
         let ordered = match &self.columns {
-            None => columns.iter().collect::<Vec<_>>(),
+            None => columns.to_vec(),
             Some(names) => {
                 let distinct: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
                 if distinct.len() != columns.len() || distinct.len() != names.len() {
@@ -201,7 +212,8 @@ impl LiteralInsert<'_> {
                     .map(|name| {
                         columns
                             .iter()
-                            .find(|column| column.name() == name.as_ref())
+                            .copied()
+                            .find(|(column, _)| *column == name.as_ref())
                             .ok_or(LiteralTypeError::Columns)
                     })
                     .collect::<Result<Vec<_>, _>>()?
@@ -211,12 +223,12 @@ impl LiteralInsert<'_> {
             if row.len() != ordered.len() {
                 return Err(LiteralTypeError::Columns);
             }
-            for (value, column) in row.iter().zip(&ordered) {
-                if !value.fits_type(column.type_name()) {
+            for (value, &(column, type_name)) in row.iter().zip(&ordered) {
+                if !value.fits_type(type_name) {
                     return Err(LiteralTypeError::Value {
                         row: index + 1,
-                        column: column.name().to_owned(),
-                        type_name: column.type_name().to_owned(),
+                        column: column.to_owned(),
+                        type_name: type_name.to_owned(),
                     });
                 }
             }

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashSet, pin::pin};
+use std::{borrow::Cow, collections::HashMap, pin::pin};
 
 use futures_util::future::{Either, select};
 
@@ -14,7 +14,7 @@ use crate::clickhouse::{
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
     history_definition::LiveHistoryColumn,
-    insert_policy::{InsertPrefixError, LiteralTypeError},
+    insert_policy::{InsertPrefixError, LiteralInsert, LiteralTypeError},
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
     response::ResponseError,
@@ -36,7 +36,43 @@ struct StorageWrite<'sql> {
 
 struct ExpectedStorageTarget<'sql> {
     name: Cow<'sql, str>,
-    expected: Option<StorageTargetEvidence>,
+    expected: TargetExpectation,
+}
+
+#[derive(Clone, Copy)]
+enum ProjectedName {
+    Vacant,
+    Created { index: usize, ordinal: u32 },
+}
+
+enum TargetExpectation {
+    Vacant,
+    Live(StorageTargetEvidence),
+    CreatedBy(u32),
+}
+
+impl TargetExpectation {
+    fn matches(
+        &self,
+        observed: Option<&StorageTargetEvidence>,
+        created: &HashMap<u32, StorageTargetEvidence>,
+        privilege: StoragePrivilege,
+    ) -> bool {
+        match self {
+            Self::Vacant => observed.is_none(),
+            Self::Live(expected) => observed == Some(expected),
+            Self::CreatedBy(ordinal) => {
+                observed
+                    .zip(created.get(ordinal))
+                    .is_some_and(|(actual, expected)| {
+                        actual.uuid == expected.uuid
+                            && actual.columns == expected.columns
+                            && (matches!(privilege, StoragePrivilege::DropTable)
+                                || actual.order == expected.order)
+                    })
+            }
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -61,8 +97,7 @@ impl<'target> HeldMarker<'target> {
             return Err(StorageWriteError::Checksum);
         }
         let shapes = parse_known_write_shapes(source, self.bound.database(), history)?;
-        let mut names_removed = HashSet::new();
-        let mut names_created = HashSet::new();
+        let mut projected = HashMap::new();
         let mut statements = Vec::with_capacity(shapes.len());
         self.require_storage_write_marker(cancel).await?;
         for shape in shapes {
@@ -70,46 +105,49 @@ impl<'target> HeldMarker<'target> {
                 .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
             let statement = match shape.operation {
                 OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
-                    if syntax
-                        .targets
-                        .iter()
-                        .any(|target| names_created.contains(target))
-                    {
-                        return Err(StorageWriteError::Unsupported(shape.ordinal));
-                    }
-                    self.plan_storage_drop(syntax, &mut names_removed, history, ordinal, cancel)
+                    self.plan_storage_drop(syntax, &mut projected, history, ordinal, cancel)
                         .await?
                 }
                 OperationShape::Create(create) => {
-                    if names_removed.contains(&create.table)
-                        || !names_created.insert(create.table.clone())
-                    {
-                        return Err(StorageWriteError::Unsupported(shape.ordinal));
-                    }
-                    let expected = self
-                        .preflight_storage_target(
-                            &create.table,
-                            history,
-                            ordinal,
-                            StoragePrivilege::CreateTable,
-                            cancel,
-                        )
+                    let privilege = StoragePrivilege::CreateTable;
+                    self.require_storage_write_access(&create.table, ordinal, privilege, cancel)
                         .await?;
-                    if expected.is_some() {
+                    let vacant = match projected.get(&create.table) {
+                        Some(ProjectedName::Vacant) => true,
+                        Some(ProjectedName::Created { .. }) => false,
+                        None => self
+                            .observe_write_target(
+                                &create.table,
+                                history,
+                                ordinal,
+                                privilege,
+                                cancel,
+                            )
+                            .await?
+                            .is_none(),
+                    };
+                    if !vacant {
                         return Err(StorageWriteError::TargetChanged {
                             ordinal,
                             name: create.table.into_owned(),
                         });
                     }
+                    projected.insert(
+                        create.table.clone(),
+                        ProjectedName::Created {
+                            index: statements.len(),
+                            ordinal,
+                        },
+                    );
                     let sql = create.qualified_sql(self.bound.database());
                     StorageWrite {
                         ordinal,
                         sql,
                         targets: vec![ExpectedStorageTarget {
                             name: create.table.clone(),
-                            expected: None,
+                            expected: TargetExpectation::Vacant,
                         }],
-                        privilege: StoragePrivilege::CreateTable,
+                        privilege,
                         created: Some(create),
                     }
                 }
@@ -117,43 +155,16 @@ impl<'target> HeldMarker<'target> {
                     let insert = insert
                         .into_literal_values()
                         .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
-                    if names_created.contains(&insert.table) {
-                        return Err(StorageWriteError::Unsupported(shape.ordinal));
-                    }
-                    if names_removed.contains(&insert.table) {
-                        return Err(StorageWriteError::TargetChanged {
-                            ordinal,
-                            name: insert.table.into_owned(),
-                        });
-                    }
-                    let Some(expected) = self
-                        .preflight_storage_target(
-                            &insert.table,
-                            history,
-                            ordinal,
-                            StoragePrivilege::Insert,
-                            cancel,
-                        )
-                        .await?
-                    else {
-                        return Err(StorageWriteError::TargetChanged {
-                            ordinal,
-                            name: insert.table.into_owned(),
-                        });
-                    };
-                    insert
-                        .validate_column_types(&expected.columns)
-                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
-                    StorageWrite {
+                    let projection = projected.get(&insert.table).copied();
+                    self.plan_storage_insert(
+                        insert,
+                        projection,
+                        &statements,
+                        history,
                         ordinal,
-                        sql: insert.qualified_sql(self.bound.database()),
-                        targets: vec![ExpectedStorageTarget {
-                            name: insert.table,
-                            expected: Some(expected),
-                        }],
-                        privilege: StoragePrivilege::Insert,
-                        created: None,
-                    }
+                        cancel,
+                    )
+                    .await?
                 }
                 _ => return Err(StorageWriteError::Unsupported(shape.ordinal)),
             };
@@ -173,34 +184,99 @@ impl<'target> HeldMarker<'target> {
         })
     }
 
+    async fn plan_storage_insert<'sql>(
+        &mut self,
+        insert: LiteralInsert<'sql>,
+        projection: Option<ProjectedName>,
+        statements: &[StorageWrite<'sql>],
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let privilege = StoragePrivilege::Insert;
+        self.require_storage_write_access(&insert.table, ordinal, privilege, cancel)
+            .await?;
+        let expected = match projection {
+            Some(ProjectedName::Vacant) => {
+                return Err(StorageWriteError::TargetChanged {
+                    ordinal,
+                    name: insert.table.into_owned(),
+                });
+            }
+            Some(ProjectedName::Created {
+                index,
+                ordinal: creation,
+            }) => {
+                let declaration = statements
+                    .get(index)
+                    .and_then(|statement| statement.created.as_ref())
+                    .ok_or(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: insert.table.to_string(),
+                    })?;
+                insert
+                    .validate_type_pairs(&declaration.column_types())
+                    .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                TargetExpectation::CreatedBy(creation)
+            }
+            None => {
+                let Some(observed) = self
+                    .observe_write_target(&insert.table, history, ordinal, privilege, cancel)
+                    .await?
+                else {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: insert.table.into_owned(),
+                    });
+                };
+                insert
+                    .validate_column_types(&observed.columns)
+                    .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                TargetExpectation::Live(observed)
+            }
+        };
+        Ok(StorageWrite {
+            ordinal,
+            sql: insert.qualified_sql(self.bound.database()),
+            targets: vec![ExpectedStorageTarget {
+                name: insert.table,
+                expected,
+            }],
+            privilege,
+            created: None,
+        })
+    }
+
     async fn plan_storage_drop<'sql>(
         &mut self,
         syntax: DropSyntax<'sql>,
-        names_removed: &mut HashSet<Cow<'sql, str>>,
+        projected: &mut HashMap<Cow<'sql, str>, ProjectedName>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
     ) -> Result<StorageWrite<'sql>, StorageWriteError> {
         let mut targets = Vec::with_capacity(syntax.targets.len());
         for name in syntax.targets {
-            let expected = if names_removed.insert(name.clone()) {
-                self.preflight_storage_target(
-                    &name,
-                    history,
-                    ordinal,
-                    StoragePrivilege::DropTable,
-                    cancel,
-                )
-                .await?
-            } else {
-                None
+            let privilege = StoragePrivilege::DropTable;
+            self.require_storage_write_access(&name, ordinal, privilege, cancel)
+                .await?;
+            let expected = match projected.get(&name) {
+                Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
+                Some(ProjectedName::Created { ordinal, .. }) => {
+                    TargetExpectation::CreatedBy(*ordinal)
+                }
+                None => self
+                    .observe_write_target(&name, history, ordinal, privilege, cancel)
+                    .await?
+                    .map_or(TargetExpectation::Vacant, TargetExpectation::Live),
             };
-            if expected.is_none() && !syntax.if_exists {
+            if matches!(expected, TargetExpectation::Vacant) && !syntax.if_exists {
                 return Err(StorageWriteError::TargetChanged {
                     ordinal,
                     name: name.into_owned(),
                 });
             }
+            projected.insert(name.clone(), ProjectedName::Vacant);
             targets.push(ExpectedStorageTarget { name, expected });
         }
         let database = backquoted(self.bound.database());
@@ -219,14 +295,13 @@ impl<'target> HeldMarker<'target> {
         })
     }
 
-    async fn preflight_storage_target(
+    async fn require_storage_write_access(
         &mut self,
         name: &str,
-        history: &str,
         ordinal: u32,
         privilege: StoragePrivilege,
         cancel: &CancelToken,
-    ) -> Result<Option<StorageTargetEvidence>, StorageWriteError> {
+    ) -> Result<(), StorageWriteError> {
         let grant = self
             .bound
             .require_storage_write_grant(name, privilege, ordinal);
@@ -236,8 +311,7 @@ impl<'target> HeldMarker<'target> {
             }
             _ => return Err(StorageWriteError::Cancelled),
         }
-        self.observe_write_target(name, history, ordinal, privilege, cancel)
-            .await
+        Ok(())
     }
 
     async fn require_storage_write_marker(
@@ -312,6 +386,7 @@ impl<'target> PendingStorageWrites<'target, '_> {
         let durable = &mut self.pending.durable;
         let marker = &mut durable.marker;
         let history = durable.table.as_str();
+        let mut created = HashMap::new();
         for statement in self.statements {
             marker.require_storage_write_marker(cancel).await?;
             let ordinal = statement.ordinal;
@@ -325,7 +400,10 @@ impl<'target> PendingStorageWrites<'target, '_> {
                         cancel,
                     )
                     .await?;
-                if observed != target.expected {
+                if !target
+                    .expected
+                    .matches(observed.as_ref(), &created, statement.privilege)
+                {
                     return Err(StorageWriteError::TargetChanged {
                         ordinal,
                         name: target.name.clone().into_owned(),
@@ -361,17 +439,18 @@ impl<'target> PendingStorageWrites<'target, '_> {
                         cancel,
                     )
                     .await?;
-                if !observed.as_ref().is_some_and(|target| {
+                let Some(observed) = observed.filter(|target| {
                     target
                         .order
                         .as_ref()
                         .is_some_and(|order| create.confirms_layout(&target.columns, order))
-                }) {
+                }) else {
                     return Err(StorageWriteError::TargetChanged {
                         ordinal,
                         name: create.table.into_owned(),
                     });
-                }
+                };
+                created.insert(ordinal, observed);
             }
             if matches!(statement.privilege, StoragePrivilege::DropTable) {
                 for target in statement.targets {
