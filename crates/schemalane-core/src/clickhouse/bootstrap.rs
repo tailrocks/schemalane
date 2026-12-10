@@ -62,6 +62,10 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
 pub(super) struct ProtocolUuid(String);
 
 impl ProtocolUuid {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub(super) fn parse(text: &str) -> Result<Self, BootstrapError> {
         let bytes = text.as_bytes();
         if bytes.len() != 36

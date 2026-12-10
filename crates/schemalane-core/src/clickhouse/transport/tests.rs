@@ -705,7 +705,21 @@ fn cancellation_can_outlast_the_ordinary_request_timeout() {
     run(control_with_budget(ControlScenario::SlowKill));
 }
 
-async fn marker_catalog_with_grant(granted: u8) {
+#[derive(Clone, Copy)]
+enum MarkerScenario {
+    Absent,
+    Owned,
+    HiddenObject,
+    HiddenColumn,
+    HiddenDetached,
+    ReportedDetached,
+    UnexpectedException,
+    WrongExceptionQueryId,
+    ReplacedMarker,
+    MissingDefinitionForAttachedTable,
+}
+
+async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
     use crate::clickhouse::marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker};
     use serde_json::json;
 
@@ -766,6 +780,26 @@ async fn marker_catalog_with_grant(granted: u8) {
         assert!(sql.contains("system.tables"));
         assert!(sql.contains("system.columns"));
         assert!(sql.contains("system.detached_tables"));
+        let run_id = query_id
+            .strip_prefix("schemalane-")
+            .unwrap()
+            .strip_suffix("-c4")
+            .unwrap();
+        let comment = format!("schemalane:v1:{run_id}:{EXPECTED_UUID}");
+        let (objects, columns) = match scenario {
+            MarkerScenario::Owned
+            | MarkerScenario::HiddenColumn
+            | MarkerScenario::ReplacedMarker => (
+                json!([["Null", "Null", EXPECTED_UUID, &comment]]),
+                json!([["marker", "UInt8", "", ""]]),
+            ),
+            _ => (json!([]), json!([])),
+        };
+        let detached = if matches!(scenario, MarkerScenario::ReportedDetached) {
+            json!([EXPECTED_UUID])
+        } else {
+            json!([])
+        };
         let result = json!({
             "meta": [
                 {"name": "server_uuid", "type": "String"},
@@ -780,12 +814,104 @@ async fn marker_catalog_with_grant(granted: u8) {
                 "server_uuid": EXPECTED_UUID,
                 "database_name": "events",
                 "database_engines": ["Atomic"],
-                "marker_objects": [],
-                "marker_columns": [],
-                "detached_markers": [],
+                "marker_objects": objects,
+                "marker_columns": columns,
+                "detached_markers": detached,
             }],
         });
         send_ok(&mut socket, query_id, &result.to_string()).await;
+
+        if matches!(scenario, MarkerScenario::ReportedDetached) {
+            return;
+        }
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_check"], "1");
+        assert_eq!(&parameters["session_id"], &control);
+        assert_eq!(
+            parameters["show_table_uuid_in_table_create_query_if_not_nil"],
+            "1"
+        );
+        assert!(parameters["query_id"].ends_with("-c5"));
+        assert_eq!(
+            body,
+            b"SHOW CREATE TABLE `events`.__schemalane_lock FORMAT JSON"
+        );
+        match scenario {
+            MarkerScenario::Absent
+            | MarkerScenario::UnexpectedException
+            | MarkerScenario::WrongExceptionQueryId
+            | MarkerScenario::MissingDefinitionForAttachedTable => {
+                let code = if matches!(scenario, MarkerScenario::UnexpectedException) {
+                    "60"
+                } else {
+                    "390"
+                };
+                let echo = if matches!(scenario, MarkerScenario::WrongExceptionQueryId) {
+                    "X-ClickHouse-Query-Id: wrong-query\r\n"
+                } else {
+                    ""
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: {code}\r\n{echo}\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+
+                if matches!(
+                    scenario,
+                    MarkerScenario::UnexpectedException | MarkerScenario::WrongExceptionQueryId
+                ) {
+                    return;
+                }
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_request(&mut socket).await;
+                let parameters = request_parameters(&headers);
+                assert_eq!(parameters["session_check"], "1");
+                assert_eq!(&parameters["session_id"], &control);
+                assert!(parameters["query_id"].ends_with("-c6"));
+                assert_eq!(body, b"EXISTS TABLE `events`.__schemalane_lock FORMAT JSON");
+                let exists = u8::from(matches!(
+                    scenario,
+                    MarkerScenario::MissingDefinitionForAttachedTable
+                ));
+                let result = json!({
+                    "meta": [{"name": "result", "type": "UInt8"}],
+                    "rows": 1,
+                    "data": [{"result": exists}],
+                });
+                send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
+            }
+            _ => {
+                let extra = if matches!(scenario, MarkerScenario::HiddenColumn) {
+                    ", `hidden` String"
+                } else {
+                    ""
+                };
+                let table_uuid = if matches!(scenario, MarkerScenario::ReplacedMarker) {
+                    "07fdfc78-cafa-47e0-91b3-2c493c8f6773"
+                } else {
+                    EXPECTED_UUID
+                };
+                let result = json!({
+                    "meta": [{"name": "statement", "type": "String"}],
+                    "rows": 1,
+                    "data": [{
+                        "statement": format!(
+                            "CREATE TABLE events.__schemalane_lock UUID '{table_uuid}' (\n    `marker` UInt8{extra}\n)\nENGINE = Null\nCOMMENT '{comment}'"
+                        ),
+                    }],
+                });
+                send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
+            }
+        }
     });
 
     let mut bound = transport
@@ -793,10 +919,14 @@ async fn marker_catalog_with_grant(granted: u8) {
         .await
         .unwrap();
     let result = inspect_marker(&mut bound).await;
-    if granted == 1 {
-        assert!(matches!(result, Ok(CatalogMarker::Absent)));
-    } else {
+    if granted != 1 {
         assert!(matches!(result, Err(CatalogMarkerError::Visibility)));
+    } else {
+        match scenario {
+            MarkerScenario::Absent => assert!(matches!(result, Ok(CatalogMarker::Absent))),
+            MarkerScenario::Owned => assert!(matches!(result, Ok(CatalogMarker::Owned { .. }))),
+            _ => assert!(matches!(result, Err(CatalogMarkerError::Collision))),
+        }
     }
     tokio::time::timeout(Duration::from_secs(4), server)
         .await
@@ -806,13 +936,44 @@ async fn marker_catalog_with_grant(granted: u8) {
 
 #[test]
 fn marker_catalog_reads_use_the_verified_control_session() {
-    run(marker_catalog_with_grant(1));
+    run(async {
+        marker_catalog_with_grant(1, MarkerScenario::Absent).await;
+        marker_catalog_with_grant(1, MarkerScenario::Owned).await;
+    });
 }
 
 #[test]
 fn marker_catalog_denies_missing_or_malformed_visibility_proof() {
     run(async {
-        marker_catalog_with_grant(0).await;
-        marker_catalog_with_grant(2).await;
+        marker_catalog_with_grant(0, MarkerScenario::Absent).await;
+        marker_catalog_with_grant(2, MarkerScenario::Absent).await;
+    });
+}
+
+#[test]
+fn direct_marker_metadata_rejects_row_policy_filtered_objects_and_columns() {
+    run(async {
+        for scenario in [
+            MarkerScenario::HiddenObject,
+            MarkerScenario::HiddenColumn,
+            MarkerScenario::HiddenDetached,
+            MarkerScenario::ReportedDetached,
+            MarkerScenario::ReplacedMarker,
+        ] {
+            marker_catalog_with_grant(1, scenario).await;
+        }
+    });
+}
+
+#[test]
+fn marker_absence_requires_the_specific_exception_and_a_direct_negative_lookup() {
+    run(async {
+        for scenario in [
+            MarkerScenario::UnexpectedException,
+            MarkerScenario::WrongExceptionQueryId,
+            MarkerScenario::MissingDefinitionForAttachedTable,
+        ] {
+            marker_catalog_with_grant(1, scenario).await;
+        }
     });
 }

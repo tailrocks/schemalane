@@ -286,6 +286,19 @@ impl<'target> BoundTransport<'target> {
         Ok(control)
     }
 
+    /// Include the object UUID in the checked SHOW CREATE TABLE response.
+    pub(super) fn prepare_show_create(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<CheckedPost<'_, 'target>, TransportError> {
+        let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        control
+            .request
+            .request_target
+            .push_str("&show_table_uuid_in_table_create_query_if_not_nil=1");
+        Ok(control)
+    }
+
     pub(super) fn database(&self) -> &str {
         self.transport.target.database()
     }

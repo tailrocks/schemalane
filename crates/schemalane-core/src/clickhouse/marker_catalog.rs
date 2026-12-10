@@ -3,6 +3,7 @@ use serde::Deserialize;
 use super::{
     bootstrap::{ProtocolUuid, RequestClass},
     response::ResponseError,
+    scanner::{Scanner, TokenKind},
     transport::{BoundTransport, TransportError},
 };
 
@@ -60,8 +61,13 @@ pub(super) enum CatalogMarkerError {
 }
 
 #[derive(Deserialize)]
-struct GrantResult {
+struct ControlResult {
     result: u8,
+}
+
+#[derive(Deserialize)]
+struct CreateDefinition {
+    statement: String,
 }
 
 #[derive(Deserialize)]
@@ -83,8 +89,8 @@ pub(super) async fn inspect_marker(
     let (response, id) = control.send(GRANT_SQL).await?;
     let grants = response
         .completed()
-        .read_rows::<GrantResult>(&id, &[("result", "UInt8")])?;
-    if !matches!(grants.as_slice(), [GrantResult { result: 1 }]) {
+        .read_rows::<ControlResult>(&id, &[("result", "UInt8")])?;
+    if !matches!(grants.as_slice(), [ControlResult { result: 1 }]) {
         return Err(CatalogMarkerError::Visibility);
     }
 
@@ -97,11 +103,124 @@ pub(super) async fn inspect_marker(
         return Err(CatalogMarkerError::Snapshot);
     };
     let sessions = bound.verified_sessions()?;
-    snapshot.classify(
+    let marker = snapshot.classify(
         bound.database(),
         sessions.expected_server(),
         sessions.run_id(),
-    )
+    )?;
+    let qualified_name = format!("{}.__schemalane_lock", backquoted(bound.database()));
+    let show = bound.prepare_show_create(0)?;
+    let (response, id) = show
+        .send(&format!("SHOW CREATE TABLE {qualified_name} FORMAT JSON"))
+        .await?;
+    let response = response.completed();
+
+    if matches!(marker, CatalogMarker::Absent) {
+        // The interpreter can fail before registering the response's query-ID header.
+        // Only this one-shot probe can admit that early exception. A direct EXISTS
+        // corroborates that 390 did not come from an attached storage metadata failure.
+        if response.status != 500
+            || response.exception_code != Some(b"390".as_slice())
+            || response.query_id.is_some_and(|echo| echo != id.as_str())
+        {
+            return Err(CatalogMarkerError::Collision);
+        }
+        let exists = bound.prepare_checked(RequestClass::Control, 0)?;
+        let (response, id) = exists
+            .send(&format!("EXISTS TABLE {qualified_name} FORMAT JSON"))
+            .await?;
+        let rows = response
+            .completed()
+            .read_rows::<ControlResult>(&id, &[("result", "UInt8")])?;
+        if !matches!(rows.as_slice(), [ControlResult { result: 0 }]) {
+            return Err(CatalogMarkerError::Collision);
+        }
+    } else {
+        let definitions =
+            response.read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
+        let [definition] = definitions.as_slice() else {
+            return Err(CatalogMarkerError::Snapshot);
+        };
+        let sessions = bound.verified_sessions()?;
+        let (owner, table_uuid) = match &marker {
+            CatalogMarker::Owned { table_uuid } => (sessions.run_id(), table_uuid),
+            CatalogMarker::Busy { run_id, table_uuid } => (run_id, table_uuid),
+            CatalogMarker::Absent => return Err(CatalogMarkerError::Collision),
+        };
+        let comment = format!(
+            "'schemalane:v1:{}:{}'",
+            owner.as_str(),
+            sessions.expected_server().as_str(),
+        );
+        if !marker_definition_matches(
+            &definition.statement,
+            bound.database(),
+            table_uuid,
+            &comment,
+        ) {
+            return Err(CatalogMarkerError::Collision);
+        }
+    }
+    Ok(marker)
+}
+
+fn backquoted(identifier: &str) -> String {
+    format!("`{}`", identifier.replace('\\', "\\\\").replace('`', "\\`"))
+}
+
+fn marker_definition_matches(
+    statement: &str,
+    database: &str,
+    table_uuid: &ProtocolUuid,
+    comment: &str,
+) -> bool {
+    let uuid = format!("'{}'", table_uuid.as_str());
+    let mut tokens = Scanner::new(statement);
+    let mut next = || match tokens.next_token() {
+        Ok(Some(token)) => Ok(Some((token.kind, &statement[token.range]))),
+        Ok(None) => Ok(None),
+        Err(_) => Err(()),
+    };
+    let identifier = |token, name: &str| match token {
+        Ok(Some((TokenKind::Word, text))) => text == name,
+        Ok(Some((TokenKind::QuotedIdentifier, text))) => text == backquoted(name),
+        _ => false,
+    };
+
+    if next() != Ok(Some((TokenKind::Word, "CREATE")))
+        || next() != Ok(Some((TokenKind::Word, "TABLE")))
+        || !identifier(next(), database)
+        || next() != Ok(Some((TokenKind::Symbol, ".")))
+        || !identifier(next(), "__schemalane_lock")
+        || next() != Ok(Some((TokenKind::Word, "UUID")))
+        || next() != Ok(Some((TokenKind::StringLiteral, uuid.as_str())))
+        || next() != Ok(Some((TokenKind::Symbol, "(")))
+        || !identifier(next(), "marker")
+    {
+        return false;
+    }
+
+    for expected in [
+        (TokenKind::Word, "UInt8"),
+        (TokenKind::Symbol, ")"),
+        (TokenKind::Word, "ENGINE"),
+        (TokenKind::Symbol, "="),
+        (TokenKind::Word, "Null"),
+    ] {
+        if next() != Ok(Some(expected)) {
+            return false;
+        }
+    }
+    let mut end = next();
+    if end == Ok(Some((TokenKind::Symbol, "("))) {
+        if next() != Ok(Some((TokenKind::Symbol, ")"))) {
+            return false;
+        }
+        end = next();
+    }
+    end == Ok(Some((TokenKind::Word, "COMMENT")))
+        && next() == Ok(Some((TokenKind::StringLiteral, comment)))
+        && next() == Ok(None)
 }
 
 impl CatalogSnapshot {
