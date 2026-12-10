@@ -4461,7 +4461,14 @@ fn checked_literal_insert_and_drop_share_the_verified_history_lifecycle() {
     ));
 }
 
-async fn serve_plain_create_lifecycle(listener: TcpListener, expected_layout: bool) {
+#[derive(Clone, Copy)]
+enum PlainCreateProbe {
+    Created,
+    WrongLayout,
+    EngineDenied,
+}
+
+async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -4473,14 +4480,27 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, expected_layout: bo
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+    let grant = if matches!(probe, PlainCreateProbe::EngineDenied) {
+        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":0}]}"#
+    } else {
+        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#
+    };
     serve_history_durability_read(
         &listener,
         &control,
         13,
-        "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`",
-        r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
+        "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree",
+        grant,
     )
     .await;
+    if matches!(probe, PlainCreateProbe::EngineDenied) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        return;
+    }
     serve_storage_target(&listener, &control, 14, WriteTargetProbe::Vacant).await;
     serve_write_history_observation(&listener, &control, 20, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 26).await;
@@ -4515,13 +4535,13 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, expected_layout: bo
     );
     send_ok(&mut socket, query_id, "").await;
     serve_storage_target(&listener, &control, 76, WriteTargetProbe::Local).await;
-    let definition = if expected_layout {
+    let definition = if matches!(probe, PlainCreateProbe::Created) {
         InsertDefinitionProbe::Plain
     } else {
         InsertDefinitionProbe::DifferentOrder
     };
     serve_literal_insert_definition(&listener, &control, 84, definition).await;
-    if expected_layout {
+    if matches!(probe, PlainCreateProbe::Created) {
         serve_history_success(&listener, &work, &control, query_id, 85, probe).await;
         serve_history_settlement(&listener, &control, query_id, 123, true).await;
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 130).await;
@@ -4535,7 +4555,7 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, expected_layout: bo
     );
 }
 
-async fn plain_create_lifecycle(expected_layout: bool) {
+async fn plain_create_lifecycle(probe: PlainCreateProbe) {
     use crate::clickhouse::{
         history_contents::MigrationHistoryEntry,
         marker_lock::{StorageWriteError, acquire_marker},
@@ -4554,7 +4574,7 @@ async fn plain_create_lifecycle(expected_layout: bool) {
         NonZeroUsize::new(4096).unwrap(),
     )
     .unwrap();
-    let server = tokio::spawn(serve_plain_create_lifecycle(listener, expected_layout));
+    let server = tokio::spawn(serve_plain_create_lifecycle(listener, probe));
     let bound = transport
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
@@ -4576,10 +4596,24 @@ async fn plain_create_lifecycle(expected_layout: bool) {
             },
             &cancel,
         )
-        .await
-        .unwrap();
+        .await;
+    if matches!(probe, PlainCreateProbe::EngineDenied) {
+        assert!(matches!(
+            pending,
+            Err(StorageWriteError::Catalog {
+                ordinal: 1,
+                source: TransportError::WriteCatalogVisibility
+            })
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
+    let pending = pending.unwrap();
     let result = pending.execute(&cancel).await;
-    if expected_layout {
+    if matches!(probe, PlainCreateProbe::Created) {
         result
             .unwrap()
             .record_success(Duration::from_millis(150), &cancel)
@@ -4603,7 +4637,8 @@ async fn plain_create_lifecycle(expected_layout: bool) {
 #[test]
 fn plain_local_create_requires_exact_layout_before_success() {
     run(async {
-        plain_create_lifecycle(true).await;
-        plain_create_lifecycle(false).await;
+        plain_create_lifecycle(PlainCreateProbe::Created).await;
+        plain_create_lifecycle(PlainCreateProbe::WrongLayout).await;
+        plain_create_lifecycle(PlainCreateProbe::EngineDenied).await;
     });
 }

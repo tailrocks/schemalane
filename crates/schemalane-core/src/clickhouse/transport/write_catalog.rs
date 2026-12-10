@@ -200,16 +200,16 @@ impl<'target> BoundTransport<'target> {
         privilege: StoragePrivilege,
         ordinal: u32,
     ) -> Result<(), TransportError> {
-        let action = match privilege {
-            StoragePrivilege::Insert => "INSERT",
-            StoragePrivilege::DropTable => "DROP TABLE",
-            StoragePrivilege::CreateTable => "CREATE TABLE, SHOW COLUMNS",
+        let qualified = format!("{}.{}", backquoted(self.database()), backquoted(target));
+        let sql = match privilege {
+            StoragePrivilege::Insert => format!("CHECK GRANT INSERT ON {qualified}"),
+            StoragePrivilege::DropTable => format!("CHECK GRANT DROP TABLE ON {qualified}"),
+            StoragePrivilege::CreateTable => {
+                format!(
+                    "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON {qualified}, TABLE ENGINE ON MergeTree"
+                )
+            }
         };
-        let sql = format!(
-            "CHECK GRANT {action} ON {}.{}",
-            backquoted(self.database()),
-            backquoted(target),
-        );
         let mut control = self.prepare_json_control(ordinal)?;
         apply_storage_write_pins(&mut control, privilege);
         verify_write_catalog_grant(control, &sql).await
