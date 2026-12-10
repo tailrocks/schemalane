@@ -149,6 +149,7 @@ async fn serve_bootstrap(listener: &TcpListener, idle_seconds: u32) -> [String; 
         assert_eq!(parameters["database"], "events");
         assert_eq!(parameters["session_timeout"], idle_seconds.to_string());
         assert_eq!(parameters["ignore_drop_queries_probability"], "0");
+        assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
         assert!(ProtocolUuid::parse(session_id).is_ok());
@@ -474,9 +475,17 @@ async fn control_recovers_work(end: WorkEnd) {
                 )
                 .as_bytes()
             );
-            let body = format!(
-                r#"{{"meta":[{{"name":"active_work","type":"String"}}],"rows":1,"data":[{{"active_work":"{count}"}}]}}"#
-            );
+            let body = if count == 0
+                && parameters
+                    .get("empty_result_for_aggregation_by_empty_set")
+                    .is_none_or(|pin| pin != "0")
+            {
+                r#"{"meta":[{"name":"active_work","type":"String"}],"rows":0,"data":[]}"#.to_owned()
+            } else {
+                format!(
+                    r#"{{"meta":[{{"name":"active_work","type":"String"}}],"rows":1,"data":[{{"active_work":"{count}"}}]}}"#
+                )
+            };
             socket
                 .write_all(
                     format!(
@@ -520,12 +529,15 @@ async fn control_recovers_work(end: WorkEnd) {
         }
     }
     assert!(matches!(
-        bound.cancel_work("unissued-query-id", 1).await,
+        bound
+            .cancel_and_observe_empty_work("unissued-query-id", 1)
+            .await,
         Err(TransportError::UnknownWorkQuery)
     ));
-    bound.cancel_work(&work_id, 1).await.unwrap();
-    assert!(!bound.work_processes_empty(1).await.unwrap());
-    assert!(bound.work_processes_empty(1).await.unwrap());
+    bound
+        .cancel_and_observe_empty_work(&work_id, 1)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(4), server)
         .await
         .unwrap()
@@ -540,4 +552,155 @@ fn control_kills_the_prepared_work_id_after_a_timeout() {
 #[test]
 fn control_kills_the_prepared_work_id_after_cancellation() {
     run(control_recovers_work(WorkEnd::Cancelled));
+}
+
+#[test]
+fn process_counts_must_be_canonical_unsigned_decimal() {
+    for invalid in [
+        "",
+        "+0",
+        "-0",
+        "00",
+        "01",
+        " 0",
+        "0 ",
+        "1e0",
+        "18446744073709551616",
+    ] {
+        assert!(matches!(
+            super::parse_process_count(invalid),
+            Err(TransportError::InvalidProcessCount)
+        ));
+    }
+    assert_eq!(super::parse_process_count("0").unwrap(), 0);
+    assert_eq!(
+        super::parse_process_count("18446744073709551615").unwrap(),
+        u64::MAX
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ControlScenario {
+    StalledKill,
+    StalledPoll,
+    SlowKill,
+}
+
+async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str) {
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+async fn control_with_budget(scenario: ControlScenario) {
+    use tokio::time::{Instant, sleep};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let request_timeout = if matches!(scenario, ControlScenario::SlowKill) {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_secs(3)
+    };
+    let cancellation_timeout = Duration::from_secs(1);
+    let idle_seconds =
+        u32::try_from((request_timeout + cancellation_timeout).as_secs() + 1).unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        request_timeout,
+        cancellation_timeout,
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+
+    let server = tokio::spawn(async move {
+        let [_, control_session] = serve_bootstrap(&listener, idle_seconds).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_check"], "1");
+        assert_eq!(&parameters["session_id"], &control_session);
+        assert!(body.starts_with(b"KILL QUERY WHERE query_id = 'schemalane-"));
+        if !matches!(scenario, ControlScenario::StalledKill) {
+            sleep(Duration::from_millis(650)).await;
+            send_ok(&mut socket, &parameters["query_id"], "").await;
+            (socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert_eq!(parameters["session_check"], "1");
+            assert_eq!(&parameters["session_id"], &control_session);
+            assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
+            assert!(
+                body.starts_with(b"SELECT toString(count()) AS active_work FROM system.processes ")
+            );
+            if matches!(scenario, ControlScenario::SlowKill) {
+                let result = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
+                send_ok(&mut socket, &parameters["query_id"], result).await;
+                return;
+            }
+        }
+
+        let mut input = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut input))
+            .await
+            .expect("control socket must close at the shared deadline");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let work_id = bound
+        .prepare_checked(RequestClass::Work, 1)
+        .unwrap()
+        .query_id()
+        .to_owned();
+    let start = Instant::now();
+    let result = bound.cancel_and_observe_empty_work(&work_id, 1).await;
+    if matches!(scenario, ControlScenario::SlowKill) {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(TransportError::CancellationTimeout)));
+        assert!(start.elapsed() < Duration::from_millis(1_400));
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn cancellation_deadline_closes_a_stalled_kill() {
+    run(control_with_budget(ControlScenario::StalledKill));
+}
+
+#[test]
+fn the_process_poll_uses_the_remaining_cancellation_budget() {
+    run(control_with_budget(ControlScenario::StalledPoll));
+}
+
+#[test]
+fn cancellation_can_outlast_the_ordinary_request_timeout() {
+    run(control_with_budget(ControlScenario::SlowKill));
 }

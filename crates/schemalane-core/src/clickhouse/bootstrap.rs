@@ -30,6 +30,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("additional_result_filter", ""),
     ("additional_table_filters", "{}"),
     ("use_query_cache", "0"),
+    ("empty_result_for_aggregation_by_empty_set", "0"),
     ("result_overflow_mode", "throw"),
     ("read_overflow_mode", "throw"),
     ("timeout_overflow_mode", "throw"),

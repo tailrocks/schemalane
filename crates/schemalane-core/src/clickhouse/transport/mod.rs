@@ -21,7 +21,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    time::timeout,
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -76,6 +76,8 @@ pub(super) enum TransportError {
     Request,
     #[error("could not read a complete ClickHouse HTTP response")]
     Response,
+    #[error("ClickHouse cancellation exceeded its time budget")]
+    CancellationTimeout,
     #[error("ambiguous ClickHouse HTTP response")]
     AmbiguousResponse,
     #[error("ClickHouse response exceeds the body limit")]
@@ -95,6 +97,7 @@ pub(super) struct HttpTransport<'a> {
     destination: Destination<'a>,
     authorization: Option<HeaderValue>,
     request_timeout: Duration,
+    cancellation_timeout: Duration,
     session_timeout: NonZeroU32,
     max_body: NonZeroUsize,
 }
@@ -170,6 +173,7 @@ impl<'a> HttpTransport<'a> {
             destination,
             authorization,
             request_timeout,
+            cancellation_timeout,
             session_timeout,
             max_body,
         })
@@ -269,29 +273,42 @@ impl<'a> HttpTransport<'a> {
 }
 
 impl<'target> BoundTransport<'target> {
-    /// Send the cancellation for one issued work query. The process check separately
-    /// determines whether any work in this run remains.
-    pub(super) async fn cancel_work(
+    /// Send the cancellation and poll under one deadline. An empty process snapshot
+    /// cannot establish mutation settlement or the outcome of a delayed work request.
+    pub(super) async fn cancel_and_observe_empty_work(
         &mut self,
         work_id: &str,
         ordinal: u32,
     ) -> Result<(), TransportError> {
+        let deadline = Instant::now()
+            .checked_add(self.transport.cancellation_timeout)
+            .ok_or(TransportError::TimeoutConfig)?;
+        timeout_at(deadline, async {
+            self.cancel_work(work_id, ordinal).await?;
+            while !self.work_processes_empty(ordinal).await? {
+                sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TransportError::CancellationTimeout)?
+    }
+    /// Send the cancellation for one issued work query. The process check separately
+    /// determines whether any work in this run remains.
+    async fn cancel_work(&mut self, work_id: &str, ordinal: u32) -> Result<(), TransportError> {
         let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
         if !sessions.owns_work_query(work_id) {
             return Err(TransportError::UnknownWorkQuery);
         }
         let sql = format!("KILL QUERY WHERE query_id = '{work_id}' SYNC");
         let control = self.prepare_checked(RequestClass::Control, ordinal)?;
-        let (response, query_id) = control.send(&sql).await?;
+        let (response, query_id) = control.send_once(&sql).await?;
         response.completed().validate(&query_id)?;
         Ok(())
     }
 
     /// Read the run's work processes. The control query has a separate ID prefix.
-    pub(super) async fn work_processes_empty(
-        &mut self,
-        ordinal: u32,
-    ) -> Result<bool, TransportError> {
+    async fn work_processes_empty(&mut self, ordinal: u32) -> Result<bool, TransportError> {
         let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
         let prefix = sessions.work_prefix();
         let sql = format!(
@@ -299,18 +316,14 @@ impl<'target> BoundTransport<'target> {
              WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
         );
         let control = self.prepare_checked(RequestClass::Control, ordinal)?;
-        let (response, query_id) = control.send(&sql).await?;
+        let (response, query_id) = control.send_once(&sql).await?;
         let rows = response
             .completed()
             .read_rows::<ProcessCount>(&query_id, &[("active_work", "String")])?;
         let [row] = rows.as_slice() else {
             return Err(TransportError::InvalidProcessCount);
         };
-        let count = row
-            .active_work
-            .parse::<u64>()
-            .map_err(|_| TransportError::InvalidProcessCount)?;
-        Ok(count == 0)
+        Ok(parse_process_count(&row.active_work)? == 0)
     }
 
     pub(super) fn prepare_checked(
@@ -332,6 +345,17 @@ struct ProcessCount {
     active_work: String,
 }
 
+fn parse_process_count(value: &str) -> Result<u64, TransportError> {
+    if (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return Err(TransportError::InvalidProcessCount);
+    }
+    value
+        .parse()
+        .map_err(|_| TransportError::InvalidProcessCount)
+}
+
 /// A single checked POST tied to its bound transport. Retain its query ID before
 /// sending so a control request can settle work after timeout or cancellation.
 #[must_use]
@@ -346,7 +370,13 @@ impl CheckedPost<'_, '_> {
     }
 
     pub(super) async fn send(self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
-        let response = self.bound.transport.post(&self.request, sql).await?;
+        timeout(self.bound.transport.request_timeout, self.send_once(sql))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn send_once(self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
+        let response = self.bound.transport.round_trip(&self.request, sql).await?;
 
         // ClickHouse checks the named session before assigning the query ID.
         // A framed 372 can end this run even when it omits that header.
