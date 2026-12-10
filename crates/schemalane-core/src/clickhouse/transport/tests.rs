@@ -1946,6 +1946,7 @@ async fn serve_mutation_database_definition(
 }
 
 enum MutationInventory<'a> {
+    MarkerOnly,
     ChangesOnly,
     WithHistory { changes_present: bool },
     InitializedHistory(&'a str),
@@ -1982,7 +1983,7 @@ async fn serve_live_mutation_inventory(
     let history_uuid = match objects {
         MutationInventory::WithHistory { .. } => Some(OTHER_MARKER_RUN),
         MutationInventory::InitializedHistory(uuid) => Some(uuid),
-        MutationInventory::ChangesOnly => None,
+        MutationInventory::MarkerOnly | MutationInventory::ChangesOnly => None,
     };
     if let Some(uuid) = history_uuid {
         rows.push(json!({"table_name": "history", "engine": "MergeTree", "table_uuid": uuid}));
@@ -5698,6 +5699,8 @@ enum HistoryInitProbe {
     DetachedDefinition,
     DetachedAfterMissingDefinition,
     DatabaseVisibilityDenied,
+    MutationReadDenied,
+    ProcessReadDenied,
     ReadPinDenied,
     ReadPinUnapplied,
     LostAcknowledgment,
@@ -5802,31 +5805,18 @@ async fn serve_initialize_history(
     control: &str,
     probe: HistoryInitProbe,
 ) -> Option<(u32, u32)> {
-    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 20).await;
-    let visible = !matches!(probe, HistoryInitProbe::DatabaseVisibilityDenied);
     serve_history_durability_read(
         listener,
         control,
-        21,
-        "CHECK GRANT SHOW TABLES ON `events`.*",
-        &grant_response(u8::from(visible)),
-    )
-    .await;
-    if !visible {
-        return Some((22, 2));
-    }
-    serve_history_durability_read(
-        listener,
-        control,
-        22,
+        27,
         "CHECK GRANT CREATE TABLE ON `events`.`history`, TABLE ENGINE ON MergeTree",
         &grant_response(1),
     )
     .await;
     if !serve_history_read_settings_probe(listener, control, probe).await {
-        return Some((24, 2));
+        return Some((29, 2));
     }
-    serve_marker_observation(listener, control, MarkerScenario::Owned, 24).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 29).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -5860,7 +5850,7 @@ async fn serve_initialize_history(
             query_id,
             AcquisitionScenario::LostAcknowledgement,
             &CancelToken::new(),
-            27,
+            32,
         )
         .await;
         return None;
@@ -5874,7 +5864,7 @@ async fn serve_initialize_history(
     serve_history_snapshot_at_uuid(
         listener,
         control,
-        27,
+        32,
         PendingInsertProbe::Confirmed,
         HistoryFixtureRow::Absent,
         observed,
@@ -5884,7 +5874,7 @@ async fn serve_initialize_history(
         return None;
     }
     serve_history_initialization_settlement(listener, control, query_id, uuid).await;
-    Some((46, 3))
+    Some((51, 3))
 }
 
 async fn serve_history_read_settings_probe(
@@ -5897,7 +5887,7 @@ async fn serve_history_read_settings_probe(
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
-    assert!(parameters["query_id"].ends_with("-c23"));
+    assert!(parameters["query_id"].ends_with("-c28"));
     for setting in [
         "allow_experimental_analyzer",
         "describe_compact_output",
@@ -5938,12 +5928,12 @@ async fn serve_history_initialization_settlement(
     query_id: &str,
     uuid: &str,
 ) {
-    serve_system_policy_probe(listener, control, 39, PolicyProbe::Empty).await;
-    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 40).await;
+    serve_system_policy_probe(listener, control, 44, PolicyProbe::Empty).await;
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 45).await;
     serve_history_durability_read(
         listener,
         control,
-        41,
+        46,
         "CHECK GRANT SHOW TABLES ON `events`.*",
         &grant_response(1),
     )
@@ -5952,19 +5942,91 @@ async fn serve_history_initialization_settlement(
         listener,
         control,
         MutationProbe::Empty,
-        42,
+        47,
         MutationInventory::InitializedHistory(uuid),
     )
     .await;
-    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 43).await;
-    serve_system_policy_probe(listener, control, 44, PolicyProbe::Empty).await;
+    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 48).await;
+    serve_system_policy_probe(listener, control, 49, PolicyProbe::Empty).await;
     let prefix = query_id.trim_end_matches(|character: char| character.is_ascii_digit());
     let sql = format!(
         "SELECT toString(count()) AS active_work FROM system.processes \
          WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
     );
     let idle = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
-    serve_history_durability_read(listener, control, 45, &sql, idle).await;
+    serve_history_durability_read(listener, control, 50, &sql, idle).await;
+}
+
+async fn serve_history_initialization_access(
+    listener: &TcpListener,
+    control: &str,
+    marker_query_id: &str,
+    probe: HistoryInitProbe,
+) -> Option<u32> {
+    serve_system_policy_probe(listener, control, 20, PolicyProbe::Empty).await;
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 21).await;
+    let visible = !matches!(probe, HistoryInitProbe::DatabaseVisibilityDenied);
+    serve_history_durability_read(
+        listener,
+        control,
+        22,
+        "CHECK GRANT SHOW TABLES ON `events`.*",
+        &grant_response(u8::from(visible)),
+    )
+    .await;
+    if !visible {
+        return Some(23);
+    }
+    serve_live_mutation_inventory(
+        listener,
+        control,
+        MutationProbe::Empty,
+        23,
+        MutationInventory::MarkerOnly,
+    )
+    .await;
+    if matches!(probe, HistoryInitProbe::MutationReadDenied) {
+        serve_history_initialization_read_denial(
+            listener, control, 24,
+            "SELECT toString(table) AS table_name, toString(mutation_id) AS mutation_id, \
+             toString(parts_to_do) AS parts_to_do, toString(latest_fail_reason) AS latest_fail_reason \
+             FROM system.mutations WHERE database = currentDatabase() AND is_done = 0 FORMAT JSON",
+        ).await;
+        return Some(25);
+    }
+    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 24).await;
+    serve_system_policy_probe(listener, control, 25, PolicyProbe::Empty).await;
+    let prefix = marker_query_id.trim_end_matches(|character: char| character.is_ascii_digit());
+    let sql = format!(
+        "SELECT toString(count()) AS active_work FROM system.processes \
+         WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+    );
+    if matches!(probe, HistoryInitProbe::ProcessReadDenied) {
+        serve_history_initialization_read_denial(listener, control, 26, &sql).await;
+        return Some(27);
+    }
+    let idle = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
+    serve_history_durability_read(listener, control, 26, &sql, idle).await;
+    None
+}
+
+async fn serve_history_initialization_read_denial(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    expected_sql: &str,
+) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    let query_id = &parameters["query_id"];
+    assert!(query_id.ends_with(&format!("-c{sequence}")));
+    assert_eq!(sql, expected_sql.as_bytes());
+    socket.write_all(format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {query_id}\r\nX-ClickHouse-Exception-Code: 497\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
 }
 
 async fn serve_storage_up_history_initialization(listener: TcpListener, probe: HistoryInitProbe) {
@@ -5978,7 +6040,7 @@ async fn serve_storage_up_history_initialization(listener: TcpListener, probe: H
         &grant_response(1),
     )
     .await;
-    serve_marker_create(
+    let marker_id = serve_marker_create(
         &listener,
         &work,
         AcquisitionScenario::Confirmed,
@@ -5989,7 +6051,12 @@ async fn serve_storage_up_history_initialization(listener: TcpListener, probe: H
 
     let release = match serve_history_vacancy(&listener, &control, probe).await {
         Some(sequence) => Some((sequence, 2)),
-        None => serve_initialize_history(&listener, &work, &control, probe).await,
+        None => match serve_history_initialization_access(&listener, &control, &marker_id, probe)
+            .await
+        {
+            Some(sequence) => Some((sequence, 2)),
+            None => serve_initialize_history(&listener, &work, &control, probe).await,
+        },
     };
     if let Some((sequence, work_sequence)) = release {
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, sequence).await;
@@ -6011,7 +6078,8 @@ async fn serve_storage_up_history_initialization(listener: TcpListener, probe: H
 
 async fn storage_up_history_initialization(probe: HistoryInitProbe) {
     use crate::clickhouse::marker_lock::{
-        HistoryInitializationError, LockedHistoryError, StorageUpError, run_storage_up,
+        HistoryInitializationError, LockedHistoryError, RecordSuccessError, StorageUpError,
+        run_storage_up,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
@@ -6051,9 +6119,20 @@ async fn storage_up_history_initialization(probe: HistoryInitProbe) {
         HistoryInitProbe::DatabaseVisibilityDenied => assert!(matches!(
             result,
             Err(StorageUpError::Initialization(
-                HistoryInitializationError::Preflight(TransportError::MutationVisibility)
+                HistoryInitializationError::PreflightSettlement(RecordSuccessError::Observe(
+                    TransportError::MutationVisibility
+                ))
             )),
         )),
+        HistoryInitProbe::MutationReadDenied | HistoryInitProbe::ProcessReadDenied => {
+            assert!(matches!(
+                result, Err(StorageUpError::Initialization(HistoryInitializationError::PreflightSettlement(
+                    RecordSuccessError::Observe(TransportError::ControlResponse(
+                        crate::clickhouse::response::ResponseError::QueryException { code: Some(code) }
+                    ))
+                ))) if code.get() == 497,
+            ))
+        }
         HistoryInitProbe::ReadPinDenied => assert!(matches!(
             result,
             Err(StorageUpError::Initialization(
@@ -6095,6 +6174,8 @@ fn checked_storage_up_initializes_only_a_proven_vacant_history_name() {
             HistoryInitProbe::DetachedDefinition,
             HistoryInitProbe::DetachedAfterMissingDefinition,
             HistoryInitProbe::DatabaseVisibilityDenied,
+            HistoryInitProbe::MutationReadDenied,
+            HistoryInitProbe::ProcessReadDenied,
             HistoryInitProbe::ReadPinDenied,
             HistoryInitProbe::ReadPinUnapplied,
             HistoryInitProbe::LostAcknowledgment,

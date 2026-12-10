@@ -827,7 +827,7 @@ impl<'target> BoundTransport<'target> {
         .map_err(|_| TransportError::Timeout)?
     }
 
-    pub(super) async fn require_database_table_visibility(
+    async fn require_database_table_visibility(
         &mut self,
         ordinal: u32,
     ) -> Result<(), TransportError> {
@@ -932,10 +932,7 @@ impl<'target> BoundTransport<'target> {
         }
     }
 
-    pub(super) async fn require_eager_atomic_database(
-        &mut self,
-        ordinal: u32,
-    ) -> Result<(), TransportError> {
+    async fn require_eager_atomic_database(&mut self, ordinal: u32) -> Result<(), TransportError> {
         let sql = format!(
             "SHOW CREATE DATABASE {} FORMAT JSON",
             backquoted(self.database())

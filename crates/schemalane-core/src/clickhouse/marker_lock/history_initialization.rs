@@ -4,8 +4,8 @@ use futures_util::future::{Either, select};
 
 use super::{
     CatalogMarker, CatalogMarkerError, CompletedReleaseError, HeldMarker, LockedHistoryError,
-    MarkerWriteError, ProtocolUuid, RequestClass, ResponseError, TransportError, backquoted,
-    confirm_idle_history, inspect_until_cancelled, send_marker_write,
+    MarkerWriteError, ProtocolUuid, RecordSuccessError, RequestClass, ResponseError,
+    TransportError, backquoted, confirm_idle_history, inspect_until_cancelled, send_marker_write,
 };
 use crate::{
     CancelToken,
@@ -22,6 +22,8 @@ pub(in crate::clickhouse) enum HistoryInitializationError {
     MarkerLost,
     #[error("could not prove ClickHouse history initialization prerequisites")]
     Preflight(#[source] TransportError),
+    #[error("could not verify ClickHouse settlement access and state before history creation")]
+    PreflightSettlement(#[source] RecordSuccessError),
     #[error("could not prepare ClickHouse history creation")]
     Prepare(#[source] TransportError),
     #[error("could not confirm ClickHouse history creation")]
@@ -41,9 +43,10 @@ impl HeldMarker<'_> {
         will_write_history: bool,
         cancel: &CancelToken,
     ) -> Result<ProtocolUuid, HistoryInitializationError> {
+        confirm_idle_history(self, cancel)
+            .await
+            .map_err(HistoryInitializationError::PreflightSettlement)?;
         let preflight = async {
-            self.bound.require_eager_atomic_database(0).await?;
-            self.bound.require_database_table_visibility(0).await?;
             self.bound.require_history_create_grants(history, 0).await?;
             self.bound.require_history_read_settings(0).await?;
             if will_write_history {
