@@ -82,7 +82,7 @@ impl HistoryRecord {
         format!(
             "INSERT INTO {}.{} (installed_rank, version, description, type, script, checksum, \
              installed_by, installed_on, execution_time, success) SELECT {}, {}, {}, {}, {}, {}, \
-             {}, fromUnixTimestamp64Milli({}, 'UTC'), 0, false",
+             {}, fromUnixTimestamp64Milli({}, 'UTC'), 0, false FROM system.one",
             backquoted(database),
             backquoted(history),
             self.installed_rank,

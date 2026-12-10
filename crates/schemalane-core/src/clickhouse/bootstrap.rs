@@ -29,6 +29,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("sort", ""),
     ("additional_result_filter", ""),
     ("additional_table_filters", "{}"),
+    ("implicit_table_at_top_level", ""),
     ("use_query_cache", "0"),
     ("empty_result_for_aggregation_by_empty_set", "0"),
     ("result_overflow_mode", "throw"),

@@ -163,6 +163,7 @@ async fn serve_bootstrap_in_database(
         assert_eq!(parameters["apply_mutations_on_fly"], "0");
         assert_eq!(parameters["apply_patch_parts"], "1");
         assert_eq!(parameters["apply_deleted_mask"], "1");
+        assert_eq!(parameters["implicit_table_at_top_level"], "");
         assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
@@ -1963,7 +1964,7 @@ async fn serve_live_mutation_inventory(
     let mut rows = vec![json!({
         "table_name": "changes",
         "engine": engine,
-        "table_uuid": NEW_MARKER_UUID,
+        "table_uuid": "1428f61a-d3ab-443c-ac75-f1a7c74455fc",
     })];
     if !matches!(probe, MutationProbe::MissingMarker) {
         rows.push(json!({
@@ -3358,6 +3359,18 @@ async fn serve_pending_history_preflight(
     .await;
 }
 
+fn pending_insert_source_count(parameters: &HashMap<Cow<'_, str>, Cow<'_, str>>, sql: &[u8]) -> u8 {
+    // Model a server profile whose default source contains two rows.
+    let source = parameters
+        .get("implicit_table_at_top_level")
+        .map_or("events.changes", Cow::as_ref);
+    if sql.ends_with(b" FROM system.one") || source.is_empty() {
+        1
+    } else {
+        2
+    }
+}
+
 async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInsertProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
@@ -3381,6 +3394,9 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_id"], work);
         assert_eq!(parameters["session_check"], "1");
+        assert_eq!(parameters["implicit_table_at_top_level"], "");
+        assert_eq!(pending_insert_source_count(&HashMap::new(), b"SELECT 1"), 2);
+        assert_eq!(pending_insert_source_count(&parameters, &sql), 1);
         assert_eq!(parameters["async_insert"], "0");
         let query_id = &parameters["query_id"];
         assert!(query_id.ends_with("-w3"));
@@ -3389,7 +3405,7 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
             b"INSERT INTO `events`.`history` (installed_rank, version, description, type, script, checksum, \
               installed_by, installed_on, execution_time, success) SELECT 1, unhex('31'), \
               unhex('69742773207265616479'), unhex('53514C'), unhex('56315F5F72656164792E73716C'), \
-              42, unhex('72756E6E6572'), fromUnixTimestamp64Milli(725, 'UTC'), 0, false"
+              42, unhex('72756E6E6572'), fromUnixTimestamp64Milli(725, 'UTC'), 0, false FROM system.one"
         );
         if matches!(probe, PendingInsertProbe::LostAcknowledgement) {
             socket.shutdown().await.unwrap();
