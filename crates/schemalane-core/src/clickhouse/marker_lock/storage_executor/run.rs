@@ -4,10 +4,10 @@ use std::{
 };
 
 use super::super::{
-    AcquireError, CompletedReleaseError, LockedHistoryError, RecordSuccessError, ReleaseError,
-    acquire_releasable_marker,
+    AcquireError, CompletedReleaseError, HeldMarker, LockedHistoryError, RecordSuccessError,
+    ReleaseError, acquire_releasable_marker,
 };
-use super::{MigrationHistoryEntry, StorageWriteError};
+use super::{MigrationHistoryEntry, PendingStorageWrites, StorageWriteError};
 use crate::{
     CancelToken, SchemalaneError,
     clickhouse::{history_contents::HistoryRecord, transport::BoundTransport},
@@ -100,30 +100,38 @@ pub(in crate::clickhouse) async fn run_storage_up(
     let (snapshot, selected, statements) = match result {
         Ok(ready) => ready,
         Err(failure) => {
-            return match marker.release_unused(&CancelToken::new()).await {
-                Ok(()) => Err(failure),
-                Err(cleanup) => Err(StorageUpError::CleanupUnused {
-                    failure: Box::new(failure),
-                    cleanup,
-                }),
-            };
+            return Err(release_after_read_only_failure(marker, failure, cancel).await);
         }
     };
 
     let Some((first, remaining)) = selected.split_first() else {
-        marker.release_unused(&CancelToken::new()).await?;
+        marker.release_unused(cancel).await?;
         return Ok(0);
     };
     let start = Instant::now();
-    let pending = marker
-        .begin_planned_storage_migration(
-            statements,
-            history,
+    let before = match marker.preflight_history_durability(history, cancel).await {
+        Ok(before) => before,
+        Err(error) => {
+            let failure = StorageWriteError::Durability(error).into();
+            return Err(release_after_read_only_failure(marker, failure, cancel).await);
+        }
+    };
+    let durable = marker
+        .reassert_history_durability(history, &before, cancel)
+        .await
+        .map_err(StorageWriteError::Durability)?;
+    let pending = durable
+        .record_pending_after(
             first.history_entry(installed_by, installed_on_ms),
             Some(&snapshot),
             cancel,
         )
-        .await?;
+        .await
+        .map_err(StorageWriteError::Pending)?;
+    let pending = PendingStorageWrites {
+        pending,
+        statements,
+    };
     let mut completed = pending
         .execute(cancel)
         .await?
@@ -141,7 +149,10 @@ pub(in crate::clickhouse) async fn run_storage_up(
             Ok(statements) => statements,
             Err(failure) => {
                 let failure = StorageUpError::Migration(failure);
-                return match completed.release(&CancelToken::new()).await {
+                if cancel.is_cancelled() {
+                    return Err(failure);
+                }
+                return match completed.release(cancel).await {
                     Ok(()) => Err(failure),
                     Err(cleanup) => Err(StorageUpError::CleanupCompleted {
                         failure: Box::new(failure),
@@ -160,8 +171,25 @@ pub(in crate::clickhouse) async fn run_storage_up(
             .record_success(start.elapsed(), cancel)
             .await?;
     }
-    completed.release(&CancelToken::new()).await?;
+    completed.release(cancel).await?;
     Ok(selected.len())
+}
+
+async fn release_after_read_only_failure(
+    marker: HeldMarker<'_>,
+    failure: StorageUpError,
+    cancel: &CancelToken,
+) -> StorageUpError {
+    if cancel.is_cancelled() {
+        return failure;
+    }
+    match marker.release_unused(cancel).await {
+        Ok(()) => failure,
+        Err(cleanup) => StorageUpError::CleanupUnused {
+            failure: Box::new(failure),
+            cleanup,
+        },
+    }
 }
 
 fn local_sql_files(

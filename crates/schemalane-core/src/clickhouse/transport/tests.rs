@@ -3342,6 +3342,7 @@ enum PendingInsertProbe {
     Confirmed,
     StorageWriteLifecycle(StorageScriptFixture),
     SecondStorageFile { changed_previous: bool },
+    FacadeCreate,
     SuccessMutation,
     UnconfirmedSuccess,
     LostSuccessAcknowledgement,
@@ -3355,6 +3356,7 @@ enum HistoryFixtureRow {
     Absent,
     Pending,
     Successful,
+    SuccessfulMeasured(i32),
 }
 
 async fn serve_pending_history_snapshot(
@@ -3383,18 +3385,24 @@ async fn serve_pending_history_snapshot(
         envelope["data"] = second_storage_file_history(row_state, changed_previous);
         envelope["rows"] = json!(envelope["data"].as_array().unwrap().len());
     } else if !matches!(row_state, HistoryFixtureRow::Absent) {
+        let execution_time = match row_state {
+            HistoryFixtureRow::Successful => Some(150),
+            HistoryFixtureRow::SuccessfulMeasured(ms) => Some(ms),
+            _ => None,
+        };
         envelope["rows"] = json!(1);
         envelope["data"] = json!([{
             "installed_rank": 1, "version_hex": "31", "description_hex": history_hex("it's ready"),
             "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
             "checksum": match probe {
                 PendingInsertProbe::ChangedRow => 43,
+                PendingInsertProbe::FacadeCreate => StorageScriptFixture::Create.checksum(),
                 PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.checksum(),
                 _ => 42,
             },
             "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
-            "execution_time": if matches!(row_state, HistoryFixtureRow::Successful) { 150 } else { 0 },
-            "row_success": u8::from(matches!(row_state, HistoryFixtureRow::Successful)),
+            "execution_time": execution_time.unwrap_or(0),
+            "row_success": u8::from(execution_time.is_some()),
         }]);
     }
     send_ok(&mut socket, &query_id, &envelope.to_string()).await;
@@ -3425,7 +3433,10 @@ fn second_storage_file_history(
         "row_success": 1,
     })];
     if !matches!(row, HistoryFixtureRow::Absent) {
-        let success = matches!(row, HistoryFixtureRow::Successful);
+        let success = matches!(
+            row,
+            HistoryFixtureRow::Successful | HistoryFixtureRow::SuccessfulMeasured(_)
+        );
         rows.push(json!({
             "installed_rank": 2, "version_hex": "32", "description_hex": history_hex("drop it"),
             "migration_type_hex": "53514C", "script_hex": history_hex("V2__drop.sql"),
@@ -3484,6 +3495,7 @@ async fn serve_pending_history_preflight(
 
     let changes_present = match probe {
         PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.changes_before_work(),
+        PendingInsertProbe::FacadeCreate => false,
         _ => true,
     };
     serve_pending_history_mutations(listener, control, start, changes_present).await;
@@ -3641,7 +3653,8 @@ async fn serve_history_success(
             StorageScriptFixture::AlterComment
             | StorageScriptFixture::Create
             | StorageScriptFixture::Drop,
-        ) => "-w5",
+        )
+        | PendingInsertProbe::FacadeCreate => "-w5",
         PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::InsertAndDrop) => "-w6",
         PendingInsertProbe::StorageWriteLifecycle(
             StorageScriptFixture::CreateInsertDrop | StorageScriptFixture::CreateRenameRoundTrip,
@@ -3659,14 +3672,21 @@ async fn serve_history_success(
     } else {
         1
     };
-    assert_eq!(
-        sql,
-        format!(
-            "ALTER TABLE `events`.`history` UPDATE success = true, execution_time = 150 \
-                 WHERE installed_rank = {rank} AND success = false"
-        )
-        .as_bytes()
-    );
+    let prefix = "ALTER TABLE `events`.`history` UPDATE success = true, execution_time = ";
+    let suffix = format!(" WHERE installed_rank = {rank} AND success = false");
+    let wire_execution_time = std::str::from_utf8(&sql)
+        .unwrap()
+        .strip_prefix(prefix)
+        .unwrap()
+        .strip_suffix(&suffix)
+        .unwrap();
+    let execution_time: i32 = wire_execution_time.parse().unwrap();
+    assert_eq!(wire_execution_time, execution_time.to_string());
+    if matches!(probe, PendingInsertProbe::FacadeCreate) {
+        assert!(execution_time >= 0);
+    } else {
+        assert_eq!(execution_time, 150);
+    }
     if matches!(probe, PendingInsertProbe::LostSuccessAcknowledgement) {
         socket.shutdown().await.unwrap();
         serve_marker_settlement(
@@ -3685,7 +3705,7 @@ async fn serve_history_success(
     let state = if matches!(probe, PendingInsertProbe::UnconfirmedSuccess) {
         HistoryFixtureRow::Pending
     } else {
-        HistoryFixtureRow::Successful
+        HistoryFixtureRow::SuccessfulMeasured(execution_time)
     };
     serve_pending_history_snapshot(listener, control, start + 26, probe, state).await;
 }
@@ -3760,7 +3780,8 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
             }
         }
         PendingInsertProbe::StorageWriteLifecycle(_)
-        | PendingInsertProbe::SecondStorageFile { .. } => unreachable!(),
+        | PendingInsertProbe::SecondStorageFile { .. }
+        | PendingInsertProbe::FacadeCreate => unreachable!(),
         PendingInsertProbe::ChangedRow => {
             assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
         }
@@ -5350,15 +5371,23 @@ enum StorageUpProbe {
     Applied,
     CreateDenied,
     MarkerReleaseDenied,
+    HistoryGrantDenied,
+    CancelBeforeRelease,
+    CancelDuringPreflight,
+    CancelAfterSuccess,
 }
 
-async fn serve_storage_up_selection(listener: TcpListener, probe: StorageUpProbe) {
+async fn serve_storage_up_selection(
+    listener: TcpListener,
+    probe: StorageUpProbe,
+    cancel: CancelToken,
+) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_history_durability_read(
         &listener,
         &control,
-        6,
+        7,
         "CHECK GRANT DROP TABLE ON `events`.__schemalane_lock",
         &grant_response(u8::from(!matches!(
             probe,
@@ -5382,32 +5411,37 @@ async fn serve_storage_up_selection(listener: TcpListener, probe: StorageUpProbe
     )
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 8).await;
-    let start_release = if matches!(probe, StorageUpProbe::Applied) {
-        serve_pending_history_snapshot(
-            &listener,
-            &control,
-            11,
-            PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create),
-            HistoryFixtureRow::Successful,
-        )
-        .await;
+    let applied = matches!(
+        probe,
+        StorageUpProbe::Applied | StorageUpProbe::CancelBeforeRelease
+    );
+    let history_probe = PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create);
+    let history_row = if applied {
+        HistoryFixtureRow::Successful
+    } else {
+        HistoryFixtureRow::Absent
+    };
+    serve_pending_history_snapshot(&listener, &control, 11, history_probe, history_row).await;
+    let start_release = if applied {
+        if matches!(probe, StorageUpProbe::CancelBeforeRelease) {
+            cancel_storage_up_read(
+                &listener,
+                &control,
+                23,
+                "CHECK GRANT SHOW TABLES, SHOW COLUMNS ON __schemalane_lock",
+                &cancel,
+            )
+            .await;
+            return;
+        }
         23
     } else {
-        serve_pending_history_snapshot(
-            &listener,
-            &control,
-            11,
-            PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create),
-            HistoryFixtureRow::Absent,
-        )
-        .await;
-        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 23).await;
-        serve_history_durability_read(
-            &listener, &control, 26,
-            "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree",
-            &grant_response(0),
-        ).await;
-        27
+        let Some(sequence) =
+            serve_storage_up_first_file_preflight(&listener, &work, &control, probe, &cancel).await
+        else {
+            return;
+        };
+        sequence
     };
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, start_release).await;
     serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 2).await;
@@ -5425,10 +5459,118 @@ async fn serve_storage_up_selection(listener: TcpListener, probe: StorageUpProbe
     );
 }
 
+async fn cancel_storage_up_read(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    expected_sql: &str,
+    cancel: &CancelToken,
+) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
+    assert_eq!(sql, expected_sql.as_bytes());
+    cancel.cancel();
+    expect_marker_socket_closed(&mut socket).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn serve_storage_up_first_file_preflight(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    probe: StorageUpProbe,
+    cancel: &CancelToken,
+) -> Option<u32> {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 23).await;
+    let create_grant =
+        "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree";
+    if matches!(probe, StorageUpProbe::CancelDuringPreflight) {
+        cancel_storage_up_read(listener, control, 26, create_grant, cancel).await;
+        return None;
+    }
+    let denied = matches!(probe, StorageUpProbe::CreateDenied);
+    serve_history_durability_read(
+        listener,
+        control,
+        26,
+        create_grant,
+        &grant_response(u8::from(!denied)),
+    )
+    .await;
+    if denied {
+        return Some(27);
+    }
+    serve_storage_target(listener, control, 27, WriteTargetProbe::Vacant).await;
+    serve_write_history_observation(listener, control, 33, OTHER_MARKER_RUN, true).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 39).await;
+    let granted = matches!(probe, StorageUpProbe::CancelAfterSuccess);
+    serve_history_migration_grants(listener, control, 42, granted).await;
+    if granted {
+        serve_storage_up_create_until_cancelled(listener, work, control, cancel).await;
+        None
+    } else {
+        Some(43)
+    }
+}
+
+async fn serve_storage_up_create_until_cancelled(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    cancel: &CancelToken,
+) {
+    let probe = PendingInsertProbe::FacadeCreate;
+    serve_history_settings_alter(listener, work, HistoryDurabilityProbe::Acknowledged).await;
+    serve_write_history_observation(listener, control, 43, OTHER_MARKER_RUN, true).await;
+    serve_pending_history_snapshot(listener, control, 49, probe, HistoryFixtureRow::Absent).await;
+    serve_pending_history_preflight(listener, control, 61, probe).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], work);
+    assert!(parameters["query_id"].ends_with("-w3"));
+    assert!(sql.starts_with(b"INSERT INTO `events`.`history`"));
+    send_ok(&mut socket, &parameters["query_id"], "").await;
+    serve_pending_history_snapshot(listener, control, 68, probe, HistoryFixtureRow::Pending).await;
+
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 80).await;
+    serve_storage_target(listener, control, 83, WriteTargetProbe::Vacant).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert!(query_id.ends_with("-w4"));
+    assert_eq!(
+        sql,
+        b"CREATE TABLE `events`.`changes` (`value` Int32) ENGINE = MergeTree ORDER BY `value`"
+    );
+    send_ok(&mut socket, query_id, "").await;
+    serve_storage_target(listener, control, 89, WriteTargetProbe::Local).await;
+    serve_literal_insert_definition(listener, control, 97, InsertDefinitionProbe::Plain).await;
+    serve_history_success(listener, work, control, query_id, 98, probe).await;
+    cancel_storage_up_read(
+        listener,
+        control,
+        136,
+        "SHOW CREATE ROW POLICIES ON system.*",
+        cancel,
+    )
+    .await;
+}
+
 async fn storage_up_selection(probe: StorageUpProbe) {
     use crate::{
         clickhouse::marker_lock::{
-            AcquireError, StorageUpError, StorageWriteError, run_storage_up,
+            AcquireError, CompletedReleaseError, HistoryDurabilityError, RecordSuccessError,
+            ReleaseError, StorageUpError, StorageWriteError, run_storage_up,
         },
         discovery::{DiscoveredMigration, MigrationSource, MigrationType},
         filename::ParsedVersion,
@@ -5447,7 +5589,8 @@ async fn storage_up_selection(probe: StorageUpProbe) {
         NonZeroUsize::new(4096).unwrap(),
     )
     .unwrap();
-    let server = tokio::spawn(serve_storage_up_selection(listener, probe));
+    let cancel = CancelToken::new();
+    let server = tokio::spawn(serve_storage_up_selection(listener, probe, cancel.clone()));
     let bound = transport
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
@@ -5465,15 +5608,7 @@ async fn storage_up_selection(probe: StorageUpProbe) {
             content: fixture.source().to_owned(),
         },
     };
-    let result = run_storage_up(
-        bound,
-        &[migration],
-        "history",
-        "runner",
-        725,
-        &CancelToken::new(),
-    )
-    .await;
+    let result = run_storage_up(bound, &[migration], "history", "runner", 725, &cancel).await;
     if matches!(probe, StorageUpProbe::Applied) {
         assert_eq!(result.unwrap(), 0);
     } else if matches!(probe, StorageUpProbe::MarkerReleaseDenied) {
@@ -5482,6 +5617,30 @@ async fn storage_up_selection(probe: StorageUpProbe) {
             Err(StorageUpError::Acquire(AcquireError::ReleasePrivilege(
                 TransportError::HistoryWritePrivilege,
             )))
+        ));
+    } else if matches!(probe, StorageUpProbe::HistoryGrantDenied) {
+        assert!(matches!(
+            result,
+            Err(StorageUpError::Migration(StorageWriteError::Durability(
+                HistoryDurabilityError::Grants(TransportError::HistoryWritePrivilege),
+            )))
+        ));
+    } else if matches!(probe, StorageUpProbe::CancelBeforeRelease) {
+        assert!(matches!(
+            result,
+            Err(StorageUpError::ReleaseUnused(ReleaseError::Cancelled))
+        ));
+    } else if matches!(probe, StorageUpProbe::CancelAfterSuccess) {
+        assert!(matches!(
+            result,
+            Err(StorageUpError::ReleaseCompleted(
+                CompletedReleaseError::Settlement(RecordSuccessError::Cancelled),
+            ))
+        ));
+    } else if matches!(probe, StorageUpProbe::CancelDuringPreflight) {
+        assert!(matches!(
+            result,
+            Err(StorageUpError::Migration(StorageWriteError::Cancelled))
         ));
     } else {
         assert!(matches!(
@@ -5503,6 +5662,16 @@ fn checked_storage_up_releases_unused_marker_for_skips_and_refused_preflight() {
     run(async {
         storage_up_selection(StorageUpProbe::Applied).await;
         storage_up_selection(StorageUpProbe::CreateDenied).await;
+        storage_up_selection(StorageUpProbe::HistoryGrantDenied).await;
         storage_up_selection(StorageUpProbe::MarkerReleaseDenied).await;
+    });
+}
+
+#[test]
+fn checked_storage_up_preserves_marker_on_read_only_cancellation() {
+    run(async {
+        storage_up_selection(StorageUpProbe::CancelBeforeRelease).await;
+        storage_up_selection(StorageUpProbe::CancelAfterSuccess).await;
+        storage_up_selection(StorageUpProbe::CancelDuringPreflight).await;
     });
 }

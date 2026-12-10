@@ -420,13 +420,22 @@ impl<'target> HeldMarker<'target> {
         }
     }
 
-    /// Verify migration grants and confirm the four live history settings under this marker.
-    /// Any failure consumes this marker capability and leaves the marker on the server.
+    /// Verify the grants and live durability settings under this held marker.
     pub(super) async fn prepare_durable_history_for_migration(
         mut self,
         history: &str,
         cancel: &CancelToken,
     ) -> Result<DurableHistory<'target>, HistoryDurabilityError> {
+        let before = self.preflight_history_durability(history, cancel).await?;
+        self.reassert_history_durability(history, &before, cancel)
+            .await
+    }
+
+    async fn preflight_history_durability(
+        &mut self,
+        history: &str,
+        cancel: &CancelToken,
+    ) -> Result<VerifiedHistoryLayout, HistoryDurabilityError> {
         let before = inspect_history_until_cancelled(
             &mut self.bound,
             history,
@@ -458,6 +467,16 @@ impl<'target> HeldMarker<'target> {
             _ => return Err(HistoryDurabilityError::Cancelled),
         }
 
+        Ok(before)
+    }
+
+    /// From the dispatch boundary on, uncertainty consumes the marker capability.
+    async fn reassert_history_durability(
+        mut self,
+        history: &str,
+        before: &VerifiedHistoryLayout,
+        cancel: &CancelToken,
+    ) -> Result<DurableHistory<'target>, HistoryDurabilityError> {
         let sql = format!(
             "ALTER TABLE {}.{} MODIFY SETTING \
              fsync_after_insert = 1, fsync_part_directory = 1, \
