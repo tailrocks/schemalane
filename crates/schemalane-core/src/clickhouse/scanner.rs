@@ -177,11 +177,10 @@ fn symbol_len(bytes: &[u8], first: char) -> usize {
     match bytes {
         [b'!', b'~', b'*', ..] | [b'<', b'=', b'>', ..] => 3,
         [b'-', b'>', ..]
-        | [b'=', b'=', ..]
+        | [b'=' | b'>', b'=', ..]
         | [b'!', b'=' | b'~', ..]
         | [b'~', b'*', ..]
         | [b'<', b'=' | b'>', ..]
-        | [b'>', b'=', ..]
         | [b':', b':', ..]
         | [b'|', b'|' | b'>', ..]
         | [b'@', b'@', ..] => 2,
@@ -366,10 +365,9 @@ mod tests {
                 },
             ]
         );
-        assert!(
-            split_statements("; // lone; \n /* second; */")
-                .expect("trivia")
-                .is_empty()
+        assert_eq!(
+            split_statements("; // lone; \n /* second; */").expect("trivia"),
+            [] as [super::Statement; 0]
         );
     }
 
