@@ -1884,9 +1884,7 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
             "data": [{"result": result}],
         });
         send_ok(&mut socket, &parameters["query_id"], &grant.to_string()).await;
-        if result == 1
-            && serve_live_mutation_inventory(&listener, &control, probe, 6, EXPECTED_UUID).await
-        {
+        if result == 1 && serve_live_mutation_inventory(&listener, &control, probe, 6).await {
             serve_pending_mutation_rows(&listener, &control, probe, 7).await;
         }
     }
@@ -1939,7 +1937,6 @@ async fn serve_live_mutation_inventory(
     control: &str,
     probe: MutationProbe,
     sequence: u32,
-    marker_uuid: &str,
 ) -> bool {
     use serde_json::json;
 
@@ -1970,7 +1967,7 @@ async fn serve_live_mutation_inventory(
         rows.push(json!({
             "table_name": "__schemalane_lock",
             "engine": "Null",
-            "table_uuid": marker_uuid,
+            "table_uuid": observed_marker_uuid(MarkerScenario::Owned),
         }));
     }
     let envelope = json!({
@@ -3332,8 +3329,7 @@ async fn serve_pending_history_preflight(
     assert_eq!(body, b"CHECK GRANT SHOW TABLES ON `events`.*");
     let grant = r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#;
     send_ok(&mut socket, &parameters["query_id"], grant).await;
-    serve_live_mutation_inventory(listener, control, MutationProbe::Empty, 40, NEW_MARKER_UUID)
-        .await;
+    serve_live_mutation_inventory(listener, control, MutationProbe::Empty, 40).await;
     serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 41).await;
     serve_system_policy_probe(listener, control, 42, PolicyProbe::Empty).await;
     let target = json!({
