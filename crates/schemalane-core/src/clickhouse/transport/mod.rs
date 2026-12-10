@@ -33,6 +33,7 @@ use super::{
     bootstrap::{
         Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
     },
+    database_catalog::proves_eager_atomic,
     marker_catalog::backquoted,
     response::{CompletedResponse, ResponseError},
     target::{ClickHouseEndpoint, ClickHouseTarget},
@@ -77,6 +78,8 @@ pub(super) enum TransportError {
     MutationVisibility,
     #[error("invalid pending ClickHouse mutation metadata")]
     InvalidMutation,
+    #[error("cannot prove eager loading on the target ClickHouse Atomic database")]
+    MutationDatabase,
     #[error("the verified ClickHouse session was lost")]
     SessionLost,
     #[error("could not encode ClickHouse HTTP request")]
@@ -374,6 +377,7 @@ impl<'target> BoundTransport<'target> {
     ) -> Result<Vec<PendingMutation>, TransportError> {
         timeout(self.transport.request_timeout, async {
             self.require_no_system_row_policies(ordinal).await?;
+            self.require_eager_atomic_database(ordinal).await?;
             let grant_sql = format!("CHECK GRANT SHOW TABLES ON {}.*", backquoted(self.database()));
             let control = self.prepare_json_control(ordinal)?;
             let (grant, id) = control.send_once(&grant_sql).await?;
@@ -407,6 +411,26 @@ impl<'target> BoundTransport<'target> {
         })
         .await
         .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn require_eager_atomic_database(&mut self, ordinal: u32) -> Result<(), TransportError> {
+        let sql = format!(
+            "SHOW CREATE DATABASE {} FORMAT JSON",
+            backquoted(self.database())
+        );
+        let control = self.prepare_show_create(ordinal)?;
+        let (response, id) = control.send_once(&sql).await?;
+        let definitions = response
+            .completed()
+            .read_rows::<DatabaseDefinition>(&id, &[("statement", "String")])?;
+        let [definition] = definitions.as_slice() else {
+            return Err(TransportError::MutationDatabase);
+        };
+        if proves_eager_atomic(&definition.statement, self.database()) {
+            Ok(())
+        } else {
+            Err(TransportError::MutationDatabase)
+        }
     }
 
     /// Read the run's work processes. The control query has a separate ID prefix.
@@ -471,6 +495,11 @@ impl PendingMutationRow {
             latest_fail_reason: self.latest_fail_reason,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct DatabaseDefinition {
+    statement: String,
 }
 
 #[derive(Deserialize)]

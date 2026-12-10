@@ -1836,6 +1836,8 @@ enum MutationProbe {
     Pending,
     MissingWildcardGrant,
     HiddenByPolicy,
+    DeferredDatabase,
+    WrongDatabase,
     MalformedCount,
 }
 
@@ -1847,6 +1849,18 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
         serve_system_policy_probe(&listener, &control, 3, PolicyProbe::DatabasePolicy).await;
     } else {
         serve_system_policy_probe(&listener, &control, 3, PolicyProbe::Empty).await;
+        serve_mutation_database_definition(&listener, &control, probe).await;
+        if matches!(
+            probe,
+            MutationProbe::DeferredDatabase | MutationProbe::WrongDatabase
+        ) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+            return;
+        }
         let (mut socket, _) = listener.accept().await.unwrap();
         let (headers, body) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
@@ -1872,6 +1886,42 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
     );
 }
 
+async fn serve_mutation_database_definition(
+    listener: &TcpListener,
+    control: &str,
+    probe: MutationProbe,
+) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(
+        parameters["show_create_query_identifier_quoting_style"],
+        "Backticks"
+    );
+    assert!(parameters["query_id"].ends_with("-c4"));
+    assert_eq!(body, b"SHOW CREATE DATABASE `events` FORMAT JSON");
+    let definition = match probe {
+        MutationProbe::DeferredDatabase => {
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 1"
+        }
+        MutationProbe::WrongDatabase => "CREATE DATABASE elsewhere ENGINE = Atomic",
+        MutationProbe::Pending => {
+            "CREATE DATABASE events ENGINE = Atomic SETTINGS lazy_load_tables = 0"
+        }
+        _ => "CREATE DATABASE events ENGINE = Atomic",
+    };
+    let result = json!({
+        "meta": [{"name": "statement", "type": "String"}],
+        "rows": 1,
+        "data": [{"statement": definition}],
+    });
+    send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
+}
+
 async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, probe: MutationProbe) {
     use serde_json::json;
 
@@ -1880,7 +1930,7 @@ async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, prob
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
     assert_eq!(parameters["session_check"], "1");
-    assert!(parameters["query_id"].ends_with("-c5"));
+    assert!(parameters["query_id"].ends_with("-c6"));
     assert_eq!(
         body,
         b"SELECT toString(table) AS table_name, toString(mutation_id) AS mutation_id, \
@@ -1953,6 +2003,9 @@ async fn pending_mutation_observation(probe: MutationProbe) {
         MutationProbe::HiddenByPolicy => {
             assert!(matches!(result, Err(TransportError::SystemRowPolicies)));
         }
+        MutationProbe::DeferredDatabase | MutationProbe::WrongDatabase => {
+            assert!(matches!(result, Err(TransportError::MutationDatabase)));
+        }
         MutationProbe::MalformedCount => {
             assert!(matches!(result, Err(TransportError::InvalidMutation)));
         }
@@ -1971,6 +2024,8 @@ fn mutation_observation_requires_full_database_scope_and_valid_metadata() {
             MutationProbe::Pending,
             MutationProbe::MissingWildcardGrant,
             MutationProbe::HiddenByPolicy,
+            MutationProbe::DeferredDatabase,
+            MutationProbe::WrongDatabase,
             MutationProbe::MalformedCount,
         ] {
             pending_mutation_observation(probe).await;
