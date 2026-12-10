@@ -3348,6 +3348,7 @@ enum PendingInsertProbe {
     StorageWriteLifecycle(StorageScriptFixture),
     SecondStorageFile { changed_previous: bool },
     FacadeCreate,
+    ReadOnlyTwoFailures,
     SuccessMutation,
     UnconfirmedSuccess,
     LostSuccessAcknowledgement,
@@ -3383,23 +3384,46 @@ async fn serve_history_snapshot_at_uuid(
     row_state: HistoryFixtureRow,
     history_uuid: &str,
 ) {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, start).await;
+    serve_history_content_without_marker(
+        listener,
+        control,
+        start + 3,
+        probe,
+        row_state,
+        history_uuid,
+    )
+    .await;
+}
+
+async fn serve_history_content_without_marker(
+    listener: &TcpListener,
+    control: &str,
+    first_sequence: u32,
+    probe: PendingInsertProbe,
+    row_state: HistoryFixtureRow,
+    history_uuid: &str,
+) {
     use serde_json::{Value, json};
 
-    serve_marker_observation(listener, control, MarkerScenario::Owned, start).await;
-    serve_write_history_observation(listener, control, start + 3, history_uuid, true).await;
-    let (mut socket, _, wrong_uuid) = read_history_uuid_request(listener, control, start + 9).await;
+    serve_write_history_observation(listener, control, first_sequence, history_uuid, true).await;
+    let (mut socket, _, wrong_uuid) =
+        read_history_uuid_request(listener, control, first_sequence + 6).await;
     assert_ne!(wrong_uuid, history_uuid);
     socket.write_all(
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 60\r\n\r\n"
     ).await.unwrap();
     socket.shutdown().await.unwrap();
     let (mut socket, query_id, uuid) =
-        read_history_uuid_request(listener, control, start + 10).await;
+        read_history_uuid_request(listener, control, first_sequence + 7).await;
     assert_eq!(uuid, history_uuid);
     let mut envelope: Value =
         serde_json::from_str(&history_content_envelope(HistoryContentsProbe::Empty)).unwrap();
     if let PendingInsertProbe::SecondStorageFile { changed_previous } = probe {
-        envelope["data"] = second_storage_file_history(row_state, changed_previous);
+        envelope["data"] = second_storage_file_history(row_state, changed_previous, true);
+        envelope["rows"] = json!(envelope["data"].as_array().unwrap().len());
+    } else if matches!(probe, PendingInsertProbe::ReadOnlyTwoFailures) {
+        envelope["data"] = second_storage_file_history(row_state, false, false);
         envelope["rows"] = json!(envelope["data"].as_array().unwrap().len());
     } else if !matches!(row_state, HistoryFixtureRow::Absent) {
         let execution_time = match row_state {
@@ -3429,7 +3453,7 @@ async fn serve_history_snapshot_at_uuid(
         "data": [{"table_uuid": history_uuid}],
     });
     serve_history_durability_read(
-        listener, control, start + 11,
+        listener, control, first_sequence + 8,
         "SELECT toString(uuid) AS table_uuid FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
         &proof.to_string(),
     ).await;
@@ -3438,6 +3462,7 @@ async fn serve_history_snapshot_at_uuid(
 fn second_storage_file_history(
     row: HistoryFixtureRow,
     changed_previous: bool,
+    first_success: bool,
 ) -> serde_json::Value {
     use serde_json::json;
 
@@ -3446,8 +3471,8 @@ fn second_storage_file_history(
         "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
         "checksum": StorageScriptFixture::Create.checksum(),
         "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
-        "execution_time": if changed_previous { 151 } else { 150 },
-        "row_success": 1,
+        "execution_time": if changed_previous { 151 } else if first_success { 150 } else { 0 },
+        "row_success": u8::from(first_success),
     })];
     if !matches!(row, HistoryFixtureRow::Absent) {
         let success = matches!(
@@ -3798,7 +3823,8 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
         }
         PendingInsertProbe::StorageWriteLifecycle(_)
         | PendingInsertProbe::SecondStorageFile { .. }
-        | PendingInsertProbe::FacadeCreate => unreachable!(),
+        | PendingInsertProbe::FacadeCreate
+        | PendingInsertProbe::ReadOnlyTwoFailures => unreachable!(),
         PendingInsertProbe::ChangedRow => {
             assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
         }
@@ -5713,11 +5739,20 @@ async fn serve_history_vacancy(
     probe: HistoryInitProbe,
 ) -> Option<u32> {
     serve_marker_observation(listener, control, MarkerScenario::Owned, 11).await;
+    serve_history_definition_vacancy(listener, control, probe, 14).await
+}
+
+async fn serve_history_definition_vacancy(
+    listener: &TcpListener,
+    control: &str,
+    probe: HistoryInitProbe,
+    first_sequence: u32,
+) -> Option<u32> {
     let policy = r#"{"meta":[{"name":"CREATE ROW POLICIES ON events.*","type":"String"}],"rows":0,"data":[]}"#;
     serve_history_durability_read(
         listener,
         control,
-        14,
+        first_sequence,
         "SHOW CREATE ROW POLICIES ON `events`.*",
         policy,
     )
@@ -5725,7 +5760,7 @@ async fn serve_history_vacancy(
     serve_history_durability_read(
         listener,
         control,
-        15,
+        first_sequence + 1,
         "CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON `events`.`history`",
         &grant_response(1),
     )
@@ -5734,7 +5769,7 @@ async fn serve_history_vacancy(
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
-    assert!(parameters["query_id"].ends_with("-c16"));
+    assert!(parameters["query_id"].ends_with(&format!("-c{}", first_sequence + 2)));
     assert_eq!(sql, b"SHOW CREATE TABLE `events`.`history` FORMAT JSON");
     if matches!(probe, HistoryInitProbe::DetachedDefinition) {
         let definition = serde_json::json!({
@@ -5748,7 +5783,7 @@ async fn serve_history_vacancy(
             &definition.to_string(),
         )
         .await;
-        serve_system_policy_probe(listener, control, 17, PolicyProbe::Empty).await;
+        serve_system_policy_probe(listener, control, first_sequence + 3, PolicyProbe::Empty).await;
         let mut live: serde_json::Value = serde_json::from_str(&live_history_table_response(
             OTHER_MARKER_RUN,
             "installed_rank",
@@ -5757,25 +5792,25 @@ async fn serve_history_vacancy(
         live["rows"] = serde_json::json!(0);
         live["data"] = serde_json::json!([]);
         serve_history_durability_read(
-            listener, control, 18,
+            listener, control, first_sequence + 4,
             "SELECT toString(uuid) AS table_uuid, toString(engine) AS engine, \
              toString(sorting_key) AS sorting_key, toString(primary_key) AS primary_key, \
              toString(partition_key) AS partition_key, toString(sampling_key) AS sampling_key \
              FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
             &live.to_string(),
         ).await;
-        return Some(19);
+        return Some(first_sequence + 5);
     }
     socket.write_all(
         b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 390\r\n\r\n",
     ).await.unwrap();
     socket.shutdown().await.unwrap();
 
-    serve_system_policy_probe(listener, control, 17, PolicyProbe::Empty).await;
+    serve_system_policy_probe(listener, control, first_sequence + 3, PolicyProbe::Empty).await;
     serve_history_durability_read(
         listener,
         control,
-        18,
+        first_sequence + 4,
         "EXISTS TABLE `events`.`history` FORMAT JSON",
         &grant_response(0),
     )
@@ -5792,11 +5827,11 @@ async fn serve_history_vacancy(
         "data": rows,
     });
     serve_history_durability_read(
-        listener, control, 19,
+        listener, control, first_sequence + 5,
         "SELECT toString(uuid) AS table_uuid FROM system.detached_tables WHERE database = currentDatabase() AND table = 'history' FORMAT JSON",
         &detached_response.to_string(),
     ).await;
-    detached.then_some(20)
+    detached.then_some(first_sequence + 6)
 }
 
 async fn serve_initialize_history(
@@ -6182,6 +6217,240 @@ fn checked_storage_up_initializes_only_a_proven_vacant_history_name() {
             HistoryInitProbe::WrongUuid,
         ] {
             storage_up_history_initialization(probe).await;
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum StorageReadOnlyProbe {
+    Missing,
+    Busy,
+    BusyWithEarlierFailure,
+    Failed,
+    MarkerChanged,
+    UnmarkedHistoryChanged,
+}
+
+async fn serve_storage_read_only(listener: TcpListener, probe: StorageReadOnlyProbe) {
+    let [_, control] = serve_bootstrap(&listener, 5).await;
+    let busy = matches!(
+        probe,
+        StorageReadOnlyProbe::Busy | StorageReadOnlyProbe::BusyWithEarlierFailure
+    );
+    let initial_marker = if busy {
+        MarkerScenario::Foreign
+    } else {
+        MarkerScenario::Absent
+    };
+    serve_marker_observation(&listener, &control, initial_marker, 3).await;
+    let first_sequence = if busy { 6 } else { 7 };
+    if matches!(probe, StorageReadOnlyProbe::Missing) {
+        assert!(
+            serve_history_definition_vacancy(
+                &listener,
+                &control,
+                HistoryInitProbe::Confirmed,
+                first_sequence
+            )
+            .await
+            .is_none()
+        );
+        serve_marker_observation(
+            &listener,
+            &control,
+            MarkerScenario::Absent,
+            first_sequence + 6,
+        )
+        .await;
+    } else {
+        let fixture = if matches!(probe, StorageReadOnlyProbe::BusyWithEarlierFailure) {
+            PendingInsertProbe::ReadOnlyTwoFailures
+        } else {
+            PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create)
+        };
+        serve_history_content_without_marker(
+            &listener,
+            &control,
+            first_sequence,
+            fixture,
+            HistoryFixtureRow::Pending,
+            OTHER_MARKER_RUN,
+        )
+        .await;
+        let next_marker = if matches!(probe, StorageReadOnlyProbe::MarkerChanged) {
+            MarkerScenario::Foreign
+        } else {
+            initial_marker
+        };
+        serve_marker_observation(&listener, &control, next_marker, first_sequence + 9).await;
+        if matches!(
+            probe,
+            StorageReadOnlyProbe::Failed | StorageReadOnlyProbe::UnmarkedHistoryChanged
+        ) {
+            let row_state = if matches!(probe, StorageReadOnlyProbe::Failed) {
+                HistoryFixtureRow::Pending
+            } else {
+                HistoryFixtureRow::Successful
+            };
+            serve_history_content_without_marker(
+                &listener,
+                &control,
+                first_sequence + 13,
+                fixture,
+                row_state,
+                OTHER_MARKER_RUN,
+            )
+            .await;
+            serve_marker_observation(
+                &listener,
+                &control,
+                MarkerScenario::Absent,
+                first_sequence + 22,
+            )
+            .await;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn storage_read_only(probe: StorageReadOnlyProbe) {
+    use crate::{
+        clickhouse::read_only::observe_read_only,
+        discovery::{DiscoveredMigration, MigrationSource, MigrationType},
+        filename::ParsedVersion,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_storage_read_only(listener, probe));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let result = observe_read_only(bound, "history", &CancelToken::new()).await;
+    let fixture = StorageScriptFixture::Create;
+    let migrations = [DiscoveredMigration {
+        version: ParsedVersion::parse("1").unwrap(),
+        version_text: "1".to_owned(),
+        script: "V1__ready.sql".to_owned(),
+        description_display: "it's ready".to_owned(),
+        checksum: Some(fixture.checksum()),
+        migration_type: MigrationType::Sql,
+        source: MigrationSource::SqlFile {
+            path: "V1__ready.sql".into(),
+            content: fixture.source().to_owned(),
+        },
+    }];
+    assert_read_only_storage(probe, result, &migrations, fixture.source());
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn assert_read_only_storage(
+    probe: StorageReadOnlyProbe,
+    result: Result<
+        crate::clickhouse::read_only::ReadOnlyObservation,
+        crate::clickhouse::read_only::ReadOnlyError,
+    >,
+    migrations: &[crate::discovery::DiscoveredMigration],
+    sql: &str,
+) {
+    use crate::{
+        SchemalaneError,
+        clickhouse::{policy::StatementFamily, read_only::ReadOnlyError},
+    };
+
+    match probe {
+        StorageReadOnlyProbe::Missing => {
+            let observation = result.unwrap();
+            let status = observation.status(migrations).unwrap();
+            assert_eq!(status.report.summary.pending, 1);
+            assert!(status.in_progress.is_none());
+            assert!(status.marker_run.is_none());
+            observation.validate(migrations).unwrap();
+            let plan = observation.dry_run(migrations).unwrap();
+            let [file] = plan.as_slice() else {
+                panic!("expected one pending file")
+            };
+            assert_eq!(file.script, "V1__ready.sql");
+            let [first] = file.statements.as_slice() else {
+                panic!("expected one statement")
+            };
+            assert_eq!(first.family, StatementFamily::CreateTable);
+            assert_eq!(first.statement.ordinal, 1);
+            assert_eq!(&file.sql[first.statement.range.clone()], sql);
+        }
+        StorageReadOnlyProbe::Busy | StorageReadOnlyProbe::BusyWithEarlierFailure => {
+            let observation = result.unwrap();
+            let status = observation.status(migrations).unwrap();
+            let in_progress = status.in_progress.unwrap();
+            assert_eq!(status.marker_run.unwrap().as_str(), OTHER_MARKER_RUN);
+            if matches!(probe, StorageReadOnlyProbe::BusyWithEarlierFailure) {
+                assert_eq!(in_progress.installed_rank, 2);
+                assert_eq!(in_progress.version.as_deref(), Some("2"));
+                assert_eq!(in_progress.script, "V2__drop.sql");
+                assert_eq!(status.report.summary.failed, 1);
+                assert!(
+                    matches!(observation.validate(migrations), Err(ReadOnlyError::Validation(
+                    SchemalaneError::FailedHistory(script)
+                )) if script == "V1__ready.sql")
+                );
+            } else {
+                assert_eq!(in_progress.installed_rank, 1);
+                assert_eq!(in_progress.version.as_deref(), Some("1"));
+                assert_eq!(in_progress.script, "V1__ready.sql");
+                assert_eq!(status.report.summary.failed, 0);
+                assert!(
+                    matches!(observation.validate(migrations), Err(ReadOnlyError::InProgress { run_id, .. })
+                    if run_id == OTHER_MARKER_RUN)
+                );
+            }
+            assert!(observation.dry_run(migrations).is_err());
+        }
+        StorageReadOnlyProbe::Failed => {
+            let observation = result.unwrap();
+            let status = observation.status(migrations).unwrap();
+            assert_eq!(status.report.summary.failed, 1);
+            assert!(status.in_progress.is_none());
+            assert!(matches!(
+                observation.validate(migrations),
+                Err(ReadOnlyError::Validation(SchemalaneError::FailedHistory(_)))
+            ));
+        }
+        StorageReadOnlyProbe::MarkerChanged | StorageReadOnlyProbe::UnmarkedHistoryChanged => {
+            assert!(matches!(result, Err(ReadOnlyError::Changed)));
+        }
+    }
+}
+
+#[test]
+fn read_only_clickhouse_checks_marker_and_history_without_work_requests() {
+    run(async {
+        for probe in [
+            StorageReadOnlyProbe::Missing,
+            StorageReadOnlyProbe::Busy,
+            StorageReadOnlyProbe::BusyWithEarlierFailure,
+            StorageReadOnlyProbe::Failed,
+            StorageReadOnlyProbe::MarkerChanged,
+            StorageReadOnlyProbe::UnmarkedHistoryChanged,
+        ] {
+            storage_read_only(probe).await;
         }
     });
 }

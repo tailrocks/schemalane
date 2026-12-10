@@ -706,6 +706,15 @@ impl<'target> BoundTransport<'target> {
         history: &str,
         ordinal: u32,
     ) -> Result<HistorySnapshot, TransportError> {
+        self.observe_history_rows(history, ordinal).await
+    }
+
+    /// Read history for reporting. This does not establish marker ownership.
+    pub(super) async fn observe_history_rows(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<HistorySnapshot, TransportError> {
         timeout(self.transport.request_timeout, async {
             let layout = self.inspect_history_layout(history, ordinal).await?;
             let wrong_uuid = random_uuid()?;

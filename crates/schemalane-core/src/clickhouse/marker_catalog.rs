@@ -29,6 +29,7 @@ const CATALOG_COLUMNS: &[(&str, &str)] = &[
     ("detached_markers", "Array(String)"),
 ];
 
+#[derive(PartialEq, Eq)]
 pub(super) enum CatalogMarker {
     Absent,
     Owned {

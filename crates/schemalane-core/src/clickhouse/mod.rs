@@ -25,6 +25,10 @@ mod marker_lock;
 #[cfg(test)]
 mod policy;
 #[cfg(test)]
+mod read_only;
+#[cfg(test)]
+mod reconciliation;
+#[cfg(test)]
 mod rename_catalog;
 #[cfg(test)]
 mod rename_policy;
