@@ -3,6 +3,8 @@ mod bootstrap;
 #[cfg(test)]
 mod database_catalog;
 #[cfg(test)]
+mod history_contents;
+#[cfg(test)]
 mod history_definition;
 #[cfg(test)]
 mod marker_catalog;

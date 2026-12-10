@@ -42,6 +42,8 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("make_distributed_plan", "0"),
     ("materialized_views_ignore_errors", "0"),
     ("mutations_sync", "1"),
+    ("apply_mutations_on_fly", "0"),
+    ("apply_patch_parts", "1"),
     ("alter_sync", "1"),
     (
         "database_atomic_wait_for_drop_and_detach_synchronously",

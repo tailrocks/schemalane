@@ -35,6 +35,7 @@ use super::{
         Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
     },
     database_catalog::proves_eager_atomic,
+    history_contents::{HISTORY_COLUMNS, HistoryContentError, HistoryContentRow, HistorySnapshot},
     history_definition::{
         HistoryDefinitionError, LiveHistoryColumn, LiveHistoryTable, PersistedHistoryDefinition,
         VerifiedHistoryLayout, parse_history_definition,
@@ -88,6 +89,10 @@ pub(super) enum TransportError {
     HistoryDefinitionCount,
     #[error(transparent)]
     HistoryDefinition(#[from] HistoryDefinitionError),
+    #[error(transparent)]
+    HistoryContent(#[from] HistoryContentError),
+    #[error("the ClickHouse history UUID changed during the read")]
+    HistoryChangedDuringRead,
     #[error("ClickHouse process check returned an invalid count")]
     InvalidProcessCount,
     #[error("ClickHouse mutation observation requires database-wide SHOW TABLES access")]
@@ -526,6 +531,51 @@ impl<'target> BoundTransport<'target> {
         .map_err(|_| TransportError::Timeout)?
     }
 
+    /// Read existing history without sending writes. The result alone cannot
+    /// authorize a migration or classify the outcome of an unresolved mutation.
+    pub(super) async fn read_history_snapshot(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<HistorySnapshot, TransportError> {
+        timeout(self.transport.request_timeout, async {
+            let layout = self.inspect_history_layout(history, ordinal).await?;
+            let sql = format!(
+                "SELECT installed_rank, version, description, type AS migration_type, script, \
+                 checksum, installed_by, toString(toUnixTimestamp64Milli(installed_on)) AS installed_on_ms, \
+                 execution_time, toUInt8(success) AS row_success FROM {}.{} \
+                 ORDER BY installed_rank ASC FORMAT JSON",
+                backquoted(self.database()),
+                backquoted(history),
+            );
+            let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+            let (response, id) = control.send_once(&sql).await?;
+            let rows = response
+                .completed()
+                .read_rows::<HistoryContentRow>(&id, HISTORY_COLUMNS)?;
+
+            let table_literal = history.replace('\\', "\\\\").replace('\'', "\\'");
+            let check_uuid = format!(
+                "SELECT toString(uuid) AS table_uuid FROM system.tables \
+                 WHERE database = currentDatabase() AND name = '{table_literal}' FORMAT JSON",
+            );
+            let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+            let (response, id) = control.send_once(&check_uuid).await?;
+            let identities = response.completed().read_rows::<HistoryIdentity>(
+                &id, &[("table_uuid", "String")],
+            )?;
+            if !matches!(
+                identities.as_slice(),
+                [identity] if identity.table_uuid == layout.table_uuid().as_str()
+            ) {
+                return Err(TransportError::HistoryChangedDuringRead);
+            }
+            Ok(HistorySnapshot::verify(layout, rows)?)
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
+    }
+
     /// Read pending mutations only after proving system policy and table visibility.
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(
@@ -731,6 +781,11 @@ impl LiveMutationTable {
                 | "Dictionary"
         )
     }
+}
+
+#[derive(Deserialize)]
+struct HistoryIdentity {
+    table_uuid: String,
 }
 
 #[derive(Deserialize)]

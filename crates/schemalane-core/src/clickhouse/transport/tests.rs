@@ -160,6 +160,8 @@ async fn serve_bootstrap_in_database(
         assert_eq!(parameters["session_timeout"], idle_seconds.to_string());
         assert_eq!(parameters["ignore_drop_queries_probability"], "0");
         assert_eq!(parameters["data_type_default_nullable"], "0");
+        assert_eq!(parameters["apply_mutations_on_fly"], "0");
+        assert_eq!(parameters["apply_patch_parts"], "1");
         assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
@@ -2863,6 +2865,265 @@ fn durable_history_requires_an_acknowledged_settings_write_under_the_original_ma
             HistoryDurabilityProbe::MarkerChanged,
         ] {
             history_durability(probe).await;
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum HistoryContentsProbe {
+    Empty,
+    Rows,
+    HiddenHistory,
+    MissingHistoryGrant,
+    ReplacedHistory,
+    DuplicateRank,
+    DuplicateVersion,
+    InvalidSuccess,
+    InvalidTimestamp,
+    InvalidExecutionTime,
+    InvalidVersion,
+}
+
+fn history_content_envelope(probe: HistoryContentsProbe) -> String {
+    use serde_json::json;
+
+    let version = if matches!(probe, HistoryContentsProbe::InvalidVersion) {
+        "invalid"
+    } else {
+        "1"
+    };
+    let first = json!({
+        "installed_rank": 1, "version": version, "description": "initial",
+        "migration_type": "SQL", "script": "V1__initial.sql", "checksum": -42,
+        "installed_by": "migrator", "installed_on_ms": "-15", "execution_time": 5,
+        "row_success": if matches!(probe, HistoryContentsProbe::InvalidSuccess) { 2 } else { 1 },
+    });
+    let second = json!({
+        "installed_rank": if matches!(probe, HistoryContentsProbe::DuplicateRank) { 1 } else { 3 },
+        "version": if matches!(probe, HistoryContentsProbe::DuplicateVersion) { "01.0" } else { "2" },
+        "description": "unfinished", "migration_type": "SQL", "script": "V2__unfinished.sql",
+        "checksum": null, "installed_by": "migrator",
+        "installed_on_ms": if matches!(probe, HistoryContentsProbe::InvalidTimestamp) { "+1" } else { "0" },
+        "execution_time": if matches!(probe, HistoryContentsProbe::InvalidExecutionTime) { -1 } else { 0 }, "row_success": 0,
+    });
+    let data = if matches!(
+        probe,
+        HistoryContentsProbe::Empty | HistoryContentsProbe::ReplacedHistory
+    ) {
+        json!([])
+    } else {
+        json!([first, second])
+    };
+    json!({
+        "meta": [
+            {"name": "installed_rank", "type": "Int32"},
+            {"name": "version", "type": "Nullable(String)"},
+            {"name": "description", "type": "String"},
+            {"name": "migration_type", "type": "String"},
+            {"name": "script", "type": "String"},
+            {"name": "checksum", "type": "Nullable(Int32)"},
+            {"name": "installed_by", "type": "String"},
+            {"name": "installed_on_ms", "type": "String"},
+            {"name": "execution_time", "type": "Int32"},
+            {"name": "row_success", "type": "UInt8"},
+        ],
+        "rows": data.as_array().unwrap().len(),
+        "data": data,
+    })
+    .to_string()
+}
+
+async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsProbe) {
+    use serde_json::json;
+
+    let [_, control] = serve_bootstrap(&listener, 5).await;
+    if matches!(probe, HistoryContentsProbe::HiddenHistory) {
+        let column = "CREATE ROW POLICIES ON events.*";
+        let policy = json!({
+            "meta": [{"name": column, "type": "String"}],
+            "rows": 1,
+            "data": [{(column): "CREATE ROW POLICY success_only ON events.history USING success"}],
+        });
+        serve_history_durability_read(
+            &listener,
+            &control,
+            3,
+            "SHOW CREATE ROW POLICIES ON `events`.*",
+            &policy.to_string(),
+        )
+        .await;
+    } else if matches!(probe, HistoryContentsProbe::MissingHistoryGrant) {
+        let policy = r#"{"meta":[{"name":"CREATE ROW POLICIES ON events.*","type":"String"}],"rows":0,"data":[]}"#;
+        serve_history_durability_read(
+            &listener,
+            &control,
+            3,
+            "SHOW CREATE ROW POLICIES ON `events`.*",
+            policy,
+        )
+        .await;
+        let grant = r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":0}]}"#;
+        serve_history_durability_read(
+            &listener,
+            &control,
+            4,
+            "CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON `events`.`history`",
+            grant,
+        )
+        .await;
+    } else {
+        serve_write_history_observation(&listener, &control, 3, EXPECTED_UUID, true).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, sql) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_id"], control);
+        assert_eq!(parameters["session_check"], "1");
+        assert_eq!(parameters["apply_mutations_on_fly"], "0");
+        assert_eq!(parameters["apply_patch_parts"], "1");
+        assert!(parameters["query_id"].ends_with("-c9"));
+        assert_eq!(
+            sql,
+            b"SELECT installed_rank, version, description, type AS migration_type, script, \
+              checksum, installed_by, toString(toUnixTimestamp64Milli(installed_on)) AS installed_on_ms, \
+              execution_time, toUInt8(success) AS row_success FROM `events`.`history` \
+              ORDER BY installed_rank ASC FORMAT JSON"
+        );
+        send_ok(
+            &mut socket,
+            &parameters["query_id"],
+            &history_content_envelope(probe),
+        )
+        .await;
+        let uuid = if matches!(probe, HistoryContentsProbe::ReplacedHistory) {
+            NEW_MARKER_UUID
+        } else {
+            EXPECTED_UUID
+        };
+        let proof = json!({
+            "meta": [{"name": "table_uuid", "type": "String"}],
+            "rows": 1,
+            "data": [{"table_uuid": uuid}],
+        });
+        serve_history_durability_read(
+            &listener, &control, 10,
+            "SELECT toString(uuid) AS table_uuid FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
+            &proof.to_string(),
+        ).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn history_contents(probe: HistoryContentsProbe) {
+    use crate::clickhouse::history_contents::HistoryContentError;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let serve = tokio::spawn(serve_history_contents(listener, probe));
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let result = bound.read_history_snapshot("history", 0).await;
+    match probe {
+        HistoryContentsProbe::Empty => assert!(result.unwrap().rows().is_empty()),
+        HistoryContentsProbe::Rows => {
+            let history = result.unwrap();
+            assert_eq!(history.table_uuid().as_str(), EXPECTED_UUID);
+            let [first, last] = history.rows() else {
+                panic!("expected two history rows");
+            };
+            assert_eq!(first.installed_rank, 1);
+            assert_eq!(first.version.as_deref(), Some("1"));
+            assert_eq!(first.description, "initial");
+            assert_eq!(first.migration_type, "SQL");
+            assert_eq!(first.script, "V1__initial.sql");
+            assert_eq!(first.checksum, Some(-42));
+            assert_eq!(first.installed_by, "migrator");
+            assert_eq!(first.installed_on_ms, -15);
+            assert_eq!(first.execution_time, 5);
+            assert!(first.success);
+            assert_eq!(last.installed_rank, 3);
+            assert_eq!(last.checksum, None);
+            assert!(!last.success);
+        }
+        HistoryContentsProbe::HiddenHistory => {
+            assert!(matches!(result, Err(TransportError::HistoryRowPolicy)));
+        }
+        HistoryContentsProbe::MissingHistoryGrant => {
+            assert!(matches!(result, Err(TransportError::HistoryVisibility)));
+        }
+        HistoryContentsProbe::ReplacedHistory => {
+            assert!(matches!(
+                result,
+                Err(TransportError::HistoryChangedDuringRead)
+            ));
+        }
+        _ => {
+            let Err(TransportError::HistoryContent(error)) = result else {
+                panic!("expected invalid ClickHouse history contents");
+            };
+            assert!(matches!(
+                (probe, error),
+                (
+                    HistoryContentsProbe::DuplicateRank,
+                    HistoryContentError::Rank
+                ) | (
+                    HistoryContentsProbe::DuplicateVersion,
+                    HistoryContentError::DuplicateVersion
+                ) | (
+                    HistoryContentsProbe::InvalidSuccess,
+                    HistoryContentError::Success
+                ) | (
+                    HistoryContentsProbe::InvalidTimestamp,
+                    HistoryContentError::Timestamp
+                ) | (
+                    HistoryContentsProbe::InvalidExecutionTime,
+                    HistoryContentError::ExecutionTime
+                ) | (
+                    HistoryContentsProbe::InvalidVersion,
+                    HistoryContentError::Version
+                )
+            ));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), serve)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
+    run(async {
+        for probe in [
+            HistoryContentsProbe::Empty,
+            HistoryContentsProbe::Rows,
+            HistoryContentsProbe::HiddenHistory,
+            HistoryContentsProbe::MissingHistoryGrant,
+            HistoryContentsProbe::ReplacedHistory,
+            HistoryContentsProbe::DuplicateRank,
+            HistoryContentsProbe::DuplicateVersion,
+            HistoryContentsProbe::InvalidSuccess,
+            HistoryContentsProbe::InvalidTimestamp,
+            HistoryContentsProbe::InvalidExecutionTime,
+            HistoryContentsProbe::InvalidVersion,
+        ] {
+            history_contents(probe).await;
         }
     });
 }
