@@ -2629,6 +2629,7 @@ enum HistoryDurabilityProbe {
     ChangedHistory,
     MissingDurabilityAfterWrite,
     MarkerChanged,
+    MissingWriteGrant,
 }
 
 async fn serve_history_durability_read(
@@ -2757,6 +2758,28 @@ async fn serve_history_settings_alter(
     work_id.to_string()
 }
 
+async fn serve_history_migration_grants(listener: &TcpListener, control: &str, granted: bool) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["output_format"], "JSON");
+    assert!(parameters["query_id"].ends_with("-c19"));
+    assert_eq!(
+        sql,
+        b"CHECK GRANT ALTER SETTINGS, INSERT, ALTER UPDATE(success, execution_time) ON `events`.`history`"
+    );
+    let result = json!({
+        "meta": [{"name": "result", "type": "UInt8"}],
+        "rows": 1,
+        "data": [{"result": u8::from(granted)}],
+    });
+    send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
+}
+
 async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilityProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
@@ -2771,8 +2794,12 @@ async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilit
     serve_write_history_observation(&listener, &control, 10, NEW_MARKER_UUID, true).await;
     if matches!(probe, HistoryDurabilityProbe::MarkerChanged) {
         serve_marker_observation(&listener, &control, MarkerScenario::ForeignReplacement, 16).await;
+    } else if matches!(probe, HistoryDurabilityProbe::MissingWriteGrant) {
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 16).await;
+        serve_history_migration_grants(&listener, &control, false).await;
     } else {
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 16).await;
+        serve_history_migration_grants(&listener, &control, true).await;
         let work_id = serve_history_settings_alter(&listener, &work, probe).await;
         match probe {
             HistoryDurabilityProbe::MetadataReplaceFailed => {}
@@ -2783,20 +2810,20 @@ async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilit
                     &work_id,
                     AcquisitionScenario::LostAcknowledgement,
                     &CancelToken::new(),
-                    19,
+                    20,
                 )
                 .await;
             }
             HistoryDurabilityProbe::ChangedHistory => {
-                serve_write_history_observation(&listener, &control, 19, OTHER_MARKER_RUN, true)
+                serve_write_history_observation(&listener, &control, 20, OTHER_MARKER_RUN, true)
                     .await;
             }
             HistoryDurabilityProbe::MissingDurabilityAfterWrite => {
-                serve_write_history_observation(&listener, &control, 19, NEW_MARKER_UUID, false)
+                serve_write_history_observation(&listener, &control, 20, NEW_MARKER_UUID, false)
                     .await;
             }
             _ => {
-                serve_write_history_observation(&listener, &control, 19, NEW_MARKER_UUID, true)
+                serve_write_history_observation(&listener, &control, 20, NEW_MARKER_UUID, true)
                     .await;
             }
         }
@@ -2831,7 +2858,9 @@ async fn history_durability(probe: HistoryDurabilityProbe) {
         .unwrap();
     let cancel = CancelToken::new();
     let held = acquire_marker(bound, &cancel).await.unwrap();
-    let result = held.prepare_durable_history("history", &cancel).await;
+    let result = held
+        .prepare_durable_history_for_migration("history", &cancel)
+        .await;
     match probe {
         HistoryDurabilityProbe::Acknowledged => {
             let history = result.unwrap();
@@ -2851,6 +2880,14 @@ async fn history_durability(probe: HistoryDurabilityProbe) {
         }
         HistoryDurabilityProbe::MissingDurabilityAfterWrite => {
             assert!(matches!(result, Err(HistoryDurabilityError::After(_))));
+        }
+        HistoryDurabilityProbe::MissingWriteGrant => {
+            assert!(matches!(
+                result,
+                Err(HistoryDurabilityError::Grants(
+                    TransportError::HistoryWritePrivilege
+                ))
+            ));
         }
         HistoryDurabilityProbe::MarkerChanged => {
             assert!(matches!(result, Err(HistoryDurabilityError::MarkerLost)));
@@ -2876,6 +2913,13 @@ fn durable_history_requires_an_acknowledged_settings_write_under_the_original_ma
             history_durability(probe).await;
         }
     });
+}
+
+#[test]
+fn missing_history_finalization_grant_prevents_all_history_work() {
+    run(history_durability(
+        HistoryDurabilityProbe::MissingWriteGrant,
+    ));
 }
 
 #[derive(Clone, Copy)]
@@ -3345,8 +3389,8 @@ async fn serve_pending_history_preflight(
 ) {
     use serde_json::json;
 
-    serve_pending_history_mutations(listener, control, 37).await;
-    serve_system_policy_probe(listener, control, 42, PolicyProbe::Empty).await;
+    serve_pending_history_mutations(listener, control, 38).await;
+    serve_system_policy_probe(listener, control, 43, PolicyProbe::Empty).await;
     let target = json!({
         "meta": [
             {"name": "table_uuid", "type": "String"}, {"name": "engine", "type": "String"},
@@ -3361,7 +3405,7 @@ async fn serve_pending_history_preflight(
     serve_history_durability_read(
         listener,
         control,
-        43,
+        44,
         "SELECT toString(uuid) AS table_uuid, engine, \
          toUInt8(empty(dependencies_database) AND empty(dependencies_table)) AS no_views \
          FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
@@ -3395,9 +3439,10 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_write_history_observation(&listener, &control, 10, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 16).await;
+    serve_history_migration_grants(&listener, &control, true).await;
     serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
-    serve_write_history_observation(&listener, &control, 19, OTHER_MARKER_RUN, true).await;
-    serve_pending_history_snapshot(&listener, &control, 25, probe, HistoryFixtureRow::Absent).await;
+    serve_write_history_observation(&listener, &control, 20, OTHER_MARKER_RUN, true).await;
+    serve_pending_history_snapshot(&listener, &control, 26, probe, HistoryFixtureRow::Absent).await;
     serve_pending_history_preflight(&listener, &control, probe).await;
     if !matches!(probe, PendingInsertProbe::TriggeredView) {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -3426,7 +3471,7 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
                 query_id,
                 AcquisitionScenario::LostAcknowledgement,
                 &CancelToken::new(),
-                44,
+                45,
             )
             .await;
         } else {
@@ -3434,7 +3479,7 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
             serve_pending_history_snapshot(
                 &listener,
                 &control,
-                44,
+                45,
                 probe,
                 HistoryFixtureRow::Pending,
             )
@@ -3480,8 +3525,8 @@ async fn serve_history_success(
     pending_id: &str,
     probe: PendingInsertProbe,
 ) {
-    serve_pending_history_snapshot(listener, control, 56, probe, HistoryFixtureRow::Pending).await;
-    serve_history_settlement(listener, control, pending_id, 68).await;
+    serve_pending_history_snapshot(listener, control, 57, probe, HistoryFixtureRow::Pending).await;
+    serve_history_settlement(listener, control, pending_id, 69).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -3504,19 +3549,19 @@ async fn serve_history_success(
             query_id,
             AcquisitionScenario::LostAcknowledgement,
             &CancelToken::new(),
-            75,
+            76,
         )
         .await;
         return;
     }
     send_ok(&mut socket, query_id, "").await;
-    serve_history_settlement(listener, control, pending_id, 75).await;
+    serve_history_settlement(listener, control, pending_id, 76).await;
     let state = if matches!(probe, PendingInsertProbe::UnconfirmedSuccess) {
         HistoryFixtureRow::Pending
     } else {
         HistoryFixtureRow::Successful
     };
-    serve_pending_history_snapshot(listener, control, 82, probe, state).await;
+    serve_pending_history_snapshot(listener, control, 83, probe, state).await;
 }
 
 async fn pending_history_insert(probe: PendingInsertProbe) {
@@ -3546,7 +3591,7 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
     let cancel = CancelToken::new();
     let held = acquire_marker(bound, &cancel).await.unwrap();
     let durable = held
-        .prepare_durable_history("history", &cancel)
+        .prepare_durable_history_for_migration("history", &cancel)
         .await
         .unwrap();
     let result = durable

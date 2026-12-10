@@ -86,6 +86,10 @@ pub(super) enum TransportError {
     HistoryRowPolicy,
     #[error("ClickHouse history requires full SELECT and metadata visibility")]
     HistoryVisibility,
+    #[error(
+        "the ClickHouse role lacks required history INSERT, ALTER SETTINGS, or scoped ALTER UPDATE rights"
+    )]
+    HistoryWritePrivilege,
     #[error("expected one direct ClickHouse history definition")]
     HistoryDefinitionCount,
     #[error(transparent)]
@@ -445,6 +449,28 @@ impl<'target> BoundTransport<'target> {
         })
         .await
         .map_err(|_| TransportError::Timeout)?
+    }
+
+    /// Require the exact history writes used by a migration and its finalization.
+    pub(super) async fn require_history_migration_grants(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let sql = format!(
+            "CHECK GRANT ALTER SETTINGS, INSERT, ALTER UPDATE(success, execution_time) ON {}.{}",
+            backquoted(self.database()),
+            backquoted(history),
+        );
+        let (response, id) = self.prepare_json_control(ordinal)?.send(&sql).await?;
+        let grants = response
+            .completed()
+            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+        if matches!(grants.as_slice(), [CatalogGrant { result: 1 }]) {
+            Ok(())
+        } else {
+            Err(TransportError::HistoryWritePrivilege)
+        }
     }
 
     /// Read the persisted definition after proving history visibility.

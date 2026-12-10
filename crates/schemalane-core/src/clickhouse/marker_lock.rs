@@ -297,6 +297,8 @@ pub(super) enum HistoryDurabilityError {
     Cancelled,
     #[error("could not verify ClickHouse history before reasserting its durability settings")]
     Before(#[source] TransportError),
+    #[error("could not verify the required ClickHouse history migration grants")]
+    Grants(#[source] TransportError),
     #[error("could not verify the ClickHouse marker before changing history settings")]
     Marker(#[source] CatalogMarkerError),
     #[error("the ClickHouse marker changed before history settings could be reasserted")]
@@ -365,9 +367,9 @@ impl<'target> HeldMarker<'target> {
         }
     }
 
-    /// Confirm the four live settings on this already-acquired history table.
+    /// Verify migration grants and confirm the four live history settings under this marker.
     /// Any failure consumes this marker capability and leaves the marker on the server.
-    pub(super) async fn prepare_durable_history(
+    pub(super) async fn prepare_durable_history_for_migration(
         mut self,
         history: &str,
         cancel: &CancelToken,
@@ -389,6 +391,18 @@ impl<'target> HeldMarker<'target> {
         {
             CatalogMarker::Owned { table_uuid } if table_uuid == self.table_uuid => {}
             _ => return Err(HistoryDurabilityError::MarkerLost),
+        }
+
+        match select(
+            pin!(cancel.cancelled()),
+            pin!(self.bound.require_history_migration_grants(history, 0)),
+        )
+        .await
+        {
+            Either::Right((result, _)) if !cancel.is_cancelled() => {
+                result.map_err(HistoryDurabilityError::Grants)?;
+            }
+            _ => return Err(HistoryDurabilityError::Cancelled),
         }
 
         let sql = format!(
