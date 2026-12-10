@@ -286,16 +286,16 @@ impl<'target> BoundTransport<'target> {
         Ok(control)
     }
 
-    /// Include the object UUID in the checked SHOW CREATE TABLE response.
+    /// Request the object UUID and ClickHouse-style identifier escaping.
     pub(super) fn prepare_show_create(
         &mut self,
         ordinal: u32,
     ) -> Result<CheckedPost<'_, 'target>, TransportError> {
         let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
-        control
-            .request
-            .request_target
-            .push_str("&show_table_uuid_in_table_create_query_if_not_nil=1");
+        control.request.request_target.push_str(concat!(
+            "&show_table_uuid_in_table_create_query_if_not_nil=1",
+            "&show_create_query_identifier_quoting_style=Backticks",
+        ));
         Ok(control)
     }
 

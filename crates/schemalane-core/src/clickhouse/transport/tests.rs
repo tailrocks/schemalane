@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -140,13 +145,22 @@ fn request_parameters(headers: &str) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
 }
 
 async fn serve_bootstrap(listener: &TcpListener, idle_seconds: u32) -> [String; 2] {
+    serve_bootstrap_in_database(listener, idle_seconds, "events").await
+}
+
+async fn serve_bootstrap_in_database(
+    listener: &TcpListener,
+    idle_seconds: u32,
+    database: &str,
+) -> [String; 2] {
+    let database_json = serde_json::to_string(database).unwrap();
     let mut observed_ids = [String::new(), String::new()];
     for (index, id) in observed_ids.iter_mut().enumerate() {
         let (mut socket, _) = listener.accept().await.unwrap();
         let (headers, request_body) = read_request(&mut socket).await;
         assert!(request_body.starts_with(b"SELECT "));
         let parameters = request_parameters(&headers);
-        assert_eq!(parameters["database"], "events");
+        assert_eq!(parameters["database"], database);
         assert_eq!(parameters["session_timeout"], idle_seconds.to_string());
         assert_eq!(parameters["ignore_drop_queries_probability"], "0");
         assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
@@ -157,7 +171,7 @@ async fn serve_bootstrap(listener: &TcpListener, idle_seconds: u32) -> [String; 
         let query_id = parameters["query_id"].as_ref();
         assert!(query_id.ends_with(&format!("-c{}", index + 1)));
         let body = format!(
-            r#"{{"meta":[{{"name":"server_version","type":"String"}},{{"name":"server_uuid","type":"String"}},{{"name":"database_name","type":"String"}},{{"name":"filter_value","type":"String"}},{{"name":"filter_readonly","type":"UInt8"}}],"rows":1,"data":[{{"server_version":"26.8.3.1","server_uuid":"{EXPECTED_UUID}","database_name":"events","filter_value":"","filter_readonly":1}}]}}"#
+            r#"{{"meta":[{{"name":"server_version","type":"String"}},{{"name":"server_uuid","type":"String"}},{{"name":"database_name","type":"String"}},{{"name":"filter_value","type":"String"}},{{"name":"filter_readonly","type":"UInt8"}}],"rows":1,"data":[{{"server_version":"26.8.3.1","server_uuid":"{EXPECTED_UUID}","database_name":{database_json},"filter_value":"","filter_readonly":1}}]}}"#
         );
         let progress = if parameters
             .get("send_progress_in_http_headers")
@@ -709,6 +723,8 @@ fn cancellation_can_outlast_the_ordinary_request_timeout() {
 enum MarkerScenario {
     Absent,
     Owned,
+    QuotedDatabase,
+    FormattingPinForbidden,
     HiddenObject,
     HiddenColumn,
     HiddenDetached,
@@ -720,12 +736,21 @@ enum MarkerScenario {
 }
 
 async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
-    use crate::clickhouse::marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker};
+    use crate::clickhouse::{
+        marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker},
+        response::ResponseError,
+    };
     use serde_json::json;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (database, database_path, quoted_database) = match scenario {
+        MarkerScenario::QuotedDatabase | MarkerScenario::FormattingPinForbidden => {
+            ("tick` db", "tick%60%20db", r"`tick\` db`")
+        }
+        _ => ("events", "events", "`events`"),
+    };
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
+        "clickhouse+http://{}/{database_path}",
         listener.local_addr().unwrap()
     ))
     .unwrap();
@@ -738,25 +763,8 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
     .unwrap();
 
     let server = tokio::spawn(async move {
-        let [_, control] = serve_bootstrap(&listener, 5).await;
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let (headers, body) = read_request(&mut socket).await;
-        let parameters = request_parameters(&headers);
-        assert_eq!(parameters["session_check"], "1");
-        assert_eq!(&parameters["session_id"], &control);
-        let query_id = &parameters["query_id"];
-        assert_eq!(parameters["output_format"], "JSON");
-        assert!(query_id.ends_with("-c3"));
-        assert_eq!(
-            body,
-            b"CHECK GRANT SHOW TABLES, SHOW COLUMNS ON __schemalane_lock"
-        );
-        let result = json!({
-            "meta": [{"name": "result", "type": "UInt8"}],
-            "rows": 1,
-            "data": [{"result": granted}],
-        });
-        send_ok(&mut socket, query_id, &result.to_string()).await;
+        let [_, control] = serve_bootstrap_in_database(&listener, 5, database).await;
+        serve_marker_grant(&listener, &control, granted).await;
 
         if granted != 1 {
             assert!(
@@ -788,6 +796,8 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
         let comment = format!("schemalane:v1:{run_id}:{EXPECTED_UUID}");
         let (objects, columns) = match scenario {
             MarkerScenario::Owned
+            | MarkerScenario::QuotedDatabase
+            | MarkerScenario::FormattingPinForbidden
             | MarkerScenario::HiddenColumn
             | MarkerScenario::ReplacedMarker => (
                 json!([["Null", "Null", EXPECTED_UUID, &comment]]),
@@ -812,7 +822,7 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
             "rows": 1,
             "data": [{
                 "server_uuid": EXPECTED_UUID,
-                "database_name": "events",
+                "database_name": database,
                 "database_engines": ["Atomic"],
                 "marker_objects": objects,
                 "marker_columns": columns,
@@ -825,93 +835,7 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
             return;
         }
 
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let (headers, body) = read_request(&mut socket).await;
-        let parameters = request_parameters(&headers);
-        assert_eq!(parameters["session_check"], "1");
-        assert_eq!(&parameters["session_id"], &control);
-        assert_eq!(
-            parameters["show_table_uuid_in_table_create_query_if_not_nil"],
-            "1"
-        );
-        assert!(parameters["query_id"].ends_with("-c5"));
-        assert_eq!(
-            body,
-            b"SHOW CREATE TABLE `events`.__schemalane_lock FORMAT JSON"
-        );
-        match scenario {
-            MarkerScenario::Absent
-            | MarkerScenario::UnexpectedException
-            | MarkerScenario::WrongExceptionQueryId
-            | MarkerScenario::MissingDefinitionForAttachedTable => {
-                let code = if matches!(scenario, MarkerScenario::UnexpectedException) {
-                    "60"
-                } else {
-                    "390"
-                };
-                let echo = if matches!(scenario, MarkerScenario::WrongExceptionQueryId) {
-                    "X-ClickHouse-Query-Id: wrong-query\r\n"
-                } else {
-                    ""
-                };
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: {code}\r\n{echo}\r\n"
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                socket.shutdown().await.unwrap();
-
-                if matches!(
-                    scenario,
-                    MarkerScenario::UnexpectedException | MarkerScenario::WrongExceptionQueryId
-                ) {
-                    return;
-                }
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let (headers, body) = read_request(&mut socket).await;
-                let parameters = request_parameters(&headers);
-                assert_eq!(parameters["session_check"], "1");
-                assert_eq!(&parameters["session_id"], &control);
-                assert!(parameters["query_id"].ends_with("-c6"));
-                assert_eq!(body, b"EXISTS TABLE `events`.__schemalane_lock FORMAT JSON");
-                let exists = u8::from(matches!(
-                    scenario,
-                    MarkerScenario::MissingDefinitionForAttachedTable
-                ));
-                let result = json!({
-                    "meta": [{"name": "result", "type": "UInt8"}],
-                    "rows": 1,
-                    "data": [{"result": exists}],
-                });
-                send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
-            }
-            _ => {
-                let extra = if matches!(scenario, MarkerScenario::HiddenColumn) {
-                    ", `hidden` String"
-                } else {
-                    ""
-                };
-                let table_uuid = if matches!(scenario, MarkerScenario::ReplacedMarker) {
-                    "07fdfc78-cafa-47e0-91b3-2c493c8f6773"
-                } else {
-                    EXPECTED_UUID
-                };
-                let result = json!({
-                    "meta": [{"name": "statement", "type": "String"}],
-                    "rows": 1,
-                    "data": [{
-                        "statement": format!(
-                            "CREATE TABLE events.__schemalane_lock UUID '{table_uuid}' (\n    `marker` UInt8{extra}\n)\nENGINE = Null\nCOMMENT '{comment}'"
-                        ),
-                    }],
-                });
-                send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
-            }
-        }
+        serve_marker_definition(&listener, &control, quoted_database, &comment, scenario).await;
     });
 
     let mut bound = transport
@@ -924,7 +848,16 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
     } else {
         match scenario {
             MarkerScenario::Absent => assert!(matches!(result, Ok(CatalogMarker::Absent))),
-            MarkerScenario::Owned => assert!(matches!(result, Ok(CatalogMarker::Owned { .. }))),
+            MarkerScenario::Owned | MarkerScenario::QuotedDatabase => {
+                assert!(matches!(result, Ok(CatalogMarker::Owned { .. })));
+            }
+            MarkerScenario::FormattingPinForbidden => {
+                assert!(matches!(
+                    result,
+                    Err(CatalogMarkerError::Response(ResponseError::QueryException { code }))
+                        if code == NonZeroU32::new(452)
+                ));
+            }
             _ => assert!(matches!(result, Err(CatalogMarkerError::Collision))),
         }
     }
@@ -932,6 +865,163 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
         .await
         .unwrap()
         .unwrap();
+}
+
+async fn serve_marker_grant(listener: &TcpListener, control: &str, granted: u8) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["session_id"], control);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["output_format"], "JSON");
+    assert!(query_id.ends_with("-c3"));
+    assert_eq!(
+        body,
+        b"CHECK GRANT SHOW TABLES, SHOW COLUMNS ON __schemalane_lock"
+    );
+    let result = json!({
+        "meta": [{"name": "result", "type": "UInt8"}],
+        "rows": 1,
+        "data": [{"result": granted}],
+    });
+    send_ok(&mut socket, query_id, &result.to_string()).await;
+}
+
+async fn serve_marker_definition(
+    listener: &TcpListener,
+    control: &str,
+    quoted_database: &str,
+    comment: &str,
+    scenario: MarkerScenario,
+) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(
+        parameters["show_table_uuid_in_table_create_query_if_not_nil"],
+        "1"
+    );
+    assert!(parameters["query_id"].ends_with("-c5"));
+    assert_eq!(
+        body,
+        format!("SHOW CREATE TABLE {quoted_database}.__schemalane_lock FORMAT JSON").as_bytes()
+    );
+    let quoting_style = parameters
+        .get("show_create_query_identifier_quoting_style")
+        .map_or("DoubleQuotes", Cow::as_ref);
+    if matches!(scenario, MarkerScenario::FormattingPinForbidden) {
+        assert_eq!(quoting_style, "Backticks");
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {}\r\nX-ClickHouse-Exception-Code: 452\r\n\r\n",
+                    parameters["query_id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+        return;
+    }
+    match scenario {
+        MarkerScenario::Absent
+        | MarkerScenario::UnexpectedException
+        | MarkerScenario::WrongExceptionQueryId
+        | MarkerScenario::MissingDefinitionForAttachedTable => {
+            send_marker_absence(listener, socket, control, scenario).await;
+        }
+        _ => {
+            let extra = if matches!(scenario, MarkerScenario::HiddenColumn) {
+                ", `hidden` String"
+            } else {
+                ""
+            };
+            let table_uuid = if matches!(scenario, MarkerScenario::ReplacedMarker) {
+                "07fdfc78-cafa-47e0-91b3-2c493c8f6773"
+            } else {
+                EXPECTED_UUID
+            };
+            let rendered_database = if matches!(scenario, MarkerScenario::QuotedDatabase)
+                && quoting_style == "DoubleQuotes"
+            {
+                "\"tick` db\""
+            } else {
+                quoted_database
+            };
+            let result = json!({
+                "meta": [{"name": "statement", "type": "String"}],
+                "rows": 1,
+                "data": [{
+                    "statement": format!(
+                        "CREATE TABLE {rendered_database}.__schemalane_lock UUID '{table_uuid}' (\n    `marker` UInt8{extra}\n)\nENGINE = Null\nCOMMENT '{comment}'"
+                    ),
+                }],
+            });
+            send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
+        }
+    }
+}
+
+async fn send_marker_absence(
+    listener: &TcpListener,
+    mut socket: tokio::net::TcpStream,
+    control: &str,
+    scenario: MarkerScenario,
+) {
+    use serde_json::json;
+
+    let code = if matches!(scenario, MarkerScenario::UnexpectedException) {
+        "60"
+    } else {
+        "390"
+    };
+    let echo = if matches!(scenario, MarkerScenario::WrongExceptionQueryId) {
+        "X-ClickHouse-Query-Id: wrong-query\r\n"
+    } else {
+        ""
+    };
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: {code}\r\n{echo}\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.shutdown().await.unwrap();
+
+    if matches!(
+        scenario,
+        MarkerScenario::UnexpectedException | MarkerScenario::WrongExceptionQueryId
+    ) {
+        return;
+    }
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["session_id"], control);
+    assert!(parameters["query_id"].ends_with("-c6"));
+    assert_eq!(body, b"EXISTS TABLE `events`.__schemalane_lock FORMAT JSON");
+    let exists = u8::from(matches!(
+        scenario,
+        MarkerScenario::MissingDefinitionForAttachedTable
+    ));
+    let result = json!({
+        "meta": [{"name": "result", "type": "UInt8"}],
+        "rows": 1,
+        "data": [{"result": exists}],
+    });
+    send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
 }
 
 #[test]
@@ -975,5 +1065,13 @@ fn marker_absence_requires_the_specific_exception_and_a_direct_negative_lookup()
         ] {
             marker_catalog_with_grant(1, scenario).await;
         }
+    });
+}
+
+#[test]
+fn marker_show_create_overrides_the_profiles_quoting_style_or_fails_closed() {
+    run(async {
+        marker_catalog_with_grant(1, MarkerScenario::QuotedDatabase).await;
+        marker_catalog_with_grant(1, MarkerScenario::FormattingPinForbidden).await;
     });
 }
