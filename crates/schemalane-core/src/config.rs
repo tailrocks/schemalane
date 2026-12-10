@@ -16,9 +16,9 @@ pub struct SchemalaneConfig {
     /// PostgreSQL `lock_timeout` for the waits a run takes on the history relation, except the
     /// history write after a migration's effects have committed, which is unbounded.
     ///
-    /// `None` preserves the server or session `lock_timeout`. A value such as
-    /// `500ms` overrides it only during that lock wait. Schemalane restores the
-    /// previous `lock_timeout` before later statements in the same transaction.
+    /// The shortest nonzero bound applies. `None` and `0` preserve the server or
+    /// session `lock_timeout`. Schemalane restores any overridden value before
+    /// later statements in the same transaction.
     pub history_lock_timeout: Option<String>,
     /// Longest a run waits for the migration advisory lock, and for a history-table lock
     /// before its migration commits. `None` waits without a bound.
@@ -74,9 +74,8 @@ impl SchemalaneConfig {
     /// after a migration's effects have committed, which is unbounded.
     ///
     /// `value` is a PostgreSQL `lock_timeout` interval, for example `500ms`.
-    /// An empty string clears the bound. PostgreSQL treats `0` as no timeout.
-    /// When the wait expires, the error names the backend that still holds the
-    /// lock, or the prepared transaction gid when that transaction holds it.
+    /// An empty string or `0` sets no additional bound. When this timeout expires,
+    /// the error names the backend or prepared transaction that still holds the lock.
     #[must_use]
     pub fn with_history_lock_timeout(mut self, value: Option<String>) -> Self {
         self.history_lock_timeout = value.and_then(|timeout| {

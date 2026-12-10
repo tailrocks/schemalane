@@ -35,8 +35,8 @@ All notable changes to Schemalane are documented here.
   commands, which refuse delegated ownership. Its value checks only the format when the
   arguments are parsed; PostgreSQL itself then rejects values it does not
   accept (for example, fractions before PostgreSQL 12), and that failure is
-  reported as a configuration error. A value of `0` means no timeout, but the
-  pre-run lock check still waits without a bound.
+  reported as a configuration error. The shortest active bound applies. A
+  value of `0` sets no additional bound.
 
 #### Behaviour
 
@@ -85,8 +85,9 @@ All notable changes to Schemalane are documented here.
   non-superuser role, including a DBA or database-owner role the runner has no
   `SET` membership in, is refused: transfer it to a superuser, or grant `SET`
   membership, which also lets the runner alter and drop the table.
-- Change the history owner outside a migration. A migration that moves it away
-  from the runner is refused at its history write.
+- Change the history owner outside a migration. If a transactional migration
+  moves ownership away from the runner, the history write refuses the change
+  and the migration rolls back.
 
 ### Changed
 

@@ -227,9 +227,9 @@ superuser, or a role the current role can `SET ROLE` to
 (`pg_has_role(..., 'SET')`; before PostgreSQL 16, any membership). On
 PostgreSQL 16 and newer, membership without the `SET` option is insufficient.
 No other owner is trusted. A superuser owner needs no membership, so the runner
-can hold append-only grants. Change the history owner outside a migration: a
-migration that moves it away from the effective role is refused at its history
-write.
+can hold append-only grants. Change the history owner outside a migration. If a
+transactional migration moves ownership away from the effective role, its
+history write refuses the change and the migration rolls back.
 Deferred operations require the effective role to own both history and
 sidecar tables. Another role,
 including `PUBLIC`, may have table or column `SELECT` on the history table
