@@ -1635,6 +1635,7 @@ async fn serve_marker_drop(
     listener: &TcpListener,
     work: &str,
     scenario: MarkerReleaseScenario,
+    sequence: u32,
 ) -> String {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, body) = read_request(&mut socket).await;
@@ -1643,7 +1644,7 @@ async fn serve_marker_drop(
     assert_eq!(parameters["session_check"], "1");
     assert_eq!(parameters["ignore_drop_queries_probability"], "0");
     let id = &parameters["query_id"];
-    assert!(id.ends_with("-w2"));
+    assert!(id.ends_with(&format!("-w{sequence}")));
     assert_eq!(body, b"DROP TABLE `events`.__schemalane_lock SYNC");
     if matches!(scenario, MarkerReleaseScenario::LostAcknowledgement) {
         socket.shutdown().await.unwrap();
@@ -1672,7 +1673,7 @@ async fn serve_marker_release(listener: TcpListener, scenario: MarkerReleaseScen
     };
     serve_marker_observation(&listener, &control, before_release, 10).await;
     if !matches!(scenario, MarkerReleaseScenario::UuidChangedBeforeDrop) {
-        let work_id = serve_marker_drop(&listener, &work, scenario).await;
+        let work_id = serve_marker_drop(&listener, &work, scenario, 2).await;
         let after_release = match scenario {
             MarkerReleaseScenario::Removed => Some(MarkerScenario::Absent),
             MarkerReleaseScenario::Reacquired => Some(MarkerScenario::ForeignReplacement),
@@ -2779,7 +2780,8 @@ async fn serve_history_migration_grants(
     assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
     assert_eq!(
         sql,
-        b"CHECK GRANT ALTER SETTINGS, INSERT, ALTER UPDATE(success, execution_time) ON `events`.`history`"
+        b"CHECK GRANT ALTER SETTINGS, INSERT, ALTER UPDATE(success, execution_time) ON `events`.`history`, \
+          DROP TABLE ON `events`.__schemalane_lock"
     );
     let result = json!({
         "meta": [{"name": "result", "type": "UInt8"}],
@@ -4012,7 +4014,7 @@ fn storage_drop_fixture_checksum() -> i32 {
     crate::checksum::calculate_checksum("V1__ready.sql", STORAGE_DROP_SOURCE.as_bytes()).unwrap()
 }
 
-async fn serve_storage_drop_lifecycle(listener: TcpListener) {
+async fn serve_storage_drop_lifecycle(listener: TcpListener, release: MarkerReleaseScenario) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -4076,6 +4078,15 @@ async fn serve_storage_drop_lifecycle(listener: TcpListener) {
         probe,
     )
     .await;
+    serve_history_settlement(&listener, &control, &parameters["query_id"], 124, false).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 131).await;
+    serve_marker_drop(&listener, &work, release, 6).await;
+    let marker = if matches!(release, MarkerReleaseScenario::Removed) {
+        MarkerScenario::Absent
+    } else {
+        MarkerScenario::Owned
+    };
+    serve_marker_observation(&listener, &control, marker, 134).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
             .await
@@ -4083,56 +4094,73 @@ async fn serve_storage_drop_lifecycle(listener: TcpListener) {
     );
 }
 
-#[test]
-fn checked_local_storage_drop_advances_to_exact_success_history() {
-    use crate::clickhouse::{history_contents::MigrationHistoryEntry, marker_lock::acquire_marker};
+async fn checked_local_storage_drop_lifecycle(release: MarkerReleaseScenario) {
+    use crate::clickhouse::{
+        history_contents::MigrationHistoryEntry,
+        marker_lock::{CompletedReleaseError, ReleaseError, acquire_marker},
+    };
 
-    run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/events",
-            listener.local_addr().unwrap(),
-        ))
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_storage_drop_lifecycle(listener, release));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
         .unwrap();
-        let transport = HttpTransport::new(
-            &target,
-            Duration::from_secs(3),
-            Duration::from_secs(1),
-            NonZeroUsize::new(4096).unwrap(),
+    let cancel = CancelToken::new();
+    let marker = acquire_marker(bound, &cancel).await.unwrap();
+    let pending = marker
+        .prepare_storage_drop_migration(
+            STORAGE_DROP_SOURCE,
+            "history",
+            MigrationHistoryEntry {
+                version: "1",
+                description: "it's ready",
+                script: "V1__ready.sql",
+                checksum: storage_drop_fixture_checksum(),
+                installed_by: "runner",
+                installed_on_ms: 725,
+            },
+            &cancel,
         )
+        .await
         .unwrap();
-        let server = tokio::spawn(serve_storage_drop_lifecycle(listener));
-        let bound = transport
-            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
-            .await
-            .unwrap();
-        let cancel = CancelToken::new();
-        let marker = acquire_marker(bound, &cancel).await.unwrap();
-        let pending = marker
-            .prepare_storage_drop_migration(
-                STORAGE_DROP_SOURCE,
-                "history",
-                MigrationHistoryEntry {
-                    version: "1",
-                    description: "it's ready",
-                    script: "V1__ready.sql",
-                    checksum: storage_drop_fixture_checksum(),
-                    installed_by: "runner",
-                    installed_on_ms: 725,
-                },
-                &cancel,
-            )
-            .await
-            .unwrap();
-        let executed = pending.execute(&cancel).await.unwrap();
-        let durable = executed
-            .record_success(Duration::from_millis(150), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(durable.table_uuid().as_str(), OTHER_MARKER_RUN);
-        tokio::time::timeout(Duration::from_secs(4), server)
-            .await
-            .unwrap()
-            .unwrap();
+    let executed = pending.execute(&cancel).await.unwrap();
+    let durable = executed
+        .record_success(Duration::from_millis(150), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(durable.table_uuid().as_str(), OTHER_MARKER_RUN);
+    let result = durable.release(&cancel).await;
+    if matches!(release, MarkerReleaseScenario::Removed) {
+        result.unwrap();
+    } else {
+        assert!(matches!(
+            result,
+            Err(CompletedReleaseError::Release(ReleaseError::StillPresent))
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn checked_local_storage_drop_verifies_success_and_completed_marker_release() {
+    run(async {
+        checked_local_storage_drop_lifecycle(MarkerReleaseScenario::Removed).await;
+        checked_local_storage_drop_lifecycle(MarkerReleaseScenario::IgnoredDrop).await;
     });
 }

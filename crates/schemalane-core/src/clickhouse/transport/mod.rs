@@ -42,7 +42,7 @@ use super::{
         HistoryDefinitionError, LiveHistoryColumn, LiveHistoryTable, PersistedHistoryDefinition,
         VerifiedHistoryLayout, parse_history_definition,
     },
-    marker_catalog::backquoted,
+    marker_catalog::{backquoted, qualified_marker},
     marker_lock::LockedHistoryRead,
     response::{CompletedResponse, ResponseError},
     row_policy_catalog::{affects_history, policy_listing_column},
@@ -89,9 +89,7 @@ pub(super) enum TransportError {
     HistoryRowPolicy,
     #[error("ClickHouse history requires full SELECT and metadata visibility")]
     HistoryVisibility,
-    #[error(
-        "the ClickHouse role lacks required history INSERT, ALTER SETTINGS, or scoped ALTER UPDATE rights"
-    )]
+    #[error("the ClickHouse role lacks required history write or marker release rights")]
     HistoryWritePrivilege,
     #[error("ClickHouse migration target metadata is not completely visible")]
     WriteCatalogVisibility,
@@ -465,9 +463,11 @@ impl<'target> BoundTransport<'target> {
         ordinal: u32,
     ) -> Result<(), TransportError> {
         let sql = format!(
-            "CHECK GRANT ALTER SETTINGS, INSERT, ALTER UPDATE(success, execution_time) ON {}.{}",
+            "CHECK GRANT ALTER SETTINGS, INSERT, ALTER UPDATE(success, execution_time) ON {}.{}, \
+             DROP TABLE ON {}",
             backquoted(self.database()),
             backquoted(history),
+            qualified_marker(self.database()),
         );
         let (response, id) = self.prepare_json_control(ordinal)?.send(&sql).await?;
         let grants = response

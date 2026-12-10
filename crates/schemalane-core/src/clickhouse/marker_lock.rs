@@ -160,7 +160,7 @@ impl<'target> ExecutedMigration<'target> {
         self,
         elapsed: std::time::Duration,
         cancel: &CancelToken,
-    ) -> Result<DurableHistory<'target>, RecordSuccessError> {
+    ) -> Result<VerifiedMigration<'target>, RecordSuccessError> {
         let RecordedPendingHistory {
             mut durable,
             mut row,
@@ -219,8 +219,41 @@ impl<'target> ExecutedMigration<'target> {
         if !before.confirms_success(&after, &row) {
             return Err(RecordSuccessError::HistoryChanged);
         }
-        Ok(durable)
+        Ok(VerifiedMigration { durable })
     }
+}
+
+/// Successful history and completed work, with the database marker still held.
+pub(super) struct VerifiedMigration<'target> {
+    durable: DurableHistory<'target>,
+}
+
+impl VerifiedMigration<'_> {
+    pub(super) fn table_uuid(&self) -> &ProtocolUuid {
+        self.durable.table_uuid()
+    }
+
+    pub(super) async fn release(
+        mut self,
+        cancel: &CancelToken,
+    ) -> Result<(), CompletedReleaseError> {
+        confirm_idle_history(&mut self.durable.marker, cancel)
+            .await
+            .map_err(CompletedReleaseError::Settlement)?;
+        self.durable
+            .marker
+            .release_verified_marker(cancel)
+            .await
+            .map_err(CompletedReleaseError::Release)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CompletedReleaseError {
+    #[error("could not confirm that ClickHouse migration work is settled before marker release")]
+    Settlement(#[source] RecordSuccessError),
+    #[error("could not confirm release of the completed ClickHouse migration's marker")]
+    Release(#[source] ReleaseError),
 }
 
 async fn confirm_idle_history(
@@ -302,7 +335,7 @@ pub(super) enum HistoryDurabilityError {
     Cancelled,
     #[error("could not verify ClickHouse history before reasserting its durability settings")]
     Before(#[source] TransportError),
-    #[error("could not verify the required ClickHouse history migration grants")]
+    #[error("could not verify the required ClickHouse history write and marker release grants")]
     Grants(#[source] TransportError),
     #[error("could not verify the ClickHouse marker before changing history settings")]
     Marker(#[source] CatalogMarkerError),
@@ -455,7 +488,11 @@ impl<'target> HeldMarker<'target> {
 
     /// Release after acquisition alone. The checked sessions stay private to this
     /// token, so no migration SQL can have been submitted through the token.
-    pub(super) async fn release_unused(mut self, cancel: &CancelToken) -> Result<(), ReleaseError> {
+    pub(super) async fn release_unused(self, cancel: &CancelToken) -> Result<(), ReleaseError> {
+        self.release_verified_marker(cancel).await
+    }
+
+    async fn release_verified_marker(mut self, cancel: &CancelToken) -> Result<(), ReleaseError> {
         match inspect_until_cancelled(
             &mut self.bound,
             cancel,
