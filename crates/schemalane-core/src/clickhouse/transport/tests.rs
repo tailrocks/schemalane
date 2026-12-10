@@ -2130,6 +2130,9 @@ enum HistoryVisibilityProbe {
     DatabaseWildcard,
     Malformed,
     GrantMissing,
+    InspectDefinition,
+    DefinitionWithTtl,
+    DefinitionWithoutVisibility,
 }
 
 async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVisibilityProbe) {
@@ -2156,7 +2159,7 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
         HistoryVisibilityProbe::UnrelatedPolicy => {
             Some(r"CREATE ROW POLICY scope ON `tick\` db`.`audit\n\tlog` USING 0 TO ALL")
         }
-        HistoryVisibilityProbe::OnHistory => {
+        HistoryVisibilityProbe::OnHistory | HistoryVisibilityProbe::DefinitionWithoutVisibility => {
             Some(r"CREATE ROW POLICY scope ON `tick\` db`.`history\` table` USING 0 TO ALL")
         }
         HistoryVisibilityProbe::DatabaseWildcard => {
@@ -2185,6 +2188,8 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
             | HistoryVisibilityProbe::KeywordDatabase
             | HistoryVisibilityProbe::UnrelatedPolicy
             | HistoryVisibilityProbe::GrantMissing
+            | HistoryVisibilityProbe::InspectDefinition
+            | HistoryVisibilityProbe::DefinitionWithTtl
     ) {
         let (mut socket, _) = listener.accept().await.unwrap();
         let (headers, sql) = read_request(&mut socket).await;
@@ -2205,11 +2210,67 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
         });
         send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
     }
+    if matches!(
+        probe,
+        HistoryVisibilityProbe::InspectDefinition | HistoryVisibilityProbe::DefinitionWithTtl
+    ) {
+        serve_persisted_history_definition(&listener, &control, probe).await;
+    }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
             .await
             .is_err()
     );
+}
+
+async fn serve_persisted_history_definition(
+    listener: &TcpListener,
+    control: &str,
+    probe: HistoryVisibilityProbe,
+) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(
+        parameters["show_create_query_identifier_quoting_style"],
+        "Backticks"
+    );
+    assert_eq!(
+        parameters["show_table_uuid_in_table_create_query_if_not_nil"],
+        "1"
+    );
+    assert!(parameters["query_id"].ends_with("-c5"));
+    assert_eq!(
+        sql,
+        br"SHOW CREATE TABLE `tick\` db`.`history\` table` FORMAT JSON"
+    );
+    let ttl = if matches!(probe, HistoryVisibilityProbe::DefinitionWithTtl) {
+        "TTL installed_on"
+    } else {
+        ""
+    };
+    let statement = format!(
+        r"CREATE TABLE `tick\` db`.`history\` table` UUID '{EXPECTED_UUID}'
+        (
+            `installed_rank` Int32, `version` Nullable(String), `description` String,
+            `type` String, `script` String, `checksum` Nullable(Int32),
+            `installed_by` String, `installed_on` DateTime64(3, 'UTC') DEFAULT now64(3),
+            `execution_time` Int32, `success` Bool
+        )
+        ENGINE = MergeTree ORDER BY installed_rank {ttl}
+        SETTINGS fsync_after_insert = 1, fsync_part_directory = 1, min_rows_to_fsync_after_merge = 1,
+        number_of_free_entries_in_pool_to_execute_mutation = 0, index_granularity = 8192"
+    );
+    let response = json!({
+        "meta": [{"name": "statement", "type": "String"}],
+        "rows": 1,
+        "data": [{"statement": statement}],
+    });
+    send_ok(&mut socket, &parameters["query_id"], &response.to_string()).await;
 }
 
 async fn history_visibility(probe: HistoryVisibilityProbe) {
@@ -2236,17 +2297,38 @@ async fn history_visibility(probe: HistoryVisibilityProbe) {
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
         .unwrap();
-    let result = bound.require_unfiltered_history("history` table", 0).await;
+    let name = "history` table";
     match probe {
-        HistoryVisibilityProbe::NoPolicy
-        | HistoryVisibilityProbe::KeywordDatabase
-        | HistoryVisibilityProbe::UnrelatedPolicy => {
-            result.unwrap();
+        HistoryVisibilityProbe::InspectDefinition => {
+            let definition = bound.inspect_persisted_history(name, 0).await.unwrap();
+            assert_eq!(definition.table_uuid().as_str(), EXPECTED_UUID);
         }
-        HistoryVisibilityProbe::GrantMissing => {
-            assert!(matches!(result, Err(TransportError::HistoryVisibility)));
+        HistoryVisibilityProbe::DefinitionWithTtl => {
+            assert!(matches!(
+                bound.inspect_persisted_history(name, 0).await,
+                Err(TransportError::HistoryDefinition(
+                    crate::clickhouse::history_definition::HistoryDefinitionError::Ttl
+                ))
+            ));
         }
-        _ => assert!(matches!(result, Err(TransportError::HistoryRowPolicy))),
+        HistoryVisibilityProbe::DefinitionWithoutVisibility => {
+            assert!(matches!(
+                bound.inspect_persisted_history(name, 0).await,
+                Err(TransportError::HistoryRowPolicy)
+            ));
+        }
+        _ => {
+            let result = bound.require_unfiltered_history(name, 0).await;
+            match probe {
+                HistoryVisibilityProbe::NoPolicy
+                | HistoryVisibilityProbe::KeywordDatabase
+                | HistoryVisibilityProbe::UnrelatedPolicy => result.unwrap(),
+                HistoryVisibilityProbe::GrantMissing => {
+                    assert!(matches!(result, Err(TransportError::HistoryVisibility)));
+                }
+                _ => assert!(matches!(result, Err(TransportError::HistoryRowPolicy))),
+            }
+        }
     }
     tokio::time::timeout(Duration::from_secs(4), server)
         .await
@@ -2265,6 +2347,19 @@ fn history_visibility_rejects_history_or_wildcard_policies_and_incomplete_grants
             HistoryVisibilityProbe::DatabaseWildcard,
             HistoryVisibilityProbe::Malformed,
             HistoryVisibilityProbe::GrantMissing,
+        ] {
+            history_visibility(probe).await;
+        }
+    });
+}
+
+#[test]
+fn persisted_history_definition_requires_visibility_and_matches_the_safe_layout() {
+    run(async {
+        for probe in [
+            HistoryVisibilityProbe::InspectDefinition,
+            HistoryVisibilityProbe::DefinitionWithTtl,
+            HistoryVisibilityProbe::DefinitionWithoutVisibility,
         ] {
             history_visibility(probe).await;
         }

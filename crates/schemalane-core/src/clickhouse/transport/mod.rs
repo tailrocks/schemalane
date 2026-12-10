@@ -35,6 +35,9 @@ use super::{
         Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
     },
     database_catalog::proves_eager_atomic,
+    history_definition::{
+        HistoryDefinitionError, PersistedHistoryDefinition, parse_history_definition,
+    },
     marker_catalog::backquoted,
     response::{CompletedResponse, ResponseError},
     row_policy_catalog::{affects_history, policy_listing_column},
@@ -80,6 +83,10 @@ pub(super) enum TransportError {
     HistoryRowPolicy,
     #[error("ClickHouse history requires full SELECT and metadata visibility")]
     HistoryVisibility,
+    #[error("expected one direct ClickHouse history definition")]
+    HistoryDefinitionCount,
+    #[error(transparent)]
+    HistoryDefinition(#[from] HistoryDefinitionError),
     #[error("ClickHouse process check returned an invalid count")]
     InvalidProcessCount,
     #[error("ClickHouse mutation observation requires database-wide SHOW TABLES access")]
@@ -431,6 +438,35 @@ impl<'target> BoundTransport<'target> {
         .map_err(|_| TransportError::Timeout)?
     }
 
+    /// Read the persisted definition after proving history visibility.
+    /// The live layout and the history rows require separate verification.
+    pub(super) async fn inspect_persisted_history(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<PersistedHistoryDefinition, TransportError> {
+        self.require_unfiltered_history(history, ordinal).await?;
+        let database = self.database().to_owned();
+        let sql = format!(
+            "SHOW CREATE TABLE {}.{} FORMAT JSON",
+            backquoted(&database),
+            backquoted(history),
+        );
+        let control = self.prepare_show_create(ordinal)?;
+        let (response, id) = control.send(&sql).await?;
+        let definitions = response
+            .completed()
+            .read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
+        let [definition] = definitions.as_slice() else {
+            return Err(TransportError::HistoryDefinitionCount);
+        };
+        Ok(parse_history_definition(
+            &definition.statement,
+            &database,
+            history,
+        )?)
+    }
+
     /// Read pending mutations only after proving system policy and table visibility.
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(
@@ -534,7 +570,7 @@ impl<'target> BoundTransport<'target> {
         let (response, id) = control.send_once(&sql).await?;
         let definitions = response
             .completed()
-            .read_rows::<DatabaseDefinition>(&id, &[("statement", "String")])?;
+            .read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
         let [definition] = definitions.as_slice() else {
             return Err(TransportError::MutationDatabase);
         };
@@ -639,7 +675,7 @@ impl LiveMutationTable {
 }
 
 #[derive(Deserialize)]
-struct DatabaseDefinition {
+struct CreateDefinition {
     statement: String,
 }
 
