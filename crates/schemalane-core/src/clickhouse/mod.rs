@@ -5,6 +5,10 @@ mod insert_policy;
 #[cfg(test)]
 mod policy;
 #[cfg(test)]
+mod rename_catalog;
+#[cfg(test)]
+mod rename_policy;
+#[cfg(test)]
 mod response;
 #[cfg(test)]
 mod scanner;
