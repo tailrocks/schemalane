@@ -293,7 +293,7 @@ mod tests {
             br#"{"meta":[{"name":"id","type":"UInt32"}],"data":[{"id":7}],"rows":2}"#,
             br#"{"meta":[{"name":"id","type":"UInt32"}],"data":[{"id":"7"}],"rows":1}"#,
             br#"{"meta":[{"name":"id","type":"UInt32"}],"data":[[7]],"rows":1}"#,
-            br#"[[],[],0]"#,
+            b"[[],[],0]",
         ] {
             assert_eq!(
                 response(body).read_rows::<Row>(QUERY_ID, ID_COLUMN),
