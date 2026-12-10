@@ -395,7 +395,7 @@ and non-transactional statements in one file is rejected with exit code 7,
 matching Flyway's `mixed=false` default.
 
 ClickHouse SQL migrations are non-transactional. Schemalane splits the file with
-a ClickHouse lexer and checks every statement against a closed allow-list of statement, `ALTER` and table-engine kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`. Any `ALTER` can queue a mutation, so the run waits for every `ALTER` to settle before the next statement. It
+a ClickHouse lexer and checks every statement against a closed allow-list of statement, `ALTER` and table-engine kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`, and disables drop suppression with `ignore_drop_queries_probability=0`. If the role forbids the pin, bootstrap fails before any write. Any `ALTER` can queue a mutation, so the run waits for every `ALTER` to settle before the next statement. After a successful object `DROP` response, it checks the verified catalog for the absence of every target name before advancing. It
 confirms an unsuccessful history row before the first statement and confirms
 success after every statement completes. A failed or interrupted file can
 leave an applied prefix. A later `up` may replay an unchanged file declared
@@ -555,8 +555,13 @@ ClickHouse `up`, `fresh` and `repair` require a database-wide, on-disk catalog m
 Only a runner that successfully creates and verifies the reserved marker may
 write. It holds the marker across the entire operation, regardless of the
 configured history table. It drops the marker once every submitted write has
-a confirmed outcome and the run has settled. Cancellation or ambiguous writes
-leave the marker for operator reconciliation. Every write, including release,
+a confirmed outcome and the run has settled. Release completes after a successful
+response and a verified catalog read showing the runner's marker table UUID is
+gone. Another runner may already have acquired the reserved name with a new UUID.
+If the original UUID persists or the read is inconclusive, report an unconfirmed
+release and stop for reconciliation without retrying the drop. Cancellation or
+ambiguous writes before release leave the marker for operator reconciliation.
+Every write, including release,
 requires the verified work session. The marker records the run ID and
 `serverUUID()`. Every marker access checks both the recorded and configured UUID.
 Changing the endpoint cannot change the configured UUID. A server replacement
@@ -812,7 +817,9 @@ Execution sequence:
 ClickHouse `fresh` keeps the target database and its catalog marker in place.
 Under the same lock as `up`, validate history and preflight every file and
 target object. Synchronously drop only supported objects and migration history
-inside the dedicated database, then recreate history and apply the files.
+inside the dedicated database. Confirm each target is absent in the verified
+catalog before proceeding. Recreate history and apply the files only after
+all drops, including the history drop, pass this check.
 Refuse unsupported or external dependencies, including objects in other
 databases that read the target database, and unfinished history before any
 drop. If cleanup starts and the command fails, retain the marker for explicit
