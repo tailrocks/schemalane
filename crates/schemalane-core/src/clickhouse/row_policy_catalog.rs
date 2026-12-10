@@ -20,7 +20,11 @@ fn valid_bare_identifier(name: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        && !name.eq_ignore_ascii_case("null")
+        && ![
+            "null", "distinct", "all", "table", "select", "from", "values",
+        ]
+        .iter()
+        .any(|keyword| name.eq_ignore_ascii_case(keyword))
 }
 
 /// Classify one definition rendered by the direct access-entity interpreter.
@@ -74,11 +78,17 @@ fn canonical_identifier((kind, literal): (TokenKind, &str)) -> Option<Cow<'_, st
     while let Some(character) = escaped.next() {
         match character {
             '\\' => {
-                let following = escaped.next()?;
-                if !matches!(following, '\\' | '`') {
-                    return None;
-                }
-                decoded.push(following);
+                let decoded_character = match escaped.next()? {
+                    character @ ('\\' | '`') => character,
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    _ => return None,
+                };
+                decoded.push(decoded_character);
             }
             '`' => return None,
             other if other.is_control() => return None,
@@ -125,6 +135,36 @@ mod tests {
                 "history",
             ),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn matches_native_headers_for_database_keyword_identifiers() {
+        for database in [
+            "Distinct", "ALL", "taBle", "SELECT", "From", "VALUES", "NULL",
+        ] {
+            assert_eq!(
+                policy_listing_column(database),
+                format!("CREATE ROW POLICIES ON `{database}`.*")
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_canonical_escaped_policy_names_without_changing_their_scope() {
+        let policy = r"CREATE ROW POLICY `audit\nrole` ON `SELECT`.`table\tname\nsuffix` USING 0";
+        assert_eq!(
+            affects_history(policy, "SELECT", "table\tname\nsuffix"),
+            Some(true)
+        );
+        assert_eq!(affects_history(policy, "SELECT", "history"), Some(false));
+        assert_eq!(
+            affects_history(
+                r"CREATE ROW POLICY role ON `SELECT`.`audit\x0aname` USING 0",
+                "SELECT",
+                "history",
+            ),
+            None
         );
     }
 

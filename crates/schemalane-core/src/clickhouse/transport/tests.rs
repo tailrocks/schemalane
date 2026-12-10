@@ -2124,6 +2124,7 @@ fn mutation_observation_verifies_live_storage_even_with_eager_persisted_metadata
 #[derive(Clone, Copy)]
 enum HistoryVisibilityProbe {
     NoPolicy,
+    KeywordDatabase,
     UnrelatedPolicy,
     OnHistory,
     DatabaseWildcard,
@@ -2134,7 +2135,12 @@ enum HistoryVisibilityProbe {
 async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVisibilityProbe) {
     use serde_json::json;
 
-    let [_, control] = serve_bootstrap_in_database(&listener, 5, "tick` db").await;
+    let (database, quoted_database) = if matches!(probe, HistoryVisibilityProbe::KeywordDatabase) {
+        ("SELECT", "`SELECT`")
+    } else {
+        ("tick` db", r"`tick\` db`")
+    };
+    let [_, control] = serve_bootstrap_in_database(&listener, 5, database).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -2142,10 +2148,13 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
     assert_eq!(parameters["session_check"], "1");
     assert_eq!(parameters["output_format"], "JSON");
     assert!(parameters["query_id"].ends_with("-c3"));
-    assert_eq!(sql, br"SHOW CREATE ROW POLICIES ON `tick\` db`.*");
+    assert_eq!(
+        sql,
+        format!("SHOW CREATE ROW POLICIES ON {quoted_database}.*").as_bytes()
+    );
     let policy = match probe {
         HistoryVisibilityProbe::UnrelatedPolicy => {
-            Some(r"CREATE ROW POLICY scope ON `tick\` db`.audit USING 0 TO ALL")
+            Some(r"CREATE ROW POLICY scope ON `tick\` db`.`audit\n\tlog` USING 0 TO ALL")
         }
         HistoryVisibilityProbe::OnHistory => {
             Some(r"CREATE ROW POLICY scope ON `tick\` db`.`history\` table` USING 0 TO ALL")
@@ -2158,10 +2167,10 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
         }
         _ => None,
     };
-    let column = r"CREATE ROW POLICIES ON `tick\` db`.*";
+    let column = format!("CREATE ROW POLICIES ON {quoted_database}.*");
     let rows: Vec<_> = policy
         .into_iter()
-        .map(|policy| json!({(column): policy}))
+        .map(|policy| json!({(&column): policy}))
         .collect();
     let response = json!({
         "meta": [{"name": column, "type": "String"}],
@@ -2173,6 +2182,7 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
     if matches!(
         probe,
         HistoryVisibilityProbe::NoPolicy
+            | HistoryVisibilityProbe::KeywordDatabase
             | HistoryVisibilityProbe::UnrelatedPolicy
             | HistoryVisibilityProbe::GrantMissing
     ) {
@@ -2185,7 +2195,7 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
         assert!(parameters["query_id"].ends_with("-c4"));
         assert_eq!(
             sql,
-            br"CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON `tick\` db`.`history\` table`"
+            format!(r"CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON {quoted_database}.`history\` table`").as_bytes()
         );
         let granted = u8::from(!matches!(probe, HistoryVisibilityProbe::GrantMissing));
         let response = json!({
@@ -2204,8 +2214,13 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
 
 async fn history_visibility(probe: HistoryVisibilityProbe) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = if matches!(probe, HistoryVisibilityProbe::KeywordDatabase) {
+        "SELECT"
+    } else {
+        "tick%60%20db"
+    };
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/tick%60%20db",
+        "clickhouse+http://{}/{path}",
         listener.local_addr().unwrap()
     ))
     .unwrap();
@@ -2223,7 +2238,9 @@ async fn history_visibility(probe: HistoryVisibilityProbe) {
         .unwrap();
     let result = bound.require_unfiltered_history("history` table", 0).await;
     match probe {
-        HistoryVisibilityProbe::NoPolicy | HistoryVisibilityProbe::UnrelatedPolicy => {
+        HistoryVisibilityProbe::NoPolicy
+        | HistoryVisibilityProbe::KeywordDatabase
+        | HistoryVisibilityProbe::UnrelatedPolicy => {
             result.unwrap();
         }
         HistoryVisibilityProbe::GrantMissing => {
@@ -2242,6 +2259,7 @@ fn history_visibility_rejects_history_or_wildcard_policies_and_incomplete_grants
     run(async {
         for probe in [
             HistoryVisibilityProbe::NoPolicy,
+            HistoryVisibilityProbe::KeywordDatabase,
             HistoryVisibilityProbe::UnrelatedPolicy,
             HistoryVisibilityProbe::OnHistory,
             HistoryVisibilityProbe::DatabaseWildcard,
