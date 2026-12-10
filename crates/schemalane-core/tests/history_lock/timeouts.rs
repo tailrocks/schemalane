@@ -2,6 +2,7 @@ use std::fs;
 use std::future::Future;
 
 use schemalane_core::SchemalaneError;
+use tokio_postgres::error::SqlState;
 
 use crate::helpers::*;
 
@@ -38,6 +39,38 @@ fn delegated_owner_read_is_bounded(version: &str) -> TestResult {
         assert_eq!(mode, "ACCESS EXCLUSIVE");
         assert_eq!(blocked_by, format!("pid {pid}"));
         Ok(())
+    })
+}
+
+fn owned_read_preserves_shorter_session_timeout(version: &str) -> TestResult {
+    with_node(version, |pools| async move {
+        let schema = "hl_owned_session_timeout";
+        let dir = migrations(false)?;
+        runner_schema(&pools, schema).await?;
+        pools
+            .runner
+            .get()
+            .await?
+            .batch_execute("SET lock_timeout = '100ms'")
+            .await?;
+        let holder = Holder::lock(
+            &pools.admin,
+            schema,
+            "ACCESS EXCLUSIVE",
+            "AccessExclusiveLock",
+        )
+        .await?;
+        for timeout in ["5s", "0"] {
+            let m = migrator(schema, dir.path(), false, |c| {
+                c.with_history_lock_timeout(Some(timeout.to_owned()))
+            });
+            let result = within_safety(timeout, m.status(&pools.runner)).await?;
+            assert!(
+                matches!(&result, Err(SchemalaneError::Db(error)) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)),
+                "{timeout}: expected the server's lock timeout, got {result:?}"
+            );
+        }
+        holder.release().await
     })
 }
 
@@ -120,6 +153,10 @@ fn history_lock_timeout_bounds_every_mode(version: &str, case: &'static str) -> 
 on_postgres!(
     delegated_owner_read_is_bounded_on,
     delegated_owner_read_is_bounded
+);
+on_postgres!(
+    owned_read_preserves_shorter_session_timeout_on,
+    owned_read_preserves_shorter_session_timeout
 );
 
 on_postgres_case!(

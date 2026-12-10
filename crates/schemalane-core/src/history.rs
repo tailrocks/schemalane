@@ -629,21 +629,26 @@ impl HistoryRepository {
         // A lock timeout aborts the transaction. The savepoint keeps it usable
         // so the holders can be read after the wait, then the caller rolls back.
         // SET LOCAL applies only inside that savepoint and is restored afterward.
-        let timeout = self.bounded_timeout(wait).map(str::to_owned);
-        if timeout.is_some() {
+        let configured = self.bounded_timeout(wait);
+        if configured.is_some() {
             transaction
                 .batch_execute("SAVEPOINT schemalane_history_lock")
                 .await?;
         }
-        let timeout_override = if wait == LockWait::AfterCommittedPrefix {
-            Some("0")
+        let (timeout, previous_timeout) = if let Some(configured) = configured {
+            let previous = set_local_lock_timeout(transaction, configured).await?;
+            let requested = lock_timeout_duration(&show_lock_timeout(transaction).await?)?;
+            let server = lock_timeout_duration(&previous)?;
+            if requested.is_some_and(|requested| server.is_none_or(|server| requested <= server)) {
+                (Some(configured), Some(previous))
+            } else {
+                set_local_lock_timeout(transaction, &previous).await?;
+                (None, None)
+            }
+        } else if wait == LockWait::AfterCommittedPrefix {
+            (None, Some(set_local_lock_timeout(transaction, "0").await?))
         } else {
-            timeout.as_deref()
-        };
-        let previous_timeout = if let Some(timeout) = timeout_override {
-            Some(set_local_lock_timeout(transaction, timeout).await?)
-        } else {
-            None
+            (None, None)
         };
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
@@ -657,14 +662,14 @@ impl HistoryRepository {
                 return Err(SchemalaneError::HistoryLockTimeout {
                     relation: self.qualified.clone(),
                     mode,
-                    timeout,
+                    timeout: timeout.to_owned(),
                     blocked_by: format_blocked_by(&blockers),
                     source: error,
                 });
             }
             return Err(self.lock_error(error));
         }
-        if timeout.is_some() {
+        if configured.is_some() {
             transaction
                 .batch_execute("RELEASE SAVEPOINT schemalane_history_lock")
                 .await?;
