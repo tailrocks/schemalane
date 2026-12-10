@@ -5695,12 +5695,20 @@ fn checked_storage_up_preserves_marker_on_read_only_cancellation() {
 #[derive(Clone, Copy)]
 enum HistoryInitProbe {
     Confirmed,
-    Detached,
+    DetachedDefinition,
+    DetachedAfterMissingDefinition,
+    DatabaseVisibilityDenied,
+    ReadPinDenied,
+    ReadPinUnapplied,
     LostAcknowledgment,
     WrongUuid,
 }
 
-async fn serve_history_vacancy(listener: &TcpListener, control: &str, detached: bool) {
+async fn serve_history_vacancy(
+    listener: &TcpListener,
+    control: &str,
+    probe: HistoryInitProbe,
+) -> Option<u32> {
     serve_marker_observation(listener, control, MarkerScenario::Owned, 11).await;
     let policy = r#"{"meta":[{"name":"CREATE ROW POLICIES ON events.*","type":"String"}],"rows":0,"data":[]}"#;
     serve_history_durability_read(
@@ -5725,6 +5733,36 @@ async fn serve_history_vacancy(listener: &TcpListener, control: &str, detached: 
     assert_eq!(parameters["session_id"], control);
     assert!(parameters["query_id"].ends_with("-c16"));
     assert_eq!(sql, b"SHOW CREATE TABLE `events`.`history` FORMAT JSON");
+    if matches!(probe, HistoryInitProbe::DetachedDefinition) {
+        let definition = serde_json::json!({
+            "meta": [{"name":"statement","type":"String"}],
+            "rows": 1,
+            "data": [{"statement":persisted_history_statement("`events`.`history`", OTHER_MARKER_RUN, "")}],
+        });
+        send_ok(
+            &mut socket,
+            &parameters["query_id"],
+            &definition.to_string(),
+        )
+        .await;
+        serve_system_policy_probe(listener, control, 17, PolicyProbe::Empty).await;
+        let mut live: serde_json::Value = serde_json::from_str(&live_history_table_response(
+            OTHER_MARKER_RUN,
+            "installed_rank",
+        ))
+        .unwrap();
+        live["rows"] = serde_json::json!(0);
+        live["data"] = serde_json::json!([]);
+        serve_history_durability_read(
+            listener, control, 18,
+            "SELECT toString(uuid) AS table_uuid, toString(engine) AS engine, \
+             toString(sorting_key) AS sorting_key, toString(primary_key) AS primary_key, \
+             toString(partition_key) AS partition_key, toString(sampling_key) AS sampling_key \
+             FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
+            &live.to_string(),
+        ).await;
+        return Some(19);
+    }
     socket.write_all(
         b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 390\r\n\r\n",
     ).await.unwrap();
@@ -5739,6 +5777,7 @@ async fn serve_history_vacancy(listener: &TcpListener, control: &str, detached: 
         &grant_response(0),
     )
     .await;
+    let detached = matches!(probe, HistoryInitProbe::DetachedAfterMissingDefinition);
     let rows = if detached {
         vec![serde_json::json!({"table_uuid": OTHER_MARKER_RUN})]
     } else {
@@ -5754,6 +5793,7 @@ async fn serve_history_vacancy(listener: &TcpListener, control: &str, detached: 
         "SELECT toString(uuid) AS table_uuid FROM system.detached_tables WHERE database = currentDatabase() AND table = 'history' FORMAT JSON",
         &detached_response.to_string(),
     ).await;
+    detached.then_some(20)
 }
 
 async fn serve_initialize_history(
@@ -5761,17 +5801,32 @@ async fn serve_initialize_history(
     work: &str,
     control: &str,
     probe: HistoryInitProbe,
-) -> Option<u32> {
+) -> Option<(u32, u32)> {
     serve_mutation_database_definition(listener, control, MutationProbe::Empty, 20).await;
+    let visible = !matches!(probe, HistoryInitProbe::DatabaseVisibilityDenied);
     serve_history_durability_read(
         listener,
         control,
         21,
+        "CHECK GRANT SHOW TABLES ON `events`.*",
+        &grant_response(u8::from(visible)),
+    )
+    .await;
+    if !visible {
+        return Some((22, 2));
+    }
+    serve_history_durability_read(
+        listener,
+        control,
+        22,
         "CHECK GRANT CREATE TABLE ON `events`.`history`, TABLE ENGINE ON MergeTree",
         &grant_response(1),
     )
     .await;
-    serve_marker_observation(listener, control, MarkerScenario::Owned, 22).await;
+    if !serve_history_read_settings_probe(listener, control, probe).await {
+        return Some((24, 2));
+    }
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 24).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -5805,7 +5860,7 @@ async fn serve_initialize_history(
             query_id,
             AcquisitionScenario::LostAcknowledgement,
             &CancelToken::new(),
-            25,
+            27,
         )
         .await;
         return None;
@@ -5819,7 +5874,7 @@ async fn serve_initialize_history(
     serve_history_snapshot_at_uuid(
         listener,
         control,
-        25,
+        27,
         PendingInsertProbe::Confirmed,
         HistoryFixtureRow::Absent,
         observed,
@@ -5829,7 +5884,52 @@ async fn serve_initialize_history(
         return None;
     }
     serve_history_initialization_settlement(listener, control, query_id, uuid).await;
-    Some(44)
+    Some((46, 3))
+}
+
+async fn serve_history_read_settings_probe(
+    listener: &TcpListener,
+    control: &str,
+    probe: HistoryInitProbe,
+) -> bool {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with("-c23"));
+    for setting in [
+        "allow_experimental_analyzer",
+        "describe_compact_output",
+        "describe_include_subcolumns",
+        "describe_include_virtual_columns",
+        "print_pretty_type_names",
+    ] {
+        assert_eq!(parameters[setting], "0");
+    }
+    assert_eq!(
+        sql,
+        b"SELECT toUInt8(getSetting('enable_analyzer') = 0 \
+          AND getSetting('describe_compact_output') = 0 \
+          AND getSetting('describe_include_subcolumns') = 0 \
+          AND getSetting('describe_include_virtual_columns') = 0 \
+          AND getSetting('print_pretty_type_names') = 0) AS result FROM system.one FORMAT JSON",
+    );
+    if matches!(probe, HistoryInitProbe::ReadPinDenied) {
+        socket.write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 452\r\n\r\n",
+        ).await.unwrap();
+        socket.shutdown().await.unwrap();
+        return false;
+    }
+    let applied = !matches!(probe, HistoryInitProbe::ReadPinUnapplied);
+    send_ok(
+        &mut socket,
+        &parameters["query_id"],
+        &grant_response(u8::from(applied)),
+    )
+    .await;
+    applied
 }
 
 async fn serve_history_initialization_settlement(
@@ -5838,12 +5938,12 @@ async fn serve_history_initialization_settlement(
     query_id: &str,
     uuid: &str,
 ) {
-    serve_system_policy_probe(listener, control, 37, PolicyProbe::Empty).await;
-    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 38).await;
+    serve_system_policy_probe(listener, control, 39, PolicyProbe::Empty).await;
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 40).await;
     serve_history_durability_read(
         listener,
         control,
-        39,
+        41,
         "CHECK GRANT SHOW TABLES ON `events`.*",
         &grant_response(1),
     )
@@ -5852,19 +5952,19 @@ async fn serve_history_initialization_settlement(
         listener,
         control,
         MutationProbe::Empty,
-        40,
+        42,
         MutationInventory::InitializedHistory(uuid),
     )
     .await;
-    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 41).await;
-    serve_system_policy_probe(listener, control, 42, PolicyProbe::Empty).await;
+    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 43).await;
+    serve_system_policy_probe(listener, control, 44, PolicyProbe::Empty).await;
     let prefix = query_id.trim_end_matches(|character: char| character.is_ascii_digit());
     let sql = format!(
         "SELECT toString(count()) AS active_work FROM system.processes \
          WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
     );
     let idle = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
-    serve_history_durability_read(listener, control, 43, &sql, idle).await;
+    serve_history_durability_read(listener, control, 45, &sql, idle).await;
 }
 
 async fn serve_storage_up_history_initialization(listener: TcpListener, probe: HistoryInitProbe) {
@@ -5887,14 +5987,9 @@ async fn serve_storage_up_history_initialization(listener: TcpListener, probe: H
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 8).await;
 
-    let detached = matches!(probe, HistoryInitProbe::Detached);
-    serve_history_vacancy(&listener, &control, detached).await;
-    let release = if detached {
-        Some((20, 2))
-    } else {
-        serve_initialize_history(&listener, &work, &control, probe)
-            .await
-            .map(|sequence| (sequence, 3))
+    let release = match serve_history_vacancy(&listener, &control, probe).await {
+        Some(sequence) => Some((sequence, 2)),
+        None => serve_initialize_history(&listener, &work, &control, probe).await,
     };
     if let Some((sequence, work_sequence)) = release {
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, sequence).await;
@@ -5939,11 +6034,39 @@ async fn storage_up_history_initialization(probe: HistoryInitProbe) {
     let result = run_storage_up(bound, &[], "history", "runner", 725, &CancelToken::new()).await;
     match probe {
         HistoryInitProbe::Confirmed => assert_eq!(result.unwrap(), 0),
-        HistoryInitProbe::Detached => assert!(matches!(
+        HistoryInitProbe::DetachedDefinition => assert!(matches!(
+            result,
+            Err(StorageUpError::History(LockedHistoryError::Read(
+                TransportError::HistoryDefinition(
+                    crate::clickhouse::history_definition::HistoryDefinitionError::LiveIdentity
+                )
+            ))),
+        )),
+        HistoryInitProbe::DetachedAfterMissingDefinition => assert!(matches!(
             result,
             Err(StorageUpError::History(LockedHistoryError::Read(
                 TransportError::HistoryVacancy
             ))),
+        )),
+        HistoryInitProbe::DatabaseVisibilityDenied => assert!(matches!(
+            result,
+            Err(StorageUpError::Initialization(
+                HistoryInitializationError::Preflight(TransportError::MutationVisibility)
+            )),
+        )),
+        HistoryInitProbe::ReadPinDenied => assert!(matches!(
+            result,
+            Err(StorageUpError::Initialization(
+                HistoryInitializationError::Preflight(TransportError::ControlResponse(
+                    crate::clickhouse::response::ResponseError::Unexpected { status: 500 }
+                ))
+            )),
+        )),
+        HistoryInitProbe::ReadPinUnapplied => assert!(matches!(
+            result,
+            Err(StorageUpError::Initialization(
+                HistoryInitializationError::Preflight(TransportError::HistoryReadSettings)
+            )),
         )),
         HistoryInitProbe::LostAcknowledgment => assert!(matches!(
             result,
@@ -5969,7 +6092,11 @@ fn checked_storage_up_initializes_only_a_proven_vacant_history_name() {
     run(async {
         for probe in [
             HistoryInitProbe::Confirmed,
-            HistoryInitProbe::Detached,
+            HistoryInitProbe::DetachedDefinition,
+            HistoryInitProbe::DetachedAfterMissingDefinition,
+            HistoryInitProbe::DatabaseVisibilityDenied,
+            HistoryInitProbe::ReadPinDenied,
+            HistoryInitProbe::ReadPinUnapplied,
             HistoryInitProbe::LostAcknowledgment,
             HistoryInitProbe::WrongUuid,
         ] {

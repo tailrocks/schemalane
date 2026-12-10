@@ -60,6 +60,13 @@ mod tls_tests;
 const QUERY_ID: HeaderName = HeaderName::from_static("x-clickhouse-query-id");
 const EXCEPTION_CODE: HeaderName = HeaderName::from_static("x-clickhouse-exception-code");
 const SESSION_NOT_FOUND: &[u8] = b"372";
+const HISTORY_UUID_READ_PARAMETERS: &str = "&allow_experimental_analyzer=0";
+const HISTORY_DESCRIBE_PARAMETERS: &str = concat!(
+    "&describe_compact_output=0",
+    "&describe_include_subcolumns=0",
+    "&describe_include_virtual_columns=0",
+    "&print_pretty_type_names=0",
+);
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum TransportError {
@@ -103,6 +110,8 @@ pub(super) enum TransportError {
         "the configured ClickHouse history name is attached, detached, or its absence is unconfirmed"
     )]
     HistoryVacancy,
+    #[error("the ClickHouse profile did not honor the required history read settings")]
+    HistoryReadSettings,
     #[error(transparent)]
     HistoryDefinition(#[from] HistoryDefinitionError),
     #[error(transparent)]
@@ -589,6 +598,38 @@ impl<'target> BoundTransport<'target> {
         self.verify_history_write_grants(&sql, ordinal).await
     }
 
+    /// Prove the profile accepts both read-specific parameter sets before CREATE.
+    pub(super) async fn require_history_read_settings(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        control
+            .request
+            .request_target
+            .push_str(HISTORY_UUID_READ_PARAMETERS);
+        control
+            .request
+            .request_target
+            .push_str(HISTORY_DESCRIBE_PARAMETERS);
+        let (response, id) = control
+            .send(
+                "SELECT toUInt8(getSetting('enable_analyzer') = 0 \
+             AND getSetting('describe_compact_output') = 0 \
+             AND getSetting('describe_include_subcolumns') = 0 \
+             AND getSetting('describe_include_virtual_columns') = 0 \
+             AND getSetting('print_pretty_type_names') = 0) AS result FROM system.one FORMAT JSON",
+            )
+            .await?;
+        let rows = response
+            .completed()
+            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+        if !matches!(rows.as_slice(), [CatalogGrant { result: 1 }]) {
+            return Err(TransportError::HistoryReadSettings);
+        }
+        Ok(())
+    }
+
     /// Corroborate the persisted definition with live storage metadata.
     pub(super) async fn inspect_history_layout(
         &mut self,
@@ -638,12 +679,10 @@ impl<'target> BoundTransport<'target> {
             backquoted(object)
         );
         let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
-        control.request.request_target.push_str(concat!(
-            "&describe_compact_output=0",
-            "&describe_include_subcolumns=0",
-            "&describe_include_virtual_columns=0",
-            "&print_pretty_type_names=0",
-        ));
+        control
+            .request
+            .request_target
+            .push_str(HISTORY_DESCRIBE_PARAMETERS);
         let (response, id) = control.send_once(&describe).await?;
         Ok(response.completed().read_rows::<LiveHistoryColumn>(
             &id,
@@ -737,7 +776,7 @@ impl<'target> BoundTransport<'target> {
         control
             .request
             .request_target
-            .push_str("&allow_experimental_analyzer=0");
+            .push_str(HISTORY_UUID_READ_PARAMETERS);
         control.send_once(&sql).await
     }
 
@@ -788,6 +827,25 @@ impl<'target> BoundTransport<'target> {
         .map_err(|_| TransportError::Timeout)?
     }
 
+    pub(super) async fn require_database_table_visibility(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let grant_sql = format!(
+            "CHECK GRANT SHOW TABLES ON {}.*",
+            backquoted(self.database())
+        );
+        let control = self.prepare_json_control(ordinal)?;
+        let (grant, id) = control.send(&grant_sql).await?;
+        let rows = grant
+            .completed()
+            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+        if !matches!(rows.as_slice(), [CatalogGrant { result: 1 }]) {
+            return Err(TransportError::MutationVisibility);
+        }
+        Ok(())
+    }
+
     /// Read pending mutations only after proving system policy and table visibility.
     /// A single observation does not settle a delayed or previously ambiguous write.
     pub(super) async fn observe_pending_mutations(
@@ -798,15 +856,7 @@ impl<'target> BoundTransport<'target> {
         timeout(self.transport.request_timeout, async {
             self.require_no_system_row_policies(ordinal).await?;
             self.require_eager_atomic_database(ordinal).await?;
-            let grant_sql = format!("CHECK GRANT SHOW TABLES ON {}.*", backquoted(self.database()));
-            let control = self.prepare_json_control(ordinal)?;
-            let (grant, id) = control.send_once(&grant_sql).await?;
-            let rows = grant
-                .completed()
-                .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
-            if !matches!(rows.as_slice(), [CatalogGrant { result: 1 }]) {
-                return Err(TransportError::MutationVisibility);
-            }
+            self.require_database_table_visibility(ordinal).await?;
 
             let live_tables = self.observe_live_mutation_tables(held_marker, ordinal).await?;
 
@@ -891,7 +941,7 @@ impl<'target> BoundTransport<'target> {
             backquoted(self.database())
         );
         let control = self.prepare_show_create(ordinal)?;
-        let (response, id) = control.send_once(&sql).await?;
+        let (response, id) = control.send(&sql).await?;
         let definitions = response
             .completed()
             .read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
