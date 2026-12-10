@@ -1,3 +1,7 @@
+mod run;
+
+pub(in crate::clickhouse) use run::{StorageUpError, run_storage_up};
+
 use std::{borrow::Cow, collections::HashMap, pin::pin};
 
 use futures_util::future::{Either, select};
@@ -13,7 +17,7 @@ use crate::clickhouse::{
     create_policy::PlainCreate,
     drop_policy::{DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
-    history_contents::MigrationHistoryEntry,
+    history_contents::{HistorySnapshot, MigrationHistoryEntry},
     history_definition::LiveHistoryColumn,
     insert_policy::{InsertPrefixError, LiteralInsert, LiteralTypeError},
     literal_insert_layout::PlainStorageOrder,
@@ -126,12 +130,24 @@ impl<'target> HeldMarker<'target> {
         let statements = self
             .plan_local_storage_migration(source, history, &entry, cancel)
             .await?;
+        self.begin_planned_storage_migration(statements, history, entry, None, cancel)
+            .await
+    }
+
+    async fn begin_planned_storage_migration<'sql>(
+        self,
+        statements: Vec<StorageWrite<'sql>>,
+        history: &str,
+        entry: MigrationHistoryEntry<'_>,
+        selection_snapshot: Option<&HistorySnapshot>,
+        cancel: &CancelToken,
+    ) -> Result<PendingStorageWrites<'target, 'sql>, StorageWriteError> {
         let durable = self
             .prepare_durable_history_for_migration(history, cancel)
             .await
             .map_err(StorageWriteError::Durability)?;
         let pending = durable
-            .record_pending(entry, cancel)
+            .record_pending_after(entry, selection_snapshot, cancel)
             .await
             .map_err(StorageWriteError::Pending)?;
         Ok(PendingStorageWrites {
@@ -700,6 +716,16 @@ impl<'target> VerifiedMigration<'target> {
             .marker
             .plan_local_storage_migration(source, &self.durable.table, &entry, cancel)
             .await?;
+        self.begin_planned_next_migration(statements, entry, cancel)
+            .await
+    }
+
+    async fn begin_planned_next_migration<'sql>(
+        self,
+        statements: Vec<StorageWrite<'sql>>,
+        entry: MigrationHistoryEntry<'_>,
+        cancel: &CancelToken,
+    ) -> Result<PendingStorageWrites<'target, 'sql>, StorageWriteError> {
         let pending = self
             .durable
             .record_pending_after(entry, Some(&self.snapshot), cancel)

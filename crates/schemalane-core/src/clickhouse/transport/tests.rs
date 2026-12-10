@@ -5344,3 +5344,165 @@ fn checked_alter_comment_must_settle_and_match_before_history_success() {
         checked_alter_comment_lifecycle(false).await;
     });
 }
+
+#[derive(Clone, Copy)]
+enum StorageUpProbe {
+    Applied,
+    CreateDenied,
+    MarkerReleaseDenied,
+}
+
+async fn serve_storage_up_selection(listener: TcpListener, probe: StorageUpProbe) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_history_durability_read(
+        &listener,
+        &control,
+        6,
+        "CHECK GRANT DROP TABLE ON `events`.__schemalane_lock",
+        &grant_response(u8::from(!matches!(
+            probe,
+            StorageUpProbe::MarkerReleaseDenied
+        ))),
+    )
+    .await;
+    if matches!(probe, StorageUpProbe::MarkerReleaseDenied) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        return;
+    }
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 8).await;
+    let start_release = if matches!(probe, StorageUpProbe::Applied) {
+        serve_pending_history_snapshot(
+            &listener,
+            &control,
+            11,
+            PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create),
+            HistoryFixtureRow::Successful,
+        )
+        .await;
+        23
+    } else {
+        serve_pending_history_snapshot(
+            &listener,
+            &control,
+            11,
+            PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Create),
+            HistoryFixtureRow::Absent,
+        )
+        .await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 23).await;
+        serve_history_durability_read(
+            &listener, &control, 26,
+            "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree",
+            &grant_response(0),
+        ).await;
+        27
+    };
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, start_release).await;
+    serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 2).await;
+    serve_marker_observation(
+        &listener,
+        &control,
+        MarkerScenario::Absent,
+        start_release + 3,
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn storage_up_selection(probe: StorageUpProbe) {
+    use crate::{
+        clickhouse::marker_lock::{
+            AcquireError, StorageUpError, StorageWriteError, run_storage_up,
+        },
+        discovery::{DiscoveredMigration, MigrationSource, MigrationType},
+        filename::ParsedVersion,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_storage_up_selection(listener, probe));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let fixture = StorageScriptFixture::Create;
+    let migration = DiscoveredMigration {
+        version: ParsedVersion::parse("1").unwrap(),
+        version_text: "1".to_owned(),
+        script: "V1__ready.sql".to_owned(),
+        description_display: "it's ready".to_owned(),
+        checksum: Some(fixture.checksum()),
+        migration_type: MigrationType::Sql,
+        source: MigrationSource::SqlFile {
+            path: "V1__ready.sql".into(),
+            content: fixture.source().to_owned(),
+        },
+    };
+    let result = run_storage_up(
+        bound,
+        &[migration],
+        "history",
+        "runner",
+        725,
+        &CancelToken::new(),
+    )
+    .await;
+    if matches!(probe, StorageUpProbe::Applied) {
+        assert_eq!(result.unwrap(), 0);
+    } else if matches!(probe, StorageUpProbe::MarkerReleaseDenied) {
+        assert!(matches!(
+            result,
+            Err(StorageUpError::Acquire(AcquireError::ReleasePrivilege(
+                TransportError::HistoryWritePrivilege,
+            )))
+        ));
+    } else {
+        assert!(matches!(
+            result,
+            Err(StorageUpError::Migration(StorageWriteError::Catalog {
+                ordinal: 1,
+                source: TransportError::WriteCatalogVisibility,
+            }))
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn checked_storage_up_releases_unused_marker_for_skips_and_refused_preflight() {
+    run(async {
+        storage_up_selection(StorageUpProbe::Applied).await;
+        storage_up_selection(StorageUpProbe::CreateDenied).await;
+        storage_up_selection(StorageUpProbe::MarkerReleaseDenied).await;
+    });
+}

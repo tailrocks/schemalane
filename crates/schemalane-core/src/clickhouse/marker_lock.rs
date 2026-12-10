@@ -1,7 +1,7 @@
 mod storage_executor;
 
 #[cfg(test)]
-pub(super) use storage_executor::StorageWriteError;
+pub(super) use storage_executor::{StorageUpError, StorageWriteError, run_storage_up};
 
 use std::pin::pin;
 
@@ -572,6 +572,8 @@ pub(super) enum AcquireError {
     AlreadyOwned,
     #[error("ClickHouse queries were prepared before marker acquisition")]
     QueryBeforeAcquisition,
+    #[error("could not verify the ClickHouse privilege required to release the marker")]
+    ReleasePrivilege(#[source] TransportError),
     #[error("could not prepare ClickHouse marker creation")]
     Prepare(#[source] TransportError),
     #[error("ClickHouse rejected marker creation")]
@@ -618,8 +620,23 @@ pub(super) enum MarkerWriteError {
 /// Taking ownership of the sessions prevents reacquisition after an uncertain result.
 /// The caller signals cancellation and awaits this future through bounded cleanup.
 pub(super) async fn acquire_marker<'target>(
+    bound: BoundTransport<'target>,
+    cancel: &CancelToken,
+) -> Result<HeldMarker<'target>, AcquireError> {
+    acquire_marker_inner(bound, cancel, false).await
+}
+
+async fn acquire_releasable_marker<'target>(
+    bound: BoundTransport<'target>,
+    cancel: &CancelToken,
+) -> Result<HeldMarker<'target>, AcquireError> {
+    acquire_marker_inner(bound, cancel, true).await
+}
+
+async fn acquire_marker_inner<'target>(
     mut bound: BoundTransport<'target>,
     cancel: &CancelToken,
+    require_release_grant: bool,
 ) -> Result<HeldMarker<'target>, AcquireError> {
     if !bound
         .verified_sessions()
@@ -647,6 +664,10 @@ pub(super) async fn acquire_marker<'target>(
 
     if cancel.is_cancelled() {
         return Err(AcquireError::Cancelled);
+    }
+
+    if require_release_grant {
+        require_marker_cleanup_grant(&mut bound, cancel).await?;
     }
 
     let sessions = bound.verified_sessions().map_err(AcquireError::Prepare)?;
@@ -707,6 +728,24 @@ async fn send_marker_write(
         }
         Either::Right((Err(error), _)) => Err(error.into()),
     }
+}
+
+async fn require_marker_cleanup_grant(
+    bound: &mut BoundTransport<'_>,
+    cancel: &CancelToken,
+) -> Result<(), AcquireError> {
+    match select(
+        pin!(cancel.cancelled()),
+        pin!(bound.require_marker_release_grant()),
+    )
+    .await
+    {
+        Either::Right((result, _)) if !cancel.is_cancelled() => {
+            result.map_err(AcquireError::ReleasePrivilege)?;
+        }
+        _ => return Err(AcquireError::Cancelled),
+    }
+    Ok(())
 }
 
 async fn inspect_until_cancelled<E>(

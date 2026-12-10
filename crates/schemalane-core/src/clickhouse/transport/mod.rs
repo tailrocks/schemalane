@@ -456,6 +456,14 @@ impl<'target> BoundTransport<'target> {
         .map_err(|_| TransportError::Timeout)?
     }
 
+    pub(super) async fn require_marker_release_grant(&mut self) -> Result<(), TransportError> {
+        let sql = format!(
+            "CHECK GRANT DROP TABLE ON {}",
+            qualified_marker(self.database())
+        );
+        self.verify_history_write_grants(&sql, 0).await
+    }
+
     /// Require the exact history writes used by a migration and its finalization.
     pub(super) async fn require_history_migration_grants(
         &mut self,
@@ -469,7 +477,15 @@ impl<'target> BoundTransport<'target> {
             backquoted(history),
             qualified_marker(self.database()),
         );
-        let (response, id) = self.prepare_json_control(ordinal)?.send(&sql).await?;
+        self.verify_history_write_grants(&sql, ordinal).await
+    }
+
+    async fn verify_history_write_grants(
+        &mut self,
+        sql: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let (response, id) = self.prepare_json_control(ordinal)?.send(sql).await?;
         let grants = response
             .completed()
             .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
