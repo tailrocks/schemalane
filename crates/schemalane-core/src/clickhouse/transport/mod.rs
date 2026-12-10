@@ -41,6 +41,7 @@ use super::{
         VerifiedHistoryLayout, parse_history_definition,
     },
     marker_catalog::backquoted,
+    marker_lock::LockedHistoryRead,
     response::{CompletedResponse, ResponseError},
     row_policy_catalog::{affects_history, policy_listing_column},
     target::{ClickHouseEndpoint, ClickHouseTarget},
@@ -93,6 +94,8 @@ pub(super) enum TransportError {
     HistoryContent(#[from] HistoryContentError),
     #[error("the ClickHouse history UUID changed during the read")]
     HistoryChangedDuringRead,
+    #[error("ClickHouse did not prove that the history SELECT binds its explicit UUID")]
+    HistoryUuidBinding,
     #[error("ClickHouse process check returned an invalid count")]
     InvalidProcessCount,
     #[error("ClickHouse mutation observation requires database-wide SHOW TABLES access")]
@@ -531,25 +534,38 @@ impl<'target> BoundTransport<'target> {
         .map_err(|_| TransportError::Timeout)?
     }
 
-    /// Read existing history without sending writes. The result alone cannot
+    /// Read existing history under the held marker. The result alone cannot
     /// authorize a migration or classify the outcome of an unresolved mutation.
     pub(super) async fn read_history_snapshot(
         &mut self,
+        _: &LockedHistoryRead,
         history: &str,
         ordinal: u32,
     ) -> Result<HistorySnapshot, TransportError> {
         timeout(self.transport.request_timeout, async {
             let layout = self.inspect_history_layout(history, ordinal).await?;
-            let sql = format!(
-                "SELECT installed_rank, version, description, type AS migration_type, script, \
-                 checksum, installed_by, toString(toUnixTimestamp64Milli(installed_on)) AS installed_on_ms, \
-                 execution_time, toUInt8(success) AS row_success FROM {}.{} \
-                 ORDER BY installed_rank ASC FORMAT JSON",
-                backquoted(self.database()),
-                backquoted(history),
-            );
-            let control = self.prepare_checked(RequestClass::Control, ordinal)?;
-            let (response, id) = control.send_once(&sql).await?;
+            let wrong_uuid = random_uuid()?;
+            if &wrong_uuid == layout.table_uuid() {
+                return Err(TransportError::HistoryUuidBinding);
+            }
+            let (challenge, challenge_id) = self
+                .select_history_by_uuid(history, &wrong_uuid, ordinal)
+                .await?;
+            if challenge.status != 404
+                || challenge
+                    .exception_code
+                    .as_ref()
+                    .is_none_or(|code| code.as_bytes() != b"60")
+                || challenge
+                    .query_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_bytes() != challenge_id.as_bytes())
+            {
+                return Err(TransportError::HistoryUuidBinding);
+            }
+            let (response, id) = self
+                .select_history_by_uuid(history, layout.table_uuid(), ordinal)
+                .await?;
             let rows = response
                 .completed()
                 .read_rows::<HistoryContentRow>(&id, HISTORY_COLUMNS)?;
@@ -561,9 +577,9 @@ impl<'target> BoundTransport<'target> {
             );
             let control = self.prepare_checked(RequestClass::Control, ordinal)?;
             let (response, id) = control.send_once(&check_uuid).await?;
-            let identities = response.completed().read_rows::<HistoryIdentity>(
-                &id, &[("table_uuid", "String")],
-            )?;
+            let identities = response
+                .completed()
+                .read_rows::<HistoryIdentity>(&id, &[("table_uuid", "String")])?;
             if !matches!(
                 identities.as_slice(),
                 [identity] if identity.table_uuid == layout.table_uuid().as_str()
@@ -574,6 +590,30 @@ impl<'target> BoundTransport<'target> {
         })
         .await
         .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn select_history_by_uuid(
+        &mut self,
+        history: &str,
+        uuid: &ProtocolUuid,
+        ordinal: u32,
+    ) -> Result<(HttpResponse, String), TransportError> {
+        let sql = format!(
+            "SELECT installed_rank, hex(version) AS version_hex, hex(description) AS description_hex, \
+             hex(type) AS migration_type_hex, hex(script) AS script_hex, checksum, \
+             hex(installed_by) AS installed_by_hex, toString(toUnixTimestamp64Milli(installed_on)) AS installed_on_ms, \
+             execution_time, toUInt8(success) AS row_success FROM {}.{} UUID '{}' \
+             ORDER BY installed_rank ASC FORMAT JSON",
+            backquoted(self.database()),
+            backquoted(history),
+            uuid.as_str(),
+        );
+        let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        control
+            .request
+            .request_target
+            .push_str("&allow_experimental_analyzer=0");
+        control.send_once(&sql).await
     }
 
     /// Read pending mutations only after proving system policy and table visibility.

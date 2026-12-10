@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     runtime::Builder,
 };
 
@@ -162,6 +162,7 @@ async fn serve_bootstrap_in_database(
         assert_eq!(parameters["data_type_default_nullable"], "0");
         assert_eq!(parameters["apply_mutations_on_fly"], "0");
         assert_eq!(parameters["apply_patch_parts"], "1");
+        assert_eq!(parameters["apply_deleted_mask"], "1");
         assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
         assert!(!parameters.contains_key("session_check"));
         let session_id = parameters["session_id"].as_ref();
@@ -2873,6 +2874,10 @@ fn durable_history_requires_an_acknowledged_settings_write_under_the_original_ma
 enum HistoryContentsProbe {
     Empty,
     Rows,
+    AbaExchange,
+    UuidIgnored,
+    MismatchedUuidError,
+    LightweightDeletedRow,
     HiddenHistory,
     MissingHistoryGrant,
     ReplacedHistory,
@@ -2882,6 +2887,8 @@ enum HistoryContentsProbe {
     InvalidTimestamp,
     InvalidExecutionTime,
     InvalidVersion,
+    InvalidText,
+    InvalidVersionText,
 }
 
 fn history_content_envelope(probe: HistoryContentsProbe) -> String {
@@ -2892,17 +2899,27 @@ fn history_content_envelope(probe: HistoryContentsProbe) -> String {
     } else {
         "1"
     };
+    let description = if matches!(probe, HistoryContentsProbe::InvalidText) {
+        "C328"
+    } else {
+        "696E697469616C20636166C3A9"
+    };
+    let version = if matches!(probe, HistoryContentsProbe::InvalidVersionText) {
+        "FF".to_string()
+    } else {
+        history_hex(version)
+    };
     let first = json!({
-        "installed_rank": 1, "version": version, "description": "initial",
-        "migration_type": "SQL", "script": "V1__initial.sql", "checksum": -42,
-        "installed_by": "migrator", "installed_on_ms": "-15", "execution_time": 5,
+        "installed_rank": 1, "version_hex": version, "description_hex": description,
+        "migration_type_hex": "53514C", "script_hex": history_hex("V1__initial.sql"), "checksum": -42,
+        "installed_by_hex": history_hex("migrator"), "installed_on_ms": "-15", "execution_time": 5,
         "row_success": if matches!(probe, HistoryContentsProbe::InvalidSuccess) { 2 } else { 1 },
     });
     let second = json!({
         "installed_rank": if matches!(probe, HistoryContentsProbe::DuplicateRank) { 1 } else { 3 },
-        "version": if matches!(probe, HistoryContentsProbe::DuplicateVersion) { "01.0" } else { "2" },
-        "description": "unfinished", "migration_type": "SQL", "script": "V2__unfinished.sql",
-        "checksum": null, "installed_by": "migrator",
+        "version_hex": if matches!(probe, HistoryContentsProbe::DuplicateVersion) { Some("30312E30") } else { None },
+        "description_hex": history_hex("unfinished"), "migration_type_hex": "53514C", "script_hex": history_hex("V2__unfinished.sql"),
+        "checksum": null, "installed_by_hex": history_hex("migrator"),
         "installed_on_ms": if matches!(probe, HistoryContentsProbe::InvalidTimestamp) { "+1" } else { "0" },
         "execution_time": if matches!(probe, HistoryContentsProbe::InvalidExecutionTime) { -1 } else { 0 }, "row_success": 0,
     });
@@ -2911,18 +2928,20 @@ fn history_content_envelope(probe: HistoryContentsProbe) -> String {
         HistoryContentsProbe::Empty | HistoryContentsProbe::ReplacedHistory
     ) {
         json!([])
+    } else if matches!(probe, HistoryContentsProbe::LightweightDeletedRow) {
+        json!([first])
     } else {
         json!([first, second])
     };
     json!({
         "meta": [
             {"name": "installed_rank", "type": "Int32"},
-            {"name": "version", "type": "Nullable(String)"},
-            {"name": "description", "type": "String"},
-            {"name": "migration_type", "type": "String"},
-            {"name": "script", "type": "String"},
+            {"name": "version_hex", "type": "Nullable(String)"},
+            {"name": "description_hex", "type": "String"},
+            {"name": "migration_type_hex", "type": "String"},
+            {"name": "script_hex", "type": "String"},
             {"name": "checksum", "type": "Nullable(Int32)"},
-            {"name": "installed_by", "type": "String"},
+            {"name": "installed_by_hex", "type": "String"},
             {"name": "installed_on_ms", "type": "String"},
             {"name": "execution_time", "type": "Int32"},
             {"name": "row_success", "type": "UInt8"},
@@ -2933,10 +2952,60 @@ fn history_content_envelope(probe: HistoryContentsProbe) -> String {
     .to_string()
 }
 
+fn history_hex(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        write!(&mut encoded, "{byte:02X}").unwrap();
+    }
+    encoded
+}
+
+const HISTORY_UUID_SELECT_PREFIX: &str = "SELECT installed_rank, hex(version) AS version_hex, hex(description) AS description_hex, \
+     hex(type) AS migration_type_hex, hex(script) AS script_hex, checksum, \
+     hex(installed_by) AS installed_by_hex, toString(toUnixTimestamp64Milli(installed_on)) AS installed_on_ms, \
+     execution_time, toUInt8(success) AS row_success FROM `events`.`history` UUID '";
+
+async fn read_history_uuid_request(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+) -> (TcpStream, String, String) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["apply_mutations_on_fly"], "0");
+    assert_eq!(parameters["apply_patch_parts"], "1");
+    assert_eq!(parameters["apply_deleted_mask"], "1");
+    assert_eq!(parameters["allow_experimental_analyzer"], "0");
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
+    let uuid = String::from_utf8(sql).unwrap();
+    let uuid = uuid
+        .strip_prefix(HISTORY_UUID_SELECT_PREFIX)
+        .unwrap()
+        .strip_suffix("' ORDER BY installed_rank ASC FORMAT JSON")
+        .unwrap();
+    ProtocolUuid::parse(uuid).unwrap();
+    (socket, parameters["query_id"].to_string(), uuid.to_string())
+}
+
 async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsProbe) {
     use serde_json::json;
 
-    let [_, control] = serve_bootstrap(&listener, 5).await;
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
     if matches!(probe, HistoryContentsProbe::HiddenHistory) {
         let column = "CREATE ROW POLICIES ON events.*";
         let policy = json!({
@@ -2947,7 +3016,7 @@ async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsPro
         serve_history_durability_read(
             &listener,
             &control,
-            3,
+            13,
             "SHOW CREATE ROW POLICIES ON `events`.*",
             &policy.to_string(),
         )
@@ -2957,7 +3026,7 @@ async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsPro
         serve_history_durability_read(
             &listener,
             &control,
-            3,
+            13,
             "SHOW CREATE ROW POLICIES ON `events`.*",
             policy,
         )
@@ -2966,49 +3035,65 @@ async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsPro
         serve_history_durability_read(
             &listener,
             &control,
-            4,
+            14,
             "CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON `events`.`history`",
             grant,
         )
         .await;
     } else {
-        serve_write_history_observation(&listener, &control, 3, EXPECTED_UUID, true).await;
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let (headers, sql) = read_request(&mut socket).await;
-        let parameters = request_parameters(&headers);
-        assert_eq!(parameters["session_id"], control);
-        assert_eq!(parameters["session_check"], "1");
-        assert_eq!(parameters["apply_mutations_on_fly"], "0");
-        assert_eq!(parameters["apply_patch_parts"], "1");
-        assert!(parameters["query_id"].ends_with("-c9"));
-        assert_eq!(
-            sql,
-            b"SELECT installed_rank, version, description, type AS migration_type, script, \
-              checksum, installed_by, toString(toUnixTimestamp64Milli(installed_on)) AS installed_on_ms, \
-              execution_time, toUInt8(success) AS row_success FROM `events`.`history` \
-              ORDER BY installed_rank ASC FORMAT JSON"
-        );
-        send_ok(
-            &mut socket,
-            &parameters["query_id"],
-            &history_content_envelope(probe),
-        )
-        .await;
-        let uuid = if matches!(probe, HistoryContentsProbe::ReplacedHistory) {
-            NEW_MARKER_UUID
+        serve_write_history_observation(&listener, &control, 13, NEW_MARKER_UUID, true).await;
+        let (mut socket, challenge_id, wrong_uuid) =
+            read_history_uuid_request(&listener, &control, 19).await;
+        assert_ne!(wrong_uuid, NEW_MARKER_UUID);
+        if matches!(probe, HistoryContentsProbe::UuidIgnored) {
+            send_ok(&mut socket, &challenge_id, &history_content_envelope(probe)).await;
         } else {
-            EXPECTED_UUID
-        };
-        let proof = json!({
-            "meta": [{"name": "table_uuid", "type": "String"}],
-            "rows": 1,
-            "data": [{"table_uuid": uuid}],
-        });
-        serve_history_durability_read(
-            &listener, &control, 10,
-            "SELECT toString(uuid) AS table_uuid FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
-            &proof.to_string(),
-        ).await;
+            let query_id = if matches!(probe, HistoryContentsProbe::MismatchedUuidError) {
+                "X-ClickHouse-Query-Id: incorrect-query\r\n"
+            } else {
+                ""
+            };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{query_id}X-ClickHouse-Exception-Code: 60\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            if !matches!(probe, HistoryContentsProbe::MismatchedUuidError) {
+                let (mut selected, query_id, selected_uuid) =
+                    read_history_uuid_request(&listener, &control, 20).await;
+                // A concurrent name exchange cannot redirect the supplied UUID.
+                let object_at_name = if matches!(probe, HistoryContentsProbe::AbaExchange) {
+                    OTHER_MARKER_RUN
+                } else {
+                    NEW_MARKER_UUID
+                };
+                assert_eq!(selected_uuid, NEW_MARKER_UUID);
+                if matches!(probe, HistoryContentsProbe::AbaExchange) {
+                    assert_ne!(selected_uuid, object_at_name);
+                }
+                send_ok(&mut selected, &query_id, &history_content_envelope(probe)).await;
+                let uuid = if matches!(probe, HistoryContentsProbe::ReplacedHistory) {
+                    OTHER_MARKER_RUN
+                } else {
+                    NEW_MARKER_UUID
+                };
+                let proof = json!({
+                    "meta": [{"name": "table_uuid", "type": "String"}],
+                    "rows": 1,
+                    "data": [{"table_uuid": uuid}],
+                });
+                serve_history_durability_read(
+                    &listener, &control, 21,
+                    "SELECT toString(uuid) AS table_uuid FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
+                    &proof.to_string(),
+                ).await;
+            }
+        }
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
@@ -3018,7 +3103,10 @@ async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsPro
 }
 
 async fn history_contents(probe: HistoryContentsProbe) {
-    use crate::clickhouse::history_contents::HistoryContentError;
+    use crate::clickhouse::{
+        history_contents::HistoryContentError,
+        marker_lock::{LockedHistoryError, acquire_marker},
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
@@ -3034,22 +3122,24 @@ async fn history_contents(probe: HistoryContentsProbe) {
     )
     .unwrap();
     let serve = tokio::spawn(serve_history_contents(listener, probe));
-    let mut bound = transport
+    let bound = transport
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
         .unwrap();
-    let result = bound.read_history_snapshot("history", 0).await;
+    let cancel = CancelToken::new();
+    let mut held = acquire_marker(bound, &cancel).await.unwrap();
+    let result = held.read_history_snapshot("history", &cancel).await;
     match probe {
         HistoryContentsProbe::Empty => assert!(result.unwrap().rows().is_empty()),
-        HistoryContentsProbe::Rows => {
+        HistoryContentsProbe::Rows | HistoryContentsProbe::AbaExchange => {
             let history = result.unwrap();
-            assert_eq!(history.table_uuid().as_str(), EXPECTED_UUID);
+            assert_eq!(history.table_uuid().as_str(), NEW_MARKER_UUID);
             let [first, last] = history.rows() else {
                 panic!("expected two history rows");
             };
             assert_eq!(first.installed_rank, 1);
             assert_eq!(first.version.as_deref(), Some("1"));
-            assert_eq!(first.description, "initial");
+            assert_eq!(first.description, "initial café");
             assert_eq!(first.migration_type, "SQL");
             assert_eq!(first.script, "V1__initial.sql");
             assert_eq!(first.checksum, Some(-42));
@@ -3058,23 +3148,46 @@ async fn history_contents(probe: HistoryContentsProbe) {
             assert_eq!(first.execution_time, 5);
             assert!(first.success);
             assert_eq!(last.installed_rank, 3);
+            assert_eq!(last.version, None);
             assert_eq!(last.checksum, None);
             assert!(!last.success);
         }
         HistoryContentsProbe::HiddenHistory => {
-            assert!(matches!(result, Err(TransportError::HistoryRowPolicy)));
+            assert!(matches!(
+                result,
+                Err(LockedHistoryError::Read(TransportError::HistoryRowPolicy))
+            ));
         }
         HistoryContentsProbe::MissingHistoryGrant => {
-            assert!(matches!(result, Err(TransportError::HistoryVisibility)));
+            assert!(matches!(
+                result,
+                Err(LockedHistoryError::Read(TransportError::HistoryVisibility))
+            ));
         }
         HistoryContentsProbe::ReplacedHistory => {
             assert!(matches!(
                 result,
-                Err(TransportError::HistoryChangedDuringRead)
+                Err(LockedHistoryError::Read(
+                    TransportError::HistoryChangedDuringRead
+                ))
             ));
         }
+        HistoryContentsProbe::UuidIgnored | HistoryContentsProbe::MismatchedUuidError => {
+            assert!(matches!(
+                result,
+                Err(LockedHistoryError::Read(TransportError::HistoryUuidBinding))
+            ));
+        }
+        HistoryContentsProbe::LightweightDeletedRow => {
+            let history = result.unwrap();
+            let [first] = history.rows() else {
+                panic!("expected only the surviving history row");
+            };
+            assert_eq!(first.installed_rank, 1);
+        }
         _ => {
-            let Err(TransportError::HistoryContent(error)) = result else {
+            let Err(LockedHistoryError::Read(TransportError::HistoryContent(error))) = result
+            else {
                 panic!("expected invalid ClickHouse history contents");
             };
             assert!(matches!(
@@ -3097,6 +3210,9 @@ async fn history_contents(probe: HistoryContentsProbe) {
                 ) | (
                     HistoryContentsProbe::InvalidVersion,
                     HistoryContentError::Version
+                ) | (
+                    HistoryContentsProbe::InvalidText | HistoryContentsProbe::InvalidVersionText,
+                    HistoryContentError::Text
                 )
             ));
         }
@@ -3113,6 +3229,10 @@ fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
         for probe in [
             HistoryContentsProbe::Empty,
             HistoryContentsProbe::Rows,
+            HistoryContentsProbe::AbaExchange,
+            HistoryContentsProbe::UuidIgnored,
+            HistoryContentsProbe::MismatchedUuidError,
+            HistoryContentsProbe::LightweightDeletedRow,
             HistoryContentsProbe::HiddenHistory,
             HistoryContentsProbe::MissingHistoryGrant,
             HistoryContentsProbe::ReplacedHistory,
@@ -3122,6 +3242,8 @@ fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
             HistoryContentsProbe::InvalidTimestamp,
             HistoryContentsProbe::InvalidExecutionTime,
             HistoryContentsProbe::InvalidVersion,
+            HistoryContentsProbe::InvalidText,
+            HistoryContentsProbe::InvalidVersionText,
         ] {
             history_contents(probe).await;
         }

@@ -6,6 +6,7 @@ use crate::CancelToken;
 
 use super::{
     bootstrap::{ProtocolUuid, RequestClass},
+    history_contents::HistorySnapshot,
     history_definition::VerifiedHistoryLayout,
     marker_catalog::{
         CatalogMarker, CatalogMarkerError, backquoted, inspect_marker, qualified_marker,
@@ -67,9 +68,56 @@ pub(super) enum HistoryDurabilityError {
     HistoryChanged,
 }
 
+pub(super) struct LockedHistoryRead {
+    _held: (),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LockedHistoryError {
+    #[error("ClickHouse history read was cancelled")]
+    Cancelled,
+    #[error("could not verify the ClickHouse marker before reading history")]
+    Marker(#[source] CatalogMarkerError),
+    #[error("the ClickHouse marker changed before the history read")]
+    MarkerLost,
+    #[error(transparent)]
+    Read(#[from] TransportError),
+}
+
 impl<'target> HeldMarker<'target> {
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         &self.table_uuid
+    }
+
+    /// Read under the verified marker and its exclusive schema contract.
+    pub(super) async fn read_history_snapshot(
+        &mut self,
+        history: &str,
+        cancel: &CancelToken,
+    ) -> Result<HistorySnapshot, LockedHistoryError> {
+        match inspect_until_cancelled(
+            &mut self.bound,
+            cancel,
+            LockedHistoryError::Marker,
+            LockedHistoryError::Cancelled,
+        )
+        .await?
+        {
+            CatalogMarker::Owned { table_uuid } if table_uuid == self.table_uuid => {}
+            _ => return Err(LockedHistoryError::MarkerLost),
+        }
+        let proof = LockedHistoryRead { _held: () };
+        match select(
+            pin!(cancel.cancelled()),
+            pin!(self.bound.read_history_snapshot(&proof, history, 0)),
+        )
+        .await
+        {
+            Either::Right((result, _)) if !cancel.is_cancelled() => {
+                result.map_err(LockedHistoryError::Read)
+            }
+            _ => Err(LockedHistoryError::Cancelled),
+        }
     }
 
     /// Confirm the four live settings on this already-acquired history table.

@@ -44,6 +44,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("mutations_sync", "1"),
     ("apply_mutations_on_fly", "0"),
     ("apply_patch_parts", "1"),
+    ("apply_deleted_mask", "1"),
     ("alter_sync", "1"),
     (
         "database_atomic_wait_for_drop_and_detach_synchronously",

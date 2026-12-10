@@ -7,12 +7,12 @@ use super::history_definition::VerifiedHistoryLayout;
 
 pub(super) const HISTORY_COLUMNS: &[(&str, &str)] = &[
     ("installed_rank", "Int32"),
-    ("version", "Nullable(String)"),
-    ("description", "String"),
-    ("migration_type", "String"),
-    ("script", "String"),
+    ("version_hex", "Nullable(String)"),
+    ("description_hex", "String"),
+    ("migration_type_hex", "String"),
+    ("script_hex", "String"),
     ("checksum", "Nullable(Int32)"),
-    ("installed_by", "String"),
+    ("installed_by_hex", "String"),
     ("installed_on_ms", "String"),
     ("execution_time", "Int32"),
     ("row_success", "UInt8"),
@@ -21,11 +21,16 @@ pub(super) const HISTORY_COLUMNS: &[(&str, &str)] = &[
 #[derive(Deserialize)]
 pub(super) struct HistoryContentRow {
     installed_rank: i32,
+    #[serde(rename = "version_hex")]
     version: Option<String>,
+    #[serde(rename = "description_hex")]
     description: String,
+    #[serde(rename = "migration_type_hex")]
     migration_type: String,
+    #[serde(rename = "script_hex")]
     script: String,
     checksum: Option<i32>,
+    #[serde(rename = "installed_by_hex")]
     installed_by: String,
     installed_on_ms: String,
     execution_time: i32,
@@ -64,7 +69,11 @@ impl HistorySnapshot {
                 return Err(HistoryContentError::Rank);
             }
             previous = Some(row.installed_rank);
-            if let Some(version) = &row.version {
+            let version = row
+                .version
+                .map(|encoded| decode_text(&encoded))
+                .transpose()?;
+            if let Some(version) = &version {
                 let parsed =
                     ParsedVersion::parse(version).map_err(|_| HistoryContentError::Version)?;
                 if !versions.insert(parsed) {
@@ -89,12 +98,12 @@ impl HistorySnapshot {
             };
             records.push(HistoryRecord {
                 installed_rank: row.installed_rank,
-                version: row.version,
-                description: row.description,
-                migration_type: row.migration_type,
-                script: row.script,
+                version,
+                description: decode_text(&row.description)?,
+                migration_type: decode_text(&row.migration_type)?,
+                script: decode_text(&row.script)?,
                 checksum: row.checksum,
-                installed_by: row.installed_by,
+                installed_by: decode_text(&row.installed_by)?,
                 installed_on_ms,
                 execution_time: row.execution_time,
                 success,
@@ -115,6 +124,26 @@ impl HistorySnapshot {
     }
 }
 
+fn decode_text(encoded: &str) -> Result<String, HistoryContentError> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let pairs = encoded.as_bytes().chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return Err(HistoryContentError::Text);
+    }
+    let decoded = pairs
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or(HistoryContentError::Text)?;
+    String::from_utf8(decoded).map_err(|_| HistoryContentError::Text)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum HistoryContentError {
     #[error("ClickHouse history ranks must be nonnegative and strictly increasing")]
@@ -129,4 +158,6 @@ pub(super) enum HistoryContentError {
     ExecutionTime,
     #[error("ClickHouse history returned an invalid success flag")]
     Success,
+    #[error("ClickHouse history returned invalid UTF-8 or noncanonical text encoding")]
+    Text,
 }
