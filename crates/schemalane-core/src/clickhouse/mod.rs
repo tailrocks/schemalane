@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod policy;
 #[cfg(test)]
+mod response;
+#[cfg(test)]
 mod scanner;
 mod target;
 
