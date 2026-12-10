@@ -1100,6 +1100,9 @@ enum AcquisitionScenario {
     LostAcknowledgement,
     TimedOut,
     Cancelled,
+    CancelledDuringSettlement,
+    CancelledPreflightRead,
+    CancelledVerificationRead,
     StalledSettlement,
     Unobserved,
     ConfirmedMissing,
@@ -1157,7 +1160,9 @@ async fn serve_marker_create(
         .as_bytes()
     );
     match scenario {
-        AcquisitionScenario::Confirmed | AcquisitionScenario::ConfirmedMissing => {
+        AcquisitionScenario::Confirmed
+        | AcquisitionScenario::ConfirmedMissing
+        | AcquisitionScenario::CancelledVerificationRead => {
             send_ok(&mut socket, query_id, "").await;
         }
         AcquisitionScenario::Rejected => {
@@ -1200,6 +1205,7 @@ async fn serve_marker_settlement(
     control: &str,
     work_id: &str,
     scenario: AcquisitionScenario,
+    cancel: &CancelToken,
 ) -> u32 {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, body) = read_request(&mut socket).await;
@@ -1211,6 +1217,9 @@ async fn serve_marker_settlement(
         body,
         format!("KILL QUERY WHERE query_id = '{work_id}' SYNC").as_bytes()
     );
+    if matches!(scenario, AcquisitionScenario::CancelledDuringSettlement) {
+        cancel.cancel();
+    }
     if matches!(scenario, AcquisitionScenario::StalledSettlement) {
         expect_marker_socket_closed(&mut socket).await;
         return 8;
@@ -1252,6 +1261,29 @@ async fn serve_marker_settlement(
     sequence
 }
 
+async fn stall_marker_inspection(
+    listener: &TcpListener,
+    control: &str,
+    sequence: u32,
+    expected_sql: &str,
+    cancel: &CancelToken,
+) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with(&format!("-c{sequence}")));
+    assert_eq!(body, expected_sql.as_bytes());
+    cancel.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        expect_marker_socket_closed(&mut socket),
+    )
+    .await
+    .expect("cancellation must close a stalled inspection before its read timeout");
+}
+
 async fn serve_marker_acquisition(
     listener: TcpListener,
     idle_seconds: u32,
@@ -1259,7 +1291,16 @@ async fn serve_marker_acquisition(
     cancel: CancelToken,
 ) {
     let [work, control] = serve_bootstrap(&listener, idle_seconds).await;
-    if matches!(scenario, AcquisitionScenario::ForeignBeforeCreate) {
+    if matches!(scenario, AcquisitionScenario::CancelledPreflightRead) {
+        stall_marker_inspection(
+            &listener,
+            &control,
+            3,
+            "CHECK GRANT SHOW TABLES, SHOW COLUMNS ON __schemalane_lock",
+            &cancel,
+        )
+        .await;
+    } else if matches!(scenario, AcquisitionScenario::ForeignBeforeCreate) {
         serve_marker_observation(&listener, &control, MarkerScenario::Foreign, 3).await;
     } else {
         serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
@@ -1272,9 +1313,10 @@ async fn serve_marker_acquisition(
                 | AcquisitionScenario::ForeignAfterUncertainCreate
                 | AcquisitionScenario::TimedOut
                 | AcquisitionScenario::Cancelled
+                | AcquisitionScenario::CancelledDuringSettlement
                 | AcquisitionScenario::StalledSettlement
         ) {
-            next = serve_marker_settlement(&listener, &control, &work_id, scenario).await;
+            next = serve_marker_settlement(&listener, &control, &work_id, scenario, &cancel).await;
         }
         let observation = match scenario {
             AcquisitionScenario::Confirmed
@@ -1286,7 +1328,18 @@ async fn serve_marker_acquisition(
             AcquisitionScenario::ForeignAfterUncertainCreate => Some(MarkerScenario::Foreign),
             _ => None,
         };
-        if let Some(observation) = observation {
+        if matches!(scenario, AcquisitionScenario::CancelledVerificationRead) {
+            serve_marker_grant(&listener, &control, 1, 7).await;
+            serve_marker_catalog(&listener, &control, "events", MarkerScenario::Owned, 8).await;
+            stall_marker_inspection(
+                &listener,
+                &control,
+                9,
+                "SHOW CREATE TABLE `events`.__schemalane_lock FORMAT JSON",
+                &cancel,
+            )
+            .await;
+        } else if let Some(observation) = observation {
             serve_marker_observation(&listener, &control, observation, next).await;
         }
     }
@@ -1346,7 +1399,10 @@ async fn marker_acquisition(scenario: AcquisitionScenario) {
         AcquisitionScenario::Unobserved | AcquisitionScenario::ForeignAfterUncertainCreate => {
             assert!(matches!(result, Err(AcquireError::Unconfirmed(_))));
         }
-        AcquisitionScenario::Cancelled => {
+        AcquisitionScenario::Cancelled
+        | AcquisitionScenario::CancelledDuringSettlement
+        | AcquisitionScenario::CancelledPreflightRead
+        | AcquisitionScenario::CancelledVerificationRead => {
             assert!(matches!(result, Err(AcquireError::Cancelled)));
         }
         AcquisitionScenario::StalledSettlement => {
@@ -1406,6 +1462,7 @@ fn marker_acquisition_settles_the_exact_query_after_timeout_or_cancellation() {
     run(async {
         marker_acquisition(AcquisitionScenario::TimedOut).await;
         marker_acquisition(AcquisitionScenario::Cancelled).await;
+        marker_acquisition(AcquisitionScenario::CancelledDuringSettlement).await;
         marker_acquisition(AcquisitionScenario::StalledSettlement).await;
     });
 }
@@ -1459,5 +1516,13 @@ fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
             .await
             .unwrap()
             .unwrap();
+    });
+}
+
+#[test]
+fn marker_acquisition_abandons_stalled_read_only_inspections_on_cancel() {
+    run(async {
+        marker_acquisition(AcquisitionScenario::CancelledPreflightRead).await;
+        marker_acquisition(AcquisitionScenario::CancelledVerificationRead).await;
     });
 }

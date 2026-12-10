@@ -67,13 +67,7 @@ pub(super) async fn acquire_marker<'target>(
     mut bound: BoundTransport<'target>,
     cancel: &CancelToken,
 ) -> Result<HeldMarker<'target>, AcquireError> {
-    if cancel.is_cancelled() {
-        return Err(AcquireError::Cancelled);
-    }
-    match inspect_marker(&mut bound)
-        .await
-        .map_err(AcquireError::Preflight)?
-    {
+    match inspect_until_cancelled(&mut bound, cancel, AcquireError::Preflight).await? {
         CatalogMarker::Absent => {}
         CatalogMarker::Busy { run_id, .. } => {
             return Err(AcquireError::Busy {
@@ -122,17 +116,22 @@ pub(super) async fn acquire_marker<'target>(
 
     // An ambiguous acknowledgement never authorizes a retry. If the create was
     // applied, its unique run comment and table UUID are recoverable on control.
-    let marker = inspect_marker(&mut bound)
-        .await
-        .map_err(AcquireError::Verification)?;
-    if cancel.is_cancelled() {
-        return Err(AcquireError::Cancelled);
-    }
-    match marker {
+    match inspect_until_cancelled(&mut bound, cancel, AcquireError::Verification).await? {
         CatalogMarker::Owned { table_uuid } => Ok(HeldMarker { bound, table_uuid }),
         CatalogMarker::Absent | CatalogMarker::Busy { .. } => match acknowledgement {
             Ok(()) => Err(AcquireError::Lost),
             Err(error) => Err(AcquireError::Unconfirmed(error)),
         },
+    }
+}
+
+async fn inspect_until_cancelled(
+    bound: &mut BoundTransport<'_>,
+    cancel: &CancelToken,
+    on_error: fn(CatalogMarkerError) -> AcquireError,
+) -> Result<CatalogMarker, AcquireError> {
+    match select(pin!(cancel.cancelled()), pin!(inspect_marker(bound))).await {
+        Either::Right((result, _)) if !cancel.is_cancelled() => result.map_err(on_error),
+        _ => Err(AcquireError::Cancelled),
     }
 }
