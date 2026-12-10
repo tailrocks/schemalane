@@ -139,13 +139,12 @@ impl InsertPrefix<'_> {
                         }
                         closers.push(("}", offset));
                     }
-                    closing @ (")" | "]" | "}") => {
+                    closing @ (")" | "]" | "}")
                         if closers
                             .pop()
-                            .is_none_or(|(expected, _)| closing != expected)
-                        {
-                            return Err(InsertPrefixError::UnbalancedDelimiter(offset));
-                        }
+                            .is_none_or(|(expected, _)| closing != expected) =>
+                    {
+                        return Err(InsertPrefixError::UnbalancedDelimiter(offset));
                     }
                     _ => {}
                 }
