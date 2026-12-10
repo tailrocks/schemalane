@@ -98,6 +98,7 @@ and output options.
   - `--defer` and `--defer-unique-indexes` (as for `up`)
 - `schemalane migrate repair`
   - `--format table|json` (default: `table`)
+  - `--confirm yes` (ClickHouse: required, attests that the applied prefix of the unsuccessful migration is reconciled)
 - `schemalane migrate apply-deferred`
   - `--concurrently` (build indexes concurrently)
   - `--parallelism <n>` (number of index builds; default: 1)
@@ -384,7 +385,7 @@ and non-transactional statements in one file is rejected with exit code 7,
 matching Flyway's `mixed=false` default.
 
 ClickHouse SQL migrations are non-transactional. Schemalane splits the file with
-a ClickHouse lexer and checks every statement against a closed allow-list of statement and `ALTER` kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`. It
+a ClickHouse lexer and checks every statement against a closed allow-list of statement and `ALTER` kinds before the file starts. The allow-list and the rules for `SETTINGS` clauses are in the design note. Every request pins synchronous execution settings, including `mutations_sync=1` and `alter_sync=1`. Any `ALTER` can queue a mutation, so the run waits for every `ALTER` to settle before the next statement. It
 confirms an unsuccessful history row before the first statement and confirms
 success after every statement completes. A failed or interrupted file can
 leave an applied prefix. A later `up` may replay an unchanged file declared
@@ -696,7 +697,7 @@ when its unchanged versioned file declares `-- schemalane: repeat-safe` on
 the first nonblank line, the schema and history are reconciled after any
 ambiguous execution, and no later rank exists. The declaration is covered
 by the checksum and promises safe execution from any applied prefix.
-`repair` on ClickHouse acquires the marker and deletes the one trailing unsuccessful row, only when it is the single unsuccessful row and has the highest rank. It synchronously deletes that row, waits for the mutation to settle, rereads the history and releases the marker. It refuses any other history shape, a held marker, or a later rank. It does not change application objects or successful rows and does not undo the applied prefix: the next `up` retries the file from its first statement, so an operator must first reverse or accept that prefix. The design note gives the manual procedure for when `repair` cannot run. A running migration is not a failed one: while a marker is present, `status` reports the trailing unsuccessful row as `InProgress` with the marker's run ID and `validate` exits 1. With no marker the row is `Failed` and `validate` exits 4.
+`repair` on ClickHouse acquires the marker and deletes the one trailing unsuccessful row, only when it is the single unsuccessful row and has the highest rank. It synchronously deletes that row, waits for the mutation to settle, rereads the history and releases the marker. It refuses any other history shape, a held marker, or a later rank. It does not change application objects or successful rows and does not undo the applied prefix. After `repair` the version is pending again and the next `up` runs the file from its first statement, so statements that already ran (`INSERT`, `ALTER … UPDATE`, `DELETE`) would apply twice and `CREATE` statements would fail. The operator must reverse the prefix, or edit the file to remove the statements that already ran; the edit gives the file a new checksum, which is allowed because the version is pending. `repair` requires `--confirm yes` to attest that the prefix is reconciled, and prints the failed row and, when the local file matches the row's checksum, each statement with its ordinal and whether it is safe to run twice. The design note gives the manual procedure for when `repair` cannot run. A running migration is not a failed one: while a marker is present, `status` reports the trailing unsuccessful row as `InProgress` with the marker's run ID and `validate` exits 1. With no marker the row is `Failed` and `validate` exits 4.
 
 ## 7. Status State Model
 
@@ -713,6 +714,7 @@ by the checksum and promises safe execution from any applied prefix.
   - History row exists with `success = false`
 - `InProgress` (ClickHouse only):
   - Trailing history row with `success = false` while the reserved catalog marker exists
+  - Only the trailing row; an unsuccessful row that is not the trailing one is `Failed` even while the marker exists
   - Reports the marker's run ID; a live runner or a stale marker both look like this
 - `Missing`:
   - Successful versioned history row has no corresponding local migration
