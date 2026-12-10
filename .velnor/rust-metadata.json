@@ -27,6 +27,11 @@
               ]
             },
             {
+              "name": "percent-encoding",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
               "name": "pg_query",
               "kind": "normal",
               "manifest": null
@@ -76,6 +81,11 @@
             },
             {
               "name": "tokio-util",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "url",
               "kind": "normal",
               "manifest": null
             },
@@ -521,7 +531,7 @@
     "Cargo.toml": "5df81e5b460b2a9f5bd22e813d9bd2b4dd0d6178c057b08f686dee3e65baf03e",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
     "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
-    "crates/schemalane-core/Cargo.toml": "3c9ee056eaea1776ba023328df6ab3857a0769ad851be97cd355f90e0df2bf98",
+    "crates/schemalane-core/Cargo.toml": "8eeb94812abfa38e21f0880d30942cbe535312d03ff800c37e7b0968c38d6234",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"

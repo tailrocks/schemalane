@@ -2418,6 +2418,7 @@ dependencies = [
  "crc32fast",
  "deadpool-postgres",
  "futures-util",
+ "percent-encoding",
  "pg_query",
  "schemalane-macros",
  "schemalane-version",
@@ -2429,6 +2430,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-util",
+ "url",
 ]
 
 [[package]]
