@@ -3,9 +3,13 @@ mod bootstrap;
 #[cfg(test)]
 mod database_catalog;
 #[cfg(test)]
+mod drop_policy;
+#[cfg(test)]
 mod history_contents;
 #[cfg(test)]
 mod history_definition;
+#[cfg(test)]
+mod insert_policy;
 #[cfg(test)]
 mod marker_catalog;
 #[cfg(test)]
@@ -13,11 +17,17 @@ mod marker_lock;
 #[cfg(test)]
 mod policy;
 #[cfg(test)]
+mod rename_catalog;
+#[cfg(test)]
+mod rename_policy;
+#[cfg(test)]
 mod response;
 #[cfg(test)]
 mod row_policy_catalog;
 #[cfg(test)]
 mod scanner;
+#[cfg(test)]
+mod sql_name;
 mod target;
 #[cfg(test)]
 mod transport;
