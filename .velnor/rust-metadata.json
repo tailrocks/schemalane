@@ -27,6 +27,11 @@
               ]
             },
             {
+              "name": "percent-encoding",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
               "name": "pg_query",
               "kind": "normal",
               "manifest": null
@@ -80,6 +85,53 @@
               "manifest": null
             },
             {
+              "name": "url",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "base64",
+              "kind": "dev",
+              "manifest": null
+            },
+            {
+              "name": "getrandom",
+              "kind": "dev",
+              "manifest": null
+            },
+            {
+              "name": "http-body-util",
+              "kind": "dev",
+              "manifest": null
+            },
+            {
+              "name": "httparse",
+              "kind": "dev",
+              "manifest": null
+            },
+            {
+              "name": "hyper",
+              "kind": "dev",
+              "manifest": null,
+              "features": [
+                "client",
+                "http1"
+              ]
+            },
+            {
+              "name": "hyper-util",
+              "kind": "dev",
+              "manifest": null,
+              "features": [
+                "tokio"
+              ]
+            },
+            {
+              "name": "rustls-platform-verifier",
+              "kind": "dev",
+              "manifest": null
+            },
+            {
               "name": "tempfile",
               "kind": "dev",
               "manifest": null
@@ -98,6 +150,8 @@
               "kind": "dev",
               "manifest": null,
               "features": [
+                "io-util",
+                "net",
                 "rt-multi-thread",
                 "time"
               ]
@@ -106,6 +160,15 @@
               "name": "tokio-postgres",
               "kind": "dev",
               "manifest": null
+            },
+            {
+              "name": "tokio-rustls",
+              "kind": "dev",
+              "manifest": null,
+              "features": [
+                "aws_lc_rs",
+                "tls12"
+              ]
             }
           ],
           "targets": [
@@ -538,10 +601,10 @@
     }
   },
   "manifests": {
-    "Cargo.toml": "5df81e5b460b2a9f5bd22e813d9bd2b4dd0d6178c057b08f686dee3e65baf03e",
+    "Cargo.toml": "f24dc78358f4dcc4fa390b5182018a11899081a7294ecb90a74625d856e7ae2c",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
     "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
-    "crates/schemalane-core/Cargo.toml": "3c9ee056eaea1776ba023328df6ab3857a0769ad851be97cd355f90e0df2bf98",
+    "crates/schemalane-core/Cargo.toml": "37039142a8cacfed06704aef4dfe94e5276bbe874523dfaf1264a246209cde52",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "247fbca9f0aa1dadd8726a9bf625770cbd3a52a2ce4700ab1cfc882ac3b60465",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
