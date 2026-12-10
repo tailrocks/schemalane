@@ -182,8 +182,8 @@ fn check_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
             "fsync_after_insert" | "fsync_part_directory" => {
                 matches!(
                     (*value_kind, *value),
-                    (Number, "1") | (Word, "true") | (StringLiteral, "'1'" | "'true'")
-                )
+                    (Number, "1") | (Word, "true") | (StringLiteral, "'1'")
+                ) || (*value_kind == StringLiteral && value.eq_ignore_ascii_case("'true'"))
             }
             "min_rows_to_fsync_after_merge" => matches!(
                 (*value_kind, *value),
@@ -275,6 +275,29 @@ mod tests {
                 "history table",
             ),
             Err(HistoryDefinitionError::Uuid),
+        ));
+    }
+
+    #[test]
+    fn accepts_quoted_true_case_variants_only_for_boolean_durability_settings() {
+        let valid = definition()
+            .replace("fsync_after_insert = 1", "fsync_after_insert = 'TRUE'")
+            .replace("fsync_part_directory = 1", "fsync_part_directory = 'TrUe'");
+        assert!(parse_history_definition(&valid, "e`v", "history table").is_ok());
+        for literal in ["'trueish'", "'true '", "'FALSE'"] {
+            let invalid = valid.replace("'TRUE'", literal);
+            assert!(matches!(
+                parse_history_definition(&invalid, "e`v", "history table"),
+                Err(HistoryDefinitionError::Settings),
+            ));
+        }
+        let invalid = valid.replace(
+            "min_rows_to_fsync_after_merge = 1",
+            "min_rows_to_fsync_after_merge = 'TRUE'",
+        );
+        assert!(matches!(
+            parse_history_definition(&invalid, "e`v", "history table"),
+            Err(HistoryDefinitionError::Settings),
         ));
     }
 
