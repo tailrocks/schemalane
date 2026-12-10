@@ -2443,6 +2443,15 @@ async fn keys_still_eligible(
     classified: &super::classify::Classified,
     target: KeyTarget<'_>,
 ) -> Result<bool, SchemalaneError> {
+    if classified
+        .deferred
+        .iter()
+        .filter(|entry| entry.kind == DeferredKind::PrimaryKey)
+        .nth(1)
+        .is_some()
+    {
+        return Ok(false);
+    }
     let version = server_version_num(client).await?;
     let mut defined_types = Vec::new();
     let mut existing_columns = Vec::new();
