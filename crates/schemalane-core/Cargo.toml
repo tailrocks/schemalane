@@ -21,6 +21,7 @@ path = "src/lib.rs"
 crc32fast = "1.5.0"
 deadpool-postgres = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+percent-encoding = "2.3.2"
 schemalane-macros = { workspace = true }
 schemalane-version = { workspace = true }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -30,9 +31,18 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-postgres = { workspace = true }
 tokio-util = { workspace = true }
+url = "2.5.9"
 
 [dev-dependencies]
+base64 = { workspace = true }
+getrandom = { workspace = true }
+http-body-util = { workspace = true }
+httparse = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+tokio-rustls = { workspace = true }
 tempfile = "=3.27.0"
 testcontainers = { version = "=0.28.0", default-features = false, features = ["blocking", "aws-lc-rs"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
 tokio-postgres = { workspace = true }
