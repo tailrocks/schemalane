@@ -1,6 +1,6 @@
 # Generator input for velnor-gen. Run `velnor-gen --root . generate` after a change.
 # The repository is public: every job runs on a GitHub-hosted runner.
-runner = "ubuntu-latest"
+runner = "ubuntu-26.04"
 hosted = true
 required_check = "Required"
 default_branch = "main"
@@ -31,5 +31,13 @@ kind = "mise-task"
 id = "postgres-integration"
 name = "PostgreSQL integration"
 task = "test-integration"
+timeout_minutes = 30
+inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]
+
+[[lint]]
+kind = "mise-task"
+id = "trybuild"
+name = "trybuild compile-fail"
+task = "test-trybuild"
 timeout_minutes = 30
 inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]

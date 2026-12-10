@@ -1,4 +1,4 @@
-min_version = "2026.11.10"
+min_version = "2026.12.5"
 
 [tools]
 hk = "2.16.0"
@@ -12,7 +12,7 @@ rust = { version = "1.100.1", profile = "minimal", components = [
   "aarch64-unknown-linux-gnu",
   "x86_64-unknown-linux-gnu",
 ], mr_boxington = true }
-mr-boxington = "1.32.0"
+mr-boxington = "2.0.1"
 cargo-binstall = "1.29.0"
 cargo-deny = { version = "0.22.3", os = ["linux/arm64", "linux/x64", "macos/arm64", "windows/x64"] }
 rumdl = "v0.4.1"
@@ -26,8 +26,8 @@ shellcheck = "0.12.0"
 # release assets are selected with a common matching pattern.
 # Update this version and run `velnor-gen pin-helper <version>` to keep it in
 # sync with .velnor/rust-ci.lock.
-"github:tailrocks/velnor-new" = { version = "tools-v0.1.116", os = ["linux"], matching = "velnor-gen-" }
-"cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:5e3c38d6eca734106e0f2b0e677f9191be26c012", crate = "velnor-gen", os = ["macos"] }
+"github:tailrocks/velnor-new" = { version = "tools-v0.1.126", os = ["linux"], matching = "velnor-gen-" }
+"cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:a9c2264ef598f31626bd4043dd04e09bcbe15a2a", crate = "velnor-gen", os = ["macos"] }
 # pg_query (the SQL parser behind schemalane) needs a system protoc
 protoc = "37.0"
 
@@ -45,12 +45,16 @@ description = "Build the Rust workspace test graph"
 run = "cargo nextest list --workspace --all-targets --profile ci --list-type binaries-only --locked"
 
 [tasks.test]
-description = "Test the Rust workspace (the PostgreSQL integration tests are #[ignore]d; see test-integration)"
+description = "Test the Rust workspace (the PostgreSQL integration tests and the trybuild compile-fail test are #[ignore]d; see test-integration and test-trybuild)"
 run = "cargo nextest run --workspace --all-targets --profile ci --no-tests=fail --locked"
 
 [tasks.test-integration]
 description = "Run the PostgreSQL integration tests (needs a Docker daemon; testcontainers starts a disposable Postgres per test)"
 run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only"
+
+[tasks.test-trybuild]
+description = "Run the trybuild compile-fail test (it spawns its own cargo into target/tests/trybuild, so CI runs it outside the audited nextest lane)"
+run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-macros --test trybuild --profile ci --locked --run-ignored ignored-only --no-tests=fail"
 
 [tasks.lint]
 description = "Lint the Rust workspace"
