@@ -2446,6 +2446,13 @@ async fn keys_still_eligible(
     let version = server_version_num(client).await?;
     let mut defined_types = Vec::new();
     let mut existing_columns = Vec::new();
+    let explicit_not_null_name = version >= 180_000
+        && classified.deferred.iter().any(|entry| {
+            entry
+                .object_name
+                .as_deref()
+                .is_some_and(super::names::may_be_not_null_name)
+        });
     for entry in classified
         .deferred
         .iter()
@@ -2460,6 +2467,11 @@ async fn keys_still_eligible(
                 return Ok(false);
             };
             if let Some(column) = target.defined.iter().find(|column| column.colname == name) {
+                // A native PK can allocate a named NOT NULL on the new column
+                // before checking key names. Preserve that check inside the DDL.
+                if explicit_not_null_name && entry.kind == DeferredKind::PrimaryKey {
+                    return Ok(false);
+                }
                 let Some(type_name) = defined_key_column_type(column) else {
                     return Ok(false);
                 };

@@ -4355,6 +4355,8 @@ fn deferral_preserves_native_rejection_of_incompatible_key_attributes() -> TestR
         "CREATE TABLE t (id int CHECK (id > 0) UNIQUE NOT ENFORCED);",
         "CREATE TABLE t (base int);
          ALTER TABLE t ADD COLUMN id int NOT NULL NO INHERIT PRIMARY KEY;",
+        "CREATE TABLE t (base int);
+         ALTER TABLE t ADD COLUMN id int CONSTRAINT t_id_not_null PRIMARY KEY;",
     ] {
         let (_temp, dir) = migrations(&[("V1__invalid_key.sql", sql)])?;
         runtime.block_on(async {
