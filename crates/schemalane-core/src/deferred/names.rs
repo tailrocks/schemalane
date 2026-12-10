@@ -263,6 +263,12 @@ fn choose_name(
     choose_with(name1, name2, label, |name| blocked.contains(name))
 }
 
+/// PostgreSQL leaves the full generated label and any collision suffix intact.
+pub(super) fn may_be_not_null_name(name: &str) -> bool {
+    name.rsplit_once("_not_null")
+        .is_some_and(|(_, suffix)| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 fn choose_with(
     name1: &str,
     name2: Option<&str>,
