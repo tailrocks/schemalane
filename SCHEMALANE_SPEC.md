@@ -549,7 +549,7 @@ wait for the configured deadline.
 
 ### 5.2 ClickHouse
 
-ClickHouse `up`, `fresh` and `repair` require a database-wide, durable catalog marker.
+ClickHouse `up`, `fresh` and `repair` require a database-wide, on-disk catalog marker.
 Only a runner that successfully creates and verifies the reserved marker may
 write. It holds the marker across the entire operation, regardless of the
 configured history table. It drops the marker once every submitted write has
@@ -561,8 +561,8 @@ Changing the endpoint cannot change the configured UUID. A server replacement
 requires fencing and state reconciliation before an operator changes the UUID.
 The backend also refuses a
 target database that is not Atomic and any replicated history or marker table.
-Stale markers are never expired
-or stolen automatically. See the [ClickHouse design](plans/designs/clickhouse.md).
+Stale markers are never expired or stolen automatically. After host or storage
+failure, reconcile the catalog and history before re-enabling migration jobs. See the [ClickHouse design](plans/designs/clickhouse.md).
 
 ## 6. History Table (Flyway-Compatible)
 
