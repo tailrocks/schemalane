@@ -119,10 +119,7 @@ pub(super) async fn inspect_marker(
         // The interpreter can fail before registering the response's query-ID header.
         // Only this one-shot probe can admit that early exception. A direct EXISTS
         // corroborates that 390 did not come from an attached storage metadata failure.
-        if response.status != 500
-            || response.exception_code != Some(b"390".as_slice())
-            || response.query_id.is_some_and(|echo| echo != id.as_str())
-        {
+        if !response.reports_missing_definition(&id) {
             return Err(CatalogMarkerError::Collision);
         }
         let exists = bound.prepare_checked(RequestClass::Control, 0)?;

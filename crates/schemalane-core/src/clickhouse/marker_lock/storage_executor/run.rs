@@ -4,13 +4,17 @@ use std::{
 };
 
 use super::super::{
-    AcquireError, CompletedReleaseError, HeldMarker, LockedHistoryError, RecordSuccessError,
-    ReleaseError, acquire_releasable_marker,
+    AcquireError, CompletedReleaseError, HeldMarker, HistoryInitializationError,
+    LockedHistoryError, ProtocolUuid, RecordSuccessError, ReleaseError, VerifiedMigration,
+    acquire_releasable_marker,
 };
-use super::{MigrationHistoryEntry, PendingStorageWrites, StorageWriteError};
+use super::{MigrationHistoryEntry, PendingStorageWrites, StorageWrite, StorageWriteError};
 use crate::{
     CancelToken, SchemalaneError,
-    clickhouse::{history_contents::HistoryRecord, transport::BoundTransport},
+    clickhouse::{
+        history_contents::{HistoryRecord, HistorySnapshot},
+        transport::{BoundTransport, TransportError},
+    },
     discovery::{DiscoveredMigration, MigrationSource, MigrationType},
     filename::ParsedVersion,
     history::HistoryRow,
@@ -24,6 +28,8 @@ pub(in crate::clickhouse) enum StorageUpError {
     Acquire(#[from] AcquireError),
     #[error(transparent)]
     History(#[from] LockedHistoryError),
+    #[error(transparent)]
+    Initialization(#[from] HistoryInitializationError),
     #[error(transparent)]
     Selection(#[from] SchemalaneError),
     #[error(transparent)]
@@ -71,7 +77,7 @@ impl SelectedFile<'_> {
     }
 }
 
-/// Run selected versioned SQL against an already provisioned, checked history table.
+/// Run selected versioned SQL against the verified history table, initializing it when absent.
 /// Any unsuccessful history still requires reconciliation before this path can run.
 pub(in crate::clickhouse) async fn run_storage_up(
     bound: BoundTransport<'_>,
@@ -83,29 +89,40 @@ pub(in crate::clickhouse) async fn run_storage_up(
 ) -> Result<usize, StorageUpError> {
     let files = local_sql_files(migrations)?;
     let mut marker = acquire_releasable_marker(bound, cancel).await?;
-    let result = async {
-        let snapshot = marker.read_history_snapshot(history, cancel).await?;
-        let selected = select_pending_files(files, migrations, snapshot.rows())?;
-        let statements = if let Some(first) = selected.first() {
-            let entry = first.history_entry(installed_by, installed_on_ms);
-            marker
-                .plan_local_storage_migration(first.source, history, &entry, cancel)
-                .await?
-        } else {
-            Vec::new()
-        };
-        Ok::<_, StorageUpError>((snapshot, selected, statements))
-    }
+    let staged = stage_first_file(
+        &mut marker,
+        files,
+        migrations,
+        history,
+        installed_by,
+        installed_on_ms,
+        cancel,
+    )
     .await;
-    let (snapshot, selected, statements) = match result {
+    let StagedRun {
+        history: history_start,
+        selected,
+        statements,
+    } = match staged {
         Ok(ready) => ready,
         Err(failure) => {
             return Err(release_after_read_only_failure(marker, failure, cancel).await);
         }
     };
 
+    let (snapshot, initialized) = match history_start {
+        HistoryStart::Existing(snapshot) => (snapshot, false),
+        HistoryStart::Missing(uuid) => (
+            marker.initialize_history(history, &uuid, cancel).await?,
+            true,
+        ),
+    };
     let Some((first, remaining)) = selected.split_first() else {
-        marker.release_unused(cancel).await?;
+        if initialized {
+            marker.release_after_history_initialization(cancel).await?;
+        } else {
+            marker.release_unused(cancel).await?;
+        }
         return Ok(0);
     };
     let start = Instant::now();
@@ -113,6 +130,18 @@ pub(in crate::clickhouse) async fn run_storage_up(
         Ok(before) => before,
         Err(error) => {
             let failure = StorageWriteError::Durability(error).into();
+            if initialized {
+                if cancel.is_cancelled() {
+                    return Err(failure);
+                }
+                return match marker.release_after_history_initialization(cancel).await {
+                    Ok(()) => Err(failure),
+                    Err(cleanup) => Err(StorageUpError::CleanupCompleted {
+                        failure: Box::new(failure),
+                        cleanup,
+                    }),
+                };
+            }
             return Err(release_after_read_only_failure(marker, failure, cancel).await);
         }
     };
@@ -132,12 +161,32 @@ pub(in crate::clickhouse) async fn run_storage_up(
         pending,
         statements,
     };
-    let mut completed = pending
+    let completed = pending
         .execute(cancel)
         .await?
         .record_success(start.elapsed(), cancel)
         .await?;
 
+    apply_remaining_files(
+        completed,
+        remaining,
+        history,
+        installed_by,
+        installed_on_ms,
+        cancel,
+    )
+    .await?;
+    Ok(selected.len())
+}
+
+async fn apply_remaining_files(
+    mut completed: VerifiedMigration<'_>,
+    remaining: &[SelectedFile<'_>],
+    history: &str,
+    installed_by: &str,
+    installed_on_ms: i64,
+    cancel: &CancelToken,
+) -> Result<(), StorageUpError> {
     for next in remaining {
         let entry = next.history_entry(installed_by, installed_on_ms);
         let statements = match completed
@@ -172,7 +221,59 @@ pub(in crate::clickhouse) async fn run_storage_up(
             .await?;
     }
     completed.release(cancel).await?;
-    Ok(selected.len())
+    Ok(())
+}
+
+enum HistoryStart {
+    Existing(HistorySnapshot),
+    Missing(ProtocolUuid),
+}
+
+struct StagedRun<'sql> {
+    history: HistoryStart,
+    selected: Vec<SelectedFile<'sql>>,
+    statements: Vec<StorageWrite<'sql>>,
+}
+
+async fn stage_first_file<'sql>(
+    marker: &mut HeldMarker<'_>,
+    files: Vec<SelectedFile<'sql>>,
+    migrations: &[DiscoveredMigration],
+    history: &str,
+    installed_by: &str,
+    installed_on_ms: i64,
+    cancel: &CancelToken,
+) -> Result<StagedRun<'sql>, StorageUpError> {
+    let snapshot = match marker.read_history_snapshot(history, cancel).await {
+        Ok(snapshot) => Some(snapshot),
+        Err(LockedHistoryError::Read(TransportError::HistoryMissing)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let rows = snapshot
+        .as_ref()
+        .map_or_else(|| &[][..], HistorySnapshot::rows);
+    let selected = select_pending_files(files, migrations, rows)?;
+    let statements = if let Some(first) = selected.first() {
+        let entry = first.history_entry(installed_by, installed_on_ms);
+        marker
+            .plan_local_storage_migration(first.source, history, &entry, cancel)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let history = match snapshot {
+        Some(snapshot) => HistoryStart::Existing(snapshot),
+        None => HistoryStart::Missing(
+            marker
+                .preflight_history_initialization(history, !selected.is_empty(), cancel)
+                .await?,
+        ),
+    };
+    Ok(StagedRun {
+        history,
+        selected,
+        statements,
+    })
 }
 
 async fn release_after_read_only_failure(

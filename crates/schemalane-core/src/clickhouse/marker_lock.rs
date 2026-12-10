@@ -1,6 +1,8 @@
+mod history_initialization;
 mod storage_executor;
 
 #[cfg(test)]
+pub(super) use history_initialization::HistoryInitializationError;
 pub(super) use storage_executor::{StorageUpError, StorageWriteError, run_storage_up};
 
 use std::pin::pin;

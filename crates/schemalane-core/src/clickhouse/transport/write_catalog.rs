@@ -4,8 +4,7 @@ use serde::Deserialize;
 use tokio::time::timeout;
 
 use super::{
-    BoundTransport, CatalogGrant, CheckedPost, CreateDefinition, HistoryIdentity,
-    LiveHistoryColumn, TransportError,
+    BoundTransport, CatalogGrant, CheckedPost, CreateDefinition, LiveHistoryColumn, TransportError,
 };
 use crate::clickhouse::{
     bootstrap::{ProtocolUuid, RequestClass},
@@ -98,13 +97,7 @@ impl<'target> BoundTransport<'target> {
                 ("dependencies_database", "Array(String)"),
                 ("dependencies_table", "Array(String)"),
             ])?;
-            let detached = format!(
-                "SELECT toString(uuid) AS table_uuid FROM system.detached_tables \
-                 WHERE database = currentDatabase() AND table = '{literal}' FORMAT JSON"
-            );
-            let (response, id) = self.prepare_checked(RequestClass::Control, ordinal)?
-                .send_once(&detached).await?;
-            if !response.completed().read_rows::<HistoryIdentity>(&id, &[("table_uuid", "String")])?.is_empty() {
+            if self.has_detached_table(target, ordinal).await? {
                 return Err(TransportError::WriteCatalogTarget);
             }
 

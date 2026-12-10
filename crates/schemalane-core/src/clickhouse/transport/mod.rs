@@ -97,6 +97,12 @@ pub(super) enum TransportError {
     WriteCatalogTarget,
     #[error("expected one direct ClickHouse history definition")]
     HistoryDefinitionCount,
+    #[error("the configured ClickHouse history table is absent")]
+    HistoryMissing,
+    #[error(
+        "the configured ClickHouse history name is attached, detached, or its absence is unconfirmed"
+    )]
+    HistoryVacancy,
     #[error(transparent)]
     HistoryDefinition(#[from] HistoryDefinitionError),
     #[error(transparent)]
@@ -512,6 +518,11 @@ impl<'target> BoundTransport<'target> {
         );
         let control = self.prepare_show_create(ordinal)?;
         let (response, id) = control.send(&sql).await?;
+        let completed = response.completed();
+        if completed.reports_missing_definition(&id) {
+            self.prove_history_vacancy(history, ordinal).await?;
+            return Err(TransportError::HistoryMissing);
+        }
         let definitions = response
             .completed()
             .read_rows::<CreateDefinition>(&id, &[("statement", "String")])?;
@@ -523,6 +534,59 @@ impl<'target> BoundTransport<'target> {
             &database,
             history,
         )?)
+    }
+
+    async fn prove_history_vacancy(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        self.require_no_system_row_policies(ordinal).await?;
+        let qualified = format!("{}.{}", backquoted(self.database()), backquoted(history));
+        let exists = format!("EXISTS TABLE {qualified} FORMAT JSON");
+        let (response, id) = self
+            .prepare_checked(RequestClass::Control, ordinal)?
+            .send_once(&exists)
+            .await?;
+        let rows = response
+            .completed()
+            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+        if !matches!(rows.as_slice(), [CatalogGrant { result: 0 }])
+            || self.has_detached_table(history, ordinal).await?
+        {
+            return Err(TransportError::HistoryVacancy);
+        }
+        Ok(())
+    }
+
+    async fn has_detached_table(
+        &mut self,
+        table: &str,
+        ordinal: u32,
+    ) -> Result<bool, TransportError> {
+        let literal = table.replace('\\', "\\\\").replace('\'', "\\\'");
+        let sql = format!(
+            "SELECT toString(uuid) AS table_uuid FROM system.detached_tables \
+             WHERE database = currentDatabase() AND table = '{literal}' FORMAT JSON"
+        );
+        let (response, id) = self
+            .prepare_checked(RequestClass::Control, ordinal)?
+            .send_once(&sql)
+            .await?;
+        let rows = response
+            .completed()
+            .read_rows::<HistoryIdentity>(&id, &[("table_uuid", "String")])?;
+        Ok(!rows.is_empty())
+    }
+
+    pub(super) async fn require_history_create_grants(
+        &mut self,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let qualification = format!("{}.{}", backquoted(self.database()), backquoted(history));
+        let sql = format!("CHECK GRANT CREATE TABLE ON {qualification}, TABLE ENGINE ON MergeTree");
+        self.verify_history_write_grants(&sql, ordinal).await
     }
 
     /// Corroborate the persisted definition with live storage metadata.
@@ -818,7 +882,10 @@ impl<'target> BoundTransport<'target> {
         }
     }
 
-    async fn require_eager_atomic_database(&mut self, ordinal: u32) -> Result<(), TransportError> {
+    pub(super) async fn require_eager_atomic_database(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
         let sql = format!(
             "SHOW CREATE DATABASE {} FORMAT JSON",
             backquoted(self.database())
@@ -1082,7 +1149,7 @@ fn session_timeout(
         .ok_or(TransportError::TimeoutConfig)
 }
 
-fn random_uuid() -> Result<ProtocolUuid, TransportError> {
+pub(super) fn random_uuid() -> Result<ProtocolUuid, TransportError> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| TransportError::Entropy)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

@@ -1945,9 +1945,10 @@ async fn serve_mutation_database_definition(
     send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
 }
 
-enum MutationInventory {
+enum MutationInventory<'a> {
     ChangesOnly,
     WithHistory { changes_present: bool },
+    InitializedHistory(&'a str),
 }
 
 async fn serve_live_mutation_inventory(
@@ -1955,7 +1956,7 @@ async fn serve_live_mutation_inventory(
     control: &str,
     probe: MutationProbe,
     sequence: u32,
-    objects: MutationInventory,
+    objects: MutationInventory<'_>,
 ) -> bool {
     use serde_json::json;
 
@@ -1978,10 +1979,13 @@ async fn serve_live_mutation_inventory(
         _ => "MergeTree",
     };
     let mut rows = Vec::new();
-    if matches!(objects, MutationInventory::WithHistory { .. }) {
-        rows.push(
-            json!({"table_name": "history", "engine": "MergeTree", "table_uuid": OTHER_MARKER_RUN}),
-        );
+    let history_uuid = match objects {
+        MutationInventory::WithHistory { .. } => Some(OTHER_MARKER_RUN),
+        MutationInventory::InitializedHistory(uuid) => Some(uuid),
+        MutationInventory::ChangesOnly => None,
+    };
+    if let Some(uuid) = history_uuid {
+        rows.push(json!({"table_name": "history", "engine": "MergeTree", "table_uuid": uuid}));
     }
     if matches!(
         objects,
@@ -3366,19 +3370,31 @@ async fn serve_pending_history_snapshot(
     probe: PendingInsertProbe,
     row_state: HistoryFixtureRow,
 ) {
+    serve_history_snapshot_at_uuid(listener, control, start, probe, row_state, OTHER_MARKER_RUN)
+        .await;
+}
+
+async fn serve_history_snapshot_at_uuid(
+    listener: &TcpListener,
+    control: &str,
+    start: u32,
+    probe: PendingInsertProbe,
+    row_state: HistoryFixtureRow,
+    history_uuid: &str,
+) {
     use serde_json::{Value, json};
 
     serve_marker_observation(listener, control, MarkerScenario::Owned, start).await;
-    serve_write_history_observation(listener, control, start + 3, OTHER_MARKER_RUN, true).await;
+    serve_write_history_observation(listener, control, start + 3, history_uuid, true).await;
     let (mut socket, _, wrong_uuid) = read_history_uuid_request(listener, control, start + 9).await;
-    assert_ne!(wrong_uuid, OTHER_MARKER_RUN);
+    assert_ne!(wrong_uuid, history_uuid);
     socket.write_all(
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 60\r\n\r\n"
     ).await.unwrap();
     socket.shutdown().await.unwrap();
     let (mut socket, query_id, uuid) =
         read_history_uuid_request(listener, control, start + 10).await;
-    assert_eq!(uuid, OTHER_MARKER_RUN);
+    assert_eq!(uuid, history_uuid);
     let mut envelope: Value =
         serde_json::from_str(&history_content_envelope(HistoryContentsProbe::Empty)).unwrap();
     if let PendingInsertProbe::SecondStorageFile { changed_previous } = probe {
@@ -3409,7 +3425,7 @@ async fn serve_pending_history_snapshot(
     let proof = json!({
         "meta": [{"name": "table_uuid", "type": "String"}],
         "rows": 1,
-        "data": [{"table_uuid": OTHER_MARKER_RUN}],
+        "data": [{"table_uuid": history_uuid}],
     });
     serve_history_durability_read(
         listener, control, start + 11,
@@ -5673,5 +5689,291 @@ fn checked_storage_up_preserves_marker_on_read_only_cancellation() {
         storage_up_selection(StorageUpProbe::CancelBeforeRelease).await;
         storage_up_selection(StorageUpProbe::CancelAfterSuccess).await;
         storage_up_selection(StorageUpProbe::CancelDuringPreflight).await;
+    });
+}
+
+#[derive(Clone, Copy)]
+enum HistoryInitProbe {
+    Confirmed,
+    Detached,
+    LostAcknowledgment,
+    WrongUuid,
+}
+
+async fn serve_history_vacancy(listener: &TcpListener, control: &str, detached: bool) {
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 11).await;
+    let policy = r#"{"meta":[{"name":"CREATE ROW POLICIES ON events.*","type":"String"}],"rows":0,"data":[]}"#;
+    serve_history_durability_read(
+        listener,
+        control,
+        14,
+        "SHOW CREATE ROW POLICIES ON `events`.*",
+        policy,
+    )
+    .await;
+    serve_history_durability_read(
+        listener,
+        control,
+        15,
+        "CHECK GRANT SELECT, SHOW TABLES, SHOW COLUMNS ON `events`.`history`",
+        &grant_response(1),
+    )
+    .await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert!(parameters["query_id"].ends_with("-c16"));
+    assert_eq!(sql, b"SHOW CREATE TABLE `events`.`history` FORMAT JSON");
+    socket.write_all(
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-ClickHouse-Exception-Code: 390\r\n\r\n",
+    ).await.unwrap();
+    socket.shutdown().await.unwrap();
+
+    serve_system_policy_probe(listener, control, 17, PolicyProbe::Empty).await;
+    serve_history_durability_read(
+        listener,
+        control,
+        18,
+        "EXISTS TABLE `events`.`history` FORMAT JSON",
+        &grant_response(0),
+    )
+    .await;
+    let rows = if detached {
+        vec![serde_json::json!({"table_uuid": OTHER_MARKER_RUN})]
+    } else {
+        Vec::new()
+    };
+    let detached_response = serde_json::json!({
+        "meta": [{"name": "table_uuid", "type": "String"}],
+        "rows": rows.len(),
+        "data": rows,
+    });
+    serve_history_durability_read(
+        listener, control, 19,
+        "SELECT toString(uuid) AS table_uuid FROM system.detached_tables WHERE database = currentDatabase() AND table = 'history' FORMAT JSON",
+        &detached_response.to_string(),
+    ).await;
+}
+
+async fn serve_initialize_history(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    probe: HistoryInitProbe,
+) -> Option<u32> {
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 20).await;
+    serve_history_durability_read(
+        listener,
+        control,
+        21,
+        "CHECK GRANT CREATE TABLE ON `events`.`history`, TABLE ENGINE ON MergeTree",
+        &grant_response(1),
+    )
+    .await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 22).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["create_if_not_exists"], "0");
+    assert_eq!(parameters["data_type_default_nullable"], "0");
+    assert_eq!(parameters["fsync_metadata"], "1");
+    let query_id = &parameters["query_id"];
+    assert!(query_id.ends_with("-w2"));
+    let sql = std::str::from_utf8(&sql).unwrap();
+    let (uuid, ddl) = sql
+        .strip_prefix("CREATE TABLE `events`.`history` UUID '")
+        .unwrap()
+        .split_once("' ")
+        .unwrap();
+    ProtocolUuid::parse(uuid).unwrap();
+    assert_eq!(
+        ddl,
+        "(installed_rank Int32, version Nullable(String), description String, type String, \
+         script String, checksum Nullable(Int32), installed_by String, \
+         installed_on DateTime64(3, 'UTC') DEFAULT now64(3), execution_time Int32, success Bool\
+         ) ENGINE = MergeTree ORDER BY installed_rank SETTINGS fsync_after_insert = 1, \
+         fsync_part_directory = 1, min_rows_to_fsync_after_merge = 1, \
+         number_of_free_entries_in_pool_to_execute_mutation = 0",
+    );
+    if matches!(probe, HistoryInitProbe::LostAcknowledgment) {
+        socket.shutdown().await.unwrap();
+        serve_marker_settlement(
+            listener,
+            control,
+            query_id,
+            AcquisitionScenario::LostAcknowledgement,
+            &CancelToken::new(),
+            25,
+        )
+        .await;
+        return None;
+    }
+    send_ok(&mut socket, query_id, "").await;
+    let observed = if matches!(probe, HistoryInitProbe::WrongUuid) {
+        OTHER_MARKER_RUN
+    } else {
+        uuid
+    };
+    serve_history_snapshot_at_uuid(
+        listener,
+        control,
+        25,
+        PendingInsertProbe::Confirmed,
+        HistoryFixtureRow::Absent,
+        observed,
+    )
+    .await;
+    if matches!(probe, HistoryInitProbe::WrongUuid) {
+        return None;
+    }
+    serve_history_initialization_settlement(listener, control, query_id, uuid).await;
+    Some(44)
+}
+
+async fn serve_history_initialization_settlement(
+    listener: &TcpListener,
+    control: &str,
+    query_id: &str,
+    uuid: &str,
+) {
+    serve_system_policy_probe(listener, control, 37, PolicyProbe::Empty).await;
+    serve_mutation_database_definition(listener, control, MutationProbe::Empty, 38).await;
+    serve_history_durability_read(
+        listener,
+        control,
+        39,
+        "CHECK GRANT SHOW TABLES ON `events`.*",
+        &grant_response(1),
+    )
+    .await;
+    serve_live_mutation_inventory(
+        listener,
+        control,
+        MutationProbe::Empty,
+        40,
+        MutationInventory::InitializedHistory(uuid),
+    )
+    .await;
+    serve_pending_mutation_rows(listener, control, MutationProbe::Empty, 41).await;
+    serve_system_policy_probe(listener, control, 42, PolicyProbe::Empty).await;
+    let prefix = query_id.trim_end_matches(|character: char| character.is_ascii_digit());
+    let sql = format!(
+        "SELECT toString(count()) AS active_work FROM system.processes \
+         WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+    );
+    let idle = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
+    serve_history_durability_read(listener, control, 43, &sql, idle).await;
+}
+
+async fn serve_storage_up_history_initialization(listener: TcpListener, probe: HistoryInitProbe) {
+    let [work, control] = serve_bootstrap(&listener, 5).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+    serve_history_durability_read(
+        &listener,
+        &control,
+        7,
+        "CHECK GRANT DROP TABLE ON `events`.__schemalane_lock",
+        &grant_response(1),
+    )
+    .await;
+    serve_marker_create(
+        &listener,
+        &work,
+        AcquisitionScenario::Confirmed,
+        &CancelToken::new(),
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 8).await;
+
+    let detached = matches!(probe, HistoryInitProbe::Detached);
+    serve_history_vacancy(&listener, &control, detached).await;
+    let release = if detached {
+        Some((20, 2))
+    } else {
+        serve_initialize_history(&listener, &work, &control, probe)
+            .await
+            .map(|sequence| (sequence, 3))
+    };
+    if let Some((sequence, work_sequence)) = release {
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, sequence).await;
+        serve_marker_drop(
+            &listener,
+            &work,
+            MarkerReleaseScenario::Removed,
+            work_sequence,
+        )
+        .await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Absent, sequence + 3).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn storage_up_history_initialization(probe: HistoryInitProbe) {
+    use crate::clickhouse::marker_lock::{
+        HistoryInitializationError, LockedHistoryError, StorageUpError, run_storage_up,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_storage_up_history_initialization(listener, probe));
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let result = run_storage_up(bound, &[], "history", "runner", 725, &CancelToken::new()).await;
+    match probe {
+        HistoryInitProbe::Confirmed => assert_eq!(result.unwrap(), 0),
+        HistoryInitProbe::Detached => assert!(matches!(
+            result,
+            Err(StorageUpError::History(LockedHistoryError::Read(
+                TransportError::HistoryVacancy
+            ))),
+        )),
+        HistoryInitProbe::LostAcknowledgment => assert!(matches!(
+            result,
+            Err(StorageUpError::Initialization(
+                HistoryInitializationError::Write(_)
+            )),
+        )),
+        HistoryInitProbe::WrongUuid => assert!(matches!(
+            result,
+            Err(StorageUpError::Initialization(
+                HistoryInitializationError::UnexpectedTable
+            )),
+        )),
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn checked_storage_up_initializes_only_a_proven_vacant_history_name() {
+    run(async {
+        for probe in [
+            HistoryInitProbe::Confirmed,
+            HistoryInitProbe::Detached,
+            HistoryInitProbe::LostAcknowledgment,
+            HistoryInitProbe::WrongUuid,
+        ] {
+            storage_up_history_initialization(probe).await;
+        }
     });
 }
