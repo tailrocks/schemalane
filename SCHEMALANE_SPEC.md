@@ -23,7 +23,7 @@ Schemalane v1 is a forward-only migration toolkit for PostgreSQL and single-node
   - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
 - PostgreSQL uses tokio-postgres and supports all the formats, modes and commands listed above.
-- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Each command opens work and control HTTP sessions on the same server. It checks `SELECT version(), serverUUID()` in both and refuses a UUID mismatch or a version outside 26.8 LTS (`26.8.x`) before any write. Every later request requires its verified session. Clusters, replicated databases, and routing across server processes are unsupported. User tables use only local table engines from a closed list. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
+- ClickHouse uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate`, `repair` and `fresh` on one provisioned single-node server whose target database uses the Atomic engine. Each command checks `SELECT version(), serverUUID()` in its work and control HTTP sessions. It requires both sessions to match the configured server UUID and a version in 26.8 LTS (`26.8.x`) before any write. Every later request requires its verified session. Clusters, replicated databases, and routing across server processes are unsupported. User tables use only local table engines from a closed list. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
 
 ### 1.2 Out of Scope (v1)
 
@@ -52,6 +52,7 @@ Schemalane CLI namespace:
 
 - `-d, --migration-dir <path>` (env: `MIGRATION_DIR`, default: `./migration`)
 - `--database-url <URL>` (backend selected by scheme)
+- `--clickhouse-server-uuid <uuid>` (required for ClickHouse, rejected for PostgreSQL)
 - `--schema <schema_name>` (PostgreSQL only, default: `public`)
 - `--history-table <name>` (default: `flyway_schema_history`)
 - `--installed-by <name>` (default: current DB user)
@@ -73,6 +74,10 @@ or `clickhouse+http://…`. The database path selects the target and the default
 database for statements. HTTPS verifies the certificate and host name with the
 system trust store. Plain HTTP is intended for loopback and isolated tests.
 When the URL has no port, HTTPS uses 8443 and HTTP uses 8123.
+Take the expected server UUID from deployment configuration established through
+a trusted administrative connection. Keep the same UUID across retries and
+runners for the target database. Schemalane never learns a new UUID from the
+migration endpoint.
 ClickHouse rejects explicit PostgreSQL schema, lock, delegation and deferral
 options before writing. It supports the common history name, installed-by
 and output options.
@@ -548,7 +553,10 @@ configured history table. It drops the marker once every submitted write has
 a confirmed outcome and the run has settled. Cancellation or ambiguous writes
 leave the marker for operator reconciliation. Every write, including release,
 requires the verified work session. The marker records the run ID and
-`serverUUID()`. Every marker access checks that UUID. The backend also refuses a
+`serverUUID()`. Every marker access checks both the recorded and configured UUID.
+Changing the endpoint cannot change the configured UUID. A server replacement
+requires fencing and state reconciliation before an operator changes the UUID.
+The backend also refuses a
 target database that is not Atomic and any replicated history or marker table.
 Stale markers are never expired
 or stolen automatically. See the [ClickHouse design](plans/designs/clickhouse.md).
