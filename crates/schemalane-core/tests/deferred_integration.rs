@@ -4113,3 +4113,828 @@ fn existing_and_pending_constraint_comments_match_plain_finalization() -> TestRe
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_primary_and_unique_constraints_match_plain_catalog_order() -> TestResult {
+    for tag in ["14", "19"] {
+        deferred_keys_match_plain_catalog(tag)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_foreign_key_builds_the_key_it_references_first() -> TestResult {
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let sql = "\
+CREATE TABLE ledger (id bigint NOT NULL, code bigint NOT NULL, \
+  CONSTRAINT ledger_pk PRIMARY KEY (id), UNIQUE (code));\
+CREATE TABLE note (id bigint PRIMARY KEY, ledger_id bigint NOT NULL \
+  REFERENCES ledger (id));\
+ALTER TABLE note ADD UNIQUE (ledger_id);";
+        let (_temp, dir) = migrations(&[("V1__ledger.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 4)?;
+            let policy = DeferPolicy::default()
+                .with_primary_keys(true)
+                .with_unique_constraints(true);
+            migrator(&dir, "plain").up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &policy).await?;
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert!(deferred.verify_deferred(&pool).await?.ok);
+            assert_eq!(
+                history_rows(&pool, "bulk").await?,
+                history_rows(&pool, "plain").await?
+            );
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                ordered_names(&pool, &constraint_order_sql("bulk")).await?,
+                ordered_names(&pool, &constraint_order_sql("plain")).await?
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+fn key_policy() -> DeferPolicy {
+    DeferPolicy::default()
+        .with_primary_keys(true)
+        .with_unique_constraints(true)
+}
+
+async fn key_constraint_names(
+    pool: &Pool,
+    schema: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error + 'static>> {
+    strings(
+        pool,
+        "SELECT k.conname::text FROM pg_constraint k \
+         JOIN pg_class r ON r.oid = k.conrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         WHERE n.nspname = $1 AND r.relname NOT LIKE 'flyway_schema_history%' \
+         AND k.contype IN ('p', 'u')",
+        &[&schema],
+    )
+    .await
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn coalesced_keys_keep_native_constraint_and_index_definitions() -> TestResult {
+    let sql = "\
+CREATE TABLE create_keys (id int CONSTRAINT create_pk PRIMARY KEY, CONSTRAINT create_uq UNIQUE (id));\
+CREATE TABLE alter_keys (id int);\
+ALTER TABLE alter_keys ADD CONSTRAINT alter_pk PRIMARY KEY (id), ADD CONSTRAINT alter_uq UNIQUE (id);";
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 4)?;
+            let plain = migrator(&dir, "plain");
+            plain.up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 0, "{tag}");
+            assert_eq!(
+                key_constraint_names(&pool, "plain").await?,
+                // CREATE TABLE merges the equivalent UNIQUE into the primary key, while
+                // ALTER TABLE keeps both. Deferral keeps the statements inline either way.
+                BTreeSet::from([
+                    "alter_pk".to_owned(),
+                    "alter_uq".to_owned(),
+                    "create_pk".to_owned()
+                ]),
+                "{tag}"
+            );
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?
+            );
+            let committed_history = history_rows(&pool, "plain").await?;
+            assert_eq!(history_rows(&pool, "bulk").await?, committed_history);
+
+            for (sql, expected) in [
+                (
+                    "COMMENT ON CONSTRAINT create_uq ON create_keys IS 'discarded key';",
+                    tokio_postgres::error::SqlState::UNDEFINED_OBJECT,
+                ),
+                (
+                    "CREATE TABLE copied_keys (LIKE create_keys INCLUDING INDEXES, \
+                     local_id int, CONSTRAINT copied_pk PRIMARY KEY (local_id));",
+                    tokio_postgres::error::SqlState::INVALID_TABLE_DEFINITION,
+                ),
+            ] {
+                fs::write(dir.join("V2__invalid_keys.sql"), sql)?;
+                let native_error = plain
+                    .up(&pool)
+                    .await
+                    .expect_err("native PostgreSQL rejects the migration");
+                let deferred_error = deferred
+                    .up_deferred(&pool, &key_policy())
+                    .await
+                    .expect_err("deferral must reject the same migration");
+                for error in [native_error, deferred_error] {
+                    let SchemalaneError::MigrationExecution { script, source } = error else {
+                        panic!("{tag}: expected migration execution error, got {error}");
+                    };
+                    assert_eq!(script, "V2__invalid_keys.sql", "{tag}");
+                    assert_eq!(source.code(), Some(&expected), "{tag}: {source:?}");
+                }
+            }
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 0, "{tag}");
+            for schema in ["plain", "bulk"] {
+                assert_eq!(history_rows(&pool, schema).await?, committed_history);
+            }
+            assert!(
+                strings(
+                    &pool,
+                    "SELECT relname::text FROM pg_class WHERE relname = 'copied_keys'",
+                    &[],
+                )
+                .await?
+                .is_empty(),
+                "{tag}: a rejected CREATE TABLE must not commit"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn alters_defer_keys_on_columns_defined_in_the_same_statement() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    for (sql, plain, bulk) in [
+        (
+            "CREATE TABLE parent (base int);
+             ALTER TABLE parent ADD COLUMN id int CONSTRAINT parent_pk PRIMARY KEY;",
+            "plain_pk",
+            "bulk_pk",
+        ),
+        (
+            "CREATE TABLE child (base int);
+             ALTER TABLE child ADD COLUMN id int, ADD CONSTRAINT child_key UNIQUE (base, id);",
+            "plain_unique",
+            "bulk_unique",
+        ),
+    ] {
+        let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+        runtime.block_on(async {
+            let pool = create_pool(&db_url, 4)?;
+            migrator(&dir, plain).up(&pool).await?;
+            let deferred = migrator(&dir, bulk);
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 1, "{sql}");
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert_eq!(
+                constraint_definitions(&pool, bulk).await?,
+                constraint_definitions(&pool, plain).await?,
+                "{sql}"
+            );
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn pending_key_preserves_a_later_not_null_constraint_name() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__names.sql",
+        "CREATE TABLE parent (id int CONSTRAINT u_id_not_null UNIQUE);
+         CREATE TABLE u (id int NOT NULL);
+         ALTER TABLE u DROP CONSTRAINT u_id_not_null1;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url, 4)?;
+        migrator(&dir, "plain").up(&pool).await?;
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &key_policy()).await?;
+        assert_eq!(
+            constraint_definitions(&pool, "bulk").await?,
+            constraint_definitions(&pool, "plain").await?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferral_preserves_native_rejection_of_incompatible_key_attributes() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    for sql in [
+        "CREATE TABLE t (id int CHECK (id > 0) UNIQUE NOT ENFORCED);",
+        "CREATE TABLE t (base int);
+         ALTER TABLE t ADD COLUMN id int NOT NULL NO INHERIT PRIMARY KEY;",
+        "CREATE TABLE t (base int);
+         ALTER TABLE t ADD COLUMN id int CONSTRAINT t_id_not_null PRIMARY KEY;",
+        "CREATE TABLE t (base int);
+         ALTER TABLE t ADD COLUMN a int PRIMARY KEY, ADD COLUMN b int PRIMARY KEY;",
+    ] {
+        let (_temp, dir) = migrations(&[("V1__invalid_key.sql", sql)])?;
+        runtime.block_on(async {
+            let pool = create_pool(&db_url, 4)?;
+            let native = migrator(&dir, "plain")
+                .up(&pool)
+                .await
+                .expect_err("PostgreSQL rejects the incompatible key attributes");
+            let deferred = migrator(&dir, "bulk")
+                .up_deferred(&pool, &key_policy())
+                .await
+                .expect_err("deferral must preserve PostgreSQL key errors");
+            let SchemalaneError::MigrationExecution { source: native, .. } = native else {
+                panic!("expected native migration execution failure");
+            };
+            let SchemalaneError::MigrationExecution {
+                source: deferred, ..
+            } = deferred
+            else {
+                panic!("expected deferred migration execution failure");
+            };
+            assert_eq!(deferred.code(), native.code(), "{sql}");
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn new_key_columns_use_resolved_postgresql_type_identity() -> TestResult {
+    let sql = r#"
+CREATE DOMAIN "UUID" AS pg_catalog.uuid;
+CREATE TABLE quoted_key (id "UUID" CONSTRAINT quoted_pk PRIMARY KEY);
+CREATE TABLE quoted_include (
+    id pg_catalog.uuid,
+    payload "UUID",
+    CONSTRAINT include_uq UNIQUE (id) INCLUDE (payload)
+);
+CREATE TABLE path_key (id uuid CONSTRAINT path_pk PRIMARY KEY);
+CREATE TABLE eligible (
+    id pg_catalog.uuid CONSTRAINT eligible_pk PRIMARY KEY,
+    seq serial CONSTRAINT eligible_seq_uq UNIQUE
+);
+"#;
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[("V1__types.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let admin = create_pool(&db_url, 1)?;
+            admin
+                .get()
+                .await?
+                .batch_execute(
+                    "CREATE SCHEMA key_types; CREATE DOMAIN key_types.uuid AS pg_catalog.uuid;",
+                )
+                .await?;
+            let mut config: tokio_postgres::Config = db_url.parse()?;
+            config.options("-c search_path=key_types,pg_catalog");
+            let pool = pool_from_config(config, 4)?;
+            migrator(&dir, "plain").up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            let status = deferred.deferred_status(&pool).await?;
+            assert_eq!(status.pending, 2, "{tag}");
+            assert!(
+                status.entries.iter().all(|entry| {
+                    entry.status == DeferredStatus::Pending && entry.relation_name == "eligible"
+                }),
+                "{tag}: {:?}",
+                status.entries
+            );
+            let checked_types = strings(
+                &pool,
+                "SELECT c.relname::text FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'bulk' AND (\
+                   (c.relname = 'quoted_key' AND a.attname = 'id' \
+                    AND a.atttypid = pg_catalog.to_regtype('bulk.\"UUID\"')) OR \
+                   (c.relname = 'quoted_include' AND a.attname = 'payload' \
+                    AND a.atttypid = pg_catalog.to_regtype('bulk.\"UUID\"')) OR \
+                   (c.relname = 'path_key' AND a.attname = 'id' \
+                    AND a.atttypid = pg_catalog.to_regtype('key_types.uuid')))",
+                &[],
+            )
+            .await?;
+            assert_eq!(
+                checked_types,
+                BTreeSet::from([
+                    "path_key".to_owned(),
+                    "quoted_include".to_owned(),
+                    "quoted_key".to_owned()
+                ]),
+                "{tag}"
+            );
+            assert_eq!(
+                key_constraint_names(&pool, "bulk").await?,
+                BTreeSet::from([
+                    "include_uq".to_owned(),
+                    "path_pk".to_owned(),
+                    "quoted_pk".to_owned()
+                ]),
+                "{tag}"
+            );
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                .await?;
+            assert!(deferred.verify_deferred(&pool).await?.ok, "{tag}");
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?
+            );
+            assert_eq!(
+                history_rows(&pool, "bulk").await?,
+                history_rows(&pool, "plain").await?
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Two primary keys in one statement fail in plain PostgreSQL. The deferred run
+/// must fail the same way, inside its migration, with nothing recorded.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn second_primary_key_in_one_statement_is_rejected_up_front() -> TestResult {
+    let statements = [
+        "CREATE TABLE t (a int PRIMARY KEY, b int PRIMARY KEY);",
+        "CREATE TABLE t (a int PRIMARY KEY, b int, PRIMARY KEY (b));",
+        "CREATE TABLE t (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b));",
+        "CREATE TABLE t (a int PRIMARY KEY, b int); ALTER TABLE t ADD PRIMARY KEY (b);",
+        "CREATE TABLE t (a int, b int); ALTER TABLE t ADD PRIMARY KEY (a), ADD PRIMARY KEY (b);",
+        "CREATE TABLE t (a int, b int); ALTER TABLE t ADD COLUMN c int PRIMARY KEY, ADD PRIMARY KEY (b);",
+    ];
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 4)?;
+            for sql in statements {
+                let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+                let plain = migrator(&dir, "plain")
+                    .up(&pool)
+                    .await
+                    .expect_err("plain PostgreSQL rejects two primary keys");
+                let deferred = migrator(&dir, "bulk");
+                let error = deferred
+                    .up_deferred(&pool, &key_policy())
+                    .await
+                    .expect_err("the deferred run must reject two primary keys too");
+                for failure in [&plain, &error] {
+                    let SchemalaneError::MigrationExecution { source, .. } = failure else {
+                        panic!("{tag} {sql}: expected an execution error, got {failure}");
+                    };
+                    let message = source
+                        .as_db_error()
+                        .map(tokio_postgres::error::DbError::message);
+                    assert!(
+                        message.is_some_and(|message| message.contains("multiple primary keys")),
+                        "{tag} {sql}: {source:?}"
+                    );
+                }
+                assert_eq!(
+                    deferred.deferred_status(&pool).await?.pending,
+                    0,
+                    "{tag} {sql}"
+                );
+                assert_eq!(
+                    constraint_definitions(&pool, "bulk").await?,
+                    constraint_definitions(&pool, "plain").await?,
+                    "{tag} {sql}"
+                );
+                assert!(
+                    strings(
+                        &pool,
+                        "SELECT relname::text FROM pg_class WHERE relname = 't' \
+                         AND relnamespace = pg_catalog.to_regnamespace('bulk')",
+                        &[],
+                    )
+                    .await?
+                    .is_empty(),
+                    "{tag} {sql}: the table of a rejected migration must not commit"
+                );
+                pool.get()
+                    .await?
+                    .batch_execute(
+                        "DROP SCHEMA IF EXISTS plain CASCADE; DROP SCHEMA IF EXISTS bulk CASCADE",
+                    )
+                    .await?;
+            }
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A foreign key written before the key it needs, in one statement, must still
+/// be applied after that key when an unrelated statement flushes it.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn foreign_key_recorded_before_its_key_is_applied_after_it() -> TestResult {
+    let tables = [
+        "CREATE TABLE t (manager_id int REFERENCES t (id), id int PRIMARY KEY);",
+        "CREATE TABLE t (id int REFERENCES t (id) PRIMARY KEY, other int);",
+        "CREATE TABLE t (manager_id int, id int, FOREIGN KEY (manager_id) REFERENCES t (id), PRIMARY KEY (id));",
+        "CREATE TABLE t (manager_id int, id int UNIQUE); ALTER TABLE t ADD FOREIGN KEY (manager_id) REFERENCES t (id), ADD UNIQUE (manager_id);",
+    ];
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 4)?;
+            for sql in tables {
+                let sql = format!(
+                    "{sql} CREATE TABLE u (id int); CREATE INDEX u_idx ON u (id); DROP INDEX u_idx;"
+                );
+                let (_temp, dir) = migrations(&[("V1__tree.sql", sql.as_str())])?;
+                migrator(&dir, "plain").up(&pool).await?;
+                let deferred = migrator(&dir, "bulk");
+                deferred
+                    .up_deferred(&pool, &key_policy())
+                    .await
+                    .unwrap_or_else(|error| panic!("{tag} {sql}: {error}"));
+                deferred
+                    .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                    .await?;
+                assert!(deferred.verify_deferred(&pool).await?.ok, "{tag} {sql}");
+                assert_eq!(
+                    constraint_definitions(&pool, "bulk").await?,
+                    constraint_definitions(&pool, "plain").await?,
+                    "{tag} {sql}"
+                );
+                assert_eq!(
+                    ordered_names(&pool, &constraint_order_sql("bulk")).await?,
+                    ordered_names(&pool, &constraint_order_sql("plain")).await?,
+                    "{tag} {sql}"
+                );
+                pool.get()
+                    .await?
+                    .batch_execute("DROP SCHEMA plain CASCADE; DROP SCHEMA bulk CASCADE")
+                    .await?;
+            }
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Parallel apply groups builds by table. Keys are builds too and replay through
+/// their own path, so a pool that allows parallelism builds them like one worker.
+#[test]
+#[ignore = "requires Docker daemon"]
+fn parallel_apply_builds_keys_and_indexes() -> TestResult {
+    let sql = "\
+CREATE TABLE a (id int PRIMARY KEY, code int UNIQUE, note int);\
+CREATE TABLE b (id int PRIMARY KEY, code int, note int);\
+CREATE TABLE c (id int, note int);\
+CREATE INDEX a_note_idx ON a (note);\
+CREATE INDEX c_note_idx ON c (note);\
+CREATE INDEX b_note_idx ON b (note);";
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        let (_temp, dir) = migrations(&[("V1__keys.sql", sql)])?;
+        tokio::runtime::Runtime::new()?.block_on(async move {
+            let pool = create_pool(&db_url, 6)?;
+            migrator(&dir, "plain").up(&pool).await?;
+            let deferred = migrator(&dir, "bulk");
+            deferred.up_deferred(&pool, &key_policy()).await?;
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 6, "{tag}");
+            deferred
+                .apply_deferred(&pool, &ApplyDeferredOptions::new().with_parallelism(3))
+                .await
+                .unwrap_or_else(|error| panic!("{tag}: {error}"));
+            assert_eq!(deferred.deferred_status(&pool).await?.pending, 0, "{tag}");
+            assert!(deferred.verify_deferred(&pool).await?.ok, "{tag}");
+            assert_eq!(
+                constraint_definitions(&pool, "bulk").await?,
+                constraint_definitions(&pool, "plain").await?,
+                "{tag}"
+            );
+            assert_eq!(
+                index_definitions(&pool, "bulk").await?,
+                index_definitions(&pool, "plain").await?,
+                "{tag}"
+            );
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+fn deferred_keys_match_plain_catalog(tag: &str) -> TestResult {
+    let node = postgres(tag).start()?;
+    let db_url = connection_string(&node)?;
+    let sql = "\
+CREATE TABLE ledger (\
+  id bigint NOT NULL,\
+  code bigint NOT NULL,\
+  CONSTRAINT ledger_pk PRIMARY KEY (id),\
+  CONSTRAINT ledger_code_uq UNIQUE (code)\
+);\
+CREATE INDEX ledger_code_idx ON ledger (code);\
+CREATE TABLE note (\
+  id bigint NOT NULL,\
+  ledger_id bigint NOT NULL,\
+  CONSTRAINT note_pk PRIMARY KEY (id)\
+);";
+    let (_temp, dir) = migrations(&[("V1__ledger.sql", sql)])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        let policy = DeferPolicy::default()
+            .with_primary_keys(true)
+            .with_unique_constraints(true)
+            .with_unique_indexes(true);
+        migrator(&dir, "plain").up(&pool).await?;
+        let stock = migrator(&dir, "stock");
+        stock.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(
+            history_rows(&pool, "stock").await?,
+            history_rows(&pool, "plain").await?
+        );
+        let stock_keys = strings(
+            &pool,
+            "SELECT k.conname::text FROM pg_constraint k \
+             JOIN pg_class r ON r.oid = k.conrelid \
+             JOIN pg_namespace n ON n.oid = r.relnamespace \
+             WHERE n.nspname = 'stock' AND k.contype IN ('p', 'u')",
+            &[],
+        )
+        .await?;
+        assert!(stock_keys.contains("ledger_pk"), "{stock_keys:?}");
+
+        let deferred = migrator(&dir, "bulk");
+        deferred.up_deferred(&pool, &policy).await?;
+        assert_eq!(
+            history_rows(&pool, "bulk").await?,
+            history_rows(&pool, "plain").await?
+        );
+        let pending = deferred.deferred_status(&pool).await?;
+        assert!(pending.pending >= 4, "{pending:?}");
+        let early = strings(
+            &pool,
+            "SELECT k.conname::text FROM pg_constraint k \
+             JOIN pg_class r ON r.oid = k.conrelid \
+             JOIN pg_namespace n ON n.oid = r.relnamespace \
+             WHERE n.nspname = 'bulk' AND r.relname IN ('ledger', 'note') \
+             AND k.contype IN ('p', 'u', 'f')",
+            &[],
+        )
+        .await?;
+        assert!(early.is_empty(), "keys exist before apply: {early:?}");
+
+        let client = pool.get().await?;
+        client
+            .batch_execute("INSERT INTO bulk.ledger (id, code) VALUES (1, 10), (1, 11)")
+            .await?;
+        drop(client);
+        let error = deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("duplicate primary key");
+        match &error {
+            SchemalaneError::MigrationExecution { script, source } => {
+                assert!(script.contains("duplicate"), "{script}");
+                assert!(script.contains("ledger"), "{script}");
+                assert_eq!(
+                    source.code().map(tokio_postgres::error::SqlState::code),
+                    Some("23505"),
+                    "{source}"
+                );
+            }
+            other => panic!("expected execution error, got {other}"),
+        }
+        assert!(
+            deferred
+                .deferred_status(&pool)
+                .await?
+                .entries
+                .iter()
+                .any(|entry| {
+                    entry.kind == DeferredKind::PrimaryKey
+                        && entry.status == DeferredStatus::Pending
+                })
+        );
+        let client = pool.get().await?;
+        client
+            .batch_execute("DELETE FROM bulk.ledger WHERE code = 11")
+            .await?;
+        drop(client);
+        deferred
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let bulk_indexes = ordered_names(&pool, &index_order_sql("bulk")).await?;
+        let plain_indexes = ordered_names(&pool, &index_order_sql("plain")).await?;
+        assert_eq!(bulk_indexes, plain_indexes, "index oid order");
+        let bulk_constraints = ordered_names(&pool, &constraint_order_sql("bulk")).await?;
+        let plain_constraints = ordered_names(&pool, &constraint_order_sql("plain")).await?;
+        assert_eq!(bulk_constraints, plain_constraints, "constraint oid order");
+        assert_eq!(
+            index_definitions(&pool, "bulk").await?,
+            index_definitions(&pool, "plain").await?
+        );
+        assert_eq!(
+            constraint_definitions(&pool, "bulk").await?,
+            constraint_definitions(&pool, "plain").await?
+        );
+
+        let resume = migrator(&dir, "resume");
+        resume.up_deferred(&pool, &policy).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE UNIQUE INDEX ledger_pk ON resume.ledger (id); \
+                 UPDATE resume.flyway_schema_history_deferred \
+                 SET index_started = TRUE, \
+                     resolved_name = 'ledger_pk', \
+                     index_oid = (SELECT c.oid FROM pg_class c \
+                       JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname = 'resume' AND c.relname = 'ledger_pk') \
+                 WHERE kind = 'PRIMARY_KEY' AND relation_name = 'ledger'",
+            )
+            .await?;
+        drop(client);
+        resume
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let indexes = ordered_names(&pool, &index_order_sql("resume")).await?;
+        assert_eq!(
+            indexes.iter().filter(|name| *name == "ledger_pk").count(),
+            1,
+            "{indexes:?}"
+        );
+        assert_eq!(indexes, plain_indexes, "resumed catalog order");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_key_retries_after_its_invalid_index_is_dropped() -> TestResult {
+    let node = postgres("19").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__t.sql",
+        "CREATE TABLE t (id int NOT NULL, CONSTRAINT t_pk PRIMARY KEY (id));",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        let migrator = migrator(&dir, "app");
+        migrator.up_deferred(&pool, &key_policy()).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute("INSERT INTO app.t VALUES (1), (1)")
+            .await?;
+        client
+            .batch_execute("CREATE UNIQUE INDEX CONCURRENTLY t_pk ON app.t (id)")
+            .await
+            .expect_err("duplicates leave an invalid index");
+        client
+            .batch_execute(
+                "UPDATE app.flyway_schema_history_deferred \
+                 SET index_started = TRUE, resolved_name = 't_pk', \
+                     index_oid = 'app.t_pk'::regclass \
+                 WHERE kind = 'PRIMARY_KEY'",
+            )
+            .await?;
+        migrator
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("rebuild still finds duplicates");
+        client
+            .batch_execute("DELETE FROM app.t WHERE ctid = (SELECT max(ctid) FROM app.t)")
+            .await?;
+        migrator
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        assert!(migrator.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_key_recovery_refuses_the_recorded_index_on_a_renamed_table() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__t.sql",
+        "CREATE TABLE t (id int CONSTRAINT t_pk PRIMARY KEY);",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let pool = create_pool(&db_url, 4)?;
+        let runner = migrator(&dir, "app");
+        runner.up_deferred(&pool, &key_policy()).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE UNIQUE INDEX t_pk ON app.t (id);
+                 UPDATE app.flyway_schema_history_deferred
+                 SET index_started = TRUE, resolved_name = 't_pk',
+                     index_oid = 'app.t_pk'::regclass WHERE kind = 'PRIMARY_KEY';
+                 ALTER TABLE app.t RENAME TO old_t;
+                 ALTER INDEX app.t_pk RENAME TO old_t_pk;
+                 CREATE TABLE app.t (id int);",
+            )
+            .await?;
+        let error = runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("retry must preserve ownership of the recorded build");
+        assert!(
+            error
+                .to_string()
+                .contains("belongs to a different relation")
+        );
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 1);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_key_name_matches_postgresql_when_include_repeats_a_column() -> TestResult {
+    let node = postgres("19").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__t.sql",
+        "CREATE TABLE t (a int, UNIQUE (a) INCLUDE (a));\
+         ALTER TABLE t DROP CONSTRAINT t_a_a1_key;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        migrator(&dir, "app")
+            .up_deferred(&pool, &key_policy())
+            .await?;
+        Ok(())
+    })
+}
+
+fn index_order_sql(schema: &str) -> String {
+    format!(
+        "SELECT ic.relname::text FROM pg_index i \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         JOIN pg_class r ON r.oid = i.indrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         WHERE n.nspname = '{schema}' AND r.relname NOT LIKE 'flyway_schema_history%' \
+         ORDER BY i.indexrelid"
+    )
+}
+
+fn constraint_order_sql(schema: &str) -> String {
+    format!(
+        "SELECT r.relname || ' ' || k.conname || ' ' || k.contype::text \
+         FROM pg_constraint k \
+         JOIN pg_class r ON r.oid = k.conrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         WHERE n.nspname = '{schema}' AND r.relname NOT LIKE 'flyway_schema_history%' \
+         AND k.contype IN ('p', 'u', 'f') \
+         ORDER BY k.oid"
+    )
+}
+
+async fn ordered_names(pool: &Pool, sql: &str) -> Result<Vec<String>, Box<dyn Error + 'static>> {
+    let client = pool.get().await?;
+    Ok(client
+        .query(sql, &[])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}

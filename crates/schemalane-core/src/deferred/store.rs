@@ -308,6 +308,21 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
+    pub(crate) async fn record_constraint_build(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+
+        index_oid: u32,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"index_started\" = TRUE, \"index_oid\" = $2 WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq, &index_oid]).await?;
+        Ok(())
+    }
+
     pub(crate) async fn record_index_start(
         &self,
         client: &impl GenericClient,
@@ -332,6 +347,21 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
             self.qualified
         );
         client.execute(&sql, &[&seq, &oid]).await?;
+        Ok(())
+    }
+
+    /// Forgets a build whose index no longer exists, so that a later attempt does
+    /// not read the next index of that name as a replacement.
+    pub(crate) async fn forget_index_build(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"index_started\" = FALSE, \"index_oid\" = NULL WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq]).await?;
         Ok(())
     }
 
@@ -362,6 +392,12 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
                  SELECT k.oid FROM pg_catalog.pg_constraint k
                  WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\"))
                    AND k.conname OPERATOR(pg_catalog.=) $2 AND k.contype OPERATOR(pg_catalog.=) 'f'
+                   AND k.conparentid OPERATOR(pg_catalog.=) 0
+             ) WHEN d.\"kind\" OPERATOR(pg_catalog.=) ANY (ARRAY['PRIMARY_KEY', 'UNIQUE_CONSTRAINT']) THEN (
+                 SELECT k.oid FROM pg_catalog.pg_constraint k
+                 WHERE k.conrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass(pg_catalog.format('%I.%I', d.\"target_schema\", d.\"relation_name\"))
+                   AND k.conname OPERATOR(pg_catalog.=) $2
+                   AND k.contype OPERATOR(pg_catalog.=) CASE d.\"kind\" WHEN 'PRIMARY_KEY' THEN 'p' ELSE 'u' END
                    AND k.conparentid OPERATOR(pg_catalog.=) 0
              ) ELSE (
                  SELECT i.indexrelid FROM pg_catalog.pg_index i

@@ -104,19 +104,36 @@ impl Namespace {
         self.allocate_relation(table, Some(&addition), "idx", false)
     }
 
+    /// Reserves the next `table_pkey` or `table_columns_key` name.
+    ///
+    /// A key owns an index of that name, so the name is also a constraint name on `table`.
     pub(crate) fn allocate_key(
         &mut self,
         table: &str,
         primary: bool,
         columns: &[String],
     ) -> NameDecision {
-        if primary {
+        let decision = if primary {
             self.allocate_relation(table, None, "pkey", true)
         } else if let Some(addition) = name_addition(columns) {
             self.allocate_relation(table, Some(&addition), "key", true)
         } else {
             NameDecision::Unknown
+        };
+        if let NameDecision::Assigned(name) = &decision {
+            self.reserve_constraint(Some(table), name);
         }
+        decision
+    }
+
+    /// Reserves an explicit key name as both a relation and a constraint of `table`.
+    pub(crate) fn claim_key(&mut self, table: &str, name: &str) -> NameDecision {
+        if self.relations.contains(name) || self.has_constraint(table, name) {
+            return NameDecision::Taken;
+        }
+        self.reserve_relation(name);
+        self.reserve_constraint(Some(table), name);
+        NameDecision::Assigned(name.to_owned())
     }
 
     /// Reserves the next `table_columns_fkey` name.
@@ -128,6 +145,16 @@ impl Namespace {
             return NameDecision::Unknown;
         };
         let Some(name) = choose_name(table, Some(&addition), "fkey", &self.constraints) else {
+            return NameDecision::Unknown;
+        };
+        self.reserve_constraint(Some(table), &name);
+        NameDecision::Assigned(name)
+    }
+
+    /// Reserves the next `table_column_not_null` name, as PostgreSQL 18 does for
+    /// a `NOT NULL` constraint.
+    pub(crate) fn allocate_not_null(&mut self, table: &str, column: &str) -> NameDecision {
+        let Some(name) = choose_name(table, Some(column), "not_null", &self.constraints) else {
             return NameDecision::Unknown;
         };
         self.reserve_constraint(Some(table), &name);
@@ -234,6 +261,12 @@ fn choose_name(
     blocked: &BTreeSet<String>,
 ) -> Option<String> {
     choose_with(name1, name2, label, |name| blocked.contains(name))
+}
+
+/// PostgreSQL leaves the full generated label and any collision suffix intact.
+pub(super) fn may_be_not_null_name(name: &str) -> bool {
+    name.rsplit_once("_not_null")
+        .is_some_and(|(_, suffix)| suffix.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn choose_with(

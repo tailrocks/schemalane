@@ -281,14 +281,19 @@ then `schemalane migrate verify-deferred` to check the resulting objects. Use
 `deferred-status` to inspect progress. `fresh --defer` offers the same workflow
 when recreating a schema. Unique indexes are deferred only with
 `--defer-unique-indexes`; doing so postpones uniqueness enforcement during the load.
+`--defer-constraints` also postpones primary keys and unique constraints, and unique
+indexes with them. Apply builds each deferred key as a unique index, then adds the
+constraint with `USING INDEX`. Without these flags, primary keys and unique
+constraints run in migration order.
 Eligible indexes use plain columns on ordinary tables with default btree operator
 classes. All key and included columns must be non-generated `smallint`, `integer`,
 `bigint`, `boolean`, `uuid`, or `bytea`. Indexes outside these rules run in migration
 order. See [deferred objects](SCHEMALANE_SPEC.md#24-deferred-objects) for details.
 Concurrent application requires PostgreSQL 12 or newer and at least two pool
 connections. Schemalane records the creating backend's index identity before the
-build finishes and checks it before marking the entry applied. An interrupted build
-whose identity could not be captured requires manual inspection before retrying.
+build finishes and checks it before marking the entry applied. An interrupted index
+build whose identity could not be captured requires manual inspection before
+retrying. A deferred key is recovered by its recorded name instead.
 To bound
 PostgreSQL lock waits while building objects, set an appropriate timeout for your
 workload, for example `schemalane migrate apply-deferred --set lock_timeout=5s`.

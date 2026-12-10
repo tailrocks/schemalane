@@ -6,6 +6,21 @@ All notable changes to Schemalane are documented here.
 
 ### Added
 
+- `--defer-constraints` defers primary keys, unique constraints, and unique
+  indexes. Apply builds each key with `CREATE UNIQUE INDEX`, then promotes it
+  with `ADD CONSTRAINT ... USING INDEX`. The flag is off unless requested.
+  Two primary keys in one statement are not deferred, so PostgreSQL rejects the
+  statement inside its migration. So are a key that repeats a column and a column
+  `PRIMARY KEY` declared beside `NULL`. Keys that PostgreSQL could merge into one
+  constraint (the same columns listed twice, or `LIKE ... INCLUDING INDEXES`)
+  stay inline, and a key column is deferred only when its resolved type is one
+  of the supported built-in types. A key is recorded before the foreign keys of
+  its statement. The deferred set gains the kinds `PRIMARY_KEY`,
+  `UNIQUE_CONSTRAINT`, `PK_COMMENT` and `UQ_COMMENT`. A Schemalane release
+  that predates them fails on `deferred-status`, `apply-deferred` and
+  `verify-deferred` once a sidecar holds such a row, so upgrade every tool that
+  reads the sidecar before turning the flag on.
+
 - `SchemalaneMigrator::up_with_hooks` with `MigrationHooks` (`before_migration`,
   and `before_commit` inside the migration transaction after the history row),
   a `CancelToken` that stops the run before every statement and cancels a
@@ -70,6 +85,9 @@ All notable changes to Schemalane are documented here.
 
 ### Changed
 
+- `--defer-constraints` does not change migration version ordering, transaction
+  failure recording and repair, future-version rules, or advisory-lock defaults.
+  Those remain as documented in the 0.4.0 and 0.3.1 release notes below.
 - `up --defer` decides what to flush from the caller's transaction state and
   applies pending deferred work before row writes, function validation, role
   changes, and statements whose catalog effects cannot be established. A
