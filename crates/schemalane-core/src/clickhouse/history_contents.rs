@@ -38,7 +38,7 @@ pub(super) struct HistoryContentRow {
     success: u8,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct HistoryRecord {
     pub(super) installed_rank: i32,
     pub(super) version: Option<String>,

@@ -2,15 +2,15 @@ use std::time::Instant;
 
 use super::super::{
     AcquireError, CompletedReleaseError, HeldMarker, HistoryInitializationError,
-    LockedHistoryError, ProtocolUuid, RecordSuccessError, ReleaseError, ResumePendingError,
-    VerifiedMigration, acquire_releasable_marker,
+    LockedHistoryError, ProtocolUuid, RecordSuccessError, ReleaseError, VerifiedMigration,
+    acquire_releasable_marker,
 };
 use super::{PendingStorageWrites, StorageWrite, StorageWriteError};
 use crate::{
     CancelToken, SchemalaneError,
     clickhouse::{
         history_contents::HistorySnapshot,
-        reconciliation::{ReplayRank, SelectedFile, local_sql_files, select_files_for_up},
+        reconciliation::{SelectedFile, local_sql_files, select_pending_files},
         transport::{BoundTransport, TransportError},
     },
     discovery::DiscoveredMigration,
@@ -31,8 +31,6 @@ pub(in crate::clickhouse) enum StorageUpError {
     #[error(transparent)]
     Success(#[from] RecordSuccessError),
     #[error(transparent)]
-    Replay(#[from] ResumePendingError),
-    #[error(transparent)]
     ReleaseUnused(#[from] ReleaseError),
     #[error(transparent)]
     ReleaseCompleted(#[from] CompletedReleaseError),
@@ -51,7 +49,7 @@ pub(in crate::clickhouse) enum StorageUpError {
 }
 
 /// Run selected versioned SQL against the verified history table, initializing it when absent.
-/// Replay only the selected, unchanged repeat-safe file after recovering the marker.
+/// Any unsuccessful history still requires reconciliation before this path can run.
 pub(in crate::clickhouse) async fn run_storage_up(
     bound: BoundTransport<'_>,
     migrations: &[DiscoveredMigration],
@@ -76,7 +74,6 @@ pub(in crate::clickhouse) async fn run_storage_up(
         history: history_start,
         selected,
         statements,
-        replay,
     } = match staged {
         Ok(ready) => ready,
         Err(failure) => {
@@ -123,18 +120,14 @@ pub(in crate::clickhouse) async fn run_storage_up(
         .reassert_history_durability(history, &before, cancel)
         .await
         .map_err(StorageWriteError::Durability)?;
-    let pending = if let Some(replay) = replay {
-        durable.resume_pending(replay, &snapshot, cancel).await?
-    } else {
-        durable
-            .record_pending_after(
-                first.history_entry(installed_by, installed_on_ms),
-                Some(&snapshot),
-                cancel,
-            )
-            .await
-            .map_err(StorageWriteError::Pending)?
-    };
+    let pending = durable
+        .record_pending_after(
+            first.history_entry(installed_by, installed_on_ms),
+            Some(&snapshot),
+            cancel,
+        )
+        .await
+        .map_err(StorageWriteError::Pending)?;
     let pending = PendingStorageWrites {
         pending,
         statements,
@@ -211,7 +204,6 @@ struct StagedRun<'sql> {
     history: HistoryStart,
     selected: Vec<SelectedFile<'sql>>,
     statements: Vec<StorageWrite<'sql>>,
-    replay: Option<ReplayRank>,
 }
 
 async fn stage_first_file<'sql>(
@@ -231,8 +223,7 @@ async fn stage_first_file<'sql>(
     let rows = snapshot
         .as_ref()
         .map_or_else(|| &[][..], HistorySnapshot::rows);
-    let selection = select_files_for_up(files, migrations, rows)?;
-    let selected = selection.files;
+    let selected = select_pending_files(files, migrations, rows)?;
     let statements = if let Some(first) = selected.first() {
         let entry = first.history_entry(installed_by, installed_on_ms);
         marker
@@ -241,9 +232,6 @@ async fn stage_first_file<'sql>(
     } else {
         Vec::new()
     };
-    if selection.replay.is_some() {
-        marker.preflight_replay_work(cancel).await?;
-    }
     let history = match snapshot {
         Some(snapshot) => HistoryStart::Existing(snapshot),
         None => HistoryStart::Missing(
@@ -256,7 +244,6 @@ async fn stage_first_file<'sql>(
         history,
         selected,
         statements,
-        replay: selection.replay,
     })
 }
 

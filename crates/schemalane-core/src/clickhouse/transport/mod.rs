@@ -969,34 +969,8 @@ impl<'target> BoundTransport<'target> {
             "SELECT toString(count()) AS active_work FROM system.processes \
              WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
         );
-        self.read_empty_process_count(&sql, ordinal).await
-    }
-
-    pub(super) async fn observe_database_replay_idle(
-        &mut self,
-        ordinal: u32,
-    ) -> Result<bool, TransportError> {
-        timeout(self.transport.request_timeout, async {
-            self.require_no_system_row_policies(ordinal).await?;
-            self.read_empty_process_count(
-                "SELECT toString(count()) AS active_work FROM system.processes \
-                 WHERE current_database = currentDatabase() \
-                   AND match(query_id, '^schemalane-[0-9a-f-]{36}-w[0-9]+$') FORMAT JSON",
-                ordinal,
-            )
-            .await
-        })
-        .await
-        .map_err(|_| TransportError::Timeout)?
-    }
-
-    async fn read_empty_process_count(
-        &mut self,
-        sql: &str,
-        ordinal: u32,
-    ) -> Result<bool, TransportError> {
         let control = self.prepare_checked(RequestClass::Control, ordinal)?;
-        let (response, query_id) = control.send_once(sql).await?;
+        let (response, query_id) = control.send_once(&sql).await?;
         let rows = response
             .completed()
             .read_rows::<ProcessCount>(&query_id, &[("active_work", "String")])?;
