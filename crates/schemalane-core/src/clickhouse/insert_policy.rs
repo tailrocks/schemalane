@@ -2,6 +2,9 @@ use std::borrow::Cow;
 use std::fmt;
 
 use super::scanner::{ScanError, Scanner, Token, TokenKind};
+use super::sql_name::{
+    LocalTable, TableTargetError, identifier, is_keyword, is_symbol, read_local_table,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InsertSource {
@@ -34,10 +37,8 @@ pub(super) enum InsertPrefixError {
     Lexical(#[from] ScanError),
     #[error("invalid or unsupported INSERT prefix at byte {0}")]
     Unsupported(usize),
-    #[error("INSERT target is outside the configured database at byte {0}")]
-    OutsideDatabase(usize),
-    #[error("INSERT target is reserved at byte {0}")]
-    Reserved(usize),
+    #[error(transparent)]
+    Target(#[from] TableTargetError),
     #[error("unbalanced delimiter in INSERT body at byte {0}")]
     UnbalancedDelimiter(usize),
     #[error("unexpected separator in INSERT body at byte {0}")]
@@ -71,19 +72,9 @@ pub(super) fn check_insert_prefix<'a>(
         return Err(InsertPrefixError::Unsupported(target.range.start));
     }
 
-    let mut name = identifier(sql, &target)?;
-    let mut tail = next(&mut lexer, sql.len())?;
-    if is_symbol(sql, &tail, ".") {
-        if name.as_ref() != database {
-            return Err(InsertPrefixError::OutsideDatabase(target.range.start));
-        }
-        target = next(&mut lexer, sql.len())?;
-        name = identifier(sql, &target)?;
-        tail = next(&mut lexer, sql.len())?;
-    }
-    if ["__schemalane_lock", history_table, "flyway_schema_history"].contains(&name.as_ref()) {
-        return Err(InsertPrefixError::Reserved(target.range.start));
-    }
+    let LocalTable { name, tail } =
+        read_local_table(sql, &mut lexer, target, database, history_table)?;
+    let mut tail = tail.ok_or(InsertPrefixError::Unsupported(sql.len()))?;
 
     if is_symbol(sql, &tail, "(") {
         let mut columns = lexer.clone();
@@ -190,7 +181,10 @@ fn next(lexer: &mut Scanner<'_>, end: usize) -> Result<Token, InsertPrefixError>
 fn consume_column_list(sql: &str, lexer: &mut Scanner<'_>) -> Result<(), InsertPrefixError> {
     let mut column = next(lexer, sql.len())?;
     loop {
-        identifier(sql, &column)?;
+        identifier(sql, &column).map_err(|error| match error {
+            TableTargetError::Unsupported(offset) => InsertPrefixError::Unsupported(offset),
+            other => other.into(),
+        })?;
         let separator = next(lexer, sql.len())?;
         if is_symbol(sql, &separator, ")") {
             return Ok(());
@@ -223,58 +217,9 @@ fn check_select_intro(
     Ok(())
 }
 
-fn is_keyword(sql: &str, token: &Token, keyword: &str) -> bool {
-    token.kind == TokenKind::Word && sql[token.range.clone()].eq_ignore_ascii_case(keyword)
-}
-
-fn is_symbol(sql: &str, token: &Token, symbol: &str) -> bool {
-    token.kind == TokenKind::Symbol && &sql[token.range.clone()] == symbol
-}
-
-fn identifier<'a>(sql: &'a str, token: &Token) -> Result<Cow<'a, str>, InsertPrefixError> {
-    let raw = &sql[token.range.clone()];
-    let invalid = InsertPrefixError::Unsupported(token.range.start);
-    match token.kind {
-        TokenKind::Word => Ok(Cow::Borrowed(raw)),
-        TokenKind::QuotedIdentifier => {
-            if let Some(inner) = raw
-                .strip_prefix('“')
-                .and_then(|text| text.strip_suffix('”'))
-            {
-                if inner.is_empty() || inner.chars().any(char::is_control) {
-                    return Err(invalid);
-                }
-                return Ok(Cow::Borrowed(inner));
-            }
-            let quote = match raw.as_bytes().first() {
-                Some(b'"') => '"',
-                Some(b'`') => '`',
-                _ => return Err(invalid),
-            };
-            let inner = raw
-                .strip_prefix(quote)
-                .and_then(|text| text.strip_suffix(quote))
-                .filter(|text| {
-                    !text.is_empty() && !text.contains('\\') && !text.chars().any(char::is_control)
-                })
-                .ok_or(invalid)?;
-            if !inner.contains(quote) {
-                return Ok(Cow::Borrowed(inner));
-            }
-            let (escaped, decoded) = if quote == '"' {
-                ("\"\"", "\"")
-            } else {
-                ("``", "`")
-            };
-            Ok(Cow::Owned(inner.replace(escaped, decoded)))
-        }
-        _ => Err(invalid),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{InsertPrefixError, InsertSource, check_insert_prefix};
+    use super::{InsertPrefixError, InsertSource, TableTargetError, check_insert_prefix};
 
     #[test]
     fn resolves_a_local_qualified_target_and_input_offset() {
@@ -327,13 +272,18 @@ mod tests {
         ] {
             let sql = format!("INSERT INTO {name} VALUES (1)");
             let error = check_insert_prefix(&sql, "events-db", "custom_history").unwrap_err();
-            assert!(matches!(error, InsertPrefixError::Reserved(_)));
+            assert!(matches!(
+                error,
+                InsertPrefixError::Target(TableTargetError::Reserved(_))
+            ));
         }
 
         let sql = "INSERT INTO \"other-db\".`ticks` VALUES (1)";
         assert_eq!(
             check_insert_prefix(sql, "events-db", "custom_history"),
-            Err(InsertPrefixError::OutsideDatabase(12))
+            Err(InsertPrefixError::Target(
+                TableTargetError::OutsideDatabase(12)
+            ))
         );
     }
 
@@ -358,7 +308,8 @@ mod tests {
             assert!(
                 matches!(
                     check_insert_prefix(sql, "events-db", "custom_history"),
-                    Err(InsertPrefixError::Unsupported(_))
+                    Err(InsertPrefixError::Unsupported(_)
+                        | InsertPrefixError::Target(TableTargetError::Unsupported(_)))
                 ),
                 "unexpected result for {sql}"
             );
