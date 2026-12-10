@@ -1,7 +1,7 @@
-mod drop_executor;
+mod storage_executor;
 
 #[cfg(test)]
-pub(super) use drop_executor::StorageDropError;
+pub(super) use storage_executor::StorageWriteError;
 
 use std::pin::pin;
 

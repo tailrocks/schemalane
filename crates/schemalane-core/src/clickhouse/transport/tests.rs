@@ -3316,7 +3316,7 @@ fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
 #[derive(Clone, Copy)]
 enum PendingInsertProbe {
     Confirmed,
-    StorageDropLifecycle,
+    StorageWriteLifecycle(StorageScriptFixture),
     SuccessMutation,
     UnconfirmedSuccess,
     LostSuccessAcknowledgement,
@@ -3361,7 +3361,7 @@ async fn serve_pending_history_snapshot(
             "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
             "checksum": match probe {
                 PendingInsertProbe::ChangedRow => 43,
-                PendingInsertProbe::StorageDropLifecycle => storage_drop_fixture_checksum(),
+                PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.checksum(),
                 _ => 42,
             },
             "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
@@ -3556,7 +3556,7 @@ async fn serve_history_success(
     start: u32,
     probe: PendingInsertProbe,
 ) {
-    let changes_present = !matches!(probe, PendingInsertProbe::StorageDropLifecycle);
+    let changes_present = !matches!(probe, PendingInsertProbe::StorageWriteLifecycle(_));
     serve_pending_history_snapshot(listener, control, start, probe, HistoryFixtureRow::Pending)
         .await;
     serve_history_settlement(listener, control, pending_id, start + 12, changes_present).await;
@@ -3564,10 +3564,10 @@ async fn serve_history_success(
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
-    let suffix = if matches!(probe, PendingInsertProbe::StorageDropLifecycle) {
-        "-w5"
-    } else {
-        "-w4"
+    let suffix = match probe {
+        PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::Drop) => "-w5",
+        PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::InsertAndDrop) => "-w6",
+        _ => "-w4",
     };
     assert!(query_id.ends_with(suffix));
     assert_eq!(parameters["session_id"], work);
@@ -3671,7 +3671,7 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
                 _ => unreachable!(),
             }
         }
-        PendingInsertProbe::StorageDropLifecycle => unreachable!(),
+        PendingInsertProbe::StorageWriteLifecycle(_) => unreachable!(),
         PendingInsertProbe::ChangedRow => {
             assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
         }
@@ -3723,6 +3723,7 @@ enum WriteTargetProbe {
     Undisclosed,
     MissingGrant,
     HistoryLayout,
+    ColumnExpression,
     TriggeredView,
 }
 
@@ -3758,7 +3759,10 @@ async fn serve_storage_target(
     }
     let local = matches!(
         probe,
-        WriteTargetProbe::Local | WriteTargetProbe::HistoryLayout | WriteTargetProbe::TriggeredView
+        WriteTargetProbe::Local
+            | WriteTargetProbe::HistoryLayout
+            | WriteTargetProbe::ColumnExpression
+            | WriteTargetProbe::TriggeredView
     );
     let (dependency_databases, dependency_tables) =
         if matches!(probe, WriteTargetProbe::TriggeredView) {
@@ -3831,6 +3835,10 @@ async fn serve_storage_target(
             layout["rows"] = json!(1);
             layout["data"] = json!([first]);
             layout["data"][0]["name"] = json!("value");
+            if matches!(probe, WriteTargetProbe::ColumnExpression) {
+                layout["data"][0]["default_type"] = json!("DEFAULT");
+                layout["data"][0]["default_expression"] = json!("1");
+            }
         }
         serve_history_durability_read(
             listener,
@@ -3875,15 +3883,22 @@ async fn storage_target_observation(probe: WriteTargetProbe) {
     let result = bound.observe_storage_target("changes", "history", 1).await;
     match probe {
         WriteTargetProbe::Vacant => assert!(matches!(result, Ok(StorageObservation::Vacant))),
-        WriteTargetProbe::Local | WriteTargetProbe::TriggeredView => {
+        WriteTargetProbe::Local
+        | WriteTargetProbe::ColumnExpression
+        | WriteTargetProbe::TriggeredView => {
             let StorageObservation::Local {
                 uuid,
                 has_triggered_views,
+                has_column_expressions,
             } = result.unwrap()
             else {
                 panic!("expected local storage target");
             };
             assert_eq!(uuid.as_str(), CHANGES_UUID);
+            assert_eq!(
+                has_column_expressions,
+                matches!(probe, WriteTargetProbe::ColumnExpression)
+            );
             assert_eq!(
                 has_triggered_views,
                 matches!(probe, WriteTargetProbe::TriggeredView)
@@ -3913,6 +3928,7 @@ fn storage_target_checks_metadata_visibility_and_direct_object_state() {
             WriteTargetProbe::Undisclosed,
             WriteTargetProbe::MissingGrant,
             WriteTargetProbe::HistoryLayout,
+            WriteTargetProbe::ColumnExpression,
             WriteTargetProbe::TriggeredView,
         ] {
             storage_target_observation(probe).await;
@@ -3920,42 +3936,44 @@ fn storage_target_checks_metadata_visibility_and_direct_object_state() {
     });
 }
 
-#[test]
-fn drop_preflight_never_records_pending_history_for_a_history_shaped_target() {
+async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetProbe) {
     use crate::{
         checksum::calculate_checksum,
         clickhouse::{
             history_contents::MigrationHistoryEntry,
-            marker_lock::{StorageDropError, acquire_marker},
+            marker_lock::{StorageWriteError, acquire_marker},
         },
     };
 
-    run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/events",
-            listener.local_addr().unwrap(),
-        ))
-        .unwrap();
-        let transport = HttpTransport::new(
-            &target,
-            Duration::from_secs(3),
-            Duration::from_secs(1),
-            NonZeroUsize::new(4096).unwrap(),
+    let insert = matches!(probe, WriteTargetProbe::ColumnExpression);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap(),
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let [work, control] = serve_bootstrap(&listener, 5).await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
+        serve_marker_create(
+            &listener,
+            &work,
+            AcquisitionScenario::Confirmed,
+            &CancelToken::new(),
         )
-        .unwrap();
-        let server = tokio::spawn(async move {
-            let [work, control] = serve_bootstrap(&listener, 5).await;
-            serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
-            serve_marker_create(
-                &listener,
-                &work,
-                AcquisitionScenario::Confirmed,
-                &CancelToken::new(),
-            )
-            .await;
-            serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
-            serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+        .await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+        if insert {
+            serve_literal_insert_grant(&listener, &control, 13).await;
+        } else {
             serve_history_durability_read(
                 &listener,
                 &control,
@@ -3964,57 +3982,96 @@ fn drop_preflight_never_records_pending_history_for_a_history_shaped_target() {
                 r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
             )
             .await;
-            serve_storage_target(&listener, &control, 14, WriteTargetProbe::HistoryLayout).await;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err()
-            );
-        });
-        let bound = transport
-            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
-            .await
-            .unwrap();
-        let cancel = CancelToken::new();
-        let marker = acquire_marker(bound, &cancel).await.unwrap();
-        let script = "V1__drop_changes.sql";
-        let source = "DROP TABLE changes";
-        let result = marker
-            .prepare_storage_drop_migration(
-                source,
-                "history",
-                MigrationHistoryEntry {
-                    version: "1",
-                    description: "drop changes",
-                    script,
-                    checksum: calculate_checksum(script, source.as_bytes()).unwrap(),
-                    installed_by: "runner",
-                    installed_on_ms: 725,
-                },
-                &cancel,
-            )
-            .await;
+        }
+        serve_storage_target(&listener, &control, 14, probe).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let cancel = CancelToken::new();
+    let marker = acquire_marker(bound, &cancel).await.unwrap();
+    let script = "V1__drop_changes.sql";
+    let source = if insert {
+        "INSERT INTO changes VALUES (1)"
+    } else {
+        "DROP TABLE changes"
+    };
+    let result = marker
+        .prepare_local_storage_migration(
+            source,
+            "history",
+            MigrationHistoryEntry {
+                version: "1",
+                description: "drop changes",
+                script,
+                checksum: calculate_checksum(script, source.as_bytes()).unwrap(),
+                installed_by: "runner",
+                installed_on_ms: 725,
+            },
+            &cancel,
+        )
+        .await;
+    if insert {
         assert!(matches!(
             result,
-            Err(StorageDropError::Catalog {
+            Err(StorageWriteError::TargetChanged { ordinal: 1, .. })
+        ));
+    } else {
+        assert!(matches!(
+            result,
+            Err(StorageWriteError::Catalog {
                 ordinal: 1,
                 source: TransportError::WriteCatalogTarget
             })
         ));
-        tokio::time::timeout(Duration::from_secs(4), server)
-            .await
-            .unwrap()
-            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn unsafe_local_storage_targets_refuse_before_pending_history() {
+    run(async {
+        unsafe_storage_target_never_records_pending_history(WriteTargetProbe::HistoryLayout).await;
+        unsafe_storage_target_never_records_pending_history(WriteTargetProbe::ColumnExpression)
+            .await;
     });
 }
 
-const STORAGE_DROP_SOURCE: &str = "DROP TABLE changes";
-
-fn storage_drop_fixture_checksum() -> i32 {
-    crate::checksum::calculate_checksum("V1__ready.sql", STORAGE_DROP_SOURCE.as_bytes()).unwrap()
+#[derive(Clone, Copy)]
+enum StorageScriptFixture {
+    Drop,
+    InsertAndDrop,
 }
 
-async fn serve_storage_drop_lifecycle(listener: TcpListener, release: MarkerReleaseScenario) {
+impl StorageScriptFixture {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Drop => "DROP TABLE changes",
+            Self::InsertAndDrop => {
+                "INSERT INTO changes (value) VALUES (1), (2); DROP TABLE changes"
+            }
+        }
+    }
+
+    fn checksum(self) -> i32 {
+        crate::checksum::calculate_checksum("V1__ready.sql", self.source().as_bytes()).unwrap()
+    }
+}
+
+async fn serve_storage_drop_lifecycle(
+    listener: TcpListener,
+    release: MarkerReleaseScenario,
+    fixture: StorageScriptFixture,
+) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -4026,23 +4083,38 @@ async fn serve_storage_drop_lifecycle(listener: TcpListener, release: MarkerRele
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+    let mixed = matches!(fixture, StorageScriptFixture::InsertAndDrop);
+    let offset = if mixed {
+        serve_literal_insert_grant(&listener, &control, 13).await;
+        serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
+        9
+    } else {
+        0
+    };
     serve_history_durability_read(
         &listener,
         &control,
-        13,
+        13 + offset,
         "CHECK GRANT DROP TABLE ON `events`.`changes`",
         r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
     )
     .await;
-    serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
-    serve_write_history_observation(&listener, &control, 22, OTHER_MARKER_RUN, true).await;
-    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 28).await;
-    serve_history_migration_grants(&listener, &control, 31, true).await;
+    serve_storage_target(&listener, &control, 14 + offset, WriteTargetProbe::Local).await;
+    serve_write_history_observation(&listener, &control, 22 + offset, OTHER_MARKER_RUN, true).await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 28 + offset).await;
+    serve_history_migration_grants(&listener, &control, 31 + offset, true).await;
     serve_history_settings_alter(&listener, &work, HistoryDurabilityProbe::Acknowledged).await;
-    serve_write_history_observation(&listener, &control, 32, OTHER_MARKER_RUN, true).await;
-    let probe = PendingInsertProbe::StorageDropLifecycle;
-    serve_pending_history_snapshot(&listener, &control, 38, probe, HistoryFixtureRow::Absent).await;
-    serve_pending_history_preflight(&listener, &control, 50, probe).await;
+    serve_write_history_observation(&listener, &control, 32 + offset, OTHER_MARKER_RUN, true).await;
+    let probe = PendingInsertProbe::StorageWriteLifecycle(fixture);
+    serve_pending_history_snapshot(
+        &listener,
+        &control,
+        38 + offset,
+        probe,
+        HistoryFixtureRow::Absent,
+    )
+    .await;
+    serve_pending_history_preflight(&listener, &control, 50 + offset, probe).await;
 
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
@@ -4053,40 +4125,61 @@ async fn serve_storage_drop_lifecycle(listener: TcpListener, release: MarkerRele
     assert!(
         String::from_utf8(sql)
             .unwrap()
-            .contains(&format!(", {},", storage_drop_fixture_checksum()))
+            .contains(&format!(", {},", fixture.checksum()))
     );
     send_ok(&mut socket, &parameters["query_id"], "").await;
-    serve_pending_history_snapshot(&listener, &control, 57, probe, HistoryFixtureRow::Pending)
-        .await;
-    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 69).await;
-    serve_storage_target(&listener, &control, 72, WriteTargetProbe::Local).await;
+    serve_pending_history_snapshot(
+        &listener,
+        &control,
+        57 + offset,
+        probe,
+        HistoryFixtureRow::Pending,
+    )
+    .await;
+    let offset = if mixed {
+        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 69 + offset).await;
+        serve_storage_target(&listener, &control, 72 + offset, WriteTargetProbe::Local).await;
+        serve_literal_insert(&listener, &work).await;
+        offset + 11
+    } else {
+        offset
+    };
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 69 + offset).await;
+    serve_storage_target(&listener, &control, 72 + offset, WriteTargetProbe::Local).await;
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
     assert_eq!(parameters["ignore_drop_queries_probability"], "0");
-    assert!(parameters["query_id"].ends_with("-w4"));
+    assert!(parameters["query_id"].ends_with(if mixed { "-w5" } else { "-w4" }));
     assert_eq!(sql, b"DROP TABLE `events`.`changes` SYNC");
     send_ok(&mut socket, &parameters["query_id"], "").await;
-    serve_storage_target(&listener, &control, 80, WriteTargetProbe::Vacant).await;
+    serve_storage_target(&listener, &control, 80 + offset, WriteTargetProbe::Vacant).await;
     serve_history_success(
         &listener,
         &work,
         &control,
         &parameters["query_id"],
-        86,
+        86 + offset,
         probe,
     )
     .await;
-    serve_history_settlement(&listener, &control, &parameters["query_id"], 124, false).await;
-    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 131).await;
-    serve_marker_drop(&listener, &work, release, 6).await;
+    serve_history_settlement(
+        &listener,
+        &control,
+        &parameters["query_id"],
+        124 + offset,
+        false,
+    )
+    .await;
+    serve_marker_observation(&listener, &control, MarkerScenario::Owned, 131 + offset).await;
+    serve_marker_drop(&listener, &work, release, if mixed { 7 } else { 6 }).await;
     let marker = if matches!(release, MarkerReleaseScenario::Removed) {
         MarkerScenario::Absent
     } else {
         MarkerScenario::Owned
     };
-    serve_marker_observation(&listener, &control, marker, 134).await;
+    serve_marker_observation(&listener, &control, marker, 134 + offset).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), listener.accept())
             .await
@@ -4094,7 +4187,10 @@ async fn serve_storage_drop_lifecycle(listener: TcpListener, release: MarkerRele
     );
 }
 
-async fn checked_local_storage_drop_lifecycle(release: MarkerReleaseScenario) {
+async fn checked_local_storage_drop_lifecycle(
+    release: MarkerReleaseScenario,
+    fixture: StorageScriptFixture,
+) {
     use crate::clickhouse::{
         history_contents::MigrationHistoryEntry,
         marker_lock::{CompletedReleaseError, ReleaseError, acquire_marker},
@@ -4113,7 +4209,7 @@ async fn checked_local_storage_drop_lifecycle(release: MarkerReleaseScenario) {
         NonZeroUsize::new(4096).unwrap(),
     )
     .unwrap();
-    let server = tokio::spawn(serve_storage_drop_lifecycle(listener, release));
+    let server = tokio::spawn(serve_storage_drop_lifecycle(listener, release, fixture));
     let bound = transport
         .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
         .await
@@ -4121,14 +4217,14 @@ async fn checked_local_storage_drop_lifecycle(release: MarkerReleaseScenario) {
     let cancel = CancelToken::new();
     let marker = acquire_marker(bound, &cancel).await.unwrap();
     let pending = marker
-        .prepare_storage_drop_migration(
-            STORAGE_DROP_SOURCE,
+        .prepare_local_storage_migration(
+            fixture.source(),
             "history",
             MigrationHistoryEntry {
                 version: "1",
                 description: "it's ready",
                 script: "V1__ready.sql",
-                checksum: storage_drop_fixture_checksum(),
+                checksum: fixture.checksum(),
                 installed_by: "runner",
                 installed_on_ms: 725,
             },
@@ -4160,7 +4256,63 @@ async fn checked_local_storage_drop_lifecycle(release: MarkerReleaseScenario) {
 #[test]
 fn checked_local_storage_drop_verifies_success_and_completed_marker_release() {
     run(async {
-        checked_local_storage_drop_lifecycle(MarkerReleaseScenario::Removed).await;
-        checked_local_storage_drop_lifecycle(MarkerReleaseScenario::IgnoredDrop).await;
+        checked_local_storage_drop_lifecycle(
+            MarkerReleaseScenario::Removed,
+            StorageScriptFixture::Drop,
+        )
+        .await;
+        checked_local_storage_drop_lifecycle(
+            MarkerReleaseScenario::IgnoredDrop,
+            StorageScriptFixture::Drop,
+        )
+        .await;
     });
+}
+
+async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, sequence: u32) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["output_format"], "JSON");
+    assert_eq!(parameters["input_format_values_interpret_expressions"], "0");
+    assert_eq!(
+        parameters["input_format_values_deduce_templates_of_expressions"],
+        "0"
+    );
+    assert!(query_id.ends_with(&format!("-c{sequence}")));
+    assert_eq!(sql, b"CHECK GRANT INSERT ON `events`.`changes`");
+    let grant = r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#;
+    send_ok(&mut socket, query_id, grant).await;
+}
+
+async fn serve_literal_insert(listener: &TcpListener, work: &str) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["session_check"], "1");
+    assert_eq!(parameters["async_insert"], "0");
+    assert_eq!(parameters["input_format_values_interpret_expressions"], "0");
+    assert_eq!(
+        parameters["input_format_values_deduce_templates_of_expressions"],
+        "0"
+    );
+    assert!(query_id.ends_with("-w4"));
+    assert_eq!(
+        sql,
+        b"INSERT INTO `events`.`changes` (`value`) VALUES (1), (2)"
+    );
+    send_ok(&mut socket, query_id, "").await;
+}
+
+#[test]
+fn checked_literal_insert_and_drop_share_the_verified_history_lifecycle() {
+    run(checked_local_storage_drop_lifecycle(
+        MarkerReleaseScenario::Removed,
+        StorageScriptFixture::InsertAndDrop,
+    ));
 }

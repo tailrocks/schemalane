@@ -30,7 +30,7 @@ use tokio_rustls::{
 };
 use url::{Host, Position, Url};
 
-pub(super) use write_catalog::StorageObservation;
+pub(super) use write_catalog::{StorageObservation, StoragePrivilege};
 
 use super::{
     bootstrap::{

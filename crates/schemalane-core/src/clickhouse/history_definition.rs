@@ -105,6 +105,10 @@ impl LiveHistoryColumn {
     pub(super) fn name(&self) -> &str {
         &self.name
     }
+
+    pub(super) fn has_expression(&self) -> bool {
+        !self.default_type.is_empty() || !self.default_expression.is_empty()
+    }
 }
 
 pub(super) struct VerifiedHistoryTable(PersistedHistoryDefinition);

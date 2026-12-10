@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use tokio::time::timeout;
 
-use super::{BoundTransport, CatalogGrant, HistoryIdentity, TransportError};
+use super::{
+    BoundTransport, CatalogGrant, CheckedPost, HistoryIdentity, LiveHistoryColumn, TransportError,
+};
 use crate::clickhouse::{
     bootstrap::{ProtocolUuid, RequestClass},
     history_definition::history_column_names,
@@ -15,7 +17,14 @@ pub(in crate::clickhouse) enum StorageObservation {
     Local {
         uuid: ProtocolUuid,
         has_triggered_views: bool,
+        has_column_expressions: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::clickhouse) enum StoragePrivilege {
+    Insert,
+    DropTable,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +52,7 @@ pub(super) fn is_local_storage_engine(engine: &str) -> bool {
     )
 }
 
-impl BoundTransport<'_> {
+impl<'target> BoundTransport<'target> {
     /// Read a resolved name on the checked control session while schema changes are excluded.
     /// The caller must check the held marker and apply statement-specific policy to the result.
     pub(in crate::clickhouse) async fn observe_storage_target(
@@ -142,20 +151,38 @@ impl BoundTransport<'_> {
         Ok(StorageObservation::Local {
             uuid,
             has_triggered_views: !row.dependencies_table.is_empty(),
+            has_column_expressions: columns.iter().any(LiveHistoryColumn::has_expression),
         })
     }
 
-    pub(in crate::clickhouse) async fn require_target_drop_grant(
+    pub(in crate::clickhouse) async fn require_storage_write_grant(
         &mut self,
         target: &str,
+        privilege: StoragePrivilege,
         ordinal: u32,
     ) -> Result<(), TransportError> {
+        let action = match privilege {
+            StoragePrivilege::Insert => "INSERT",
+            StoragePrivilege::DropTable => "DROP TABLE",
+        };
         let sql = format!(
-            "CHECK GRANT DROP TABLE ON {}.{}",
+            "CHECK GRANT {action} ON {}.{}",
             backquoted(self.database()),
-            backquoted(target)
+            backquoted(target),
         );
-        self.require_write_catalog_grant(&sql, ordinal).await
+        let mut control = self.prepare_json_control(ordinal)?;
+        apply_storage_write_pins(&mut control, privilege);
+        verify_write_catalog_grant(control, &sql).await
+    }
+
+    pub(in crate::clickhouse) fn prepare_local_storage_work(
+        &mut self,
+        privilege: StoragePrivilege,
+        ordinal: u32,
+    ) -> Result<CheckedPost<'_, 'target>, TransportError> {
+        let mut work = self.prepare_checked(RequestClass::Work, ordinal)?;
+        apply_storage_write_pins(&mut work, privilege);
+        Ok(work)
     }
 
     async fn require_write_catalog_grant(
@@ -163,14 +190,30 @@ impl BoundTransport<'_> {
         sql: &str,
         ordinal: u32,
     ) -> Result<(), TransportError> {
-        let (response, id) = self.prepare_json_control(ordinal)?.send(sql).await?;
-        let grants = response
-            .completed()
-            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
-        if matches!(grants.as_slice(), [CatalogGrant { result: 1 }]) {
-            Ok(())
-        } else {
-            Err(TransportError::WriteCatalogVisibility)
-        }
+        verify_write_catalog_grant(self.prepare_json_control(ordinal)?, sql).await
+    }
+}
+
+fn apply_storage_write_pins(post: &mut CheckedPost<'_, '_>, privilege: StoragePrivilege) {
+    if matches!(privilege, StoragePrivilege::Insert) {
+        post.request.request_target.push_str(concat!(
+            "&input_format_values_interpret_expressions=0",
+            "&input_format_values_deduce_templates_of_expressions=0",
+        ));
+    }
+}
+
+async fn verify_write_catalog_grant(
+    control: CheckedPost<'_, '_>,
+    sql: &str,
+) -> Result<(), TransportError> {
+    let (response, id) = control.send(sql).await?;
+    let grants = response
+        .completed()
+        .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+    if matches!(grants.as_slice(), [CatalogGrant { result: 1 }]) {
+        Ok(())
+    } else {
+        Err(TransportError::WriteCatalogVisibility)
     }
 }
