@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-Schemalane v1 is a PostgreSQL-only, forward-only migration toolkit with a Flyway-compatible history table and operational model.
+Schemalane v1 is a forward-only migration toolkit for PostgreSQL and single-node ClickHouse, with a Flyway-compatible history surface.
 
 ### 1.1 In Scope
 
@@ -22,14 +22,15 @@ Schemalane v1 is a PostgreSQL-only, forward-only migration toolkit with a Flyway
   - `fresh`
   - `repair`
   - `apply-deferred`, `deferred-status`, and `verify-deferred`
-- Driver stack:
-  - tokio-postgres driver
+- PostgreSQL uses tokio-postgres and supports all the formats, modes and commands listed above.
+- ClickHouse 26.8 LTS uses HTTP with rustls. It supports standalone versioned SQL with `up` (including dry run), `status`, `validate` and `fresh` on a provisioned single-node Atomic database. Read the [ClickHouse design](plans/designs/clickhouse.md) for its transport and operational model.
 
 ### 1.2 Out of Scope (v1)
 
-- MySQL or SQLite support
+- MySQL and SQLite support
 - `down`, `undo`, `reset`, or `refresh`
 - Repeatable (`R`), baseline (`B`), or undo (`U`) migration types
+- Multi-node targets: clusters, replicated databases, and endpoints that route across nodes (the ClickHouse backend is single-node)
 
 ## 2. Command Surface
 
@@ -51,8 +52,8 @@ Schemalane CLI namespace:
 ### 2.1 Common Flags (`up`, `status`, `validate`, `fresh`, `repair`)
 
 - `-d, --migration-dir <path>` (env: `MIGRATION_DIR`, default: `./migration`)
-- `--database-url <postgres://...>`
-- `--schema <schema_name>` (default: `public`)
+- `--database-url <URL>` (backend selected by scheme)
+- `--schema <schema_name>` (PostgreSQL only, default: `public`)
 - `--history-table <name>` (default: `flyway_schema_history`)
 - `--installed-by <name>` (default: current DB user)
 - `--verbosity <minimal|compact|detailed>` (default: `minimal`; affects `up`
@@ -67,6 +68,14 @@ Schemalane CLI namespace:
 `channel_binding=disable|prefer|require` is parsed by tokio-postgres; the rustls
 connector supplies the `tls-server-end-point` binding when TLS is active and the
 certificate supports it.
+
+ClickHouse URLs use `clickhouse+https://[user[:password]@]host[:port]/database`
+or `clickhouse+http://…`. The database path selects the target and the default
+database for statements. HTTPS verifies the certificate and host name with the
+system trust store. Plain HTTP is intended for loopback and isolated tests.
+ClickHouse rejects explicit PostgreSQL schema, lock, delegation and deferral
+options before writing. It supports the common history name, installed-by
+and output options.
 
 ### 2.2 Command-Specific Flags
 
@@ -98,8 +107,10 @@ certificate supports it.
 - `schemalane migrate deferred-status` and `verify-deferred`
   - `--format table|json` (default: `table`)
 
-When `--migration-dir` points to a migration crate with `Cargo.toml`, CLI execution delegates to:
-`cargo run --manifest-path <migration_dir>/Cargo.toml -- ...`.
+For PostgreSQL, when `--migration-dir` points to a migration crate with
+`Cargo.toml`, CLI execution delegates to
+`cargo run --manifest-path <migration_dir>/Cargo.toml -- ...`. ClickHouse
+reads SQL from a directory and rejects migration crates and Rust files.
 
 ### 2.3 Read-only Validation and Planning
 
@@ -288,7 +299,7 @@ Embedded mode uses macro-based registration:
 
 ## 3. Migration Discovery and Parsing
 
-Schemalane builds one ordered migration stream from SQL and Rust files in the same directory.
+Schemalane builds one ordered migration stream. PostgreSQL can mix SQL and Rust files in the same directory. ClickHouse accepts versioned SQL files.
 
 ### 3.1 SQL Naming Rules
 
@@ -331,7 +342,7 @@ Startup validation errors (hard fail):
 - Invalid filename/metadata format
 - Duplicate versions across SQL and Rust migrations
 - Duplicate script names
-- Non-PostgreSQL URL
+- Unsupported database URL scheme or a malformed URL for the selected PostgreSQL or ClickHouse backend
 
 ## 4. Execution Model
 
@@ -343,7 +354,7 @@ Startup validation errors (hard fail):
 
 ### 4.2 SQL Migration Execution
 
-SQL migrations are transactional by default and executed via tokio-postgres connection APIs:
+PostgreSQL SQL migrations are transactional by default and executed via tokio-postgres connection APIs:
 
 ```rust
 let mut client = pool.get().await?;
@@ -367,6 +378,13 @@ SUBSCRIPTION`) make the whole file run non-transactionally. Mixing transactional
 and non-transactional statements in one file is rejected with exit code 7,
 matching Flyway's `mixed=false` default.
 
+ClickHouse SQL migrations are non-transactional. Schemalane splits the file with
+a ClickHouse lexer and validates supported statement forms before execution. It
+confirms an unsuccessful history row before the first statement and confirms
+success after every statement completes. A failed or interrupted file can
+leave an applied prefix. A later `up` may replay an unchanged file declared
+`-- schemalane: repeat-safe` under the conditions in §6.4.
+
 ### 4.3 Rust Migration Execution
 
 - Rust migrations are non-transactional by default.
@@ -374,7 +392,7 @@ matching Flyway's `mixed=false` default.
 
 ### 4.4 Target Schema Setup
 
-Before running migrations, schemalane:
+Before running PostgreSQL migrations, Schemalane:
 
 - Checks the PostgreSQL catalog and runs `CREATE SCHEMA "<schema>"` only when the
   configured schema is missing.
@@ -468,7 +486,11 @@ through `pg_database_owner` (see §6.2). Run migrations only in databases whose
 owner you trust. That owner can create objects in schemas it owns, and
 unqualified migration SQL can resolve and execute them.
 
-## 5. PostgreSQL Locking
+ClickHouse uses the already provisioned Atomic database from the URL.
+
+## 5. Migration Locking
+
+### 5.1 PostgreSQL
 
 Schemalane acquires a single PostgreSQL advisory lock for the full migration session (`up` and `fresh`) to prevent concurrent runners.
 
@@ -511,9 +533,19 @@ for history-table locks that can still give up. A cancellation ends a watched
 history wait between lock-timeout slices and returns `Cancelled`; it does not
 wait for the configured deadline.
 
+### 5.2 ClickHouse
+
+ClickHouse `up` and `fresh` require a database-wide, durable catalog marker.
+Only a runner that successfully creates and verifies the reserved marker may
+write. It holds the marker across the entire operation, regardless of the
+configured history table. It drops the marker once every submitted write has
+a confirmed outcome and the run has settled. Cancellation or ambiguous writes
+leave the marker for operator reconciliation. Stale markers are never expired
+or stolen automatically. See the [ClickHouse design](plans/designs/clickhouse.md).
+
 ## 6. History Table (Flyway-Compatible)
 
-Default fully-qualified table name:
+Default PostgreSQL fully-qualified table name:
 
 - `"public"."flyway_schema_history"` (schema configurable)
 
@@ -641,6 +673,26 @@ Failed rows are surfaced in `status`.
 
 This produces byte-identical `checksum` values to Flyway for SQL files that don't contain lone `\r` characters or BOMs.
 
+### 6.4 ClickHouse history
+
+The ClickHouse history lives in a MergeTree table in the target database. It uses
+the same default table name, Flyway columns, rank ordering, and checksum
+algorithm. Reads and writers validate the table layout. One unsuccessful row
+records the start of a version. The runner confirms the synchronous insert
+before executing any SQL and confirms the synchronous success update after all
+statements. The runner pins synchronous execution settings for history writes.
+If the success mutation returns an error or its acknowledgement is uncertain,
+the runner retains the catalog marker until the mutation has settled on the
+server.
+
+`status` reports an unsuccessful row and `validate` fails with exit code 4.
+An ordinary `up` can replay a started migration at its original rank only
+when its unchanged versioned file declares `-- schemalane: repeat-safe` on
+the first nonblank line, the schema and history are reconciled after any
+ambiguous execution, and no later rank exists. The declaration is covered
+by the checksum and promises safe execution from any applied prefix.
+ClickHouse does not support automatic `repair`.
+
 ## 7. Status State Model
 
 `status` evaluates local migrations and history rows into these states:
@@ -709,6 +761,8 @@ failed row means the migration did not succeed.
 `fresh` is destructive and requires `--confirm yes` in non-interactive contexts;
 interactive terminals prompt for confirmation.
 
+### 9.1 PostgreSQL
+
 Execution sequence:
 
 1. Discover migrations and validate their metadata and Rust executor registration.
@@ -726,9 +780,20 @@ Execution sequence:
 
 `fresh` never drops the PostgreSQL database itself.
 
+### 9.2 ClickHouse
+
+ClickHouse `fresh` keeps the target database and its catalog marker in place.
+Under the same lock as `up`, validate history and preflight every file and
+target object. Synchronously drop only supported objects and migration history
+inside the dedicated database, then recreate history and apply the files.
+Refuse unsupported or external dependencies and unfinished history before any
+drop. If cleanup starts and the command fails, retain the marker for explicit
+recovery. The [ClickHouse design](plans/designs/clickhouse.md) lists supported
+objects and cleanup order.
+
 ## 10. Programmatic API
 
-The programmatic engine is `schemalane_core::SchemalaneMigrator`. Construct a
+The PostgreSQL programmatic engine is `schemalane_core::SchemalaneMigrator`. Construct a
 `SchemalaneConfig`, create the migrator, then pass a
 `&deadpool_postgres::Pool` to `up`, `status`, or `fresh`:
 
@@ -767,5 +832,7 @@ backend pid of the migration session. A `CancelToken` stops the run
 before the next statement and, through `pg_cancel_backend` on a second pool
 connection reserved for the run, cancels a running statement. See `plans/designs/run-control.md`.
 
-All four usage modes (crate, embedded, CLI, and programmatic) share this core
-engine. Rustdoc owns exact signatures; this specification owns behavior.
+All four PostgreSQL usage modes (crate, embedded, CLI, and programmatic) share
+this core engine. The ClickHouse core facade shares discovery and reports,
+and owns its HTTP connection and write guard. Rustdoc owns exact signatures.
+This specification owns behavior.
