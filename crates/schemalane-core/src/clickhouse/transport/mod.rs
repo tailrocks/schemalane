@@ -30,6 +30,8 @@ use tokio_rustls::{
 };
 use url::{Host, Position, Url};
 
+pub(super) use write_catalog::StorageObservation;
+
 use super::{
     bootstrap::{
         Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
@@ -48,6 +50,7 @@ use super::{
 };
 
 mod framing;
+mod write_catalog;
 
 #[cfg(test)]
 mod tests;
@@ -90,6 +93,10 @@ pub(super) enum TransportError {
         "the ClickHouse role lacks required history INSERT, ALTER SETTINGS, or scoped ALTER UPDATE rights"
     )]
     HistoryWritePrivilege,
+    #[error("ClickHouse migration target metadata is not completely visible")]
+    WriteCatalogVisibility,
+    #[error("ClickHouse migration target is reserved, unsupported, or could not be identified")]
+    WriteCatalogTarget,
     #[error("expected one direct ClickHouse history definition")]
     HistoryDefinitionCount,
     #[error(transparent)]
@@ -533,31 +540,43 @@ impl<'target> BoundTransport<'target> {
             )?;
             let verified_table = persisted.verify_live_table(&tables)?;
 
-            let describe = format!("DESCRIBE TABLE {}.{} FORMAT JSON", backquoted(self.database()), backquoted(history));
-            let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
-            control.request.request_target.push_str(concat!(
-                "&describe_compact_output=0",
-                "&describe_include_subcolumns=0",
-                "&describe_include_virtual_columns=0",
-                "&print_pretty_type_names=0",
-            ));
-            let (response, id) = control.send_once(&describe).await?;
-            let columns = response.completed().read_rows::<LiveHistoryColumn>(
-                &id,
-                &[
-                    ("name", "String"),
-                    ("type", "String"),
-                    ("default_type", "String"),
-                    ("default_expression", "String"),
-                    ("comment", "String"),
-                    ("codec_expression", "String"),
-                    ("ttl_expression", "String"),
-                ],
-            )?;
+            let columns = self.describe_object(history, ordinal).await?;
             Ok(verified_table.verify_columns(&columns)?)
         })
         .await
         .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn describe_object(
+        &mut self,
+        object: &str,
+        ordinal: u32,
+    ) -> Result<Vec<LiveHistoryColumn>, TransportError> {
+        let describe = format!(
+            "DESCRIBE TABLE {}.{} FORMAT JSON",
+            backquoted(self.database()),
+            backquoted(object)
+        );
+        let mut control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        control.request.request_target.push_str(concat!(
+            "&describe_compact_output=0",
+            "&describe_include_subcolumns=0",
+            "&describe_include_virtual_columns=0",
+            "&print_pretty_type_names=0",
+        ));
+        let (response, id) = control.send_once(&describe).await?;
+        Ok(response.completed().read_rows::<LiveHistoryColumn>(
+            &id,
+            &[
+                ("name", "String"),
+                ("type", "String"),
+                ("default_type", "String"),
+                ("default_expression", "String"),
+                ("comment", "String"),
+                ("codec_expression", "String"),
+                ("ttl_expression", "String"),
+            ],
+        )?)
     }
 
     /// Read existing history under the held marker. The result alone cannot
@@ -876,23 +895,11 @@ struct LiveMutationTable {
 
 impl LiveMutationTable {
     fn has_known_live_engine(&self) -> bool {
-        matches!(
-            self.engine.as_str(),
-            "MergeTree"
-                | "ReplacingMergeTree"
-                | "SummingMergeTree"
-                | "AggregatingMergeTree"
-                | "CollapsingMergeTree"
-                | "VersionedCollapsingMergeTree"
-                | "Log"
-                | "TinyLog"
-                | "StripeLog"
-                | "Memory"
-                | "Null"
-                | "View"
-                | "MaterializedView"
-                | "Dictionary"
-        )
+        write_catalog::is_local_storage_engine(&self.engine)
+            || matches!(
+                self.engine.as_str(),
+                "View" | "MaterializedView" | "Dictionary"
+            )
     }
 }
 

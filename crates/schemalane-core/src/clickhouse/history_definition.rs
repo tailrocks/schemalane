@@ -26,6 +26,10 @@ const COLUMN_NAMES: &[&str] = &[
     "success",
 ];
 
+pub(super) fn history_column_names() -> &'static [&'static str] {
+    COLUMN_NAMES
+}
+
 const COLUMN_TYPES: &[&str] = &[
     "Int32",
     "Nullable(String)",
@@ -95,6 +99,12 @@ pub(super) struct LiveHistoryColumn {
     comment: String,
     codec_expression: String,
     ttl_expression: String,
+}
+
+impl LiveHistoryColumn {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 pub(super) struct VerifiedHistoryTable(PersistedHistoryDefinition);

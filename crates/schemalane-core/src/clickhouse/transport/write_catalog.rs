@@ -1,0 +1,176 @@
+use std::collections::HashSet;
+
+use serde::Deserialize;
+use tokio::time::timeout;
+
+use super::{BoundTransport, CatalogGrant, HistoryIdentity, TransportError};
+use crate::clickhouse::{
+    bootstrap::{ProtocolUuid, RequestClass},
+    history_definition::history_column_names,
+    marker_catalog::backquoted,
+};
+
+pub(in crate::clickhouse) enum StorageObservation {
+    Vacant,
+    Local {
+        uuid: ProtocolUuid,
+        has_triggered_views: bool,
+    },
+}
+
+#[derive(Deserialize)]
+struct StorageCatalogRow {
+    table_uuid: String,
+    engine: String,
+    dependencies_database: Vec<String>,
+    dependencies_table: Vec<String>,
+}
+
+pub(super) fn is_local_storage_engine(engine: &str) -> bool {
+    matches!(
+        engine,
+        "MergeTree"
+            | "ReplacingMergeTree"
+            | "SummingMergeTree"
+            | "AggregatingMergeTree"
+            | "CollapsingMergeTree"
+            | "VersionedCollapsingMergeTree"
+            | "Log"
+            | "TinyLog"
+            | "StripeLog"
+            | "Memory"
+            | "Null"
+    )
+}
+
+impl BoundTransport<'_> {
+    /// Read a resolved name on the checked control session while schema changes are excluded.
+    /// The caller must check the held marker and apply statement-specific policy to the result.
+    pub(in crate::clickhouse) async fn observe_storage_target(
+        &mut self,
+        target: &str,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<StorageObservation, TransportError> {
+        if target.is_empty()
+            || target.chars().any(char::is_control)
+            || ["__schemalane_lock", history, "flyway_schema_history"].contains(&target)
+        {
+            return Err(TransportError::WriteCatalogTarget);
+        }
+        timeout(self.transport.request_timeout, async {
+            self.require_no_system_row_policies(ordinal).await?;
+            self.require_eager_atomic_database(ordinal).await?;
+            let database = backquoted(self.database());
+            let qualified = format!("{database}.{}", backquoted(target));
+            self.require_write_catalog_grant(
+                &format!("CHECK GRANT SHOW TABLES ON {database}.*"),
+                ordinal,
+            ).await?;
+            let literal = target.replace('\\', "\\\\").replace('\'', "\\'");
+            let catalog = format!(
+                "SELECT toString(uuid) AS table_uuid, engine, dependencies_database, dependencies_table \
+                 FROM system.tables WHERE database = currentDatabase() AND name = '{literal}' FORMAT JSON"
+            );
+            let (response, id) = self.prepare_checked(RequestClass::Control, ordinal)?
+                .send_once(&catalog).await?;
+            let rows = response.completed().read_rows::<StorageCatalogRow>(&id, &[
+                ("table_uuid", "String"),
+                ("engine", "String"),
+                ("dependencies_database", "Array(String)"),
+                ("dependencies_table", "Array(String)"),
+            ])?;
+            let detached = format!(
+                "SELECT toString(uuid) AS table_uuid FROM system.detached_tables \
+                 WHERE database = currentDatabase() AND table = '{literal}' FORMAT JSON"
+            );
+            let (response, id) = self.prepare_checked(RequestClass::Control, ordinal)?
+                .send_once(&detached).await?;
+            if !response.completed().read_rows::<HistoryIdentity>(&id, &[("table_uuid", "String")])?.is_empty() {
+                return Err(TransportError::WriteCatalogTarget);
+            }
+
+            let exists = format!("EXISTS TABLE {qualified} FORMAT JSON");
+            let (response, id) = self.prepare_checked(RequestClass::Control, ordinal)?
+                .send_once(&exists).await?;
+            let exists = response.completed().read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+            match (rows.as_slice(), exists.as_slice()) {
+                ([], [CatalogGrant { result: 0 }]) => Ok(StorageObservation::Vacant),
+                ([row], [CatalogGrant { result: 1 }]) => {
+                    self.prove_local_write_storage(row, target, &qualified, ordinal).await
+                }
+                _ => Err(TransportError::WriteCatalogTarget),
+            }
+        }).await.map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn prove_local_write_storage(
+        &mut self,
+        row: &StorageCatalogRow,
+        target: &str,
+        qualified: &str,
+        ordinal: u32,
+    ) -> Result<StorageObservation, TransportError> {
+        if !is_local_storage_engine(&row.engine)
+            || row.dependencies_database.len() != row.dependencies_table.len()
+            || row
+                .dependencies_database
+                .iter()
+                .chain(&row.dependencies_table)
+                .any(String::is_empty)
+        {
+            return Err(TransportError::WriteCatalogTarget);
+        }
+        let uuid =
+            ProtocolUuid::parse(&row.table_uuid).map_err(|_| TransportError::WriteCatalogTarget)?;
+        self.require_write_catalog_grant(
+            &format!("CHECK GRANT SHOW COLUMNS ON {qualified}"),
+            ordinal,
+        )
+        .await?;
+        let columns = self.describe_object(target, ordinal).await?;
+        let names: HashSet<&str> = columns.iter().map(|column| column.name()).collect();
+        if names.is_empty()
+            || names.contains("")
+            || names.len() != columns.len()
+            || history_column_names()
+                .iter()
+                .all(|name| names.contains(name))
+        {
+            return Err(TransportError::WriteCatalogTarget);
+        }
+        Ok(StorageObservation::Local {
+            uuid,
+            has_triggered_views: !row.dependencies_table.is_empty(),
+        })
+    }
+
+    pub(in crate::clickhouse) async fn require_target_drop_grant(
+        &mut self,
+        target: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let sql = format!(
+            "CHECK GRANT DROP TABLE ON {}.{}",
+            backquoted(self.database()),
+            backquoted(target)
+        );
+        self.require_write_catalog_grant(&sql, ordinal).await
+    }
+
+    async fn require_write_catalog_grant(
+        &mut self,
+        sql: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let (response, id) = self.prepare_json_control(ordinal)?.send(sql).await?;
+        let grants = response
+            .completed()
+            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?;
+        if matches!(grants.as_slice(), [CatalogGrant { result: 1 }]) {
+            Ok(())
+        } else {
+            Err(TransportError::WriteCatalogVisibility)
+        }
+    }
+}
