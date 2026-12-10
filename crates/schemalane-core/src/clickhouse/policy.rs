@@ -171,10 +171,9 @@ mod tests {
             classify_families(&script),
             Err(FamilyError::Lexical(ScanError::UnclosedQuote(prefix.len())))
         );
-        assert!(
-            classify_families(";; /* no statements */")
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            classify_families(";; /* no statements */").unwrap(),
+            [] as [super::ClassifiedStatement; 0]
         );
     }
 }
