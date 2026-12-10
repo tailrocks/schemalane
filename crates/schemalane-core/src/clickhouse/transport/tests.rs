@@ -171,8 +171,16 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
                 let body = format!(
                     r#"{{"meta":[{{"name":"server_version","type":"String"}},{{"name":"server_uuid","type":"String"}},{{"name":"database_name","type":"String"}},{{"name":"filter_value","type":"String"}},{{"name":"filter_readonly","type":"UInt8"}}],"rows":1,"data":[{{"server_version":"26.8.3.1","server_uuid":"{EXPECTED_UUID}","database_name":"events","filter_value":"","filter_readonly":1}}]}}"#
                 );
+                let progress = if parameters
+                    .get("send_progress_in_http_headers")
+                    .is_some_and(|value| value == "0")
+                {
+                    String::new()
+                } else {
+                    "X-ClickHouse-Progress: {}\r\n".repeat(151)
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n{progress}\r\n{body}",
                     body.len()
                 );
                 socket.write_all(reply.as_bytes()).await.unwrap();
@@ -191,6 +199,10 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
             .unwrap();
         let work = sessions.prepare(RequestClass::Work, 1).unwrap();
         assert!(work.request_target.contains("&session_check=1&"));
+        assert!(
+            work.request_target
+                .contains("&send_progress_in_http_headers=0&")
+        );
         assert!(work.query_id.ends_with("-w1"));
     });
 }
@@ -228,6 +240,62 @@ fn https_handshake_failure_never_sends_plaintext_or_retries() {
         assert!(matches!(
             transport.post(&request, "SELECT 1").await,
             Err(TransportError::Tls)
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_stalled_response_times_out_and_closes_its_only_connection() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            NonZeroUsize::new(1024).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_, body) = read_request(&mut socket).await;
+            assert_eq!(body, b"SELECT 1");
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-ClickHouse-Query-Id: test\r\n\r\nabc",
+                )
+                .await
+                .unwrap();
+            let mut input = [0; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut input))
+                .await
+                .expect("the client must close the stalled connection");
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let request = PreparedRequest {
+            request_target: BOOTSTRAP_PATH.to_owned(),
+            query_id: "test".to_owned(),
+        };
+        assert!(matches!(
+            transport.post(&request, "SELECT 1").await,
+            Err(TransportError::Timeout)
         ));
         tokio::time::timeout(Duration::from_secs(4), server)
             .await

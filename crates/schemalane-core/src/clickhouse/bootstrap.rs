@@ -20,6 +20,7 @@ const BOOTSTRAP_COLUMNS: &[(&str, &str)] = &[
 
 const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("wait_end_of_query", "1"),
+    ("send_progress_in_http_headers", "0"),
     ("limit", "0"),
     ("offset", "0"),
     ("page", "0"),
@@ -429,6 +430,7 @@ mod tests {
             assert_eq!(pairs["query_id"], format!("schemalane-{RUN}-{suffix}"));
             assert_eq!(pairs["log_comment"], format!("schemalane:{RUN}:{ordinal}"));
             assert_eq!(pairs["ignore_drop_queries_probability"], "0");
+            assert_eq!(pairs["send_progress_in_http_headers"], "0");
         }
     }
 
