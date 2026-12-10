@@ -26,6 +26,7 @@
 #![deny(missing_docs)]
 
 mod checksum;
+mod clickhouse;
 mod config;
 mod control;
 mod deferred;
@@ -43,6 +44,7 @@ mod rust_migration;
 mod sql_analysis;
 mod terminal;
 
+pub use clickhouse::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
 pub use config::SchemalaneConfig;
 pub use control::{BackendInfo, CancelToken, HookError, MigrationHooks, NoopMigrationHooks};
 pub use deferred::{

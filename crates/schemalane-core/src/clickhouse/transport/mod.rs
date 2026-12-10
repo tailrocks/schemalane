@@ -1,0 +1,506 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    num::{NonZeroU32, NonZeroUsize},
+    pin::pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::future::{Either, select};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Method, Request, Response,
+    body::{Bytes, Incoming},
+    client::conn::http1,
+    header::{self, HeaderName, HeaderValue},
+};
+use hyper_util::rt::TokioIo;
+use rustls_platform_verifier::BuilderVerifierExt;
+use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::{Instant, sleep, timeout, timeout_at},
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, crypto::aws_lc_rs, pki_types::ServerName},
+};
+use url::{Host, Position, Url};
+
+use super::{
+    bootstrap::{
+        Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
+    },
+    response::{CompletedResponse, ResponseError},
+    target::{ClickHouseEndpoint, ClickHouseTarget},
+};
+
+mod framing;
+
+#[cfg(test)]
+mod tests;
+#[cfg(all(test, not(target_os = "android")))]
+mod tls_tests;
+
+const QUERY_ID: HeaderName = HeaderName::from_static("x-clickhouse-query-id");
+const EXCEPTION_CODE: HeaderName = HeaderName::from_static("x-clickhouse-exception-code");
+const SESSION_NOT_FOUND: &[u8] = b"372";
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum TransportError {
+    #[error(transparent)]
+    Bootstrap(#[from] BootstrapError),
+    #[error("invalid ClickHouse request or session timeout")]
+    TimeoutConfig,
+    #[error("could not create secure ClickHouse run identifiers")]
+    Entropy,
+    #[error("could not configure ClickHouse certificate verification")]
+    TlsConfig,
+    #[error("could not connect to ClickHouse")]
+    Connect,
+    #[error("could not verify ClickHouse TLS connection")]
+    Tls,
+    #[error("ClickHouse request exceeded its time budget")]
+    Timeout,
+    #[error(transparent)]
+    ControlResponse(#[from] ResponseError),
+    #[error("ClickHouse cancellation requires an issued work query ID from this run")]
+    UnknownWorkQuery,
+    #[error("ClickHouse process check returned an invalid count")]
+    InvalidProcessCount,
+    #[error("the verified ClickHouse session was lost")]
+    SessionLost,
+    #[error("could not encode ClickHouse HTTP request")]
+    Request,
+    #[error("could not read a complete ClickHouse HTTP response")]
+    Response,
+    #[error("ClickHouse cancellation exceeded its time budget")]
+    CancellationTimeout,
+    #[error("ambiguous ClickHouse HTTP response")]
+    AmbiguousResponse,
+    #[error("ClickHouse response exceeds the body limit")]
+    BodyLimit,
+}
+
+enum Destination<'a> {
+    Loopback(SocketAddr),
+    Https {
+        endpoint: &'a Url,
+        connector: TlsConnector,
+    },
+}
+
+pub(super) struct HttpTransport<'a> {
+    target: &'a ClickHouseTarget,
+    destination: Destination<'a>,
+    authorization: Option<HeaderValue>,
+    request_timeout: Duration,
+    cancellation_timeout: Duration,
+    session_timeout: NonZeroU32,
+    max_body: NonZeroUsize,
+}
+
+pub(super) struct BoundTransport<'a> {
+    transport: HttpTransport<'a>,
+    sessions: Option<VerifiedSessions<'a>>,
+}
+
+pub(super) struct HttpResponse {
+    status: u16,
+    query_id: Option<HeaderValue>,
+    exception_code: Option<HeaderValue>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn reports_session_loss(&self, query_id: &str) -> bool {
+        (400..=599).contains(&self.status)
+            && self
+                .exception_code
+                .as_ref()
+                .is_some_and(|code| code.as_bytes() == SESSION_NOT_FOUND)
+            && self.query_id.as_ref().is_none_or(|id| id == query_id)
+    }
+    pub(super) fn completed(&self) -> CompletedResponse<'_> {
+        CompletedResponse {
+            status: self.status,
+            query_id: self.query_id.as_ref().and_then(|value| value.to_str().ok()),
+            exception_code: self.exception_code.as_ref().map(HeaderValue::as_bytes),
+            body: &self.body,
+        }
+    }
+}
+
+impl<'a> HttpTransport<'a> {
+    pub(super) fn new(
+        target: &'a ClickHouseTarget,
+        request_timeout: Duration,
+        cancellation_timeout: Duration,
+        max_body: NonZeroUsize,
+    ) -> Result<Self, TransportError> {
+        let session_timeout = session_timeout(request_timeout, cancellation_timeout)?;
+        let destination = match target.endpoint() {
+            ClickHouseEndpoint::HttpLoopback(socket) => Destination::Loopback(*socket),
+            ClickHouseEndpoint::Https(endpoint) => {
+                let provider = Arc::new(aws_lc_rs::default_provider());
+                let config = ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .and_then(BuilderVerifierExt::with_platform_verifier)
+                    .map_err(|_| TransportError::TlsConfig)?
+                    .with_no_client_auth();
+                Destination::Https {
+                    endpoint,
+                    connector: TlsConnector::from(Arc::new(config)),
+                }
+            }
+        };
+
+        let authorization = target
+            .auth
+            .as_ref()
+            .map(|(user, password)| {
+                let encoded = STANDARD.encode(format!("{user}:{password}"));
+                let mut header = HeaderValue::from_str(&format!("Basic {encoded}"))
+                    .map_err(|_| TransportError::Request)?;
+                header.set_sensitive(true);
+                Ok::<_, TransportError>(header)
+            })
+            .transpose()?;
+        Ok(Self {
+            target,
+            destination,
+            authorization,
+            request_timeout,
+            cancellation_timeout,
+            session_timeout,
+            max_body,
+        })
+    }
+
+    /// Bootstrap both roles before giving the caller a checked request capability.
+    pub(super) async fn bootstrap(
+        self,
+        expected_server: ProtocolUuid,
+    ) -> Result<BoundTransport<'a>, TransportError> {
+        let ([work, control], pending) = Bootstrap::new(
+            self.target,
+            expected_server,
+            random_uuid()?,
+            random_uuid()?,
+            random_uuid()?,
+            self.session_timeout,
+        )?
+        .start();
+        let work_response = self.post(&work.request, work.sql).await?;
+        let control_response = self.post(&control.request, control.sql).await?;
+        let sessions =
+            pending.confirm([work_response.completed(), control_response.completed()])?;
+        Ok(BoundTransport {
+            transport: self,
+            sessions: Some(sessions),
+        })
+    }
+
+    async fn post(
+        &self,
+        request: &PreparedRequest,
+        sql: &str,
+    ) -> Result<HttpResponse, TransportError> {
+        timeout(self.request_timeout, self.round_trip(request, sql))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn round_trip(
+        &self,
+        request: &PreparedRequest,
+        sql: &str,
+    ) -> Result<HttpResponse, TransportError> {
+        match &self.destination {
+            Destination::Loopback(socket) => {
+                let message = self.request(request, sql, &socket.to_string())?;
+                let io = TcpStream::connect(socket)
+                    .await
+                    .map_err(|_| TransportError::Connect)?;
+                send_once(io, message, self.max_body).await
+            }
+            Destination::Https {
+                endpoint,
+                connector,
+            } => {
+                let message = self.request(
+                    request,
+                    sql,
+                    &endpoint[Position::BeforeHost..Position::AfterPort],
+                )?;
+                let (host, name) = tls_host(endpoint)?;
+                let port = endpoint
+                    .port_or_known_default()
+                    .ok_or(TransportError::TlsConfig)?;
+                let tcp = TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map_err(|_| TransportError::Connect)?;
+                let tls = connector
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|_| TransportError::Tls)?;
+                send_once(tls, message, self.max_body).await
+            }
+        }
+    }
+
+    fn request(
+        &self,
+        request: &PreparedRequest,
+        sql: &str,
+        host: &str,
+    ) -> Result<Request<Full<Bytes>>, TransportError> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&request.request_target)
+            .header(header::HOST, host)
+            .header(header::CONNECTION, "close")
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+        if let Some(authorization) = &self.authorization {
+            builder = builder.header(header::AUTHORIZATION, authorization);
+        }
+        builder
+            .body(Full::new(Bytes::copy_from_slice(sql.as_bytes())))
+            .map_err(|_| TransportError::Request)
+    }
+}
+
+impl<'target> BoundTransport<'target> {
+    /// Send the cancellation and poll under one deadline. An empty process snapshot
+    /// cannot establish mutation settlement or the outcome of a delayed work request.
+    pub(super) async fn cancel_and_observe_empty_work(
+        &mut self,
+        work_id: &str,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let deadline = Instant::now()
+            .checked_add(self.transport.cancellation_timeout)
+            .ok_or(TransportError::TimeoutConfig)?;
+        timeout_at(deadline, async {
+            self.cancel_work(work_id, ordinal).await?;
+            while !self.work_processes_empty(ordinal).await? {
+                sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TransportError::CancellationTimeout)?
+    }
+    /// Send the cancellation for one issued work query. The process check separately
+    /// determines whether any work in this run remains.
+    async fn cancel_work(&mut self, work_id: &str, ordinal: u32) -> Result<(), TransportError> {
+        let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
+        if !sessions.owns_work_query(work_id) {
+            return Err(TransportError::UnknownWorkQuery);
+        }
+        let sql = format!("KILL QUERY WHERE query_id = '{work_id}' SYNC");
+        let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        let (response, query_id) = control.send_once(&sql).await?;
+        response.completed().validate(&query_id)?;
+        Ok(())
+    }
+
+    /// Read the run's work processes. The control query has a separate ID prefix.
+    async fn work_processes_empty(&mut self, ordinal: u32) -> Result<bool, TransportError> {
+        let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
+        let prefix = sessions.work_prefix();
+        let sql = format!(
+            "SELECT toString(count()) AS active_work FROM system.processes \
+             WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+        );
+        let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+        let (response, query_id) = control.send_once(&sql).await?;
+        let rows = response
+            .completed()
+            .read_rows::<ProcessCount>(&query_id, &[("active_work", "String")])?;
+        let [row] = rows.as_slice() else {
+            return Err(TransportError::InvalidProcessCount);
+        };
+        Ok(parse_process_count(&row.active_work)? == 0)
+    }
+
+    pub(super) fn prepare_checked(
+        &mut self,
+        class: RequestClass,
+        ordinal: u32,
+    ) -> Result<CheckedPost<'_, 'target>, TransportError> {
+        let sessions = self.sessions.as_mut().ok_or(TransportError::SessionLost)?;
+        let request = sessions.prepare(class, ordinal)?;
+        Ok(CheckedPost {
+            bound: self,
+            request,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ProcessCount {
+    active_work: String,
+}
+
+fn parse_process_count(value: &str) -> Result<u64, TransportError> {
+    if (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return Err(TransportError::InvalidProcessCount);
+    }
+    value
+        .parse()
+        .map_err(|_| TransportError::InvalidProcessCount)
+}
+
+/// A single checked POST tied to its bound transport. Retain its query ID before
+/// sending so a control request can settle work after timeout or cancellation.
+#[must_use]
+pub(super) struct CheckedPost<'bound, 'target> {
+    bound: &'bound mut BoundTransport<'target>,
+    request: PreparedRequest,
+}
+
+impl CheckedPost<'_, '_> {
+    pub(super) fn query_id(&self) -> &str {
+        &self.request.query_id
+    }
+
+    pub(super) async fn send(self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
+        timeout(self.bound.transport.request_timeout, self.send_once(sql))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn send_once(self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
+        let response = self.bound.transport.round_trip(&self.request, sql).await?;
+
+        // ClickHouse checks the named session before assigning the query ID.
+        // A framed 372 can end this run even when it omits that header.
+        if response.reports_session_loss(self.query_id()) {
+            self.bound.sessions = None;
+            return Err(TransportError::SessionLost);
+        }
+        Ok((response, self.request.query_id))
+    }
+}
+
+async fn send_once<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: I,
+    request: Request<Full<Bytes>>,
+    max_body: NonZeroUsize,
+) -> Result<HttpResponse, TransportError> {
+    let io = TokioIo::new(framing::CheckedHead::new(io));
+    let (mut sender, connection) = http1::handshake(io)
+        .await
+        .map_err(|_| TransportError::Response)?;
+    let response = pin!(async {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| TransportError::Response)?;
+        read_response(response, max_body).await
+    });
+    // Keep IO and reply in the same cancellable future. Never pool or retry.
+    match select(pin!(connection), response).await {
+        Either::Left((connection_result, response)) => {
+            connection_result.map_err(|_| TransportError::Response)?;
+            response.await
+        }
+        Either::Right((response, _)) => response,
+    }
+}
+
+async fn read_response(
+    response: Response<Incoming>,
+    max_body: NonZeroUsize,
+) -> Result<HttpResponse, TransportError> {
+    let (parts, mut incoming) = response.into_parts();
+    let singleton = |name: HeaderName| {
+        let all = parts.headers.get_all(name);
+        let mut values = all.iter();
+        let first = values.next().cloned();
+        if values.next().is_some() {
+            return Err(TransportError::AmbiguousResponse);
+        }
+        Ok(first)
+    };
+    let query_id = singleton(QUERY_ID)?;
+    if query_id
+        .as_ref()
+        .is_some_and(|value| value.to_str().is_err())
+    {
+        return Err(TransportError::AmbiguousResponse);
+    }
+    let exception_code = singleton(EXCEPTION_CODE)?;
+    if singleton(header::CONTENT_ENCODING)?
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(TransportError::AmbiguousResponse);
+    }
+    let mut body = Vec::new();
+    while let Some(frame) = incoming.frame().await {
+        let data = frame
+            .map_err(|_| TransportError::Response)?
+            .into_data()
+            .map_err(|_| TransportError::AmbiguousResponse)?;
+        if data.len() > max_body.get() - body.len() {
+            return Err(TransportError::BodyLimit);
+        }
+        body.extend_from_slice(&data);
+    }
+    Ok(HttpResponse {
+        status: parts.status.as_u16(),
+        query_id,
+        exception_code,
+        body,
+    })
+}
+
+fn tls_host(endpoint: &Url) -> Result<(String, ServerName<'static>), TransportError> {
+    let address = match endpoint.host().ok_or(TransportError::TlsConfig)? {
+        Host::Domain(domain) => {
+            let name =
+                ServerName::try_from(domain.to_owned()).map_err(|_| TransportError::TlsConfig)?;
+            return Ok((domain.to_owned(), name));
+        }
+        Host::Ipv4(address) => IpAddr::V4(address),
+        Host::Ipv6(address) => IpAddr::V6(address),
+    };
+    Ok((address.to_string(), ServerName::IpAddress(address.into())))
+}
+
+fn session_timeout(
+    request: Duration,
+    cancellation: Duration,
+) -> Result<NonZeroU32, TransportError> {
+    if request.is_zero() || cancellation.is_zero() {
+        return Err(TransportError::TimeoutConfig);
+    }
+    request
+        .checked_add(cancellation)
+        .and_then(|budget| budget.as_secs().checked_add(1))
+        .and_then(|seconds| u32::try_from(seconds).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or(TransportError::TimeoutConfig)
+}
+
+fn random_uuid() -> Result<ProtocolUuid, TransportError> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| TransportError::Entropy)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let digits = format!("{:032x}", u128::from_be_bytes(bytes));
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &digits[..8],
+        &digits[8..12],
+        &digits[12..16],
+        &digits[16..20],
+        &digits[20..]
+    );
+    Ok(ProtocolUuid::parse(&uuid)?)
+}
