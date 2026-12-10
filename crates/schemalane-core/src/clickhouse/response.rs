@@ -81,7 +81,8 @@ impl CompletedResponse<'_> {
             .collect()
     }
 
-    fn validate(&self, expected_query_id: &str) -> Result<(), ResponseError> {
+    /// Verify the HTTP status and query ID without assuming an empty reply body.
+    pub(super) fn validate(&self, expected_query_id: &str) -> Result<(), ResponseError> {
         if expected_query_id.is_empty()
             || self.query_id != Some(expected_query_id)
             || !matches!(self.status, 200 | 400..=599)

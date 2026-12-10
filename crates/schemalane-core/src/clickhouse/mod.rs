@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod bootstrap;
+#[cfg(test)]
 mod drop_policy;
 #[cfg(test)]
 mod insert_policy;
@@ -15,5 +17,7 @@ mod scanner;
 #[cfg(test)]
 mod sql_name;
 mod target;
+#[cfg(test)]
+mod transport;
 
 pub use target::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
