@@ -33,6 +33,7 @@ use super::{
     bootstrap::{
         Bootstrap, BootstrapError, PreparedRequest, ProtocolUuid, RequestClass, VerifiedSessions,
     },
+    marker_catalog::backquoted,
     response::{CompletedResponse, ResponseError},
     target::{ClickHouseEndpoint, ClickHouseTarget},
 };
@@ -72,6 +73,10 @@ pub(super) enum TransportError {
     SystemRowPolicies,
     #[error("ClickHouse process check returned an invalid count")]
     InvalidProcessCount,
+    #[error("ClickHouse mutation observation requires database-wide SHOW TABLES access")]
+    MutationVisibility,
+    #[error("invalid pending ClickHouse mutation metadata")]
+    InvalidMutation,
     #[error("the verified ClickHouse session was lost")]
     SessionLost,
     #[error("could not encode ClickHouse HTTP request")]
@@ -361,6 +366,49 @@ impl<'target> BoundTransport<'target> {
         }
     }
 
+    /// Read pending mutations only after proving system policy and table visibility.
+    /// A single observation does not settle a delayed or previously ambiguous write.
+    pub(super) async fn observe_pending_mutations(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<Vec<PendingMutation>, TransportError> {
+        timeout(self.transport.request_timeout, async {
+            self.require_no_system_row_policies(ordinal).await?;
+            let grant_sql = format!("CHECK GRANT SHOW TABLES ON {}.*", backquoted(self.database()));
+            let control = self.prepare_json_control(ordinal)?;
+            let (grant, id) = control.send_once(&grant_sql).await?;
+            let rows = grant
+                .completed()
+                .read_rows::<MutationGrant>(&id, &[("result", "UInt8")])?;
+            if !matches!(rows.as_slice(), [MutationGrant { result: 1 }]) {
+                return Err(TransportError::MutationVisibility);
+            }
+
+            let control = self.prepare_checked(RequestClass::Control, ordinal)?;
+            let (response, id) = control.send_once(
+                "SELECT toString(table) AS table_name, toString(mutation_id) AS mutation_id, \
+                 toString(parts_to_do) AS parts_to_do, toString(latest_fail_reason) AS latest_fail_reason \
+                 FROM system.mutations WHERE database = currentDatabase() AND is_done = 0 FORMAT JSON",
+            ).await?;
+            response
+                .completed()
+                .read_rows::<PendingMutationRow>(
+                    &id,
+                    &[
+                        ("table_name", "String"),
+                        ("mutation_id", "String"),
+                        ("parts_to_do", "String"),
+                        ("latest_fail_reason", "String"),
+                    ],
+                )?
+                .into_iter()
+                .map(PendingMutationRow::validate)
+                .collect()
+        })
+        .await
+        .map_err(|_| TransportError::Timeout)?
+    }
+
     /// Read the run's work processes. The control query has a separate ID prefix.
     async fn work_processes_empty(&mut self, ordinal: u32) -> Result<bool, TransportError> {
         let sessions = self.sessions.as_ref().ok_or(TransportError::SessionLost)?;
@@ -392,6 +440,42 @@ impl<'target> BoundTransport<'target> {
             request,
         })
     }
+}
+
+pub(super) struct PendingMutation {
+    pub(super) table_name: String,
+    pub(super) mutation_id: String,
+    pub(super) parts_to_do: u64,
+    pub(super) latest_fail_reason: String,
+}
+
+#[derive(Deserialize)]
+struct PendingMutationRow {
+    table_name: String,
+    mutation_id: String,
+    parts_to_do: String,
+    latest_fail_reason: String,
+}
+
+impl PendingMutationRow {
+    fn validate(self) -> Result<PendingMutation, TransportError> {
+        if self.table_name.is_empty() || self.mutation_id.is_empty() {
+            return Err(TransportError::InvalidMutation);
+        }
+        let parts_to_do =
+            parse_process_count(&self.parts_to_do).map_err(|_| TransportError::InvalidMutation)?;
+        Ok(PendingMutation {
+            table_name: self.table_name,
+            mutation_id: self.mutation_id,
+            parts_to_do,
+            latest_fail_reason: self.latest_fail_reason,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct MutationGrant {
+    result: u8,
 }
 
 #[derive(Deserialize)]

@@ -1829,3 +1829,151 @@ fn settlement_refuses_a_filtered_or_unverified_system_catalog() {
         }
     });
 }
+
+#[derive(Clone, Copy)]
+enum MutationProbe {
+    Empty,
+    Pending,
+    MissingWildcardGrant,
+    HiddenByPolicy,
+    MalformedCount,
+}
+
+async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
+    use serde_json::json;
+
+    let [_, control] = serve_bootstrap(&listener, 5).await;
+    if matches!(probe, MutationProbe::HiddenByPolicy) {
+        serve_system_policy_probe(&listener, &control, 3, PolicyProbe::DatabasePolicy).await;
+    } else {
+        serve_system_policy_probe(&listener, &control, 3, PolicyProbe::Empty).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_id"], control);
+        assert_eq!(parameters["session_check"], "1");
+        assert_eq!(parameters["output_format"], "JSON");
+        assert_eq!(body, b"CHECK GRANT SHOW TABLES ON `events`.*");
+        let result = u8::from(!matches!(probe, MutationProbe::MissingWildcardGrant));
+        let grant = json!({
+            "meta": [{"name": "result", "type": "UInt8"}],
+            "rows": 1,
+            "data": [{"result": result}],
+        });
+        send_ok(&mut socket, &parameters["query_id"], &grant.to_string()).await;
+        if result == 1 {
+            serve_pending_mutation_rows(&listener, &control, probe).await;
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+async fn serve_pending_mutation_rows(listener: &TcpListener, control: &str, probe: MutationProbe) {
+    use serde_json::json;
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], control);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(parameters["query_id"].ends_with("-c5"));
+    assert_eq!(
+        body,
+        b"SELECT toString(table) AS table_name, toString(mutation_id) AS mutation_id, \
+          toString(parts_to_do) AS parts_to_do, toString(latest_fail_reason) AS latest_fail_reason \
+          FROM system.mutations WHERE database = currentDatabase() AND is_done = 0 FORMAT JSON"
+    );
+    let data = if matches!(probe, MutationProbe::Empty) {
+        json!([])
+    } else {
+        let parts = if matches!(probe, MutationProbe::MalformedCount) {
+            "02"
+        } else {
+            "2"
+        };
+        json!([{
+            "table_name": "changes",
+            "mutation_id": "mutation_7.txt",
+            "parts_to_do": parts,
+            "latest_fail_reason": "mutation is stuck",
+        }])
+    };
+    let result = json!({
+        "meta": [
+            {"name": "table_name", "type": "String"},
+            {"name": "mutation_id", "type": "String"},
+            {"name": "parts_to_do", "type": "String"},
+            {"name": "latest_fail_reason", "type": "String"},
+        ],
+        "rows": data.as_array().unwrap().len(),
+        "data": data,
+    });
+    send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
+}
+
+async fn pending_mutation_observation(probe: MutationProbe) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(serve_mutation_probe(listener, probe));
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let result = bound.observe_pending_mutations(0).await;
+    match probe {
+        MutationProbe::Empty => assert!(result.unwrap().is_empty()),
+        MutationProbe::Pending => {
+            let rows = result.unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("expected one pending mutation")
+            };
+            assert_eq!(row.table_name, "changes");
+            assert_eq!(row.mutation_id, "mutation_7.txt");
+            assert_eq!(row.parts_to_do, 2);
+            assert_eq!(row.latest_fail_reason, "mutation is stuck");
+        }
+        MutationProbe::MissingWildcardGrant => {
+            assert!(matches!(result, Err(TransportError::MutationVisibility)));
+        }
+        MutationProbe::HiddenByPolicy => {
+            assert!(matches!(result, Err(TransportError::SystemRowPolicies)));
+        }
+        MutationProbe::MalformedCount => {
+            assert!(matches!(result, Err(TransportError::InvalidMutation)));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn mutation_observation_requires_full_database_scope_and_valid_metadata() {
+    run(async {
+        for probe in [
+            MutationProbe::Empty,
+            MutationProbe::Pending,
+            MutationProbe::MissingWildcardGrant,
+            MutationProbe::HiddenByPolicy,
+            MutationProbe::MalformedCount,
+        ] {
+            pending_mutation_observation(probe).await;
+        }
+    });
+}

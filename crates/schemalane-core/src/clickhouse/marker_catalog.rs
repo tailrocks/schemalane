@@ -168,7 +168,7 @@ pub(super) fn qualified_marker(database: &str) -> String {
     format!("{}.__schemalane_lock", backquoted(database))
 }
 
-fn backquoted(identifier: &str) -> String {
+pub(super) fn backquoted(identifier: &str) -> String {
     format!("`{}`", identifier.replace('\\', "\\\\").replace('`', "\\`"))
 }
 
