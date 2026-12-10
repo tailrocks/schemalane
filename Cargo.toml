@@ -22,11 +22,20 @@ repository = "https://github.com/tailrocks/schemalane"
 rust-version = "1.100"
 
 [workspace.dependencies]
-deadpool-postgres = "0.14.1"
+base64 = "0.23.1"
+getrandom = "0.4.4"
+http-body-util = "0.1.5"
+httparse = "1.10.1"
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+rustls-platform-verifier = "0.7.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+deadpool-postgres = "0.15.0"
 owo-colors = "4.3.0"
 pg_query = "18.1"
 tokio = "1.52"
 tokio-postgres = "0.7.18"
+tokio-util = { version = "0.7.18", default-features = false }
 thiserror = "2.0.18"
 schemalane-version = { version = "0.1.0", path = "crates/schemalane-version" }
 

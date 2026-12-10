@@ -33,4 +33,4 @@ rustls = "0.23.42"
 rustls-platform-verifier = "0.7.0"
 
 [dev-dependencies]
-temp-env = "0.3.6"
+temp-env = "=0.3.6"

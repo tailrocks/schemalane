@@ -3,7 +3,7 @@ use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Tab
 use owo_colors::{OwoColorize, Stream, Style};
 use schemalane_core::{
     DeferredEntry, DeferredKind, DeferredStatus, MigrationState, SchemalaneError, StatusEntry,
-    StatusReport, VerifiedEntry,
+    StatusReport, VerifiedEntry, is_terminal_control,
 };
 use std::collections::BTreeSet;
 
@@ -44,7 +44,7 @@ pub(crate) fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> S
 
 pub(crate) fn sanitize_terminal(text: &str) -> String {
     text.chars()
-        .filter(|character| !character.is_control() || *character == '\n' || *character == '\t')
+        .filter(|&character| matches!(character, '\n' | '\t') || !is_terminal_control(character))
         .collect()
 }
 
@@ -575,8 +575,19 @@ fn database_version_label(version: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{reconciled_scripts, sort_scripts_by_version, warns_that_future_rows_were_ignored};
+    use super::{
+        reconciled_scripts, sanitize_terminal, sort_scripts_by_version,
+        warns_that_future_rows_were_ignored,
+    };
     use schemalane_core::{MigrationState, StatusEntry, StatusReport, StatusSummary};
+
+    #[test]
+    fn terminal_output_retains_structural_whitespace_and_plain_unicode() {
+        assert_eq!(
+            sanitize_terminal("one\u{2028}t\u{2029}wo\u{202e}\u{061c}\u{2067}\u{2069}\x1b\n\tcafé"),
+            "onetwo\n\tcafé"
+        );
+    }
 
     fn entry(script: &str, state: MigrationState, rank: Option<i32>) -> StatusEntry {
         StatusEntry::new(

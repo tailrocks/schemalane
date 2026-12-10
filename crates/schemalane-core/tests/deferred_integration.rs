@@ -4697,6 +4697,69 @@ CREATE TABLE note (\
     })
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_key_retries_after_its_invalid_index_is_dropped() -> TestResult {
+    let node = postgres("19").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__t.sql",
+        "CREATE TABLE t (id int NOT NULL, CONSTRAINT t_pk PRIMARY KEY (id));",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        let migrator = migrator(&dir, "app");
+        migrator.up_deferred(&pool, &key_policy()).await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute("INSERT INTO app.t VALUES (1), (1)")
+            .await?;
+        client
+            .batch_execute("CREATE UNIQUE INDEX CONCURRENTLY t_pk ON app.t (id)")
+            .await
+            .expect_err("duplicates leave an invalid index");
+        client
+            .batch_execute(
+                "UPDATE app.flyway_schema_history_deferred \
+                 SET index_started = TRUE, resolved_name = 't_pk', \
+                     index_oid = 'app.t_pk'::regclass \
+                 WHERE kind = 'PRIMARY_KEY'",
+            )
+            .await?;
+        migrator
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await
+            .expect_err("rebuild still finds duplicates");
+        client
+            .batch_execute("DELETE FROM app.t WHERE ctid = (SELECT max(ctid) FROM app.t)")
+            .await?;
+        migrator
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        assert!(migrator.verify_deferred(&pool).await?.ok);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn deferred_key_name_matches_postgresql_when_include_repeats_a_column() -> TestResult {
+    let node = postgres("19").start()?;
+    let db_url = connection_string(&node)?;
+    let (_temp, dir) = migrations(&[(
+        "V1__t.sql",
+        "CREATE TABLE t (a int, UNIQUE (a) INCLUDE (a));\
+         ALTER TABLE t DROP CONSTRAINT t_a_a1_key;",
+    )])?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 4)?;
+        migrator(&dir, "app")
+            .up_deferred(&pool, &key_policy())
+            .await?;
+        Ok(())
+    })
+}
+
 fn index_order_sql(schema: &str) -> String {
     format!(
         "SELECT ic.relname::text FROM pg_index i \

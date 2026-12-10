@@ -1457,8 +1457,8 @@ async fn name_entry(
         return Ok(NameOutcome::Unknown);
     }
     if entry.kind.is_key_constraint() {
-        // PostgreSQL names a key from the table and its columns, INCLUDE columns last.
-        // A primary key ignores the column list.
+        // PostgreSQL names a key from the table and its index column labels, INCLUDE
+        // columns last. A primary key ignores the column list.
         let primary = entry.kind == DeferredKind::PrimaryKey;
         let columns = if primary {
             Vec::new()
@@ -1468,8 +1468,14 @@ async fn name_entry(
                 .keys
                 .iter()
                 .chain(&constraint.including)
-                .map(|node| key_name(node).map(str::to_owned))
+                .map(|node| {
+                    key_name(node).map(|name| IndexNameColumn {
+                        indexcolname: "",
+                        name,
+                    })
+                })
                 .collect::<Option<Vec<_>>>()
+                .and_then(|columns| index_column_names(&columns))
             else {
                 return Ok(NameOutcome::Unknown);
             };

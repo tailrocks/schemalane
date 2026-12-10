@@ -13,6 +13,7 @@ pub(crate) struct DelegationOptions<'a> {
     pub(crate) schema: &'a str,
     pub(crate) history_table: &'a str,
     pub(crate) allow_delegated_history_owner: bool,
+    pub(crate) history_lock_timeout: Option<&'a str>,
     pub(crate) installed_by: Option<&'a str>,
     pub(crate) advisory_lock_id: Option<i64>,
     pub(crate) command: &'a MigrateCommand,
@@ -74,6 +75,12 @@ pub(crate) fn delegation_command_parts(
     ]);
     if options.allow_delegated_history_owner {
         args.push(OsString::from("--allow-delegated-history-owner"));
+    }
+    if let Some(timeout) = options.history_lock_timeout {
+        args.extend([
+            OsString::from("--history-lock-timeout"),
+            OsString::from(timeout),
+        ]);
     }
 
     if let Some(installed_by) = options.installed_by {

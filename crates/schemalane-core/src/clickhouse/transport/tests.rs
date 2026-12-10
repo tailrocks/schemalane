@@ -1,0 +1,706 @@
+use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, time::Duration};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    runtime::Builder,
+};
+
+use super::{HttpResponse, HttpTransport, TransportError};
+use crate::clickhouse::{
+    bootstrap::{PreparedRequest, ProtocolUuid, RequestClass},
+    target::ClickHouseTarget,
+};
+
+const BOOTSTRAP_PATH: &str = "/?database=events&query_id=test";
+const EXPECTED_UUID: &str = "d4ce9cb6-988a-4771-82d0-df1d0fa7b59f";
+
+pub(super) fn run(test: impl Future<Output = ()>) {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+pub(super) async fn read_request(socket: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>) {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        assert!(headers.len() < 4_096);
+        headers.push(socket.read_u8().await.unwrap());
+    }
+    let headers = String::from_utf8(headers).unwrap();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await.unwrap();
+    (headers, body)
+}
+
+async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpResponse, TransportError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://user:password@{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(max_body).unwrap(),
+    )
+    .unwrap();
+    let request = PreparedRequest {
+        request_target: BOOTSTRAP_PATH.to_owned(),
+        query_id: "test".to_owned(),
+    };
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        assert!(headers.starts_with(&format!("POST {BOOTSTRAP_PATH} HTTP/1.1\r\n")));
+        assert!(headers.contains("\r\nauthorization: Basic dXNlcjpwYXNzd29yZA==\r\n"));
+        assert!(headers.contains("\r\nconnection: close\r\n"));
+        assert_eq!(body, b"SELECT 1");
+        socket.write_all(reply).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let response = transport.post(&request, "SELECT 1").await;
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+#[test]
+fn direct_loopback_post_requires_an_explicit_final_frame() {
+    run(async {
+        let response = round_trip(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\n\r\n",
+            32,
+        )
+        .await
+        .unwrap();
+        response.completed().acknowledge_write("test").unwrap();
+
+        let response = round_trip(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n0\r\n\r\n",
+            32,
+        )
+        .await
+        .unwrap();
+        response.completed().acknowledge_write("test").unwrap();
+
+        for reply in [
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-ClickHouse-Query-Id: test\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-ClickHouse-Query-Id: test\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n3\r\nabc\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-ClickHouse-Exception-Code\r\nX-ClickHouse-Query-Id: test\r\n\r\n0\r\nX-ClickHouse-Exception-Code: 42\r\n\r\n",
+        ] {
+            assert!(round_trip(reply, 32).await.is_err());
+        }
+    });
+}
+
+#[test]
+fn refuses_duplicate_identity_headers_and_oversize_bodies() {
+    run(async {
+        assert!(matches!(
+            round_trip(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: test\r\nx-clickhouse-query-id: test\r\n\r\n",
+                32
+            )
+            .await,
+            Err(TransportError::AmbiguousResponse)
+        ));
+        assert!(matches!(
+            round_trip(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Query-Id: test\r\n\r\n5\r\n12345\r\n0\r\n\r\n",
+                4
+            )
+            .await,
+            Err(TransportError::BodyLimit)
+        ));
+    });
+}
+
+fn request_parameters(headers: &str) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
+    let target = headers.lines().next().unwrap().split(' ').nth(1).unwrap();
+    let query = target.strip_prefix("/?").unwrap();
+    url::form_urlencoded::parse(query.as_bytes()).collect()
+}
+
+async fn serve_bootstrap(listener: &TcpListener, idle_seconds: u32) -> [String; 2] {
+    let mut observed_ids = [String::new(), String::new()];
+    for (index, id) in observed_ids.iter_mut().enumerate() {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, request_body) = read_request(&mut socket).await;
+        assert!(request_body.starts_with(b"SELECT "));
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["database"], "events");
+        assert_eq!(parameters["session_timeout"], idle_seconds.to_string());
+        assert_eq!(parameters["ignore_drop_queries_probability"], "0");
+        assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
+        assert!(!parameters.contains_key("session_check"));
+        let session_id = parameters["session_id"].as_ref();
+        assert!(ProtocolUuid::parse(session_id).is_ok());
+        session_id.clone_into(id);
+        let query_id = parameters["query_id"].as_ref();
+        assert!(query_id.ends_with(&format!("-c{}", index + 1)));
+        let body = format!(
+            r#"{{"meta":[{{"name":"server_version","type":"String"}},{{"name":"server_uuid","type":"String"}},{{"name":"database_name","type":"String"}},{{"name":"filter_value","type":"String"}},{{"name":"filter_readonly","type":"UInt8"}}],"rows":1,"data":[{{"server_version":"26.8.3.1","server_uuid":"{EXPECTED_UUID}","database_name":"events","filter_value":"","filter_readonly":1}}]}}"#
+        );
+        let progress = if parameters
+            .get("send_progress_in_http_headers")
+            .is_some_and(|value| value == "0")
+        {
+            String::new()
+        } else {
+            "X-ClickHouse-Progress: {}\r\n".repeat(151)
+        };
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n{progress}\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    }
+    assert_ne!(observed_ids[0], observed_ids[1]);
+    observed_ids
+}
+
+#[test]
+fn bootstraps_two_distinct_server_sessions_through_direct_http() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let [work, _] = serve_bootstrap(&listener, 5).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            let query_id = &parameters["query_id"];
+            assert_eq!(body, b"SELECT 1");
+            assert_eq!(&parameters["session_id"], &work);
+            assert_eq!(parameters["send_progress_in_http_headers"], "0");
+            assert_eq!(parameters["session_check"], "1");
+            assert!(query_id.ends_with("-w1"));
+            socket
+                .write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n"
+                ).as_bytes())
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let mut bound = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+        let observed_id = work.query_id().to_owned();
+        let (response, query_id) = work.send("SELECT 1").await.unwrap();
+        assert_eq!(observed_id, query_id);
+        response.completed().acknowledge_write(&query_id).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_lost_session_stops_work_and_control_without_reconnecting() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let [_, control] = serve_bootstrap(&listener, 5).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert_eq!(body, b"SELECT 1");
+            assert_eq!(&parameters["session_id"], &control);
+            assert_eq!(parameters["session_check"], "1");
+            assert!(parameters["query_id"].ends_with("-c3"));
+            socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Exception-Code: 372\r\n\r\nA\r\nnot found!\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let mut bound = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        let control = bound.prepare_checked(RequestClass::Control, 1).unwrap();
+        assert!(matches!(
+            control.send("SELECT 1").await,
+            Err(TransportError::SessionLost)
+        ));
+        for class in [RequestClass::Work, RequestClass::Control] {
+            assert!(matches!(
+                bound.prepare_checked(class, 1),
+                Err(TransportError::SessionLost)
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn https_handshake_failure_never_sends_plaintext_or_retries() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+https://user:password@{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(1024).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+            socket.shutdown().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let request = PreparedRequest {
+            request_target: BOOTSTRAP_PATH.to_owned(),
+            query_id: "test".to_owned(),
+        };
+        assert!(matches!(
+            transport.post(&request, "SELECT 1").await,
+            Err(TransportError::Tls)
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_stalled_response_times_out_and_closes_its_only_connection() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://{}/events",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            NonZeroUsize::new(1024).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_, body) = read_request(&mut socket).await;
+            assert_eq!(body, b"SELECT 1");
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-ClickHouse-Query-Id: test\r\n\r\nabc",
+                )
+                .await
+                .unwrap();
+            let mut input = [0; 1];
+            let closed = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut input))
+                .await
+                .expect("the client must close the stalled connection");
+            assert!(
+                matches!(closed, Ok(0))
+                    || closed
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let request = PreparedRequest {
+            request_target: BOOTSTRAP_PATH.to_owned(),
+            query_id: "test".to_owned(),
+        };
+        assert!(matches!(
+            transport.post(&request, "SELECT 1").await,
+            Err(TransportError::Timeout)
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[derive(Clone, Copy)]
+enum WorkEnd {
+    TimedOut,
+    Cancelled,
+}
+
+async fn control_recovers_work(end: WorkEnd) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+    let (started, on_started) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let [work_session, control_session] = serve_bootstrap(&listener, 3).await;
+        let (mut work_socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut work_socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(body, b"SELECT 1");
+        assert_eq!(&parameters["session_id"], &work_session);
+        assert_eq!(parameters["session_check"], "1");
+        let work_id = &parameters["query_id"];
+        assert!(work_id.ends_with("-w1"));
+        work_socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-ClickHouse-Query-Id: {work_id}\r\n\r\nabc"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let _ = started.send(());
+        let mut buffer = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(3), work_socket.read(&mut buffer))
+            .await
+            .expect("work socket must close before recovery");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+
+        let (mut control_socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut control_socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(&parameters["session_id"], &control_session);
+        assert_eq!(parameters["session_check"], "1");
+        let control_id = &parameters["query_id"];
+        assert!(control_id.ends_with("-c3"));
+        assert_eq!(
+            body,
+            format!("KILL QUERY WHERE query_id = '{work_id}' SYNC").as_bytes()
+        );
+        let killed = format!("finished\t{work_id}\tdefault\tSELECT 1\n");
+        control_socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {control_id}\r\n\r\n{killed}",
+                    killed.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        control_socket.shutdown().await.unwrap();
+
+        let prefix = work_id.strip_suffix('1').unwrap();
+        for (sequence, count) in [(4, 1), (5, 0)] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, query) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            let query_id = &parameters["query_id"];
+            assert_eq!(&parameters["session_id"], &control_session);
+            assert_eq!(parameters["session_check"], "1");
+            assert!(query_id.ends_with(&format!("-c{sequence}")));
+            assert_eq!(
+                query,
+                format!(
+                    "SELECT toString(count()) AS active_work FROM system.processes WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
+                )
+                .as_bytes()
+            );
+            let body = if count == 0
+                && parameters
+                    .get("empty_result_for_aggregation_by_empty_set")
+                    .is_none_or(|pin| pin != "0")
+            {
+                r#"{"meta":[{"name":"active_work","type":"String"}],"rows":0,"data":[]}"#.to_owned()
+            } else {
+                format!(
+                    r#"{{"meta":[{{"name":"active_work","type":"String"}}],"rows":1,"data":[{{"active_work":"{count}"}}]}}"#
+                )
+            };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+    let work_id = work.query_id().to_owned();
+    let send_work = work.send("SELECT 1");
+    match end {
+        WorkEnd::TimedOut => {
+            assert!(matches!(send_work.await, Err(TransportError::Timeout)));
+        }
+        WorkEnd::Cancelled => {
+            match futures_util::future::select(Box::pin(send_work), Box::pin(on_started)).await {
+                futures_util::future::Either::Right((signal, in_flight)) => {
+                    signal.unwrap();
+                    drop(in_flight);
+                }
+                futures_util::future::Either::Left(_) => {
+                    panic!("work returned before cancellation")
+                }
+            }
+        }
+    }
+    assert!(matches!(
+        bound
+            .cancel_and_observe_empty_work("unissued-query-id", 1)
+            .await,
+        Err(TransportError::UnknownWorkQuery)
+    ));
+    bound
+        .cancel_and_observe_empty_work(&work_id, 1)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn control_kills_the_prepared_work_id_after_a_timeout() {
+    run(control_recovers_work(WorkEnd::TimedOut));
+}
+
+#[test]
+fn control_kills_the_prepared_work_id_after_cancellation() {
+    run(control_recovers_work(WorkEnd::Cancelled));
+}
+
+#[test]
+fn process_counts_must_be_canonical_unsigned_decimal() {
+    for invalid in [
+        "",
+        "+0",
+        "-0",
+        "00",
+        "01",
+        " 0",
+        "0 ",
+        "1e0",
+        "18446744073709551616",
+    ] {
+        assert!(matches!(
+            super::parse_process_count(invalid),
+            Err(TransportError::InvalidProcessCount)
+        ));
+    }
+    assert_eq!(super::parse_process_count("0").unwrap(), 0);
+    assert_eq!(
+        super::parse_process_count("18446744073709551615").unwrap(),
+        u64::MAX
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ControlScenario {
+    StalledKill,
+    StalledPoll,
+    SlowKill,
+}
+
+async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str) {
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {query_id}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+async fn control_with_budget(scenario: ControlScenario) {
+    use tokio::time::{Instant, sleep};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+http://{}/events",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let request_timeout = if matches!(scenario, ControlScenario::SlowKill) {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_secs(3)
+    };
+    let cancellation_timeout = Duration::from_secs(1);
+    let idle_seconds =
+        u32::try_from((request_timeout + cancellation_timeout).as_secs() + 1).unwrap();
+    let transport = HttpTransport::new(
+        &target,
+        request_timeout,
+        cancellation_timeout,
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap();
+
+    let server = tokio::spawn(async move {
+        let [_, control_session] = serve_bootstrap(&listener, idle_seconds).await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_check"], "1");
+        assert_eq!(&parameters["session_id"], &control_session);
+        assert!(body.starts_with(b"KILL QUERY WHERE query_id = 'schemalane-"));
+        if !matches!(scenario, ControlScenario::StalledKill) {
+            sleep(Duration::from_millis(650)).await;
+            send_ok(&mut socket, &parameters["query_id"], "").await;
+            (socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert_eq!(parameters["session_check"], "1");
+            assert_eq!(&parameters["session_id"], &control_session);
+            assert_eq!(parameters["empty_result_for_aggregation_by_empty_set"], "0");
+            assert!(
+                body.starts_with(b"SELECT toString(count()) AS active_work FROM system.processes ")
+            );
+            if matches!(scenario, ControlScenario::SlowKill) {
+                let result = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
+                send_ok(&mut socket, &parameters["query_id"], result).await;
+                return;
+            }
+        }
+
+        let mut input = [0; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut input))
+            .await
+            .expect("control socket must close at the shared deadline");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+
+    let mut bound = transport
+        .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+        .await
+        .unwrap();
+    let work_id = bound
+        .prepare_checked(RequestClass::Work, 1)
+        .unwrap()
+        .query_id()
+        .to_owned();
+    let start = Instant::now();
+    let result = bound.cancel_and_observe_empty_work(&work_id, 1).await;
+    if matches!(scenario, ControlScenario::SlowKill) {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(TransportError::CancellationTimeout)));
+        assert!(start.elapsed() < Duration::from_millis(1_400));
+    }
+    tokio::time::timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn cancellation_deadline_closes_a_stalled_kill() {
+    run(control_with_budget(ControlScenario::StalledKill));
+}
+
+#[test]
+fn the_process_poll_uses_the_remaining_cancellation_budget() {
+    run(control_with_budget(ControlScenario::StalledPoll));
+}
+
+#[test]
+fn cancellation_can_outlast_the_ordinary_request_timeout() {
+    run(control_with_budget(ControlScenario::SlowKill));
+}

@@ -26,7 +26,9 @@
 #![deny(missing_docs)]
 
 mod checksum;
+mod clickhouse;
 mod config;
+mod control;
 mod deferred;
 mod discovery;
 mod error;
@@ -40,19 +42,22 @@ mod observer;
 mod report;
 mod rust_migration;
 mod sql_analysis;
+mod terminal;
 
+pub use clickhouse::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
 pub use config::SchemalaneConfig;
+pub use control::{BackendInfo, CancelToken, HookError, MigrationHooks, NoopMigrationHooks};
 pub use deferred::{
     ApplyDeferredOptions, ApplyDeferredReport, DeferPolicy, DeferredEntry, DeferredKind,
     DeferredReport, DeferredStatus, DeferredVerification, FkMode, VerifiedEntry,
 };
-pub use error::SchemalaneError;
+pub use error::{ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 pub use init::init_migration_project;
 pub use migrator::{SchemalaneMigrator, derive_advisory_lock_id, should_fail_on_pending};
 pub use observer::{
-    MigrationFailed, MigrationFinished, MigrationInfo, MigrationObserver, MigrationStarted,
-    NoopMigrationObserver, SqlStatementDeferred, SqlStatementFailed, SqlStatementFinished,
-    SqlStatementStarted,
+    CancelFailed, MigrationFailed, MigrationFinished, MigrationInfo, MigrationObserver,
+    MigrationStarted, NoopMigrationObserver, SqlStatementDeferred, SqlStatementFailed,
+    SqlStatementFinished, SqlStatementStarted,
 };
 pub use report::{
     AppliedMigration, InitReport, MigrationState, PlannedMigration, PlannedTransactionMode,
@@ -61,3 +66,4 @@ pub use report::{
 };
 pub use rust_migration::{RustMigrationExecutor, RustMigrationFuture, RustTransactionMode};
 pub use schemalane_macros::embed_migrations;
+pub use terminal::is_terminal_control;

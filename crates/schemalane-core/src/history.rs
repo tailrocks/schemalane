@@ -1,3 +1,45 @@
+/// Whether a history lock request honours `history_lock_timeout`.
+///
+/// A write that runs before the migration commits can give up: its transaction
+/// rolls back and nothing is lost. A write that runs after the migration
+/// committed must not, or the database changes while history does not say so.
+/// `Unbounded` disables server-side timeouts for the lock wait after transaction
+/// setup succeeds. Only a standalone history write may request it because the
+/// local settings last until the transaction ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockWait {
+    Bounded,
+    Unbounded,
+    /// The script committed a prefix. Disable only `lock_timeout` around LOCK.
+    AfterCommittedPrefix,
+}
+
+/// How long one slice of a watched history lock wait lasts on the server. The token is
+/// checked between slices, so this is the longest a cancel waits for a blocked lock.
+const LOCK_SLICE: Duration = Duration::from_millis(200);
+
+/// What can end a history lock wait before the lock is granted: a fired token, or a
+/// deadline. A watched wait runs as short `lock_timeout` slices, so no query is ever
+/// interrupted from outside and a rolled-back slice leaves nothing behind.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LockWatch {
+    pub(crate) cancel: Option<CancelToken>,
+    pub(crate) timeout: Option<Duration>,
+}
+
+impl LockWatch {
+    fn is_active(&self) -> bool {
+        self.cancel.is_some() || self.timeout.is_some()
+    }
+}
+
+/// The bound that expired, which decides the error a watched wait returns.
+enum Expiry {
+    History(String),
+    Configured(Duration),
+    Server,
+}
+
 pub(crate) struct HistoryWrite<'a> {
     pub(crate) repository: &'a HistoryRepository,
     pub(crate) installed_rank: i32,
@@ -28,11 +70,9 @@ pub(crate) struct HistoryRepository {
     qualified: String,
     history_table: String,
     allow_delegated_owner: bool,
+    history_lock_timeout: Option<String>,
+    watch: LockWatch,
     deferred: bool,
-}
-
-struct LockedHistory {
-    relation: String,
 }
 
 struct RelationProbe {
@@ -55,8 +95,20 @@ impl HistoryRepository {
             qualified: qualified_table(schema, history_table),
             history_table: history_table.to_owned(),
             allow_delegated_owner,
+            history_lock_timeout: None,
+            watch: LockWatch::default(),
             deferred: false,
         }
+    }
+
+    pub(crate) fn with_history_lock_timeout(mut self, value: Option<String>) -> Self {
+        self.history_lock_timeout = value.filter(|timeout| !timeout.is_empty());
+        self
+    }
+
+    pub(crate) fn with_lock_watch(mut self, watch: LockWatch) -> Self {
+        self.watch = watch;
+        self
     }
 
     pub(crate) fn for_deferred(mut self, deferred: bool) -> Self {
@@ -106,7 +158,7 @@ impl HistoryRepository {
         &self,
         client: &mut Client,
     ) -> Result<(), SchemalaneError> {
-        let transaction = self.transaction(client, None).await?;
+        let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         // A missing schema only needs creation. A DROP by name could otherwise
         // target a schema created by another session after this check.
         if let Some(namespace) = self.validate_schema_binding(&transaction, false).await? {
@@ -164,7 +216,7 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
         lock_mode: &str,
         require_success_index: bool,
-    ) -> Result<LockedHistory, SchemalaneError> {
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         let row = transaction
             .query_opt(
                 "SELECT c.oid, c.relnamespace AS namespace,
@@ -265,8 +317,11 @@ impl HistoryRepository {
         if !is_owner && lock_mode != "AccessExclusiveLock" {
             return Err(self.untrusted("ownership changed while acquiring the history lock. Retry"));
         }
-        Ok(LockedHistory {
+        Ok(HistoryRelationIdentity {
             relation: pinned.get("relation"),
+            oid,
+            namespace,
+            owner: row.get("owner"),
         })
     }
 
@@ -411,36 +466,250 @@ impl HistoryRepository {
         }
     }
 
-    pub(crate) async fn lock(&self, transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
-        self.acquire_lock(transaction, self.write_lock_mode().0)
+    pub(crate) async fn lock(
+        &self,
+        transaction: &Transaction<'_>,
+        wait: LockWait,
+    ) -> Result<(), SchemalaneError> {
+        self.acquire_lock(transaction, self.write_lock_mode().0, wait)
             .await
+    }
+
+    /// Takes and releases the history write lock before a migration whose history
+    /// row is written after it ran. A holder that already blocks the lock stops the
+    /// run here, before any effect, with the bounded wait and the holder named.
+    pub(crate) async fn check_lock_before_run(
+        &self,
+        client: &mut Client,
+        script: &str,
+    ) -> Result<(), SchemalaneError> {
+        // The probe is needed whenever the write lock wait can give up: the delegated-owner
+        // timeout, a configured `lock_wait_timeout`, or a token that can fire.
+        if !self.watch.is_active()
+            && self
+                .bounded_exclusive_timeout(self.write_lock_mode().0, LockWait::Bounded)
+                .is_none()
+        {
+            return Ok(());
+        }
+        let transaction = self
+            .transaction(client, Some(script), LockWait::Bounded)
+            .await?;
+        self.lock(&transaction, LockWait::Bounded).await?;
+        transaction.rollback().await?;
+        Ok(())
+    }
+
+    fn bounded_exclusive_timeout(&self, mode: &str, wait: LockWait) -> Option<&str> {
+        if wait == LockWait::Bounded && mode == "ACCESS EXCLUSIVE" {
+            self.history_lock_timeout.as_deref()
+        } else {
+            None
+        }
     }
 
     async fn acquire_lock(
         &self,
         transaction: &Transaction<'_>,
         mode: &str,
+        wait: LockWait,
     ) -> Result<(), SchemalaneError> {
+        // Only a wait that can still give up is watched. After a committed prefix, or for
+        // a standalone history write, the row must be written whatever it takes.
+        if wait == LockWait::Bounded && self.watch.is_active() {
+            return self.acquire_lock_watched(transaction, mode).await;
+        }
+        // A lock timeout aborts the transaction. The savepoint keeps it usable
+        // so the holders can be read after the wait, then the caller rolls back.
+        // SET LOCAL applies only inside that savepoint and is restored afterward.
+        let timeout = self
+            .bounded_exclusive_timeout(mode, wait)
+            .map(str::to_owned);
+        if timeout.is_some() {
+            transaction
+                .batch_execute("SAVEPOINT schemalane_history_lock")
+                .await?;
+        }
+        let timeout_override = if wait == LockWait::AfterCommittedPrefix {
+            Some("0")
+        } else {
+            timeout.as_deref()
+        };
+        let previous_timeout = if let Some(timeout) = timeout_override {
+            Some(set_local_lock_timeout(transaction, timeout).await?)
+        } else {
+            None
+        };
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
-            if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
-                return Err(SchemalaneError::InsufficientPrivilege {
-                    privilege: "history relation lock",
-                    object: self.qualified.clone(),
-                    message: "grant MAINTAIN on the history table (or UPDATE, DELETE, or TRUNCATE on PostgreSQL before 17)".to_owned(),
+            if let Some(timeout) = timeout
+                && error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
+            {
+                transaction
+                    .batch_execute("ROLLBACK TO SAVEPOINT schemalane_history_lock")
+                    .await?;
+                let blockers = self.blocking_sessions(transaction).await?;
+                return Err(SchemalaneError::HistoryLockTimeout {
+                    relation: self.qualified.clone(),
+                    mode: "ACCESS EXCLUSIVE",
+                    timeout,
+                    blocked_by: format_blocked_by(&blockers),
                     source: error,
                 });
             }
-            return Err(error.into());
+            return Err(self.lock_error(error));
+        }
+        if timeout.is_some() {
+            transaction
+                .batch_execute("RELEASE SAVEPOINT schemalane_history_lock")
+                .await?;
+        }
+        if let Some(previous) = previous_timeout {
+            set_local_lock_timeout(transaction, &previous).await?;
         }
         Ok(())
+    }
+
+    fn lock_error(&self, error: tokio_postgres::Error) -> SchemalaneError {
+        if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+            SchemalaneError::InsufficientPrivilege {
+                privilege: "history relation lock",
+                object: self.qualified.clone(),
+                message: "grant MAINTAIN on the history table (or UPDATE, DELETE, or TRUNCATE on PostgreSQL before 17)".to_owned(),
+                source: error,
+            }
+        } else {
+            error.into()
+        }
+    }
+
+    /// Takes the lock as a series of `LOCK_SLICE` waits, each inside a savepoint, and looks
+    /// at the token and the deadline between them. The server's own timeout ends a slice, so
+    /// the connection is idle at every check and nothing is cancelled from another session:
+    /// a cancel needs no second connection or privilege, and it cannot land on a statement
+    /// that follows. The shortest of the configured wait, the history lock timeout and the
+    /// server's `lock_timeout` ends the wait.
+    async fn acquire_lock_watched(
+        &self,
+        transaction: &Transaction<'_>,
+        mode: &str,
+    ) -> Result<(), SchemalaneError> {
+        let previous = show_lock_timeout(transaction).await?;
+        transaction
+            .batch_execute("SAVEPOINT schemalane_history_lock")
+            .await?;
+        let mut bounds = Vec::new();
+        if let Some(text) = self.bounded_exclusive_timeout(mode, LockWait::Bounded) {
+            // The server validates the text and reports it in canonical form.
+            set_local_lock_timeout(transaction, text).await?;
+            let canonical = show_lock_timeout(transaction).await?;
+            bounds.extend(
+                lock_timeout_duration(&canonical)?.map(|d| (d, Expiry::History(text.to_owned()))),
+            );
+        }
+        bounds.extend(self.watch.timeout.map(|d| (d, Expiry::Configured(d))));
+        bounds.extend(lock_timeout_duration(&previous)?.map(|d| (d, Expiry::Server)));
+        let limit = bounds.into_iter().min_by_key(|(bound, _)| *bound);
+        let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
+        let started = Instant::now();
+        loop {
+            if self
+                .watch
+                .cancel
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(SchemalaneError::Cancelled { applied: 0 });
+            }
+            let slice = limit
+                .as_ref()
+                .map_or(LOCK_SLICE, |(bound, _)| {
+                    bound.saturating_sub(started.elapsed()).min(LOCK_SLICE)
+                })
+                .max(Duration::from_millis(1));
+            set_local_lock_timeout(transaction, &format!("{}ms", slice.as_millis())).await?;
+            let Err(error) = transaction.batch_execute(&sql).await else {
+                break;
+            };
+            if error.code() != Some(&SqlState::LOCK_NOT_AVAILABLE) {
+                return Err(self.lock_error(error));
+            }
+            transaction
+                .batch_execute("ROLLBACK TO SAVEPOINT schemalane_history_lock")
+                .await?;
+            let Some((bound, expiry)) = &limit else {
+                continue;
+            };
+            if started.elapsed() < *bound {
+                continue;
+            }
+            return Err(match expiry {
+                Expiry::History(timeout) => SchemalaneError::HistoryLockTimeout {
+                    relation: self.qualified.clone(),
+                    mode: "ACCESS EXCLUSIVE",
+                    timeout: timeout.clone(),
+                    blocked_by: format_blocked_by(&self.blocking_sessions(transaction).await?),
+                    source: error,
+                },
+                Expiry::Configured(timeout) => SchemalaneError::LockWaitTimeout {
+                    lock: format!("{mode} lock on {}", self.qualified),
+                    timeout: *timeout,
+                    blocked_by: format_blocked_by(&self.blocking_sessions(transaction).await?),
+                },
+                Expiry::Server => error.into(),
+            });
+        }
+        transaction
+            .batch_execute("RELEASE SAVEPOINT schemalane_history_lock")
+            .await?;
+        set_local_lock_timeout(transaction, &previous).await?;
+        Ok(())
+    }
+
+    async fn blocking_sessions(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<Vec<HistoryBlocker>, SchemalaneError> {
+        // pid is null when a prepared transaction holds the lock. The relation
+        // row keeps that transaction's virtual id; the xid, and therefore the
+        // gid, is on its transactionid lock.
+        let rows = transaction
+            .query(
+                "SELECT DISTINCT l.pid, px.gid
+                 FROM pg_catalog.pg_locks l
+                 LEFT JOIN pg_catalog.pg_locks tx
+                   ON tx.locktype OPERATOR(pg_catalog.=) 'transactionid'
+                  AND tx.virtualtransaction OPERATOR(pg_catalog.=) l.virtualtransaction
+                  AND tx.pid IS NULL
+                  AND tx.granted
+                 LEFT JOIN pg_catalog.pg_prepared_xacts px
+                   ON px.transaction OPERATOR(pg_catalog.=) tx.transactionid
+                 WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'
+                   AND l.database OPERATOR(pg_catalog.=) (
+                       SELECT d.oid FROM pg_catalog.pg_database d
+                       WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+                   )
+                   AND l.relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)
+                   AND l.granted
+                   AND l.pid IS DISTINCT FROM pg_catalog.pg_backend_pid()
+                 ORDER BY l.pid, px.gid",
+                &[&self.qualified],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| HistoryBlocker {
+                pid: row.get(0),
+                prepared_gid: row.get(1),
+            })
+            .collect())
     }
 
     async fn lock_and_validate(
         &self,
         transaction: &Transaction<'_>,
-    ) -> Result<LockedHistory, SchemalaneError> {
-        self.lock(transaction).await?;
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
+        self.lock(transaction, LockWait::Bounded).await?;
         self.require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
             .await
     }
@@ -450,14 +719,14 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
         lock_mode: &str,
         require_success_index: bool,
-    ) -> Result<LockedHistory, SchemalaneError> {
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         self.validate_locked(transaction, lock_mode, require_success_index)
             .await
     }
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
-        let mut transaction = self.transaction(client, None).await?;
+        let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         if self.probe(&transaction).await?.is_none() {
             let ddl = format!(
                 "\
@@ -507,9 +776,10 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
         // Only the owner may repair the index. Recheck ownership after locking.
-        let mut transaction = self.transaction(client, None).await?;
+        let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let (mode, catalog_mode) = Self::OWNER_WRITE_LOCK;
-        self.acquire_lock(&transaction, mode).await?;
+        self.acquire_lock(&transaction, mode, LockWait::Bounded)
+            .await?;
         let locked = self
             .require_valid_locked_relation(&transaction, catalog_mode, false)
             .await?;
@@ -613,7 +883,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<HistoryRow>, SchemalaneError> {
-        let transaction = self.transaction(client, None).await?;
+        let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let rows = match self.probe(&transaction).await? {
             None => Vec::new(),
             Some(probe) if !probe.ordinary => return Err(self.irregular()),
@@ -622,7 +892,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             }
             Some(probe) => {
                 let locked = if probe.is_owner {
-                    self.acquire_lock(&transaction, "ACCESS SHARE").await?;
+                    self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
+                        .await?;
                     self.require_valid_locked_relation(&transaction, "AccessShareLock", true)
                         .await?
                 } else {
@@ -668,11 +939,65 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         execution_time: i32,
         success: bool,
     ) -> Result<(), SchemalaneError> {
-        let transaction = self.transaction(client, Some(history.script)).await?;
-        self.insert_transaction(&transaction, history, execution_time, success)
-            .await?;
-        transaction.commit().await?;
-        Ok(())
+        self.ensure_no_open_transaction(client, Some(history.script))
+            .await
+            .map_err(|error| {
+                if success {
+                    SchemalaneError::MigrationEffectsUnknown {
+                        version: history.version.to_owned(),
+                        script: history.script.to_owned(),
+                        source: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })?;
+        let expected = || {
+            Box::new(ExpectedHistoryRow {
+                installed_rank: history.installed_rank,
+                version: history.version.to_owned(),
+                description: history.description.to_owned(),
+                migration_type: history.migration_type.to_owned(),
+                script: history.script.to_owned(),
+                checksum: history.checksum,
+                installed_by: history.installed_by.to_owned(),
+                execution_time,
+            })
+        };
+        let not_recorded = |error: SchemalaneError| {
+            if success {
+                SchemalaneError::AppliedNotRecorded {
+                    relation: self.qualified.clone(),
+                    expected: expected(),
+                    source: Box::new(error),
+                }
+            } else {
+                error
+            }
+        };
+        let transaction = self
+            .begin(client, LockWait::Unbounded)
+            .await
+            .map_err(not_recorded)?;
+        let relation = self
+            .insert_transaction(
+                &transaction,
+                history,
+                execution_time,
+                success,
+                LockWait::Unbounded,
+            )
+            .await
+            .map_err(not_recorded)?;
+        match transaction.commit().await {
+            Ok(()) => Ok(()),
+            Err(source) if success => Err(SchemalaneError::HistoryCommitUnknown {
+                relation,
+                expected: expected(),
+                source,
+            }),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) async fn insert_transaction(
@@ -681,7 +1006,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         history: &HistoryWrite<'_>,
         execution_time: i32,
         success: bool,
-    ) -> Result<(), SchemalaneError> {
+        wait: LockWait,
+    ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         let migration_path: String = transaction
             .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
             .await?
@@ -690,7 +1016,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         if let Some(probe) = self.probe(transaction).await? {
             self.reject_irregular(&probe)?;
         }
-        self.lock(transaction).await?;
+        self.lock(transaction, wait).await?;
         let locked = self
             .require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
             .await?;
@@ -719,7 +1045,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 &[&migration_path],
             )
             .await?;
-        Ok(())
+        Ok(locked)
     }
 
     /// Deletes every failed history row. Rank gaps are left in place, and no
@@ -728,7 +1054,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &mut Client,
     ) -> Result<Vec<(i32, String)>, SchemalaneError> {
-        let transaction = self.transaction(client, None).await?;
+        let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let Some(probe) = self.probe(&transaction).await? else {
             transaction.commit().await?;
             return Ok(Vec::new());
@@ -756,36 +1082,227 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         &self,
         client: &'a mut Client,
         migration: Option<&str>,
+        wait: LockWait,
     ) -> Result<Transaction<'a>, SchemalaneError> {
+        self.ensure_no_open_transaction(client, migration).await?;
+        self.begin(client, wait).await
+    }
+
+    async fn ensure_no_open_transaction(
+        &self,
+        client: &Client,
+        migration: Option<&str>,
+    ) -> Result<(), SchemalaneError> {
         // PostgreSQL ignores a nested BEGIN, which could keep an old catalog
         // snapshot. Every standalone history operation needs a fresh one.
-        if crate::sql_analysis::transaction_is_open(&*client).await {
+        if crate::sql_analysis::transaction_is_open(client).await? {
             let reason = if let Some(script) = migration {
                 format!("after {script} left a transaction open")
             } else {
-                "while the connection already has an open transaction".to_owned()
+                "while the connection already has an open transaction. Finish the transaction before using history".to_owned()
             };
             return Err(SchemalaneError::Validation(format!(
-                "cannot use {} {reason}. Finish the transaction before using history",
+                "cannot use {} {reason}",
                 self.qualified
             )));
         }
+        Ok(())
+    }
+
+    async fn begin<'a>(
+        &self,
+        client: &'a mut Client,
+        wait: LockWait,
+    ) -> Result<Transaction<'a>, SchemalaneError> {
         let transaction = client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        if wait == LockWait::Unbounded {
+            suspend_timeouts(&transaction).await?;
+        }
         transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
         Ok(transaction)
     }
 }
-use crate::SchemalaneError;
 use crate::ident::{qualified_table, quote_ident};
+use crate::{CancelToken, ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
+
+/// Switches off every server-side timeout that can cancel the rest of the transaction.
+///
+/// A role, database or session can set these, and any of them would cancel the
+/// history write of a migration that already committed. `transaction_timeout`
+/// exists from PostgreSQL 17, so `pg_settings` says whether to set it.
+/// `idle_session_timeout` applies only outside a transaction. Inherited
+/// timeouts can still fire before these settings take effect.
+async fn suspend_timeouts(transaction: &Transaction<'_>) -> Result<(), SchemalaneError> {
+    transaction
+        .batch_execute(
+            "SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0; \
+             SET LOCAL idle_in_transaction_session_timeout = 0",
+        )
+        .await?;
+    let has_transaction_timeout = transaction
+        .simple_query(
+            "SELECT 1 FROM pg_catalog.pg_settings WHERE name OPERATOR(pg_catalog.=) 'transaction_timeout'",
+        )
+        .await?
+        .iter()
+        .any(|message| matches!(message, tokio_postgres::SimpleQueryMessage::Row(_)));
+    if has_transaction_timeout {
+        transaction
+            .batch_execute("SET LOCAL transaction_timeout = 0")
+            .await?;
+    }
+    Ok(())
+}
+
+async fn show_lock_timeout(transaction: &Transaction<'_>) -> Result<String, SchemalaneError> {
+    transaction
+        .simple_query("SHOW lock_timeout")
+        .await?
+        .into_iter()
+        .find_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .ok_or_else(|| SchemalaneError::Internal("could not read lock_timeout".to_owned()))
+}
+
+/// Reads `SHOW lock_timeout` output, which PostgreSQL prints as an integer with a unit
+/// (`0`, `250ms`, `5s`, `2min`). `None` means no timeout.
+fn lock_timeout_duration(shown: &str) -> Result<Option<Duration>, SchemalaneError> {
+    let shown = shown.trim();
+    let split = shown
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(shown.len());
+    let (number, unit) = shown.split_at(split);
+    let number: u64 = number.parse().map_err(|_| {
+        SchemalaneError::Internal(format!("could not read lock_timeout value {shown:?}"))
+    })?;
+    let duration = match unit {
+        "" | "ms" => Duration::from_millis(number),
+        "us" => Duration::from_micros(number),
+        "s" => Duration::from_secs(number),
+        "min" => Duration::from_secs(number.saturating_mul(60)),
+        "h" => Duration::from_secs(number.saturating_mul(3600)),
+        "d" => Duration::from_secs(number.saturating_mul(86400)),
+        _ => {
+            return Err(SchemalaneError::Internal(format!(
+                "could not read lock_timeout value {shown:?}"
+            )));
+        }
+    };
+    Ok((!duration.is_zero()).then_some(duration))
+}
+
+/// Sets `lock_timeout` for the rest of the transaction and returns the old value.
+///
+/// SHOW and SET take no snapshot. A query here would fix a REPEATABLE READ or
+/// SERIALIZABLE snapshot before the history lock, and a commit made while the
+/// lock request waits would then stay invisible to the migration.
+async fn set_local_lock_timeout(
+    transaction: &Transaction<'_>,
+    value: &str,
+) -> Result<String, SchemalaneError> {
+    let previous = show_lock_timeout(transaction).await?;
+    // E'' with doubled backslashes and quotes is exact whatever
+    // standard_conforming_strings says.
+    let literal = format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"));
+    transaction
+        .batch_execute(&format!("SET LOCAL lock_timeout = {literal}"))
+        .await
+        .map_err(|error| {
+            if error.code() == Some(&SqlState::INVALID_PARAMETER_VALUE) {
+                SchemalaneError::Config(format!(
+                    "history lock timeout {value} is not a PostgreSQL lock_timeout value: {error}"
+                ))
+            } else {
+                SchemalaneError::Db(error)
+            }
+        })?;
+    Ok(previous)
+}
+
+struct HistoryBlocker {
+    pid: Option<i32>,
+    prepared_gid: Option<String>,
+}
+
+fn format_blocked_by(blockers: &[HistoryBlocker]) -> String {
+    let mut pids = Vec::new();
+    let mut prepared = Vec::new();
+    let mut unnamed_prepared = false;
+    for blocker in blockers {
+        match (blocker.pid, blocker.prepared_gid.as_deref()) {
+            (Some(pid), _) => pids.push(pid),
+            (None, Some(gid)) => prepared.push(gid),
+            (None, None) => unnamed_prepared = true,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(pids) = format_pids(&pids) {
+        parts.push(pids);
+    }
+    if !prepared.is_empty() {
+        let label = if prepared.len() == 1 {
+            "prepared transaction"
+        } else {
+            "prepared transactions"
+        };
+        let list = prepared
+            .iter()
+            .map(|gid| display_gid(gid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("{label} {list}"));
+    }
+    if unnamed_prepared {
+        parts.push("a prepared transaction".to_owned());
+    }
+    if parts.is_empty() {
+        "an unknown session".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn format_pids(pids: &[i32]) -> Option<String> {
+    match pids {
+        [] => None,
+        [pid] => Some(format!("pid {pid}")),
+        many => {
+            let list = many
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!("pids {list}"))
+        }
+    }
+}
+
+/// Escape a caller-supplied gid so the error stays on one line and reads in order.
+fn display_gid(gid: &str) -> String {
+    let mut out = String::from("'");
+    for character in gid.chars() {
+        match character {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            c if crate::is_terminal_control(c) => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
 
 fn schema_trust_sql(predicate: &str, check_create_grants: &str) -> String {
     // Startup calls this outside the pinned history transaction.

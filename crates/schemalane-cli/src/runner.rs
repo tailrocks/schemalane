@@ -65,6 +65,7 @@ impl EmbeddedRunner {
             .with_schema(cli.common.schema)
             .with_history_table(cli.common.history_table)
             .with_allow_delegated_history_owner(cli.common.allow_delegated_history_owner)
+            .with_history_lock_timeout(cli.common.history_lock_timeout)
             .with_migrations_dir(migrations_dir)
             .with_installed_by(cli.common.installed_by)
             .with_advisory_lock_id(cli.common.advisory_lock_id);
@@ -189,6 +190,7 @@ mod tests {
             schema: "public",
             history_table: "flyway_schema_history",
             allow_delegated_history_owner: false,
+            history_lock_timeout: None,
             installed_by: None,
             advisory_lock_id: None,
             command: &MigrateCommand::Up {
@@ -215,6 +217,7 @@ mod tests {
             schema: "tenant",
             history_table: "history",
             allow_delegated_history_owner: true,
+            history_lock_timeout: Some("5s"),
             installed_by: Some("tester"),
             advisory_lock_id: Some(42),
             command,
@@ -227,6 +230,44 @@ mod tests {
                 .collect(),
             envs,
         )
+    }
+
+    #[test]
+    fn history_lock_timeout_needs_delegated_ownership_and_a_postgres_interval() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["schemalane", "--database-url", "postgres://h/db"];
+            args.extend_from_slice(extra);
+            args.push("up");
+            EmbeddedCli::try_parse_from(args)
+        };
+        for valid in ["5s", "500ms", "1min", "250", "1.5s", "2 s"] {
+            let cli = parse(&[
+                "--allow-delegated-history-owner",
+                "--history-lock-timeout",
+                valid,
+            ])
+            .unwrap_or_else(|error| panic!("{valid}: {error}"));
+            assert_eq!(cli.common.history_lock_timeout.as_deref(), Some(valid));
+        }
+        for invalid in ["banana", "", "s", "5 parsecs", "-1s", "1..5s"] {
+            assert!(
+                parse(&[
+                    "--allow-delegated-history-owner",
+                    "--history-lock-timeout",
+                    invalid,
+                ])
+                .is_err(),
+                "{invalid:?} must be rejected at parse time"
+            );
+        }
+        let error = parse(&["--history-lock-timeout", "5s"])
+            .expect_err("the bound applies only to delegated history ownership");
+        assert!(
+            error
+                .to_string()
+                .contains("--allow-delegated-history-owner"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -248,6 +289,8 @@ mod tests {
                 "--history-table",
                 "history",
                 "--allow-delegated-history-owner",
+                "--history-lock-timeout",
+                "5s",
                 "--installed-by",
                 "tester",
                 "--advisory-lock-id",

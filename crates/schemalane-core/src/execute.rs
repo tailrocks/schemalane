@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use pg_query::protobuf::TransactionStmtKind;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, GenericClient, Transaction};
 
 use crate::deferred::{
@@ -8,7 +9,9 @@ use crate::deferred::{
     supersede_comment,
 };
 
-use crate::history::HistoryWrite;
+use crate::control::{MigrationHooks, RunControl};
+use crate::discovery::MigrationSource;
+use crate::history::{HistoryWrite, LockWait};
 use crate::sql_analysis::{
     ParsedSqlStatement, SqlTransactionMode, ensure_lexical_settings, parse_sql_migration,
     resolve_sql_transaction_mode, transaction_is_open,
@@ -63,17 +66,20 @@ fn execution_failed(kind: FailureKind, error: impl Into<SchemalaneError>) -> Exe
     }
 }
 
-pub(crate) async fn execute_sql_migration<O>(
+#[allow(clippy::too_many_arguments)] // Same run context as the transactional body.
+pub(crate) async fn execute_sql_migration<O, H>(
     client: &mut Client,
     sql: &str,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let started = Instant::now();
     ensure_lexical_settings(client)
@@ -92,6 +98,7 @@ where
                 total_statements,
                 migration,
                 observer,
+                run,
                 history_write,
                 deferred_repository,
                 deferral,
@@ -106,6 +113,8 @@ where
                 total_statements,
                 migration,
                 observer,
+                run,
+                history_write,
                 deferral,
             )
             .await
@@ -114,12 +123,13 @@ where
 }
 
 #[allow(clippy::too_many_arguments)] // The transaction body needs the same context the caller already holds.
-async fn execute_transactional<O>(
+async fn execute_transactional<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
@@ -127,6 +137,7 @@ async fn execute_transactional<O>(
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     // Entries here belong to earlier migrations. Materialize objects needed
     // by leading utility statements before opening this migration's transaction,
@@ -153,18 +164,19 @@ where
         .transaction()
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-    let mut may_have_committed = false;
+    let mut effects = PrefixEffects::default();
     let executed = run_open_transaction(
         &transaction,
         statements,
         total_statements,
         migration,
         observer,
+        run,
         history_write,
         deferred_repository,
         deferral,
         started,
-        &mut may_have_committed,
+        &mut effects,
     )
     .await;
     match executed {
@@ -172,7 +184,7 @@ where
             Ok(()) => Ok(applied),
             Err(error) => {
                 let _ = client.batch_execute("ROLLBACK").await;
-                let kind = if may_have_committed {
+                let kind = if effects.may_have_persisted {
                     FailureKind::NonTransactional
                 } else {
                     FailureKind::RolledBack
@@ -181,7 +193,12 @@ where
             }
         },
         Err(error) => {
-            let kind = if !may_have_committed && transaction_is_open(&transaction).await {
+            // A stop the run's own token caused needs no server probe: the transaction
+            // never ended before this point, so the rollback below undoes the whole file.
+            let kind = if !effects.may_have_persisted
+                && (run.stopped_by_cancel(&error)
+                    || matches!(transaction_is_open(&transaction).await, Ok(true)))
+            {
                 FailureKind::RolledBack
             } else {
                 FailureKind::NonTransactional
@@ -192,23 +209,34 @@ where
     }
 }
 
-async fn execute_nontransactional<O>(
+#[allow(clippy::too_many_arguments)] // Same context as the transactional path.
+async fn execute_nontransactional<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
+    history_write: &HistoryWrite<'_>,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<Applied, ExecutionFailure>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
+    // History is written after the run, so a blocked lock must stop it now.
+    history_write
+        .repository
+        .check_lock_before_run(client, history_write.script)
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     run_without_transaction(
         client,
         statements,
         total_statements,
         migration,
         observer,
+        run,
         deferral,
     )
     .await
@@ -217,32 +245,29 @@ where
 }
 
 #[allow(clippy::too_many_arguments)] // Same run context as the transactional body, minus the client owner.
-async fn run_open_transaction<O>(
+async fn run_open_transaction<O, H>(
     transaction: &Transaction<'_>,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     history_write: &HistoryWrite<'_>,
     deferred_repository: &DeferredRepository,
     mut deferral: Option<&mut Deferral<'_>>,
     started: Instant,
-    may_have_committed: &mut bool,
+    effects: &mut PrefixEffects,
 ) -> Result<Applied, SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let mut may_have_queued_triggers = false;
     let mut history_locked = false;
     let mut in_transaction = true;
-    let history_segment = statements
-        .iter()
-        .rposition(|statement| {
-            matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
-            Some(pg_query::NodeEnum::TransactionStmt(control)) if ends_transaction(control.kind()))
-        })
-        .map_or(0, |index| index + 1);
+    let history_segment = history_segment(statements);
     for (index, statement) in statements.iter().enumerate() {
+        run.ensure_not_cancelled()?;
         ensure_lexical_settings(transaction).await?;
         let node = statement.node.as_ref().and_then(|node| node.node.as_ref());
         // Only the final transaction can contain the history write. Take its
@@ -253,7 +278,10 @@ where
             && !history_locked
             && !node.is_some_and(is_snapshot_free)
         {
-            history_write.repository.lock(transaction).await?;
+            history_write
+                .repository
+                .lock(transaction, effects.history_wait())
+                .await?;
             history_locked = true;
         }
         if let Some(deferral) = deferral.as_deref_mut()
@@ -261,15 +289,20 @@ where
                 .prepare_comment(transaction, migration, index, statement)
                 .await?
         {
+            effects.record(in_transaction);
             observe_deferred(observer, migration, statement, index, total_statements);
             continue;
         }
         if let Some(deferral) = deferral.as_deref_mut()
             && let Some(node) = node
         {
+            let pending = deferral.pending.len();
             deferral
                 .flush_for(transaction, Some(node), caller_transaction(in_transaction))
                 .await?;
+            if deferral.pending.len() != pending {
+                effects.record(in_transaction);
+            }
         }
         ensure_lexical_settings(transaction).await?;
         let harmless_ddl = harmless_ddl(statement);
@@ -294,6 +327,7 @@ where
             (index, total_statements),
             migration,
             observer,
+            run,
             deferral.as_deref_mut(),
             caller_transaction(in_transaction),
         )
@@ -301,18 +335,27 @@ where
         if let Some(pg_query::NodeEnum::TransactionStmt(control)) = node {
             let kind = control.kind();
             if ends_transaction(kind) {
-                *may_have_committed |=
-                    in_transaction && kind != TransactionStmtKind::TransStmtRollback;
+                if in_transaction {
+                    if kind == TransactionStmtKind::TransStmtCommit && effects.pending {
+                        effects.record(false);
+                    } else if kind == TransactionStmtKind::TransStmtPrepare {
+                        effects.may_have_persisted = true;
+                    }
+                }
+                effects.pending = false;
                 in_transaction = control.chain;
                 may_have_queued_triggers = false;
+            } else if kind == TransactionStmtKind::TransStmtCommitPrepared {
+                effects.record(false);
             } else if matches!(
                 kind,
                 TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart
             ) {
                 in_transaction = true;
             }
-        } else if ran && !in_transaction {
-            *may_have_committed = true;
+        } else if !ran || may_persist_script_effects(node) {
+            // A deferred statement records metadata instead of running its SQL.
+            effects.record(in_transaction);
         }
         may_have_queued_triggers |=
             ran && (event_trigger_may_run || (!harmless_ddl && may_execute_sql(statement)));
@@ -325,7 +368,10 @@ where
     if !history_locked {
         // A migration containing only utility statements can reach the history
         // write without taking a snapshot or locking the history relation.
-        history_write.repository.lock(transaction).await?;
+        history_write
+            .repository
+            .lock(transaction, effects.history_wait())
+            .await?;
     }
     if let Some(deferral) = deferral
         && may_have_queued_triggers
@@ -339,9 +385,103 @@ where
             history_write,
             millis_i32(started.elapsed().as_millis()),
             true,
+            effects.history_wait(),
         )
         .await?;
+    run.interruptible(run.hooks.before_commit(migration, transaction))
+        .await
+        .map_err(|source| SchemalaneError::HookRefused {
+            script: migration.script.clone(),
+            source,
+        })?;
+    // The last check before COMMIT: a token that fired during the final statement or the
+    // hook rolls the migration back instead of letting it commit.
+    run.ensure_not_cancelled()?;
+    // PostgreSQL answers COMMIT in an aborted transaction with a successful ROLLBACK
+    // command tag, so a hook that handled its own SQL error and returned Ok would make the
+    // run report a migration whose changes and history row are gone.
+    if let Err(error) = transaction.batch_execute("SELECT 1").await {
+        return Err(
+            if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) {
+                SchemalaneError::HookRefused {
+                    script: migration.script.clone(),
+                    source: "before_commit returned Ok but left the transaction aborted".into(),
+                }
+            } else {
+                SchemalaneError::Db(error)
+            },
+        );
+    }
     Ok(Applied::HistoryRecorded)
+}
+
+/// Index of the first statement after the last statement that ends a transaction, or 0
+/// when the file never does. Only that final segment can hold the history write.
+fn history_segment(statements: &[ParsedSqlStatement]) -> usize {
+    statements
+        .iter()
+        .rposition(|statement| {
+            matches!(statement.node.as_ref().and_then(|node| node.node.as_ref()),
+            Some(pg_query::NodeEnum::TransactionStmt(control)) if ends_transaction(control.kind()))
+        })
+        .map_or(0, |index| index + 1)
+}
+
+/// True when `before_commit` has a single commit to guard in this migration: transactional
+/// SQL that never ends its own transaction. A file that does not parse or resolve returns
+/// true; it fails when it runs, with its own error.
+pub(crate) fn has_single_commit_point(source: &MigrationSource, script: &str) -> bool {
+    let MigrationSource::SqlFile { content, .. } = source else {
+        return false;
+    };
+    let Ok(statements) = parse_sql_migration(content) else {
+        return true;
+    };
+    match resolve_sql_transaction_mode(&statements, script) {
+        Ok(SqlTransactionMode::NonTransactional) => false,
+        Ok(SqlTransactionMode::Transactional) => history_segment(&statements) == 0,
+        Err(_) => true,
+    }
+}
+
+#[derive(Default)]
+struct PrefixEffects {
+    pending: bool,
+    committed: bool,
+    may_have_persisted: bool,
+}
+
+impl PrefixEffects {
+    fn record(&mut self, in_transaction: bool) {
+        if in_transaction {
+            self.pending = true;
+        } else {
+            self.committed = true;
+            self.may_have_persisted = true;
+        }
+    }
+
+    fn history_wait(&self) -> LockWait {
+        if self.committed {
+            LockWait::AfterCommittedPrefix
+        } else {
+            LockWait::Bounded
+        }
+    }
+}
+
+fn may_persist_script_effects(node: Option<&pg_query::NodeEnum>) -> bool {
+    !matches!(
+        node,
+        Some(
+            pg_query::NodeEnum::VariableSetStmt(_)
+                | pg_query::NodeEnum::VariableShowStmt(_)
+                | pg_query::NodeEnum::ConstraintsSetStmt(_)
+                | pg_query::NodeEnum::LockStmt(_)
+                | pg_query::NodeEnum::ListenStmt(_)
+                | pg_query::NodeEnum::UnlistenStmt(_)
+        )
+    )
 }
 
 fn caller_transaction(open: bool) -> CallerTransaction {
@@ -375,18 +515,21 @@ fn is_snapshot_free(node: &pg_query::NodeEnum) -> bool {
     )
 }
 
-async fn run_without_transaction<O>(
+async fn run_without_transaction<O, H>(
     client: &mut Client,
     statements: &[ParsedSqlStatement],
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     mut deferral: Option<&mut Deferral<'_>>,
 ) -> Result<(), SchemalaneError>
 where
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     for (index, statement) in statements.iter().enumerate() {
+        run.ensure_not_cancelled()?;
         ensure_lexical_settings(&*client).await?;
         if let Some(deferral) = deferral.as_deref_mut()
             && deferral
@@ -408,6 +551,7 @@ where
             (index, total_statements),
             migration,
             observer,
+            run,
             deferral.as_deref_mut(),
             CallerTransaction::None,
         )
@@ -484,18 +628,21 @@ fn harmless_ddl(statement: &ParsedSqlStatement) -> bool {
 }
 
 /// Executes one statement, or records it in the deferred set when a deferral is active.
-async fn run_statement<E, O>(
+#[allow(clippy::too_many_arguments)] // Statement, position, run context and deferral.
+async fn run_statement<E, O, H>(
     executor: &E,
     statement: &ParsedSqlStatement,
     position: (usize, usize),
     migration: &MigrationInfo,
     observer: &O,
+    run: &RunControl<'_, H>,
     mut deferral: Option<&mut Deferral<'_>>,
     transaction: CallerTransaction,
 ) -> Result<bool, SchemalaneError>
 where
     E: BatchExec + GenericClient,
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let (index, total_statements) = position;
     let sql = if let Some(deferral) = deferral.as_mut() {
@@ -512,7 +659,7 @@ where
     } else {
         statement.sql.clone()
     };
-    execute_statement(
+    run.interruptible(execute_statement(
         executor,
         &sql,
         statement.source_line,
@@ -520,9 +667,9 @@ where
         total_statements,
         migration,
         observer,
-    )
-    .await
-    .map_err(SchemalaneError::Db)?;
+        run,
+    ))
+    .await?;
     if let Some(deferral) = deferral {
         deferral.commit_awaiting(executor, transaction).await?;
     }
@@ -576,7 +723,8 @@ impl BatchExec for Transaction<'_> {
     }
 }
 
-async fn execute_statement<E, O>(
+#[allow(clippy::too_many_arguments)] // Statement, position and run context.
+async fn execute_statement<E, O, H>(
     executor: &E,
     sql: &str,
     source_line: u64,
@@ -584,10 +732,12 @@ async fn execute_statement<E, O>(
     total_statements: usize,
     migration: &MigrationInfo,
     observer: &O,
-) -> Result<(), tokio_postgres::Error>
+    run: &RunControl<'_, H>,
+) -> Result<(), SchemalaneError>
 where
     E: BatchExec,
     O: MigrationObserver + ?Sized,
+    H: MigrationHooks,
 {
     let source_line = Some(source_line);
     observer.on_sql_statement_start(&SqlStatementStarted {
@@ -598,6 +748,22 @@ where
         source_line,
     });
     let started = Instant::now();
+    let failed = |error: String| SqlStatementFailed {
+        migration: migration.clone(),
+        statement_index: index + 1,
+        total_statements,
+        statement: sql.to_owned(),
+        execution_time_ms: millis_i32(started.elapsed().as_millis()),
+        error,
+        source_line,
+    };
+    // The start callback may have fired the token, and the checks before it cannot see
+    // that. The statement is not sent after the token fired; the started event still gets
+    // its closing event.
+    if let Err(cancelled) = run.ensure_not_cancelled() {
+        observer.on_sql_statement_failed(&failed(cancelled.to_string()));
+        return Err(cancelled);
+    }
     match executor.batch(sql).await {
         Ok(()) => {
             observer.on_sql_statement_finish(&SqlStatementFinished {
@@ -611,16 +777,8 @@ where
             Ok(())
         }
         Err(error) => {
-            observer.on_sql_statement_failed(&SqlStatementFailed {
-                migration: migration.clone(),
-                statement_index: index + 1,
-                total_statements,
-                statement: sql.to_owned(),
-                execution_time_ms: millis_i32(started.elapsed().as_millis()),
-                error: error.to_string(),
-                source_line,
-            });
-            Err(error)
+            observer.on_sql_statement_failed(&failed(error.to_string()));
+            Err(SchemalaneError::Db(error))
         }
     }
 }
@@ -628,9 +786,10 @@ where
 /// Rust migrations use raw BEGIN/COMMIT because their public executor future borrows `&Client`;
 /// the typed transaction API requires `&mut Client` for the same lifetime. Best-effort rollback
 /// is deliberate: if it fails, dropping the detached session aborts the transaction server-side.
-pub(crate) async fn execute_rust_migration(
+pub(crate) async fn execute_rust_migration<H: MigrationHooks>(
     client: &mut Client,
     migration: &RustMigrationExecutor,
+    run: &RunControl<'_, H>,
     deferral: Option<&mut Deferral<'_>>,
 ) -> Result<(), ExecutionFailure> {
     if let Some(deferral) = deferral {
@@ -638,9 +797,13 @@ pub(crate) async fn execute_rust_migration(
             .await
             .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     }
+    // The checks in the run loop come before the started event, whose observer can fire the
+    // token; nothing of this migration has run yet, so it leaves no row.
+    run.ensure_not_cancelled()
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     if migration.transaction_mode() == RustTransactionMode::NoTransaction {
-        return migration
-            .up(client)
+        return run
+            .interruptible(migration.up(client))
             .await
             .map_err(|error| execution_failed(FailureKind::NonTransactional, error));
     }
@@ -648,12 +811,8 @@ pub(crate) async fn execute_rust_migration(
         .batch_execute("BEGIN")
         .await
         .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
-    if let Err(error) = migration.up(client).await {
-        let kind = if transaction_is_open(&*client).await {
-            FailureKind::RolledBack
-        } else {
-            FailureKind::NonTransactional
-        };
+    if let Err(error) = run.interruptible(migration.up(client)).await {
+        let kind = rust_failure_kind(client).await;
         let _ = client.batch_execute("ROLLBACK").await;
         return Err(execution_failed(kind, error));
     }
@@ -661,6 +820,12 @@ pub(crate) async fn execute_rust_migration(
     // ROLLBACK command tag, which batch_execute does not expose. Check the
     // transaction before committing so a swallowed SQL error cannot be logged
     // as a successful migration.
+    if let Err(error) = run.ensure_not_cancelled() {
+        // The executor may have committed its own work before it returned Ok.
+        let kind = rust_failure_kind(client).await;
+        let _ = client.batch_execute("ROLLBACK").await;
+        return Err(execution_failed(kind, error));
+    }
     if let Err(error) = client.batch_execute("SELECT 1").await {
         let _ = client.batch_execute("ROLLBACK").await;
         return Err(execution_failed(FailureKind::RolledBack, error));
@@ -670,6 +835,18 @@ pub(crate) async fn execute_rust_migration(
         return Err(execution_failed(FailureKind::RolledBack, error));
     }
     Ok(())
+}
+
+/// What a Rust migration that stopped inside its transaction left behind. The migration's
+/// own code may have ended the transaction, so ask the server; `transaction_is_open`
+/// repeats a probe that a cancel hit. An open (or aborted) transaction is rolled back
+/// whole; anything else may hold committed work that a retry would repeat.
+async fn rust_failure_kind(client: &Client) -> FailureKind {
+    if matches!(transaction_is_open(client).await, Ok(true)) {
+        FailureKind::RolledBack
+    } else {
+        FailureKind::NonTransactional
+    }
 }
 
 async fn flush_pending_in_transaction(
