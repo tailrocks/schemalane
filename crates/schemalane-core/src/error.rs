@@ -57,7 +57,7 @@ pub enum SchemalaneError {
         #[source]
         source: tokio_postgres::Error,
     },
-    /// The delegated history `ACCESS EXCLUSIVE` lock was not granted in time.
+    /// A history relation lock was not granted within the configured history lock timeout.
     #[error("timed out after {timeout} waiting for {mode} on {relation}; blocked by {blocked_by}")]
     HistoryLockTimeout {
         /// History relation that could not be locked.

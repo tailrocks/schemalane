@@ -42,21 +42,21 @@ All notable changes to Schemalane are documented here.
 
 
 - `--history-lock-timeout` and `SchemalaneConfig::with_history_lock_timeout`
-  bound the wait for the `ACCESS EXCLUSIVE` lock that delegated history
-  ownership takes on the history table. The flag requires
-  `--allow-delegated-history-owner`. Its value checks only the format when the
+  bound every lock request on the history table (`ACCESS SHARE`,
+  `SHARE UPDATE EXCLUSIVE` or `ACCESS EXCLUSIVE`), except the history write
+  after a migration's effects have committed. The library setter applies with or
+  without delegated history ownership; the CLI flag requires
+  `--allow-delegated-history-owner`, so it never applies to `--defer`
+  commands, which refuse delegated ownership. Its value checks only the format when the
   arguments are parsed; PostgreSQL itself then rejects values it does not
   accept (for example, fractions before PostgreSQL 12), and that failure is
-  reported as a configuration error. A value of `0` means no timeout, but the
-  pre-run lock check still waits without a bound. The library setter does not
-  require delegated ownership; without `with_allow_delegated_history_owner(true)`
-  it sets no bound and reports no error. Deferred commands refuse delegated
-  ownership, so the bound never applies to them.
+  reported as a configuration error. The shortest active bound applies. A
+  value of `0` sets no additional bound.
 
 #### Behaviour
 
-- An open `SELECT` holds `ACCESS SHARE` and can delay the history lock without a
-  bound. When the wait expires, the error names the backend pid that still holds
+- An open `SELECT` holds `ACCESS SHARE` and can delay the `ACCESS EXCLUSIVE`
+  lock of delegated history ownership; without a timeout the wait has no bound. When the wait expires, the error names the backend pid that still holds
   the lock, or the prepared transaction gid when that transaction holds it. The
   error lists granted holders only; a queued waiter can be the root blocker and
   may not appear.
@@ -82,6 +82,27 @@ All notable changes to Schemalane are documented here.
   determined, reconcile its effects and history before retrying.
 - The new error variants (`HistoryLockTimeout`, `MigrationEffectsUnknown`,
   `AppliedNotRecorded`, `HistoryCommitUnknown`) are the ones to match on.
+
+### Security
+
+- Check the history table in every mode (#61). From the catalog, before any
+  history lock is requested, Schemalane refuses an untrusted owner, a relation
+  that is not a plain table, and write grants to other roles. Under the lock it
+  also refuses user triggers, rules and row security. A runner that owns the
+  history table reads it under `ACCESS SHARE` and writes it under
+  `SHARE UPDATE EXCLUSIVE`, also when delegation is enabled.
+
+### Breaking changes
+
+- `--allow-delegated-history-owner` no longer accepts any owner. The history
+  owner must be a superuser, or a role the runner can `SET ROLE` to (before
+  PostgreSQL 16, is a member of). A history table owned by another
+  non-superuser role, including a DBA or database-owner role the runner has no
+  `SET` membership in, is refused: transfer it to a superuser, or grant `SET`
+  membership, which also lets the runner alter and drop the table.
+- Change the history owner outside a migration. If a migration transfers
+  ownership away from the runner in the same transaction as the history
+  write, the write is refused and that transaction rolls back.
 
 ### Changed
 

@@ -17,7 +17,10 @@ use testcontainers::core::ExecCommand;
 use tokio_postgres::NoTls;
 use tokio_postgres::error::SqlState;
 
+#[path = "support/lock_probe.rs"]
+mod lock_probe;
 mod support;
+use lock_probe::wait_for_lock;
 use support::postgres;
 
 const SLOW_CATALOG: &str = "\
@@ -272,76 +275,100 @@ fn history_read_grants_postgres_19() -> Result<(), Box<dyn Error>> {
     with_postgres("19", "read-grants", &history_read_grants)
 }
 
-const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str)] = &[
+// The exact reason each shape change is refused for. The owner is trusted at this point, so
+// a rejection for any other reason (an untrusted owner, say) would hide the case under test.
+const HISTORY_REJECTION: &str =
+    "\"contract\".\"flyway_schema_history\" is not a trusted migration history relation: ";
+const TABLE_STRUCTURE: &str = "the table does not match the Schemalane history table structure";
+const REGULAR_TABLE: &str = "use a regular table without inheritance or partitions";
+const ROW_SECURITY: &str = "disable row-level security and remove FORCE ROW LEVEL SECURITY";
+const FOREIGN_KEYS: &str = "remove foreign keys to or from the history table";
+const EXTRA_GRANTS: &str = "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role";
+
+const HISTORY_SHAPE_CHANGES: &[(&str, &str, &str, &str)] = &[
     (
         "default",
         "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT '2000-01-01'",
         "ALTER TABLE contract.flyway_schema_history ALTER installed_on SET DEFAULT now()",
+        TABLE_STRUCTURE,
     ),
     (
         "check",
         "ALTER TABLE contract.flyway_schema_history ADD CHECK (installed_rank >= 0)",
         "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT flyway_schema_history_installed_rank_check",
+        TABLE_STRUCTURE,
     ),
     (
         "generated",
         "ALTER TABLE contract.flyway_schema_history ADD COLUMN extra_rank int GENERATED ALWAYS AS (installed_rank) STORED",
         "ALTER TABLE contract.flyway_schema_history DROP COLUMN extra_rank",
+        TABLE_STRUCTURE,
     ),
     (
         "domain",
         "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE contract.rank_domain",
         "ALTER TABLE contract.flyway_schema_history ALTER checksum TYPE integer",
+        TABLE_STRUCTURE,
     ),
     (
         "exclusion",
         "ALTER TABLE contract.flyway_schema_history ADD CONSTRAINT no_duplicate_rank EXCLUDE USING btree (installed_rank WITH =)",
         "ALTER TABLE contract.flyway_schema_history DROP CONSTRAINT no_duplicate_rank",
+        TABLE_STRUCTURE,
     ),
     (
         "attached partition",
         "ALTER TABLE contract.history_parent ATTACH PARTITION contract.flyway_schema_history FOR VALUES FROM (0) TO (10)",
         "ALTER TABLE contract.history_parent DETACH PARTITION contract.flyway_schema_history",
+        REGULAR_TABLE,
     ),
     (
         "inactive policy",
         "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true)",
         "DROP POLICY history_policy ON contract.flyway_schema_history",
+        TABLE_STRUCTURE,
     ),
     (
         "active policy",
         "CREATE POLICY history_policy ON contract.flyway_schema_history USING (true); ALTER TABLE contract.flyway_schema_history ENABLE ROW LEVEL SECURITY",
         "ALTER TABLE contract.flyway_schema_history DISABLE ROW LEVEL SECURITY; DROP POLICY history_policy ON contract.flyway_schema_history",
+        ROW_SECURITY,
     ),
     (
         "incoming foreign key",
         "ALTER TABLE contract.link ADD FOREIGN KEY (rank) REFERENCES contract.flyway_schema_history",
         "ALTER TABLE contract.link DROP CONSTRAINT link_rank_fkey",
+        FOREIGN_KEYS,
     ),
     (
         "table grant",
         "GRANT INSERT ON contract.flyway_schema_history TO other_reader",
         "REVOKE INSERT ON contract.flyway_schema_history FROM other_reader",
+        EXTRA_GRANTS,
     ),
     (
         "column grant",
         "GRANT UPDATE (success) ON contract.flyway_schema_history TO other_reader",
         "REVOKE UPDATE (success) ON contract.flyway_schema_history FROM other_reader",
+        EXTRA_GRANTS,
     ),
     (
         "extra index",
         "CREATE INDEX other_idx ON contract.flyway_schema_history (description)",
         "DROP INDEX contract.other_idx",
+        TABLE_STRUCTURE,
     ),
     (
         "extended statistics",
         "CREATE STATISTICS contract.history_stats ON version, description FROM contract.flyway_schema_history",
         "DROP STATISTICS contract.history_stats",
+        TABLE_STRUCTURE,
     ),
     (
         "view",
         "ALTER TABLE contract.flyway_schema_history RENAME TO history_saved; CREATE VIEW contract.flyway_schema_history AS SELECT * FROM contract.history_saved; GRANT SELECT ON contract.flyway_schema_history TO app_runner",
         "DROP VIEW contract.flyway_schema_history; ALTER TABLE contract.history_saved RENAME TO flyway_schema_history",
+        REGULAR_TABLE,
     ),
 ];
 
@@ -363,8 +390,9 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     )
     .await?;
     let ddl = admin.get().await?;
+    set_history_reader(&admin, "contract", "flyway_schema_history", true).await?;
     ddl.batch_execute(
-        "GRANT SELECT, INSERT, MAINTAIN ON contract.flyway_schema_history TO app_runner;
+        "GRANT INSERT ON contract.flyway_schema_history TO app_runner;
          CREATE ROLE other_reader;
          CREATE DOMAIN contract.rank_domain AS integer;
          CREATE TABLE contract.link (rank int REFERENCES contract.flyway_schema_history);
@@ -376,28 +404,24 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     .await?;
     migrator.up(&runner).await?;
     let mut failures = Vec::new();
-    for &(case, add, remove) in HISTORY_SHAPE_CHANGES {
+    for &(case, add, remove, reason) in HISTORY_SHAPE_CHANGES {
         ddl.batch_execute(add).await?;
-        record_history_rejection(
-            &mut failures,
-            case,
-            "status",
-            migrator.status(&runner).await,
-        );
-        record_history_rejection(
-            &mut failures,
-            case,
-            "validate",
-            migrator.validate(&runner).await,
-        );
-        record_history_rejection(&mut failures, case, "plan", migrator.plan_up(&runner).await);
-        record_history_rejection(&mut failures, case, "up", migrator.up(&runner).await);
-        record_history_rejection(
-            &mut failures,
-            case,
-            "repair",
-            migrator.repair(&runner).await,
-        );
+        let expected = format!("{HISTORY_REJECTION}{reason}");
+        let results = [
+            ("status", migrator.status(&runner).await.map(drop)),
+            ("validate", migrator.validate(&runner).await.map(drop)),
+            ("plan", migrator.plan_up(&runner).await.map(drop)),
+            ("up", migrator.up(&runner).await.map(drop)),
+            ("repair", migrator.repair(&runner).await.map(drop)),
+        ];
+        for (operation, result) in results {
+            match result {
+                Err(SchemalaneError::Validation(message)) if message == expected => {}
+                other => failures.push(format!(
+                    "{case}: {operation}: expected {expected:?}, got {other:?}"
+                )),
+            }
+        }
         ddl.batch_execute(remove).await?;
         migrator.status(&runner).await?;
     }
@@ -446,11 +470,14 @@ async fn exact_history_contract(admin_url: &str) -> Result<(), Box<dyn Error>> {
     }
     ddl.batch_execute("ALTER SCHEMA contract OWNER TO app_runner")
         .await?;
-    record_history_rejection(
-        &mut failures,
-        "delegated owner",
-        "up --defer",
-        migrator.up_deferred(&runner, &DeferPolicy::default()).await,
+    let deferred_error = migrator
+        .up_deferred(&runner, &DeferPolicy::default())
+        .await
+        .expect_err("deferred mode requires effective history ownership");
+    assert!(
+        matches!(&deferred_error, SchemalaneError::Validation(message)
+            if message == "\"contract\".\"flyway_schema_history\" is not a trusted migration history relation: owner \"history_owner\" differs from the effective role. Deferred operations require the effective role to own the history table"),
+        "{deferred_error}"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
@@ -779,19 +806,6 @@ fn error_chain(error: &dyn Error) -> String {
     detail
 }
 
-fn record_history_rejection<T>(
-    failures: &mut Vec<String>,
-    case: &str,
-    operation: &str,
-    result: Result<T, SchemalaneError>,
-) {
-    match result {
-        Ok(_) => failures.push(format!("{case}: {operation} accepted changed history")),
-        Err(SchemalaneError::Validation(message)) if message.contains("flyway_schema_history") => {}
-        Err(error) => failures.push(format!("{case}: {operation}: {error}")),
-    }
-}
-
 async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     let admin = pool(admin_url, 2)?;
     let runner = create_runner(&admin, admin_url).await?;
@@ -816,10 +830,7 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
         "INSERT INTO items VALUES (2)",
     )?;
 
-    assert_history_rejection(
-        migrator.up(&runner).await,
-        "--allow-delegated-history-owner",
-    );
+    assert_plain_mode_refusal(&migrator.up(&runner).await, NEEDS_DELEGATION);
     let plan_error = migrator
         .plan_up(&runner)
         .await
@@ -830,18 +841,31 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
             .contains("--allow-delegated-history-owner"),
         "{plan_error}"
     );
-    assert_eq!(
-        with_delegated_history("history_trust", dir.path())
-            .up(&runner)
-            .await?
-            .applied
-            .len(),
-        1
-    );
-    ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner")
-        .await?;
-    assert_history_rejection(migrator.up(&admin).await, "owner \"pg_database_owner\"");
     let delegated = with_delegated_history("history_trust", dir.path());
+    assert_eq!(delegated.up(&runner).await?.applied.len(), 1);
+    ddl.batch_execute(
+        "REVOKE ALL PRIVILEGES ON history_trust.flyway_schema_history FROM app_runner;
+         ALTER TABLE history_trust.flyway_schema_history OWNER TO pg_database_owner",
+    )
+    .await?;
+    ddl.batch_execute(
+        "GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner",
+    )
+    .await?;
+    assert_history_rejection(delegated.up(&runner).await, "owner \"pg_database_owner\"");
+    // Plain mode refuses it too: the runner cannot assume pg_database_owner, and a superuser
+    // can, which delegation alone would allow.
+    assert_plain_mode_refusal(
+        &migrator.up(&runner).await,
+        "owner \"pg_database_owner\" is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership",
+    );
+    assert_plain_mode_refusal(&migrator.up(&admin).await, NEEDS_DELEGATION);
+    ddl.batch_execute(
+        "GRANT history_owner TO app_runner;
+         ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner;
+         GRANT SELECT, INSERT, DELETE, MAINTAIN ON history_trust.flyway_schema_history TO app_runner",
+    )
+    .await?;
     assert_eq!(delegated.up(&runner).await?.skipped, 2);
 
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO history_owner")
@@ -852,9 +876,7 @@ async fn history_trust(admin_url: &str) -> Result<(), Box<dyn Error>> {
     )?;
     reject_unsafe_history_metadata(&admin, &runner, &ddl, &migrator, &delegated).await?;
 
-    ddl.batch_execute("GRANT history_owner TO app_runner")
-        .await?;
-    assert_history_rejection(migrator.up(&runner).await, "owner \"history_owner\"");
+    assert_plain_mode_refusal(&migrator.up(&runner).await, NEEDS_DELEGATION);
     assert_eq!(delegated.up(&runner).await?.applied.len(), 1);
     ddl.batch_execute("ALTER TABLE history_trust.flyway_schema_history OWNER TO app_runner")
         .await?;
@@ -968,8 +990,8 @@ async fn reject_unsafe_history_metadata(
         ),
     ] {
         ddl.batch_execute(add).await?;
-        assert_history_rejection(migrator.up(runner).await, "owner \"history_owner\"");
-        assert_history_rejection(migrator.up(admin).await, "owner \"history_owner\"");
+        assert_plain_mode_refusal(&migrator.up(runner).await, NEEDS_DELEGATION);
+        assert_plain_mode_refusal(&migrator.up(admin).await, NEEDS_DELEGATION);
         assert_history_rejection(delegated.up(runner).await, diagnosis);
         let error = delegated
             .repair(runner)
@@ -1080,6 +1102,22 @@ async fn failed_migration_reports_history_rejection(admin: &Pool) -> Result<(), 
     Ok(())
 }
 
+const NEEDS_DELEGATION: &str =
+    "delegated history ownership requires --allow-delegated-history-owner";
+
+/// Plain mode refuses with exactly this reason, naming the relation, and no other.
+#[track_caller]
+fn assert_plain_mode_refusal(result: &Result<RunReport, SchemalaneError>, reason: &str) {
+    let expected = format!(
+        "\"history_trust\".\"flyway_schema_history\" is not a trusted migration history relation: {reason}"
+    );
+    assert!(
+        matches!(&result, Err(SchemalaneError::Validation(message)) if *message == expected),
+        "expected {expected:?}, got {result:?}"
+    );
+}
+
+#[track_caller]
 fn assert_history_rejection(result: Result<RunReport, SchemalaneError>, diagnosis: &str) {
     let error = result.expect_err("the history table must be rejected");
     assert!(
@@ -1499,10 +1537,8 @@ async fn delegated_reader_allows_select(
     apply_sql(
         admin,
         &format!(
-            "CREATE ROLE history_owner NOLOGIN;
-             GRANT USAGE ON SCHEMA read_grants TO app_runner;
+            "GRANT USAGE ON SCHEMA read_grants TO app_runner;
              GRANT SELECT, {lock_privilege} ON read_grants.flyway_schema_history TO app_runner;
-             ALTER TABLE read_grants.flyway_schema_history OWNER TO history_owner;
              GRANT SELECT ON read_grants.flyway_schema_history TO reporter"
         ),
     )
@@ -2128,7 +2164,6 @@ async fn concurrent_spellings_keep_one_success_index(
              EXECUTE FUNCTION schemalane_index_lock_fn();"
         ))
         .await?;
-
     // Keep CREATE INDEX paused after its runner takes the history relation lock.
     let mut barrier_client = admin.get().await?;
     let barrier = barrier_client.transaction().await?;
@@ -2138,9 +2173,25 @@ async fn concurrent_spellings_keep_one_success_index(
             &[&INDEX_DDL_BARRIER],
         )
         .await?;
-    let left = admin.clone();
-    let right = admin.clone();
+    let mut left_config: tokio_postgres::Config = admin_url.parse()?;
+    left_config.application_name("concurrent_spellings_left");
+    let mut right_config: tokio_postgres::Config = admin_url.parse()?;
+    right_config.application_name("concurrent_spellings_right");
+    let left = configured_pool(left_config, 1)?;
+    let right = configured_pool(right_config, 1)?;
     let watcher = admin.clone();
+    let left_pid: i32 = left
+        .get()
+        .await?
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let right_pid: i32 = right
+        .get()
+        .await?
+        .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .get(0);
     let left_schema = format!("{schema}界_one");
     let right_schema = format!("{schema}界_two");
     let left_task = tokio::spawn(async move {
@@ -2153,14 +2204,16 @@ async fn concurrent_spellings_keep_one_success_index(
             .await
             .map_err(|error| error.to_string())
     });
-    let saw_wait = wait_for_history_index_lock(&watcher, &qualified).await;
+    let wait = wait_for_history_index_lock(&watcher, &qualified, left_pid, right_pid).await;
     barrier.commit().await?;
     let (left_result, right_result) = tokio::join!(left_task, right_task);
     let left_report = left_result?.map_err(std::io::Error::other)?;
     let right_report = right_result?.map_err(std::io::Error::other)?;
+    let wait = wait?;
     assert!(
-        saw_wait?,
-        "one spelling did not wait for the other's success index"
+        wait.saw_wait,
+        "one spelling did not wait for the other's success index; left_pid={left_pid}, right_pid={right_pid}, observed={}",
+        wait.evidence
     );
     assert!(left_report.applied.is_empty(), "{:?}", left_report.applied);
     assert!(
@@ -2169,30 +2222,73 @@ async fn concurrent_spellings_keep_one_success_index(
         right_report.applied
     );
     assert_eq!(success_index_count(&admin, &schema, &stored).await?, 1);
+    let history_rows: i64 = admin
+        .get()
+        .await?
+        .query_one(&format!("SELECT count(*) FROM {qualified}"), &[])
+        .await?
+        .get(0);
+    assert_eq!(history_rows, 1, "unexpected history rows for {qualified}");
     Ok(())
 }
 
-async fn wait_for_history_index_lock(admin: &Pool, table: &str) -> Result<bool, Box<dyn Error>> {
+struct HistoryLockWait {
+    saw_wait: bool,
+    evidence: String,
+}
+
+async fn wait_for_history_index_lock(
+    admin: &Pool,
+    table: &str,
+    left_pid: i32,
+    right_pid: i32,
+) -> Result<HistoryLockWait, Box<dyn Error>> {
     let started = std::time::Instant::now();
+    let mut evidence = String::from("no matching blocked session observed");
     loop {
-        let seen: bool = admin
+        let rows = admin
             .get()
             .await?
-            .query_one(
-                "SELECT EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_locks
-                    WHERE relation = pg_catalog.to_regclass($1::text)
-                      AND mode = 'ShareUpdateExclusiveLock' AND NOT granted
-                )",
-                &[&table],
+            .query(
+                "SELECT a.pid, l.mode, l.locktype, l.relation::pg_catalog.regclass::text,
+                        pg_catalog.pg_blocking_pids(a.pid), a.query, a.wait_event_type, a.wait_event
+                 FROM pg_catalog.pg_locks l
+                 JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+                 WHERE l.relation = pg_catalog.to_regclass($1::text)
+                   AND NOT l.granted AND a.pid IN ($2, $3)",
+                &[&table, &left_pid, &right_pid],
             )
-            .await?
-            .get(0);
-        if seen {
-            return Ok(true);
+            .await?;
+        for row in rows {
+            let pid: i32 = row.get(0);
+            let mode: String = row.get(1);
+            let locktype: String = row.get(2);
+            let relation: String = row.get(3);
+            let blockers: Vec<i32> = row.get(4);
+            let query: String = row.get(5);
+            let wait_type: Option<String> = row.get(6);
+            let wait_event: Option<String> = row.get(7);
+            evidence = format!(
+                "pid={pid} mode={mode} locktype={locktype} relation={relation} granted=false blocking_pids={blockers:?} phase/query={query:?} wait={wait_type:?}/{wait_event:?}"
+            );
+            let other_pid = if pid == left_pid { right_pid } else { left_pid };
+            let history_lock = locktype == "relation"
+                && matches!(
+                    mode.as_str(),
+                    "ShareUpdateExclusiveLock" | "AccessExclusiveLock"
+                );
+            if history_lock && blockers.contains(&other_pid) {
+                return Ok(HistoryLockWait {
+                    saw_wait: true,
+                    evidence,
+                });
+            }
         }
         if started.elapsed() > std::time::Duration::from_secs(20) {
-            return Ok(false);
+            return Ok(HistoryLockWait {
+                saw_wait: false,
+                evidence,
+            });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -2503,20 +2599,38 @@ async fn missing_index_requires_table_ownership(
              GRANT SELECT, MAINTAIN ON TABLE owned_table.flyway_schema_history TO app_runner;",
         )
         .await?;
+    let rows_before = history_row_snapshot(admin, "owned_table").await?;
     let error = migrator
         .up(runner)
         .await
         .expect_err("delegated history must already contain the success index");
     assert!(
         matches!(error, SchemalaneError::Validation(ref message)
-            if message.contains("does not match the Schemalane history table structure")),
+            if message == "\"owned_table\".\"flyway_schema_history\" is not a trusted migration history relation: the table does not match the Schemalane history table structure"),
         "{error}"
     );
     assert!(!relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
-    assert_eq!(history_rows(admin, "owned_table").await?, 1);
+    assert_eq!(
+        history_row_snapshot(admin, "owned_table").await?,
+        rows_before
+    );
     set_history_reader(admin, "owned_table", "flyway_schema_history", false).await?;
+    // The owner repairs a missing index even when nothing is pending.
     assert_eq!(migrator.up(admin).await?.skipped, 1);
     assert!(relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
+    // And again with a pending migration: the repair and the write both happen.
+    fs::write(
+        dir.path().join("V2__more_items.sql"),
+        "CREATE TABLE more_items (id int);\n",
+    )?;
+    admin
+        .get()
+        .await?
+        .batch_execute("DROP INDEX owned_table.flyway_schema_history_s_idx")
+        .await?;
+    assert_eq!(migrator.up(admin).await?.applied.len(), 1);
+    assert!(relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);
+    assert_eq!(history_rows(admin, "owned_table").await?, 2);
     Ok(())
 }
 
@@ -3614,38 +3728,6 @@ async fn wait_for_active_query(admin: &Pool, pattern: &str) -> Result<(), Box<dy
     }
 }
 
-async fn wait_for_lock(
-    admin: &Pool,
-    relation: &str,
-    mode: &str,
-    granted: bool,
-) -> Result<(), Box<dyn Error>> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let present: bool = admin
-            .get()
-            .await?
-            .query_one(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_locks
-                     WHERE relation OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1)
-                       AND mode OPERATOR(pg_catalog.=) $2
-                       AND granted OPERATOR(pg_catalog.=) $3
-                 )",
-                &[&relation, &mode, &granted],
-            )
-            .await?
-            .get(0);
-        if present {
-            return Ok(());
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(format!("timed out waiting for {mode} granted={granted}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 async fn assert_late_holder_is_named(
     admin: &Pool,
     runner: &Pool,
@@ -3901,6 +3983,16 @@ async fn history_rows(pool: &Pool, schema: &str) -> Result<i64, Box<dyn Error>> 
     let sql = format!("SELECT count(*) FROM {schema}.flyway_schema_history");
     let row = pool.get().await?.query_one(&sql, &[]).await?;
     Ok(row.get(0))
+}
+
+async fn history_row_snapshot(pool: &Pool, schema: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let sql = format!(
+        "SELECT pg_catalog.row_to_json(history)::text
+         FROM {schema}.flyway_schema_history AS history
+         ORDER BY installed_rank"
+    );
+    let rows = pool.get().await?.query(&sql, &[]).await?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
 async fn history_all_succeeded(pool: &Pool, schema: &str) -> Result<bool, Box<dyn Error>> {

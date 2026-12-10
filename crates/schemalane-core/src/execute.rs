@@ -160,6 +160,12 @@ where
             }
         }
     }
+    // The history lock is taken inside this transaction, so the catalog check runs before it.
+    history_write
+        .repository
+        .refuse_untrusted(&*client)
+        .await
+        .map_err(|error| execution_failed(FailureKind::BeforeBegin, error))?;
     let transaction = client
         .transaction()
         .await

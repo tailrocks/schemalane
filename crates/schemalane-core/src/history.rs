@@ -73,12 +73,83 @@ pub(crate) struct HistoryRepository {
     history_lock_timeout: Option<String>,
     watch: LockWatch,
     deferred: bool,
+    /// Who owned the history table at the last probe. A write that runs inside a migration
+    /// transaction cannot probe before its lock: under REPEATABLE READ the probe would fix
+    /// the snapshot before the lock wait. It follows the probe taken at the start of the run,
+    /// and the revalidation under the lock catches an owner that changed since.
+    owner_seen: AtomicU8,
 }
 
+impl RelationProbe {
+    fn is_owner(&self) -> bool {
+        matches!(self.role, HistoryOwnerRole::Effective)
+    }
+}
+
+const EXTRA_GRANTS_REASON: &str = "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role";
+const OWNER_UNSEEN: u8 = 0;
+const OWNER_IS_RUNNER: u8 = 1;
+const OWNER_IS_OTHER: u8 = 2;
+
 struct RelationProbe {
-    is_owner: bool,
+    role: HistoryOwnerRole,
     ordinary: bool,
+    extra_grants: bool,
     owner: String,
+}
+
+/// Whether delegation may trust an `owner` other than `actor`: a superuser, which already
+/// controls the database, or a role `actor` can `SET ROLE` to. A superuser-owned table lets
+/// the runner hold append-only grants and no membership in the owner.
+const DELEGABLE_OWNER: &str = "owner.rolsuper OR CASE
+    WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+        THEN pg_catalog.pg_has_role(actor.oid, owner.oid, 'SET')
+    ELSE pg_catalog.pg_has_role(actor.oid, owner.oid, 'MEMBER')
+END";
+
+#[derive(Clone, Copy)]
+enum HistoryOwnerRole {
+    Effective,
+    Delegable,
+    Untrusted,
+}
+
+impl HistoryOwnerRole {
+    fn from_catalog(is_owner: bool, delegable_owner: bool) -> Self {
+        if is_owner {
+            Self::Effective
+        } else if delegable_owner {
+            Self::Delegable
+        } else {
+            Self::Untrusted
+        }
+    }
+}
+
+fn history_owner_rejection(
+    role: HistoryOwnerRole,
+    deferred: bool,
+    allow_delegated_owner: bool,
+    owner: &str,
+) -> Option<String> {
+    if matches!(role, HistoryOwnerRole::Untrusted) {
+        return Some(format!(
+            "owner {} is not the effective role and cannot be assumed with SET ROLE. Transfer ownership or grant SET membership",
+            quote_ident(owner)
+        ));
+    }
+    if deferred && !matches!(role, HistoryOwnerRole::Effective) {
+        return Some(format!(
+            "owner {} differs from the effective role. Deferred operations require the effective role to own the history table",
+            quote_ident(owner)
+        ));
+    }
+    if matches!(role, HistoryOwnerRole::Delegable) && !allow_delegated_owner {
+        return Some(
+            "delegated history ownership requires --allow-delegated-history-owner".to_owned(),
+        );
+    }
+    None
 }
 
 impl HistoryRepository {
@@ -98,6 +169,7 @@ impl HistoryRepository {
             history_lock_timeout: None,
             watch: LockWatch::default(),
             deferred: false,
+            owner_seen: AtomicU8::new(OWNER_UNSEEN),
         }
     }
 
@@ -164,9 +236,8 @@ impl HistoryRepository {
         if let Some(namespace) = self.validate_schema_binding(&transaction, false).await? {
             let probe = self.probe(&transaction).await?;
             if let Some(probe) = &probe {
-                self.reject_irregular(probe)?;
-                if !probe.is_owner && (self.deferred || !self.allow_delegated_owner) {
-                    return Err(self.owner_mismatch(&probe.owner));
+                if let Some(rejection) = self.probe_rejection(probe) {
+                    return Err(rejection);
                 }
                 self.lock_and_validate(&transaction).await?;
             }
@@ -186,26 +257,48 @@ impl HistoryRepository {
         &self,
         client: &impl GenericClient,
     ) -> Result<Option<RelationProbe>, SchemalaneError> {
-        let row = client
-            .query_opt(
-                "SELECT owner.rolname::pg_catalog.text AS owner,
-                        owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
-                        c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
+        let sql = format!(
+            "SELECT c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
                             SELECT 1 FROM pg_catalog.pg_inherits i
                             WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid OR i.inhrelid OPERATOR(pg_catalog.=) c.oid
-                        ) AS ordinary
+                        ) AS ordinary,
+                        owner.rolname::pg_catalog.text AS owner,
+                        owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
+                        {DELEGABLE_OWNER} AS delegable_owner,
+                        EXISTS (
+                            SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
+                            WHERE a.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND a.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (a.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR a.is_grantable)
+                            UNION ALL
+                            SELECT 1 FROM pg_catalog.pg_attribute a
+                            CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
+                            WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+                              AND x.grantee OPERATOR(pg_catalog.<>) c.relowner
+                              AND x.grantee OPERATOR(pg_catalog.<>) actor.oid
+                              AND (x.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR x.is_grantable)
+                        ) AS extra_grants
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
-                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
-                &[&self.qualified],
-            )
-            .await?;
-        Ok(row.map(|row| RelationProbe {
-            is_owner: row.get("is_owner"),
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)"
+        );
+        let row = client.query_opt(&sql, &[&self.qualified]).await?;
+        let probe = row.map(|row| RelationProbe {
+            role: HistoryOwnerRole::from_catalog(row.get("is_owner"), row.get("delegable_owner")),
             ordinary: row.get("ordinary"),
+            extra_grants: row.get("extra_grants"),
             owner: row.get("owner"),
-        }))
+        });
+        if let Some(probe) = &probe {
+            let seen = if probe.is_owner() {
+                OWNER_IS_RUNNER
+            } else {
+                OWNER_IS_OTHER
+            };
+            self.owner_seen.store(seen, Ordering::Relaxed);
+        }
+        Ok(probe)
     }
 
     /// One gate for every history read and write. The caller holds `lock_mode`
@@ -217,9 +310,8 @@ impl HistoryRepository {
         lock_mode: &str,
         require_success_index: bool,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
-        let row = transaction
-            .query_opt(
-                "SELECT c.oid, c.relnamespace AS namespace,
+        let sql = format!(
+            "SELECT c.oid, c.relnamespace AS namespace,
                         pg_catalog.current_setting('server_version_num')::pg_catalog.int4 AS server_version,
                         c.relkind OPERATOR(pg_catalog.=) 'r' AND NOT c.relispartition AND NOT EXISTS (
                             SELECT 1 FROM pg_catalog.pg_inherits i
@@ -227,6 +319,7 @@ impl HistoryRepository {
                         ) AS ordinary,
                         owner.rolname::pg_catalog.text AS owner,
                         owner.oid OPERATOR(pg_catalog.=) actor.oid AS is_owner,
+                        {DELEGABLE_OWNER} AS delegable_owner,
                         EXISTS (
                             SELECT 1 FROM pg_catalog.pg_locks l
                             WHERE l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND l.relation OPERATOR(pg_catalog.=) c.oid
@@ -234,11 +327,8 @@ impl HistoryRepository {
                         ) AS locked,
                         c.relrowsecurity OR c.relforcerowsecurity AS row_security,
                         (SELECT t.tgname::pg_catalog.text FROM pg_catalog.pg_trigger t
-                         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
-                         ORDER BY t.tgisinternal, t.tgname LIMIT 1) AS trigger_name,
-                        (SELECT t.tgisinternal FROM pg_catalog.pg_trigger t
-                         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid
-                         ORDER BY t.tgisinternal, t.tgname LIMIT 1) AS trigger_internal,
+                         WHERE t.tgrelid OPERATOR(pg_catalog.=) c.oid AND NOT t.tgisinternal
+                         ORDER BY t.tgname LIMIT 1) AS trigger_name,
                         EXISTS (
                             SELECT 1 FROM pg_catalog.pg_constraint fk
                             WHERE fk.confrelid OPERATOR(pg_catalog.=) c.oid
@@ -262,9 +352,10 @@ impl HistoryRepository {
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
-                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)",
-                &[&self.qualified, &lock_mode],
-            )
+                 WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)"
+        );
+        let row = transaction
+            .query_opt(&sql, &[&self.qualified, &lock_mode])
             .await?;
         let Some(row) = row else {
             return Err(self.untrusted(
@@ -305,7 +396,7 @@ impl HistoryRepository {
         let canonical = transaction
             .query_one(
                 history_shape_query(server_version).as_ref(),
-                &[&oid, &require_success_index],
+                &[&oid, &(require_success_index || !is_owner)],
             )
             .await?
             .get::<_, Option<bool>>(0);
@@ -314,6 +405,8 @@ impl HistoryRepository {
                 self.untrusted("the table does not match the Schemalane history table structure")
             );
         }
+        // A migration that transfers ownership before its history write in the same
+        // transaction took the owner's lock, which cannot stabilize the new owner's ACL.
         if !is_owner && lock_mode != "AccessExclusiveLock" {
             return Err(self.untrusted("ownership changed while acquiring the history lock. Retry"));
         }
@@ -353,30 +446,6 @@ impl HistoryRepository {
         }
     }
 
-    fn reject_irregular(&self, probe: &RelationProbe) -> Result<(), SchemalaneError> {
-        if probe.ordinary {
-            Ok(())
-        } else {
-            Err(self.irregular())
-        }
-    }
-
-    fn irregular(&self) -> SchemalaneError {
-        self.untrusted("use a regular table without inheritance or partitions")
-    }
-
-    fn owner_mismatch(&self, owner: &str) -> SchemalaneError {
-        let opt_in = if self.deferred {
-            ""
-        } else {
-            ", or use --allow-delegated-history-owner with a canonical history table"
-        };
-        self.untrusted(&format!(
-            "owner {} differs from the effective role. Use SET ROLE to the owner or transfer ownership to the effective role{opt_in}",
-            quote_ident(owner)
-        ))
-    }
-
     fn relation_rejection(&self, row: &tokio_postgres::Row, is_owner: bool) -> Option<String> {
         if !row.get::<_, bool>("locked") {
             return Some(
@@ -384,28 +453,23 @@ impl HistoryRepository {
                     .to_owned(),
             );
         }
+        let owner: &str = row.get("owner");
+        if let Some(rejection) = history_owner_rejection(
+            HistoryOwnerRole::from_catalog(is_owner, row.get("delegable_owner")),
+            self.deferred,
+            self.allow_delegated_owner,
+            owner,
+        ) {
+            return Some(rejection);
+        }
         if !row.get::<_, bool>("ordinary") {
             return Some("use a regular table without inheritance or partitions".to_owned());
-        }
-        if !is_owner && (self.deferred || !self.allow_delegated_owner) {
-            let owner: &str = row.get("owner");
-            let opt_in = if self.deferred {
-                ""
-            } else {
-                ", or use --allow-delegated-history-owner with a canonical history table"
-            };
-            return Some(format!(
-                "owner {} differs from the effective role. Use SET ROLE to the owner or transfer ownership to the effective role{opt_in}",
-                quote_ident(owner)
-            ));
         }
         if row.get::<_, bool>("foreign_key") {
             return Some("remove foreign keys to or from the history table".to_owned());
         }
         if let Some(trigger) = row.get::<_, Option<&str>>("trigger_name") {
-            let internal = row.get::<_, Option<bool>>("trigger_internal") == Some(true);
-            let kind = if internal { "trigger" } else { "user trigger" };
-            return Some(format!("drop {kind} {}", quote_ident(trigger)));
+            return Some(format!("drop user trigger {}", quote_ident(trigger)));
         }
         if let Some(rule) = row.get::<_, Option<&str>>("rule") {
             return Some(format!("drop user rule {}", quote_ident(rule)));
@@ -416,10 +480,7 @@ impl HistoryRepository {
             );
         }
         if row.get::<_, bool>("extra_grants") {
-            return Some(
-                "revoke table and column privileges other than SELECT, including every grant option, from roles other than the owner and effective role"
-                    .to_owned(),
-            );
+            return Some(EXTRA_GRANTS_REASON.to_owned());
         }
         None
     }
@@ -456,23 +517,57 @@ impl HistoryRepository {
         ))
     }
 
+    /// Rejects, from the probe alone and before any lock is requested, a relation whose owner
+    /// this role may not trust. A foreign owner can hold a conflicting lock, and waiting for it
+    /// would delay the rejection or never reach it.
+    fn probe_rejection(&self, probe: &RelationProbe) -> Option<SchemalaneError> {
+        history_owner_rejection(
+            probe.role,
+            self.deferred,
+            self.allow_delegated_owner,
+            &probe.owner,
+        )
+        .or_else(|| {
+            (!probe.ordinary)
+                .then(|| "use a regular table without inheritance or partitions".to_owned())
+        })
+        // Read from the catalog, so it needs no relation lock. A foreign grant such as
+        // TRIGGER could otherwise park a conflicting lock ahead of the write lock. This covers
+        // the owner, the relation kind and the grants only; triggers, rules, row security and
+        // the structure are checked under the lock. The grant check runs again there.
+        .or_else(|| probe.extra_grants.then(|| EXTRA_GRANTS_REASON.to_owned()))
+        .map(|reason| self.untrusted(&reason))
+    }
+
+    /// The write lock follows the owner seen by the last probe, not the opt-in flag. A runner that
+    /// owns the table takes SHARE UPDATE EXCLUSIVE. Only a delegated owner needs ACCESS
+    /// EXCLUSIVE, because GRANT takes only ACCESS SHARE and the checked ACL must stay stable.
+    ///
+    /// History ownership must stay with the runner in a transaction that obtained the
+    /// owner's lock for the history write. A transfer in that transaction is refused
+    /// under the weaker lock and rolls back.
     fn write_lock_mode(&self) -> (&'static str, &'static str) {
-        if self.allow_delegated_owner && !self.deferred {
-            // GRANT takes AccessShareLock, so only AccessExclusiveLock also
-            // keeps the checked ACL stable. Choose before taking a snapshot.
-            ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
-        } else {
+        let owned = match self.owner_seen.load(Ordering::Relaxed) {
+            OWNER_IS_RUNNER => true,
+            OWNER_IS_OTHER => false,
+            _ => !self.allow_delegated_owner,
+        };
+        if owned {
             Self::OWNER_WRITE_LOCK
+        } else {
+            ("ACCESS EXCLUSIVE", "AccessExclusiveLock")
         }
     }
 
+    /// Takes the write lock and returns the catalog name of the mode it took.
     pub(crate) async fn lock(
         &self,
         transaction: &Transaction<'_>,
         wait: LockWait,
-    ) -> Result<(), SchemalaneError> {
-        self.acquire_lock(transaction, self.write_lock_mode().0, wait)
-            .await
+    ) -> Result<&'static str, SchemalaneError> {
+        let (mode, catalog_mode) = self.write_lock_mode();
+        self.acquire_lock(transaction, mode, wait).await?;
+        Ok(catalog_mode)
     }
 
     /// Takes and releases the history write lock before a migration whose history
@@ -483,15 +578,12 @@ impl HistoryRepository {
         client: &mut Client,
         script: &str,
     ) -> Result<(), SchemalaneError> {
-        // The probe is needed whenever the write lock wait can give up: the delegated-owner
+        // The check is only needed when the write lock wait can give up: a history lock
         // timeout, a configured `lock_wait_timeout`, or a token that can fire.
-        if !self.watch.is_active()
-            && self
-                .bounded_exclusive_timeout(self.write_lock_mode().0, LockWait::Bounded)
-                .is_none()
-        {
+        if !self.watch.is_active() && self.history_lock_timeout.is_none() {
             return Ok(());
         }
+        self.refuse_untrusted(&*client).await?;
         let transaction = self
             .transaction(client, Some(script), LockWait::Bounded)
             .await?;
@@ -500,8 +592,23 @@ impl HistoryRepository {
         Ok(())
     }
 
-    fn bounded_exclusive_timeout(&self, mode: &str, wait: LockWait) -> Option<&str> {
-        if wait == LockWait::Bounded && mode == "ACCESS EXCLUSIVE" {
+    /// Refuses a relation this role may not trust from the catalog alone. It runs immediately
+    /// before each history lock request, because a foreign owner or grantee can hold a
+    /// conflicting lock, and waiting for it would delay the refusal or never reach it.
+    pub(crate) async fn refuse_untrusted(
+        &self,
+        client: &impl GenericClient,
+    ) -> Result<(), SchemalaneError> {
+        match self.probe(client).await? {
+            Some(probe) => self.probe_rejection(&probe).map_or(Ok(()), Err),
+            None => Ok(()),
+        }
+    }
+
+    /// The configured history timeout bounds history lock waits in every mode, except the
+    /// write after committed effects. A bounded wait can give up.
+    fn bounded_timeout(&self, wait: LockWait) -> Option<&str> {
+        if wait == LockWait::Bounded {
             self.history_lock_timeout.as_deref()
         } else {
             None
@@ -511,7 +618,7 @@ impl HistoryRepository {
     async fn acquire_lock(
         &self,
         transaction: &Transaction<'_>,
-        mode: &str,
+        mode: &'static str,
         wait: LockWait,
     ) -> Result<(), SchemalaneError> {
         // Only a wait that can still give up is watched. After a committed prefix, or for
@@ -522,23 +629,26 @@ impl HistoryRepository {
         // A lock timeout aborts the transaction. The savepoint keeps it usable
         // so the holders can be read after the wait, then the caller rolls back.
         // SET LOCAL applies only inside that savepoint and is restored afterward.
-        let timeout = self
-            .bounded_exclusive_timeout(mode, wait)
-            .map(str::to_owned);
-        if timeout.is_some() {
+        let configured = self.bounded_timeout(wait);
+        if configured.is_some() {
             transaction
                 .batch_execute("SAVEPOINT schemalane_history_lock")
                 .await?;
         }
-        let timeout_override = if wait == LockWait::AfterCommittedPrefix {
-            Some("0")
+        let (timeout, previous_timeout) = if let Some(configured) = configured {
+            let previous = set_local_lock_timeout(transaction, configured).await?;
+            let requested = lock_timeout_duration(&show_lock_timeout(transaction).await?)?;
+            let server = lock_timeout_duration(&previous)?;
+            if requested.is_some_and(|requested| server.is_none_or(|server| requested <= server)) {
+                (Some(configured), Some(previous))
+            } else {
+                set_local_lock_timeout(transaction, &previous).await?;
+                (None, None)
+            }
+        } else if wait == LockWait::AfterCommittedPrefix {
+            (None, Some(set_local_lock_timeout(transaction, "0").await?))
         } else {
-            timeout.as_deref()
-        };
-        let previous_timeout = if let Some(timeout) = timeout_override {
-            Some(set_local_lock_timeout(transaction, timeout).await?)
-        } else {
-            None
+            (None, None)
         };
         let sql = format!("LOCK TABLE ONLY {} IN {mode} MODE", self.qualified);
         if let Err(error) = transaction.batch_execute(&sql).await {
@@ -551,15 +661,15 @@ impl HistoryRepository {
                 let blockers = self.blocking_sessions(transaction).await?;
                 return Err(SchemalaneError::HistoryLockTimeout {
                     relation: self.qualified.clone(),
-                    mode: "ACCESS EXCLUSIVE",
-                    timeout,
+                    mode,
+                    timeout: timeout.to_owned(),
                     blocked_by: format_blocked_by(&blockers),
                     source: error,
                 });
             }
             return Err(self.lock_error(error));
         }
-        if timeout.is_some() {
+        if configured.is_some() {
             transaction
                 .batch_execute("RELEASE SAVEPOINT schemalane_history_lock")
                 .await?;
@@ -592,14 +702,14 @@ impl HistoryRepository {
     async fn acquire_lock_watched(
         &self,
         transaction: &Transaction<'_>,
-        mode: &str,
+        mode: &'static str,
     ) -> Result<(), SchemalaneError> {
         let previous = show_lock_timeout(transaction).await?;
         transaction
             .batch_execute("SAVEPOINT schemalane_history_lock")
             .await?;
         let mut bounds = Vec::new();
-        if let Some(text) = self.bounded_exclusive_timeout(mode, LockWait::Bounded) {
+        if let Some(text) = self.bounded_timeout(LockWait::Bounded) {
             // The server validates the text and reports it in canonical form.
             set_local_lock_timeout(transaction, text).await?;
             let canonical = show_lock_timeout(transaction).await?;
@@ -646,7 +756,7 @@ impl HistoryRepository {
             return Err(match expiry {
                 Expiry::History(timeout) => SchemalaneError::HistoryLockTimeout {
                     relation: self.qualified.clone(),
-                    mode: "ACCESS EXCLUSIVE",
+                    mode,
                     timeout: timeout.clone(),
                     blocked_by: format_blocked_by(&self.blocking_sessions(transaction).await?),
                     source: error,
@@ -709,8 +819,8 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
-        self.lock(transaction, LockWait::Bounded).await?;
-        self.require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
+        let catalog_mode = self.lock(transaction, LockWait::Bounded).await?;
+        self.require_valid_locked_relation(transaction, catalog_mode, true)
             .await
     }
 
@@ -758,11 +868,15 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .await?;
         }
         if let Some(probe) = self.probe(&transaction).await? {
-            self.reject_irregular(&probe)?;
-            if !probe.is_owner {
-                self.lock_and_validate(&transaction).await?;
-                transaction.commit().await?;
-                return Ok(());
+            if let Some(rejection) = self.probe_rejection(&probe) {
+                return Err(rejection);
+            }
+            // The owner takes no lock here: nothing may need repair. A delegated owner keeps
+            // its lock, since it can change the ACL under the check.
+            if !probe.is_owner() {
+                let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
+                self.require_valid_locked_relation(&transaction, catalog_mode, false)
+                    .await?;
             }
         }
         // 0.4.0 stores bounded_name(the configured name). A truncated name was
@@ -776,6 +890,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         // Lock the stored relation across the index recheck and creation. This
         // also serializes spellings that use different migration advisory locks.
         // Only the owner may repair the index. Recheck ownership after locking.
+        self.refuse_untrusted(&*client).await?;
         let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let (mode, catalog_mode) = Self::OWNER_WRITE_LOCK;
         self.acquire_lock(&transaction, mode, LockWait::Bounded)
@@ -803,6 +918,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
+        self.require_valid_locked_relation(&transaction, catalog_mode, true)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -886,12 +1003,15 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         let transaction = self.transaction(client, None, LockWait::Bounded).await?;
         let rows = match self.probe(&transaction).await? {
             None => Vec::new(),
-            Some(probe) if !probe.ordinary => return Err(self.irregular()),
-            Some(probe) if !probe.is_owner && (self.deferred || !self.allow_delegated_owner) => {
-                return Err(self.owner_mismatch(&probe.owner));
-            }
             Some(probe) => {
-                let locked = if probe.is_owner {
+                // Reject a foreign owner before waiting on any lock it may hold.
+                if let Some(rejection) = self.probe_rejection(&probe) {
+                    return Err(rejection);
+                }
+                // A read needs no more than ACCESS SHARE, the only lock a hot standby
+                // allows beside ROW SHARE and ROW EXCLUSIVE. A delegated owner may change
+                // the ACL under it, so that read keeps ACCESS EXCLUSIVE.
+                let locked = if probe.is_owner() {
                     self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
                         .await?;
                     self.require_valid_locked_relation(&transaction, "AccessShareLock", true)
@@ -979,6 +1099,10 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .begin(client, LockWait::Unbounded)
             .await
             .map_err(not_recorded)?;
+        // Inside the transaction, so no inherited timeout can cancel the probe.
+        self.refuse_untrusted(&transaction)
+            .await
+            .map_err(not_recorded)?;
         let relation = self
             .insert_transaction(
                 &transaction,
@@ -1013,12 +1137,9 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             .await?
             .get(0);
         transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
-        if let Some(probe) = self.probe(transaction).await? {
-            self.reject_irregular(&probe)?;
-        }
-        self.lock(transaction, wait).await?;
+        let catalog_mode = self.lock(transaction, wait).await?;
         let locked = self
-            .require_valid_locked_relation(transaction, self.write_lock_mode().1, true)
+            .require_valid_locked_relation(transaction, catalog_mode, true)
             .await?;
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -1059,9 +1180,8 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             transaction.commit().await?;
             return Ok(Vec::new());
         };
-        self.reject_irregular(&probe)?;
-        if !probe.is_owner && (self.deferred || !self.allow_delegated_owner) {
-            return Err(self.owner_mismatch(&probe.owner));
+        if let Some(rejection) = self.probe_rejection(&probe) {
+            return Err(rejection);
         }
         let locked = self.lock_and_validate(&transaction).await?;
         let sql = format!(
@@ -1126,10 +1246,57 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         Ok(transaction)
     }
 }
+
+#[cfg(test)]
+mod owner_trust_tests {
+    use super::{HistoryOwnerRole, history_owner_rejection};
+
+    #[test]
+    fn history_owner_requires_effective_or_delegable_role() {
+        assert!(matches!(
+            HistoryOwnerRole::from_catalog(true, false),
+            HistoryOwnerRole::Effective
+        ));
+        assert!(matches!(
+            HistoryOwnerRole::from_catalog(false, true),
+            HistoryOwnerRole::Delegable
+        ));
+        assert!(matches!(
+            HistoryOwnerRole::from_catalog(false, false),
+            HistoryOwnerRole::Untrusted
+        ));
+    }
+
+    #[test]
+    fn deferred_history_requires_effective_role_ownership() {
+        let rejection =
+            history_owner_rejection(HistoryOwnerRole::Delegable, true, true, "history_owner")
+                .expect("deferred operation must reject a delegable non-owner");
+        assert!(rejection.contains("\"history_owner\""));
+        assert!(
+            rejection.contains(
+                "Deferred operations require the effective role to own the history table"
+            )
+        );
+    }
+
+    #[test]
+    fn delegated_history_opt_in_remains_available_outside_deferred_mode() {
+        assert_eq!(
+            history_owner_rejection(HistoryOwnerRole::Delegable, false, false, "history_owner"),
+            Some("delegated history ownership requires --allow-delegated-history-owner".to_owned())
+        );
+        assert_eq!(
+            history_owner_rejection(HistoryOwnerRole::Delegable, false, true, "history_owner"),
+            None
+        );
+    }
+}
 use crate::ident::{qualified_table, quote_ident};
 use crate::{CancelToken, ExpectedHistoryRow, HistoryRelationIdentity, SchemalaneError};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;

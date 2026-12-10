@@ -186,7 +186,13 @@ require the effective role to own the history table.
 
 For ordinary migrations, opt in to delegated history ownership with
 `schemalane migrate --allow-delegated-history-owner up` or
-`SchemalaneConfig::with_allow_delegated_history_owner(true)`. With delegated
+`SchemalaneConfig::with_allow_delegated_history_owner(true)`. The delegated owner
+must be a superuser, or a role the runner can `SET ROLE` to (before PostgreSQL
+16, is a member of). Any other owner is refused. For an append-only history, let a
+superuser own the table, in a schema the runner does not own, and give the runner
+only the grants below: it needs no membership in the owner role, so it cannot
+alter or drop the table. Change the owner of the history table outside a
+migration, never from migration SQL or a Rust migration. With delegated
 history, revoke `CREATE` from `PUBLIC` and from every role other than the schema
 owner and the effective role, including grants inherited through membership.
 Grant the runner `USAGE` on the schema and `SELECT` on the history table, plus
@@ -201,8 +207,9 @@ until that reader finishes. Set `--history-lock-timeout 5s` or
 `SchemalaneConfig::with_history_lock_timeout(Some("5s".to_owned()))` to bound
 the wait. Schemalane reports the backend pid that still holds the lock, or the
 prepared transaction gid, and does not record a history row. The bound applies
-only to that history lock. A non-transactional SQL migration or a Rust migration
-records its row after it ran, so the bound stops it before it runs. The history
+to waits for locks on the history relation and to nothing else, except the history
+write after a migration's effects have committed. A non-transactional SQL migration or a
+Rust migration records its row after it ran, so the bound stops it before it runs. The history
 write waits without a lock timeout after it starts its own transaction and
 clears the applicable timeouts. Existing timeouts can still interrupt that
 setup. If a history write fails, stop other migration runners. On a fresh
@@ -231,13 +238,15 @@ On history-table waits, this duration works alongside
 for waits that can still give up, the shortest active bound applies. If a SQL
 script has already committed possible database effects, including a prefix of
 read-only autocommit statements, its final history write temporarily sets
-`lock_timeout` to 0. Neither `with_lock_wait_timeout` nor the delegated-history
+`lock_timeout` to 0. Neither `with_lock_wait_timeout` nor the history
 timeout bounds that final lock wait, so the migration runner can wait
 indefinitely for the history lock; operators should account for that when
-handling scripts with a committed prefix. The delegated-history setting applies to its
-`ACCESS EXCLUSIVE` lock and only when delegated history ownership is enabled.
+handling scripts with a committed prefix. The history timeout bounds the waits for
+locks on the history relation, except the history write after a migration's effects have
+committed, which is unbounded.
 `with_lock_wait_timeout` is a core configuration API and has no CLI flag. The
-CLI exposes `--history-lock-timeout` for the delegated-history bound; its value
+CLI exposes `--history-lock-timeout` (which requires
+`--allow-delegated-history-owner`) for the history bound; its value
 uses PostgreSQL duration syntax: a number with an optional unit (`us`, `ms`,
 `s`, `min`, `h`, or `d`). A bare number means milliseconds, and `0` means no
 timeout. For example, `--history-lock-timeout 5s`. In

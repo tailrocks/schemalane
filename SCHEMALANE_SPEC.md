@@ -224,12 +224,23 @@ relation at that name as a collision, while plain `up` treats it as absent.
 Retried statements must match their recorded definitions.
 Deferred commands require a schema owned by the migration role, with no `CREATE`
 grant to other roles. The PostgreSQL `pg_database_owner` schema owner is accepted
-when the migration role owns the database. History and sidecar tables must be
-ordinary tables owned by the migration role, without row security, user
-triggers, rewrite rules, or inherited children. Another role, including
-`PUBLIC`, may have table or column `SELECT` on the history table without a
-grant option. Every other history privilege, and every sidecar grant to
-another role, is rejected. Roles that can assume the migration
+when the migration role owns the database. History and sidecar tables in every
+mode must be ordinary tables with no row security, user triggers, rewrite rules,
+or inherited children. The history owner is trusted when it is the current
+role. Ordinary operations with `--allow-delegated-history-owner` also trust a
+superuser, or a role the current role can `SET ROLE` to
+(`pg_has_role(..., 'SET')`; before PostgreSQL 16, any membership). On
+PostgreSQL 16 and newer, membership without the `SET` option is insufficient.
+No other owner is trusted. A superuser owner needs no membership, so the runner
+can hold append-only grants. Change the history owner outside a migration. If a
+migration transfers ownership away from the effective role in the same
+transaction as the history write, the write is refused and that transaction
+rolls back.
+Deferred operations require the effective role to own both history and
+sidecar tables. Another role,
+including `PUBLIC`, may have table or column `SELECT` on the history table
+without a grant option. Every other history privilege, and every sidecar grant
+to another role, is rejected. Roles that can assume the migration
 role, database superusers, and roles with `pg_write_all_data` remain trusted;
 `pg_write_all_data` bypasses table ACLs. Pending entries must match their
 migration statement and contain exactly one SQL statement.
@@ -552,10 +563,11 @@ prefix that may have persisted database effects, including a prefix of read-only
 autocommit statements, the final history write temporarily sets `lock_timeout`
 to 0. Neither `with_lock_wait_timeout` nor `with_history_lock_timeout` bounds
 that final lock wait, so an operator should expect the runner can wait
-indefinitely for the history lock. The delegated-history timeout bounds its
-`ACCESS EXCLUSIVE` lock for delegated history ownership. The CLI exposes that
-setting as `--history-lock-timeout`, but does not expose
-`with_lock_wait_timeout`.
+indefinitely for the history lock. `with_history_lock_timeout` bounds the waits
+for locks Schemalane takes on the history relation (`ACCESS SHARE`, `SHARE UPDATE
+EXCLUSIVE` or `ACCESS EXCLUSIVE`), except the history write after a migration's
+effects have committed. The CLI exposes it as `--history-lock-timeout`, which requires
+`--allow-delegated-history-owner`, but does not expose `with_lock_wait_timeout`.
 
 The `--history-lock-timeout` value uses PostgreSQL duration syntax: a number
 with an optional unit (`us`, `ms`, `s`, `min`, `h`, or `d`). A bare number means
@@ -638,11 +650,22 @@ History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 Another role, including `PUBLIC`, may have table or column `SELECT` on
 history. Other table and column privileges, and a grant option on any
-privilege, may be granted only to the owner and the effective role. Delegated
-operations hold an `ACCESS EXCLUSIVE` relation lock through validation and use.
-That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the history
-table delays the migration until the reader finishes unless
-`history_lock_timeout` is set. The value is a PostgreSQL `lock_timeout`
+privilege, may be granted only to the owner and the effective role. The lock follows the table's owner, not the opt-in flag.
+A history table owned by
+the effective role is read under `ACCESS SHARE`, so `status`, `validate` and
+`plan_up` also work on a hot standby, and is written under `SHARE UPDATE
+EXCLUSIVE`. An `up` with nothing to repair takes no history lock; only the
+index repair takes `SHARE UPDATE EXCLUSIVE`. Before every history
+lock request, a catalog-only check refuses a relation the effective role may not trust,
+so a foreign owner or grantee cannot park a conflicting lock first. A superuser owner,
+or one the effective role can assume, is rejected before any lock is requested
+unless delegation is enabled, and with delegation
+its history is read and written under `ACCESS EXCLUSIVE`, held through validation
+and use. That lock conflicts with `ACCESS SHARE`, so an open `SELECT` on the
+history table delays the migration until the reader finishes unless
+`history_lock_timeout` is set. That timeout also bounds the waits for the other
+history-lock modes, except the history write after a migration's effects have
+committed. The value is a PostgreSQL `lock_timeout`
 interval. On expiry Schemalane returns an error naming each backend pid that
 still holds the lock, or the prepared transaction gid when that transaction
 holds it, rolls the history transaction back, and leaves history unchanged. It
