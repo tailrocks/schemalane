@@ -172,6 +172,8 @@ mode or change roles, pending objects from earlier completed migrations may be
 installed in a separate transaction before the migration starts. That installation remains
 committed if the later migration fails. Entries from incomplete migrations are not
 installed by this preflight.
+A key that repeats a column, and a column `PRIMARY KEY` declared beside `NULL`, run
+in migration order so that PostgreSQL judges them.
 An index is eligible for deferral only on an ordinary table, with plain column keys
 and the default btree access method and operator classes. Every key and included
 column must be non-generated, non-collatable, and have the built-in `smallint`,

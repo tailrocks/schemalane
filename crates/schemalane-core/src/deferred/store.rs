@@ -350,6 +350,21 @@ CONSTRAINT {origin} UNIQUE (\"script\", \"statement_ordinal\", \"item_ordinal\")
         Ok(())
     }
 
+    /// Forgets a build whose index schemalane itself drops, so that the next
+    /// attempt does not read the missing OID as a replaced index.
+    pub(crate) async fn reset_dropped_index(
+        &self,
+        client: &impl GenericClient,
+        seq: i64,
+    ) -> Result<(), SchemalaneError> {
+        let sql = format!(
+            "UPDATE {} SET \"index_started\" = FALSE, \"index_oid\" = NULL WHERE \"seq\" OPERATOR(pg_catalog.=) $1",
+            self.qualified
+        );
+        client.execute(&sql, &[&seq]).await?;
+        Ok(())
+    }
+
     pub(crate) async fn reset_unstarted_index(
         &self,
         client: &impl GenericClient,

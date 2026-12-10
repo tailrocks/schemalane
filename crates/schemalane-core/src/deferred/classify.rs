@@ -380,7 +380,27 @@ fn explicit_key_columns(constraint: &Constraint) -> Option<Vec<&str>> {
     if !key_form_ok(constraint) || constraint.keys.is_empty() {
         return None;
     }
-    constraint.keys.iter().map(plain_key_item).collect()
+    let columns: Vec<&str> = constraint
+        .keys
+        .iter()
+        .map(plain_key_item)
+        .collect::<Option<_>>()?;
+    // PostgreSQL rejects a repeated key column. `INCLUDE` may repeat one.
+    let mut seen = HashSet::new();
+    columns
+        .iter()
+        .all(|column| seen.insert(*column))
+        .then_some(columns)
+}
+
+/// `NULL` beside a column's `PRIMARY KEY` is a conflict only PostgreSQL may judge:
+/// stripping the key would leave a valid nullable column behind.
+fn null_primary_key(column: &ColumnDef, constraint: &Constraint) -> bool {
+    constraint.contype == ConstrType::ConstrPrimary as i32
+        && column.constraints.iter().any(|node| {
+            matches!(node.node.as_ref(), Some(NodeEnum::Constraint(other))
+                if other.contype == ConstrType::ConstrNull as i32)
+        })
 }
 
 /// Every key constraint of one column definition is eligible and new to `keys`.
@@ -392,7 +412,9 @@ fn column_keys_deferrable<'a>(
     column.constraints.iter().all(|node| {
         key_constraint(node).is_none_or(|constraint| {
             key_kind(constraint).is_some_and(|kind| {
-                policy_wants_key(kind, policy) && column_key_ok(column, constraint)
+                policy_wants_key(kind, policy)
+                    && column_key_ok(column, constraint)
+                    && !null_primary_key(column, constraint)
             }) && keys.insert(vec![column.colname.as_str()])
         })
     })
@@ -1575,6 +1597,29 @@ mod tests {
             let classified = classify_sql(sql, policy);
             assert_eq!(classified.run.as_deref(), Some(sql), "{sql}");
             assert!(classified.deferred.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn keys_postgresql_would_reject_are_not_deferred() {
+        let policy = default_policy()
+            .with_primary_keys(true)
+            .with_unique_constraints(true);
+        for sql in [
+            "CREATE TABLE t (id int, PRIMARY KEY (id, id))",
+            "CREATE TABLE t (id int, UNIQUE (id, id))",
+            "ALTER TABLE t ADD PRIMARY KEY (id, id)",
+            "CREATE TABLE t (id int NULL PRIMARY KEY)",
+            "CREATE TABLE t (id int PRIMARY KEY NULL)",
+            "ALTER TABLE t ADD COLUMN id int NULL PRIMARY KEY",
+        ] {
+            assert!(classify_sql(sql, policy).deferred.is_empty(), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (id int NULL UNIQUE)",
+            "CREATE TABLE t (id int, UNIQUE (id) INCLUDE (id))",
+        ] {
+            assert_eq!(classify_sql(sql, policy).deferred.len(), 1, "{sql}");
         }
     }
 

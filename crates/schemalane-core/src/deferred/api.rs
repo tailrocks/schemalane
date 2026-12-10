@@ -975,6 +975,9 @@ async fn resume_key_constraint(
         transaction
             .batch_execute(&format!("DROP INDEX {qualified}"))
             .await?;
+        repository
+            .reset_dropped_index(&transaction, entry.seq)
+            .await?;
         transaction.commit().await?;
         return Ok(KeyResume::Rebuild(format!(
             "leftover index {index_name} for deferred entry {} is invalid",
