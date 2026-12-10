@@ -4,7 +4,7 @@ use futures_util::future::{Either, select};
 
 use super::{
     CatalogMarker, CatalogMarkerError, ExecutedMigration, HeldMarker, HistoryDurabilityError,
-    MarkerWriteError, ProtocolUuid, RecordPendingError, RecordedPendingHistory,
+    MarkerWriteError, ProtocolUuid, RecordPendingError, RecordedPendingHistory, VerifiedMigration,
     inspect_until_cancelled, send_marker_write,
 };
 use crate::CancelToken;
@@ -123,6 +123,30 @@ impl<'target> HeldMarker<'target> {
         entry: MigrationHistoryEntry<'_>,
         cancel: &CancelToken,
     ) -> Result<PendingStorageWrites<'target, 'sql>, StorageWriteError> {
+        let statements = self
+            .plan_local_storage_migration(source, history, &entry, cancel)
+            .await?;
+        let durable = self
+            .prepare_durable_history_for_migration(history, cancel)
+            .await
+            .map_err(StorageWriteError::Durability)?;
+        let pending = durable
+            .record_pending(entry, cancel)
+            .await
+            .map_err(StorageWriteError::Pending)?;
+        Ok(PendingStorageWrites {
+            pending,
+            statements,
+        })
+    }
+
+    async fn plan_local_storage_migration<'sql>(
+        &mut self,
+        source: &'sql str,
+        history: &str,
+        entry: &MigrationHistoryEntry<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<StorageWrite<'sql>>, StorageWriteError> {
         if !crate::checksum::calculate_checksum(entry.script, source.as_bytes())
             .is_ok_and(|checksum| checksum == entry.checksum)
         {
@@ -179,18 +203,7 @@ impl<'target> HeldMarker<'target> {
             };
             statements.push(statement);
         }
-        let durable = self
-            .prepare_durable_history_for_migration(history, cancel)
-            .await
-            .map_err(StorageWriteError::Durability)?;
-        let pending = durable
-            .record_pending(entry, cancel)
-            .await
-            .map_err(StorageWriteError::Pending)?;
-        Ok(PendingStorageWrites {
-            pending,
-            statements,
-        })
+        Ok(statements)
     }
 
     async fn plan_plain_create<'sql>(
@@ -671,6 +684,31 @@ impl<'target> HeldMarker<'target> {
                 name: name.to_owned(),
             }),
         }
+    }
+}
+
+impl<'target> VerifiedMigration<'target> {
+    /// Stage the next file without releasing the marker or changing the bound history table.
+    pub(in crate::clickhouse) async fn prepare_next_storage_migration<'sql>(
+        mut self,
+        source: &'sql str,
+        entry: MigrationHistoryEntry<'_>,
+        cancel: &CancelToken,
+    ) -> Result<PendingStorageWrites<'target, 'sql>, StorageWriteError> {
+        let statements = self
+            .durable
+            .marker
+            .plan_local_storage_migration(source, &self.durable.table, &entry, cancel)
+            .await?;
+        let pending = self
+            .durable
+            .record_pending_after(entry, Some(&self.snapshot), cancel)
+            .await
+            .map_err(StorageWriteError::Pending)?;
+        Ok(PendingStorageWrites {
+            pending,
+            statements,
+        })
     }
 }
 

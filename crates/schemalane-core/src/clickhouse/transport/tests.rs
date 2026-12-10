@@ -3341,6 +3341,7 @@ fn guarded_history_content_read_checks_scope_identity_and_canonical_rows() {
 enum PendingInsertProbe {
     Confirmed,
     StorageWriteLifecycle(StorageScriptFixture),
+    SecondStorageFile { changed_previous: bool },
     SuccessMutation,
     UnconfirmedSuccess,
     LostSuccessAcknowledgement,
@@ -3378,7 +3379,10 @@ async fn serve_pending_history_snapshot(
     assert_eq!(uuid, OTHER_MARKER_RUN);
     let mut envelope: Value =
         serde_json::from_str(&history_content_envelope(HistoryContentsProbe::Empty)).unwrap();
-    if !matches!(row_state, HistoryFixtureRow::Absent) {
+    if let PendingInsertProbe::SecondStorageFile { changed_previous } = probe {
+        envelope["data"] = second_storage_file_history(row_state, changed_previous);
+        envelope["rows"] = json!(envelope["data"].as_array().unwrap().len());
+    } else if !matches!(row_state, HistoryFixtureRow::Absent) {
         envelope["rows"] = json!(1);
         envelope["data"] = json!([{
             "installed_rank": 1, "version_hex": "31", "description_hex": history_hex("it's ready"),
@@ -3404,6 +3408,42 @@ async fn serve_pending_history_snapshot(
         "SELECT toString(uuid) AS table_uuid FROM system.tables WHERE database = currentDatabase() AND name = 'history' FORMAT JSON",
         &proof.to_string(),
     ).await;
+}
+
+fn second_storage_file_history(
+    row: HistoryFixtureRow,
+    changed_previous: bool,
+) -> serde_json::Value {
+    use serde_json::json;
+
+    let mut rows = vec![json!({
+        "installed_rank": 1, "version_hex": "31", "description_hex": history_hex("it's ready"),
+        "migration_type_hex": "53514C", "script_hex": history_hex("V1__ready.sql"),
+        "checksum": StorageScriptFixture::Create.checksum(),
+        "installed_by_hex": history_hex("runner"), "installed_on_ms": "725",
+        "execution_time": if changed_previous { 151 } else { 150 },
+        "row_success": 1,
+    })];
+    if !matches!(row, HistoryFixtureRow::Absent) {
+        let success = matches!(row, HistoryFixtureRow::Successful);
+        rows.push(json!({
+            "installed_rank": 2, "version_hex": "32", "description_hex": history_hex("drop it"),
+            "migration_type_hex": "53514C", "script_hex": history_hex("V2__drop.sql"),
+            "checksum": drop_file_checksum(),
+            "installed_by_hex": history_hex("runner"), "installed_on_ms": "726",
+            "execution_time": if success { 150 } else { 0 },
+            "row_success": u8::from(success),
+        }));
+    }
+    json!(rows)
+}
+
+fn drop_file_checksum() -> i32 {
+    crate::checksum::calculate_checksum(
+        "V2__drop.sql",
+        StorageScriptFixture::Drop.source().as_bytes(),
+    )
+    .unwrap()
 }
 
 async fn serve_pending_history_mutations(
@@ -3586,6 +3626,7 @@ async fn serve_history_success(
 ) {
     let changes_present = match probe {
         PendingInsertProbe::StorageWriteLifecycle(fixture) => fixture.changes_after_work(),
+        PendingInsertProbe::SecondStorageFile { .. } => false,
         _ => true,
     };
     serve_pending_history_snapshot(listener, control, start, probe, HistoryFixtureRow::Pending)
@@ -3605,6 +3646,7 @@ async fn serve_history_success(
         PendingInsertProbe::StorageWriteLifecycle(
             StorageScriptFixture::CreateInsertDrop | StorageScriptFixture::CreateRenameRoundTrip,
         ) => "-w7",
+        PendingInsertProbe::SecondStorageFile { .. } => "-w8",
         _ => "-w4",
     };
     assert!(query_id.ends_with(suffix));
@@ -3612,10 +3654,18 @@ async fn serve_history_success(
     assert_eq!(parameters["mutations_sync"], "1");
     assert_eq!(parameters["alter_update_mode"], "heavy");
     assert_eq!(parameters["session_check"], "1");
+    let rank = if matches!(probe, PendingInsertProbe::SecondStorageFile { .. }) {
+        2
+    } else {
+        1
+    };
     assert_eq!(
         sql,
-        b"ALTER TABLE `events`.`history` UPDATE success = true, execution_time = 150 \
-          WHERE installed_rank = 1 AND success = false"
+        format!(
+            "ALTER TABLE `events`.`history` UPDATE success = true, execution_time = 150 \
+                 WHERE installed_rank = {rank} AND success = false"
+        )
+        .as_bytes()
     );
     if matches!(probe, PendingInsertProbe::LostSuccessAcknowledgement) {
         socket.shutdown().await.unwrap();
@@ -3709,7 +3759,8 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
                 _ => unreachable!(),
             }
         }
-        PendingInsertProbe::StorageWriteLifecycle(_) => unreachable!(),
+        PendingInsertProbe::StorageWriteLifecycle(_)
+        | PendingInsertProbe::SecondStorageFile { .. } => unreachable!(),
         PendingInsertProbe::ChangedRow => {
             assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
         }
@@ -4553,6 +4604,7 @@ enum PlainCreateProbe {
     ReplacedBeforeInsert,
     RenameRoundTrip,
     RenameWrongUuid,
+    NextFile { changed_previous: bool },
 }
 
 impl PlainCreateProbe {
@@ -4636,12 +4688,19 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
     };
     serve_literal_insert_definition(&listener, &control, 84 + offset, definition).await;
 
-    if matches!(probe, PlainCreateProbe::Created) {
+    if matches!(
+        probe,
+        PlainCreateProbe::Created | PlainCreateProbe::NextFile { .. }
+    ) {
         serve_history_success(&listener, &work, &control, query_id, 85, history_probe).await;
-        serve_history_settlement(&listener, &control, query_id, 123, true).await;
-        serve_marker_observation(&listener, &control, MarkerScenario::Owned, 130).await;
-        serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 6).await;
-        serve_marker_observation(&listener, &control, MarkerScenario::Absent, 133).await;
+        if let PlainCreateProbe::NextFile { changed_previous } = probe {
+            serve_second_storage_file(&listener, &work, &control, changed_previous).await;
+        } else {
+            serve_history_settlement(&listener, &control, query_id, 123, true).await;
+            serve_marker_observation(&listener, &control, MarkerScenario::Owned, 130).await;
+            serve_marker_drop(&listener, &work, MarkerReleaseScenario::Removed, 6).await;
+            serve_marker_observation(&listener, &control, MarkerScenario::Absent, 133).await;
+        }
     } else if matches!(
         probe,
         PlainCreateProbe::RenameRoundTrip | PlainCreateProbe::RenameWrongUuid
@@ -4885,6 +4944,60 @@ async fn serve_rename_step(
     query_id.clone()
 }
 
+async fn serve_second_storage_file(
+    listener: &TcpListener,
+    work: &str,
+    control: &str,
+    changed_previous: bool,
+) {
+    let probe = PendingInsertProbe::SecondStorageFile { changed_previous };
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 123).await;
+    serve_history_durability_read(
+        listener,
+        control,
+        126,
+        "CHECK GRANT DROP TABLE ON `events`.`changes`",
+        &grant_response(1),
+    )
+    .await;
+    serve_storage_target(listener, control, 127, WriteTargetProbe::Local).await;
+    serve_pending_history_snapshot(listener, control, 135, probe, HistoryFixtureRow::Absent).await;
+    if changed_previous {
+        return;
+    }
+
+    serve_pending_history_preflight(listener, control, 147, probe).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], work);
+    assert!(parameters["query_id"].ends_with("-w6"));
+    assert!(sql.starts_with(b"INSERT INTO `events`.`history`"));
+    assert!(
+        sql.windows(b"SELECT 2, unhex('32')".len())
+            .any(|fragment| fragment == b"SELECT 2, unhex('32')")
+    );
+    send_ok(&mut socket, &parameters["query_id"], "").await;
+
+    serve_pending_history_snapshot(listener, control, 154, probe, HistoryFixtureRow::Pending).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 166).await;
+    serve_storage_target(listener, control, 169, WriteTargetProbe::Local).await;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let work_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert!(work_id.ends_with("-w7"));
+    assert_eq!(sql, b"DROP TABLE `events`.`changes` SYNC");
+    send_ok(&mut socket, work_id, "").await;
+    serve_storage_target(listener, control, 177, WriteTargetProbe::Vacant).await;
+    serve_history_success(listener, work, control, work_id, 183, probe).await;
+    serve_history_settlement(listener, control, work_id, 221, false).await;
+    serve_marker_observation(listener, control, MarkerScenario::Owned, 228).await;
+    serve_marker_drop(listener, work, MarkerReleaseScenario::Removed, 9).await;
+    serve_marker_observation(listener, control, MarkerScenario::Absent, 231).await;
+}
+
 async fn plain_create_lifecycle(probe: PlainCreateProbe) {
     use crate::clickhouse::{
         history_contents::MigrationHistoryEntry,
@@ -4943,7 +5056,14 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
     }
     let pending = pending.unwrap();
     let result = pending.execute(&cancel).await;
-    if matches!(
+    if let PlainCreateProbe::NextFile { changed_previous } = probe {
+        let verified = result
+            .unwrap()
+            .record_success(Duration::from_millis(150), &cancel)
+            .await
+            .unwrap();
+        complete_second_storage_fixture(verified, changed_previous, &cancel).await;
+    } else if matches!(
         probe,
         PlainCreateProbe::Created
             | PlainCreateProbe::FileCatalog
@@ -4977,12 +5097,71 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
         .unwrap();
 }
 
+async fn complete_second_storage_fixture(
+    verified: crate::clickhouse::marker_lock::VerifiedMigration<'_>,
+    changed_previous: bool,
+    cancel: &CancelToken,
+) {
+    use crate::clickhouse::{
+        history_contents::MigrationHistoryEntry,
+        marker_lock::{RecordPendingError, StorageWriteError},
+    };
+
+    let next = verified
+        .prepare_next_storage_migration(
+            StorageScriptFixture::Drop.source(),
+            MigrationHistoryEntry {
+                version: "2",
+                description: "drop it",
+                script: "V2__drop.sql",
+                checksum: drop_file_checksum(),
+                installed_by: "runner",
+                installed_on_ms: 726,
+            },
+            cancel,
+        )
+        .await;
+    if changed_previous {
+        assert!(matches!(
+            next,
+            Err(StorageWriteError::Pending(
+                RecordPendingError::HistoryChanged
+            ))
+        ));
+    } else {
+        next.unwrap()
+            .execute(cancel)
+            .await
+            .unwrap()
+            .record_success(Duration::from_millis(150), cancel)
+            .await
+            .unwrap()
+            .release(cancel)
+            .await
+            .unwrap();
+    }
+}
+
 #[test]
 fn plain_local_create_requires_exact_layout_before_success() {
     run(async {
         plain_create_lifecycle(PlainCreateProbe::Created).await;
         plain_create_lifecycle(PlainCreateProbe::WrongLayout).await;
         plain_create_lifecycle(PlainCreateProbe::EngineDenied).await;
+    });
+}
+
+#[test]
+fn checked_storage_files_share_one_marker_and_require_exact_previous_history() {
+    run(async {
+        plain_create_lifecycle(PlainCreateProbe::NextFile {
+            changed_previous: false,
+        })
+        .await;
+        plain_create_lifecycle(PlainCreateProbe::NextFile {
+            changed_previous: true,
+        })
+        .await;
     });
 }
 

@@ -52,8 +52,17 @@ impl<'target> DurableHistory<'target> {
 
     /// Record the failure-by-default row and verify it before returning the run capability.
     pub(super) async fn record_pending(
+        self,
+        entry: MigrationHistoryEntry<'_>,
+        cancel: &CancelToken,
+    ) -> Result<RecordedPendingHistory<'target>, RecordPendingError> {
+        self.record_pending_after(entry, None, cancel).await
+    }
+
+    async fn record_pending_after(
         mut self,
         entry: MigrationHistoryEntry<'_>,
+        previous: Option<&HistorySnapshot>,
         cancel: &CancelToken,
     ) -> Result<RecordedPendingHistory<'target>, RecordPendingError> {
         let before = self
@@ -61,7 +70,9 @@ impl<'target> DurableHistory<'target> {
             .read_history_snapshot(&self.table, cancel)
             .await
             .map_err(RecordPendingError::Read)?;
-        if before.table_uuid() != self.layout.table_uuid() {
+        if before.table_uuid() != self.layout.table_uuid()
+            || previous.is_some_and(|snapshot| !snapshot.same_contents(&before))
+        {
             return Err(RecordPendingError::HistoryChanged);
         }
         let expected = before.next_pending(entry)?;
@@ -219,13 +230,17 @@ impl<'target> ExecutedMigration<'target> {
         if !before.confirms_success(&after, &row) {
             return Err(RecordSuccessError::HistoryChanged);
         }
-        Ok(VerifiedMigration { durable })
+        Ok(VerifiedMigration {
+            durable,
+            snapshot: after,
+        })
     }
 }
 
 /// Successful history and completed work, with the database marker still held.
 pub(super) struct VerifiedMigration<'target> {
     durable: DurableHistory<'target>,
+    snapshot: HistorySnapshot,
 }
 
 impl VerifiedMigration<'_> {
