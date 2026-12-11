@@ -15,7 +15,7 @@ rust = { version = "1.100.1", profile = "minimal", components = [
 mr-boxington = "1.32.0"
 cargo-binstall = "1.29.0"
 cargo-deny = { version = "0.22.3", os = ["linux/arm64", "linux/x64", "macos/arm64", "windows/x64"] }
-rumdl = "v0.4.1"
+rumdl = "v0.4.2"
 # jactionlint shells out to shellcheck for `run:` steps; shellcheck also lints the repo's shell scripts.
 jactionlint = "v2.7.1"
 shellcheck = "0.12.0"
