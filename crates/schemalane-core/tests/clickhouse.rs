@@ -1,0 +1,156 @@
+use schemalane_core::{CancelToken, ClickHouseMigrator, ClickHouseTarget, SchemalaneConfig};
+use std::{
+    error::Error,
+    fs,
+    process::Command,
+    time::{Duration, Instant},
+};
+use testcontainers::{
+    Container, GenericImage, ImageExt, core::IntoContainerPort, runners::SyncRunner,
+};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+struct Fixture {
+    node: Container<GenericImage>,
+    files: tempfile::TempDir,
+    port: u16,
+    uuid: String,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let node=GenericImage::new("clickhouse/clickhouse-server","26.8.58.3@sha256:7688192a3311f664cc0ca0629a1f8e6b89ccfd37c13622e4e7cbd9a779155f82")
+            .with_exposed_port(8123.tcp())
+            .with_env_var("CLICKHOUSE_SKIP_USER_SETUP","1")
+            .with_copy_to("/etc/clickhouse-server/users.d/filter.xml",b"<clickhouse><profiles><default><constraints><filter><const/></filter></constraints></default></profiles><users><default><password replace='replace'>fixture</password></default></users></clickhouse>".to_vec())
+            .start()?;
+        let port = node.get_host_port_ipv4(8123)?;
+        let files = tempfile::tempdir()?;
+        let mut fixture = Self {
+            node,
+            port,
+            files,
+            uuid: String::new(),
+        };
+        let start = Instant::now();
+        loop {
+            match fixture.sql("SELECT serverUUID()") {
+                Ok(uuid) => {
+                    fixture.uuid = uuid;
+                    break;
+                }
+                Err(_) if start.elapsed() < Duration::from_secs(90) => {
+                    std::thread::sleep(Duration::from_millis(250))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        fixture.write(
+            "V1__events.sql",
+            "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id;",
+        )?;
+        fixture.write("V2__seed.sql", "INSERT INTO events VALUES (42);")?;
+        fixture.write(
+            "V3__metadata.sql",
+            "ALTER TABLE events MODIFY COMMENT 'event ids';",
+        )?;
+        Ok(fixture)
+    }
+
+    fn sql(&self, query: &str) -> Result<String> {
+        let output = Command::new("docker")
+            .args([
+                "exec",
+                self.node.id(),
+                "clickhouse-client",
+                "--password",
+                "fixture",
+                "--query",
+                query,
+            ])
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn write(&self, name: &str, sql: &str) -> Result {
+        fs::write(self.files.path().join(name), sql)?;
+        Ok(())
+    }
+
+    fn migrator(&self) -> Result<ClickHouseMigrator> {
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+http://default:fixture@127.0.0.1:{}/default",
+            self.port
+        ))?;
+        Ok(ClickHouseMigrator::new(
+            target,
+            &self.uuid,
+            SchemalaneConfig::new().with_migrations_dir(self.files.path()),
+        )?)
+    }
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_up_is_idempotent() -> Result {
+    let fixture = Fixture::new()?;
+    let migrator = fixture.migrator()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.dry_run(&cancel))?.len(), 3);
+    assert_eq!(fixture.sql("SHOW TABLES")?, "");
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql(
+            "SELECT installed_rank FROM flyway_schema_history WHERE success ORDER BY installed_rank"
+        )?,
+        "1\n2\n3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_checksum_change_fails_validate() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    runtime.block_on(fixture.migrator()?.up(&cancel))?;
+    fixture.write("V2__seed.sql", "INSERT INTO events VALUES (43);")?;
+    let error = runtime
+        .block_on(fixture.migrator()?.validate(&cancel))
+        .err()
+        .ok_or("accepted checksum drift")?;
+    assert_eq!(error.exit_code(), 3, "{error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_started_migration_is_refused() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    let migrator = fixture.migrator()?;
+    runtime.block_on(migrator.up(&cancel))?;
+    fixture.sql("ALTER TABLE flyway_schema_history UPDATE success = false WHERE installed_rank = 3 SETTINGS mutations_sync = 1")?;
+    let error = runtime
+        .block_on(migrator.up(&cancel))
+        .expect_err("accepted failed history");
+    assert_eq!(error.exit_code(), 4, "{error}");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    runtime.block_on(migrator.repair(Some("yes"), &cancel))?;
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "2"
+    );
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 1);
+    Ok(())
+}
