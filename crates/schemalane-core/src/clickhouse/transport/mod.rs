@@ -585,7 +585,7 @@ impl<'target> BoundTransport<'target> {
         Ok(())
     }
 
-    async fn has_detached_table(
+    pub(super) async fn has_detached_table(
         &mut self,
         table: &str,
         ordinal: u32,
