@@ -131,6 +131,7 @@ struct StorageTargetEvidence {
 
 impl<'target> HeldMarker<'target> {
     /// Stage supported local storage writes and verify the complete file before pending history.
+    #[cfg(test)]
     pub(in crate::clickhouse) async fn prepare_local_storage_migration<'sql>(
         mut self,
         source: &'sql str,
@@ -987,6 +988,7 @@ impl<'target> HeldMarker<'target> {
 
 impl<'target> VerifiedMigration<'target> {
     /// Stage the next file without releasing the marker or changing the bound history table.
+    #[cfg(test)]
     pub(in crate::clickhouse) async fn prepare_next_storage_migration<'sql>(
         mut self,
         source: &'sql str,

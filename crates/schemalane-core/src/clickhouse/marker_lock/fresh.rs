@@ -321,6 +321,7 @@ pub(in crate::clickhouse) async fn run_fresh(
         }
     };
     for item in &plan {
+        marker.cleanup_started = true;
         marker.remove_object(item, cancel).await?;
     }
     apply_under_marker(

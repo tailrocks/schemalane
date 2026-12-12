@@ -126,7 +126,7 @@ pub(in crate::clickhouse::marker_lock) async fn apply_under_marker<'sql>(
         Err(error) => {
             let failure = StorageWriteError::Durability(error).into();
             if initialized {
-                if cancel.is_cancelled() {
+                if marker.cleanup_started || cancel.is_cancelled() {
                     return Err(failure);
                 }
                 return match marker.release_after_history_initialization(cancel).await {
@@ -200,7 +200,7 @@ async fn apply_remaining_files(
             Ok(statements) => statements,
             Err(failure) => {
                 let failure = StorageUpError::Migration(failure);
-                if cancel.is_cancelled() {
+                if completed.durable.marker.cleanup_started || cancel.is_cancelled() {
                     return Err(failure);
                 }
                 return match completed.release(cancel).await {
@@ -309,7 +309,7 @@ async fn release_after_read_only_failure(
     failure: StorageUpError,
     cancel: &CancelToken,
 ) -> StorageUpError {
-    if cancel.is_cancelled() {
+    if marker.cleanup_started || cancel.is_cancelled() {
         return failure;
     }
     match marker.release_unused(cancel).await {

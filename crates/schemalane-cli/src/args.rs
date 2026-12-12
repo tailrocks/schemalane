@@ -45,7 +45,7 @@ pub(crate) struct MigrateArgs {
     /// Migration script directory.
     #[arg(short = 'd', long = "migration-dir", env = "MIGRATION_DIR", default_value = DEFAULT_MIGRATION_DIR)]
     pub(crate) migration_dir: PathBuf,
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: Option<String>,
     /// Trusted UUID of the target ClickHouse server.
     #[arg(long)]
@@ -249,7 +249,7 @@ pub(crate) enum StatusFormat {
 #[derive(Debug, Parser)]
 #[command(styles = HELP_STYLES)]
 pub(crate) struct EmbeddedCli {
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: String,
     #[command(flatten)]
     pub(crate) common: CommonDbArgs,
