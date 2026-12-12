@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use super::{
     marker_catalog::backquoted,
     scanner::{ScanError, Scanner, TokenKind},
-    sql_name::{LocalTable, TableTargetError, is_keyword, read_local_table},
+    sql_name::{LocalTable, TableTargetError, is_keyword, is_symbol, read_local_table},
 };
 
 pub(super) struct TableComment<'sql> {
@@ -122,6 +122,7 @@ mod tests {
 pub(super) struct LocalAlter<'sql> {
     pub(super) table: Cow<'sql, str>,
     pub(super) action: &'sql str,
+    pub(super) requires_merge_tree: bool,
 }
 
 pub(super) fn check_local_alter<'sql>(
@@ -166,6 +167,15 @@ pub(super) fn check_local_alter<'sql>(
         return Err(TableCommentError::Unsupported(start));
     }
     let action = &sql[start..];
+    let modify = is_keyword(sql, &first, "MODIFY");
+    if (modify || is_keyword(sql, &first, "RESET")) && is_keyword(sql, &second, "SETTING") {
+        check_setting_list(sql, &mut lexer, modify)?;
+        return Ok(LocalAlter {
+            table,
+            action,
+            requires_merge_tree: true,
+        });
+    }
     let mut lexer = Scanner::new(action);
     let mut depth = 0usize;
     while let Some(token) = lexer.next_token()? {
@@ -200,5 +210,54 @@ pub(super) fn check_local_alter<'sql>(
     if depth != 0 {
         return Err(TableCommentError::Unsupported(start));
     }
-    Ok(LocalAlter { table, action })
+    Ok(LocalAlter {
+        table,
+        action,
+        requires_merge_tree: false,
+    })
+}
+
+fn check_setting_list(
+    sql: &str,
+    lexer: &mut Scanner<'_>,
+    modify: bool,
+) -> Result<(), TableCommentError> {
+    loop {
+        let setting = lexer
+            .next_token()?
+            .ok_or(TableCommentError::Unsupported(sql.len()))?;
+        if ![
+            "index_granularity",
+            "number_of_free_entries_in_pool_to_execute_mutation",
+            "non_replicated_deduplication_window",
+            "fsync_after_insert",
+            "fsync_part_directory",
+            "min_rows_to_fsync_after_merge",
+        ]
+        .iter()
+        .any(|word| is_keyword(sql, &setting, word))
+        {
+            return Err(TableCommentError::Unsupported(setting.range.start));
+        }
+        if modify {
+            let equals = lexer
+                .next_token()?
+                .ok_or(TableCommentError::Unsupported(sql.len()))?;
+            if !is_symbol(sql, &equals, "=") {
+                return Err(TableCommentError::Unsupported(equals.range.start));
+            }
+            let value = lexer
+                .next_token()?
+                .ok_or(TableCommentError::Unsupported(sql.len()))?;
+            if value.kind != TokenKind::Number || sql[value.range.clone()].parse::<u64>().is_err() {
+                return Err(TableCommentError::Unsupported(value.range.start));
+            }
+        }
+        let Some(separator) = lexer.next_token()? else {
+            return Ok(());
+        };
+        if !is_symbol(sql, &separator, ",") {
+            return Err(TableCommentError::Unsupported(separator.range.start));
+        }
+    }
 }
