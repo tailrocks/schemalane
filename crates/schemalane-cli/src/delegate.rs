@@ -174,7 +174,7 @@ pub(crate) fn delegation_command_parts(
             args.push(OsString::from("verify-deferred"));
             push_format(&mut args, *format);
         }
-        MigrateCommand::Repair { format } => {
+        MigrateCommand::Repair { format, .. } => {
             args.push(OsString::from("repair"));
             push_format(&mut args, *format);
         }

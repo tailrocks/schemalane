@@ -1,6 +1,11 @@
-use std::borrow::Cow;
-use std::fmt;
+mod sources;
 
+pub(super) use sources::read_sources;
+
+use std::fmt;
+use std::{borrow::Cow, collections::HashSet};
+
+use super::history_definition::LiveHistoryColumn;
 use super::scanner::{ScanError, Scanner, Token, TokenKind};
 use super::sql_name::{
     LocalTable, TableTargetError, identifier, is_keyword, is_symbol, read_local_table,
@@ -16,6 +21,7 @@ pub(super) enum InsertSource {
 pub(super) struct InsertPrefix<'a> {
     pub(super) table: Cow<'a, str>,
     pub(super) data: InsertSource,
+    columns: Option<Vec<Cow<'a, str>>>,
     data_offset: usize,
     sql: &'a str,
 }
@@ -47,11 +53,24 @@ pub(super) enum InsertPrefixError {
     DynamicParameter(usize),
     #[error("inline INSERT input is not allowed at byte {0}")]
     InlineInput(usize),
+    #[error("INSERT requires complete scalar literal VALUES rows at byte {0}")]
+    NonLiteralValues(usize),
+}
+
+/// Check a local INSERT target and body boundaries without a catalog lookup.
+pub(super) fn check_insert_boundaries<'a>(
+    sql: &'a str,
+    database: &str,
+    history_table: &str,
+) -> Result<InsertPrefix<'a>, InsertPrefixError> {
+    let insert = check_insert_prefix(sql, database, history_table)?;
+    insert.check_body_boundaries()?;
+    Ok(insert)
 }
 
 /// Resolve the direct target and input introducer of a single `INSERT`.
 /// Statement-body validation and catalog checks are required before execution.
-pub(super) fn check_insert_prefix<'a>(
+fn check_insert_prefix<'a>(
     sql: &'a str,
     database: &str,
     history_table: &str,
@@ -76,10 +95,12 @@ pub(super) fn check_insert_prefix<'a>(
         read_local_table(sql, &mut lexer, target, database, history_table)?;
     let mut tail = tail.ok_or(InsertPrefixError::Unsupported(sql.len()))?;
 
+    let mut column_names = None;
     if is_symbol(sql, &tail, "(") {
         let mut columns = lexer.clone();
         match consume_column_list(sql, &mut columns) {
-            Ok(()) => {
+            Ok(names) => {
+                column_names = Some(names);
                 lexer = columns;
                 tail = next(&mut lexer, sql.len())?;
             }
@@ -102,6 +123,7 @@ pub(super) fn check_insert_prefix<'a>(
     Ok(InsertPrefix {
         table: name,
         data,
+        columns: column_names,
         data_offset,
         sql,
     })
@@ -111,7 +133,7 @@ impl InsertPrefix<'_> {
     /// Check boundaries and inline input in the exact statement used to resolve this prefix.
     /// Clause, source, and catalog policy are still required.
     /// Use `map(...)` when a map literal starts with a bare word and a colon.
-    pub(super) fn check_body_boundaries(&self) -> Result<(), InsertPrefixError> {
+    fn check_body_boundaries(&self) -> Result<(), InsertPrefixError> {
         let mut lexer = Scanner::at_statement_body(self.sql, self.data_offset)
             .ok_or(InsertPrefixError::Unsupported(self.data_offset))?;
         let mut closers = Vec::new();
@@ -158,6 +180,252 @@ impl InsertPrefix<'_> {
     }
 }
 
+pub(super) struct LiteralInsert<'sql> {
+    pub(super) table: Cow<'sql, str>,
+    suffix: String,
+    columns: Option<Vec<Cow<'sql, str>>>,
+    rows: Vec<Vec<ScalarLiteral<'sql>>>,
+}
+
+impl LiteralInsert<'_> {
+    pub(super) fn qualified_sql(&self, database: &str) -> String {
+        use super::marker_catalog::backquoted;
+
+        format!(
+            "INSERT INTO {}.{} {}",
+            backquoted(database),
+            backquoted(&self.table),
+            self.suffix,
+        )
+    }
+
+    /// Verify the streaming parser receives only exact values for the native input column types.
+    pub(super) fn validate_column_types(
+        &self,
+        columns: &[LiveHistoryColumn],
+    ) -> Result<(), LiteralTypeError> {
+        let types = columns
+            .iter()
+            .map(|column| (column.name(), column.type_name()))
+            .collect::<Vec<_>>();
+        self.validate_type_pairs(&types)
+    }
+
+    pub(super) fn validate_type_pairs(
+        &self,
+        columns: &[(&str, &str)],
+    ) -> Result<(), LiteralTypeError> {
+        let ordered = match &self.columns {
+            None => columns.to_vec(),
+            Some(names) => {
+                let distinct: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
+                if distinct.len() != columns.len() || distinct.len() != names.len() {
+                    return Err(LiteralTypeError::Columns);
+                }
+                names
+                    .iter()
+                    .map(|name| {
+                        columns
+                            .iter()
+                            .copied()
+                            .find(|(column, _)| *column == name.as_ref())
+                            .ok_or(LiteralTypeError::Columns)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.len() != ordered.len() {
+                return Err(LiteralTypeError::Columns);
+            }
+            for (value, &(column, type_name)) in row.iter().zip(&ordered) {
+                if !value.fits_type(type_name) {
+                    return Err(LiteralTypeError::Value {
+                        row: index + 1,
+                        column: column.to_owned(),
+                        type_name: type_name.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LiteralTypeError {
+    #[error("ClickHouse literal VALUES must supply every live column exactly once")]
+    Columns,
+    #[error(
+        "ClickHouse literal VALUES row {row} cannot exactly encode column {column:?} of type {type_name}"
+    )]
+    Value {
+        row: usize,
+        column: String,
+        type_name: String,
+    },
+}
+
+enum ScalarLiteral<'sql> {
+    Integer(&'sql str),
+    String(&'sql str),
+    Bool(bool),
+    Null,
+}
+
+impl ScalarLiteral<'_> {
+    fn as_sql(&self) -> &str {
+        match self {
+            Self::Integer(text) | Self::String(text) => text,
+            Self::Bool(true) => "true",
+            Self::Bool(false) => "false",
+            Self::Null => "NULL",
+        }
+    }
+
+    fn fits_type(&self, type_name: &str) -> bool {
+        let nullable = type_name
+            .strip_prefix("Nullable(")
+            .and_then(|inner| inner.strip_suffix(')'));
+        let base = nullable.unwrap_or(type_name);
+        match (self, base) {
+            (Self::Integer(text), "Int8") => text.parse::<i8>().is_ok(),
+            (Self::Integer(text), "Int16") => text.parse::<i16>().is_ok(),
+            (Self::Integer(text), "Int32") => text.parse::<i32>().is_ok(),
+            (Self::Integer(text), "Int64") => text.parse::<i64>().is_ok(),
+            (Self::Integer(text), "Int128") => text.parse::<i128>().is_ok(),
+            (Self::Integer(text), "UInt8") => text.parse::<u8>().is_ok(),
+            (Self::Integer(text), "UInt16") => text.parse::<u16>().is_ok(),
+            (Self::Integer(text), "UInt32") => text.parse::<u32>().is_ok(),
+            (Self::Integer(text), "UInt64") => text.parse::<u64>().is_ok(),
+            (Self::Integer(text), "UInt128") => text.parse::<u128>().is_ok(),
+            (Self::String(_), "String") | (Self::Bool(_), "Bool") => true,
+            (
+                Self::Null,
+                "Int8" | "Int16" | "Int32" | "Int64" | "Int128" | "UInt8" | "UInt16" | "UInt32"
+                | "UInt64" | "UInt128" | "Bool" | "String",
+            ) => nullable.is_some(),
+            _ => false,
+        }
+    }
+}
+
+impl<'sql> InsertPrefix<'sql> {
+    /// Carry only a validated literal input suffix into the checked work request.
+    pub(super) fn into_literal_values(self) -> Result<LiteralInsert<'sql>, InsertPrefixError> {
+        let unsupported = InsertPrefixError::NonLiteralValues(self.data_offset);
+        if self.data != InsertSource::Values {
+            return Err(unsupported);
+        }
+        let mut scanner =
+            Scanner::at_statement_body(self.sql, self.data_offset).ok_or(unsupported)?;
+        let values = self.next_literal_token(&mut scanner)?;
+        if !is_keyword(self.sql, &values, "VALUES") {
+            return Err(InsertPrefixError::NonLiteralValues(values.range.start));
+        }
+        let mut arity = self.columns.as_ref().map(Vec::len);
+        let mut suffix = String::new();
+        if let Some(columns) = &self.columns {
+            use super::marker_catalog::backquoted;
+
+            let columns = columns
+                .iter()
+                .map(|column| backquoted(column))
+                .collect::<Vec<_>>()
+                .join(", ");
+            suffix.push('(');
+            suffix.push_str(&columns);
+            suffix.push_str(") ");
+        }
+        suffix.push_str("VALUES");
+        let mut rows = Vec::new();
+        loop {
+            let open = self.next_literal_token(&mut scanner)?;
+            if !is_symbol(self.sql, &open, "(") {
+                return Err(InsertPrefixError::NonLiteralValues(open.range.start));
+            }
+            suffix.push_str(" (");
+            let mut row = Vec::new();
+            loop {
+                let value = self.next_literal_token(&mut scanner)?;
+                let value = self.scalar_literal(&value, &mut scanner)?;
+                suffix.push_str(value.as_sql());
+                row.push(value);
+                let separator = self.next_literal_token(&mut scanner)?;
+                if is_symbol(self.sql, &separator, ")") {
+                    if *arity.get_or_insert(row.len()) != row.len() {
+                        return Err(InsertPrefixError::NonLiteralValues(separator.range.start));
+                    }
+                    suffix.push(')');
+                    break;
+                }
+                if !is_symbol(self.sql, &separator, ",") {
+                    return Err(InsertPrefixError::NonLiteralValues(separator.range.start));
+                }
+                suffix.push_str(", ");
+            }
+            rows.push(row);
+            let Some(next) = scanner.next_token()? else {
+                return Ok(LiteralInsert {
+                    table: self.table,
+                    suffix,
+                    columns: self.columns,
+                    rows,
+                });
+            };
+            if !is_symbol(self.sql, &next, ",") {
+                return Err(InsertPrefixError::NonLiteralValues(next.range.start));
+            }
+            suffix.push(',');
+        }
+    }
+
+    fn next_literal_token(&self, scanner: &mut Scanner<'_>) -> Result<Token, InsertPrefixError> {
+        scanner
+            .next_token()?
+            .ok_or(InsertPrefixError::NonLiteralValues(self.sql.len()))
+    }
+
+    fn scalar_literal(
+        &self,
+        value: &Token,
+        scanner: &mut Scanner<'_>,
+    ) -> Result<ScalarLiteral<'sql>, InsertPrefixError> {
+        let text = &self.sql[value.range.clone()];
+        if is_symbol(self.sql, value, "-") {
+            let number = self.next_literal_token(scanner)?;
+            if value.range.end == number.range.start
+                && self.is_canonical_unsigned_integer(&number)
+                && &self.sql[number.range.clone()] != "0"
+            {
+                return Ok(ScalarLiteral::Integer(
+                    &self.sql[value.range.start..number.range.end],
+                ));
+            }
+        } else if self.is_canonical_unsigned_integer(value) {
+            return Ok(ScalarLiteral::Integer(text));
+        } else if value.kind == TokenKind::StringLiteral && text.starts_with('\'') {
+            return Ok(ScalarLiteral::String(text));
+        } else if is_keyword(self.sql, value, "NULL") {
+            return Ok(ScalarLiteral::Null);
+        } else if is_keyword(self.sql, value, "true") {
+            return Ok(ScalarLiteral::Bool(true));
+        } else if is_keyword(self.sql, value, "false") {
+            return Ok(ScalarLiteral::Bool(false));
+        }
+        Err(InsertPrefixError::NonLiteralValues(value.range.start))
+    }
+
+    fn is_canonical_unsigned_integer(&self, number: &Token) -> bool {
+        number.kind == TokenKind::Number
+            && match self.sql[number.range.clone()].as_bytes() {
+                [b'0'] => true,
+                [b'1'..=b'9', remainder @ ..] => remainder.iter().all(u8::is_ascii_digit),
+                _ => false,
+            }
+    }
+}
+
 fn starts_parameter(sql: &str, lexer: &Scanner<'_>) -> Result<bool, ScanError> {
     let mut lookahead = lexer.clone();
     if !lookahead
@@ -177,23 +445,27 @@ fn next(lexer: &mut Scanner<'_>, end: usize) -> Result<Token, InsertPrefixError>
         .ok_or(InsertPrefixError::Unsupported(end))
 }
 
-fn consume_column_list(sql: &str, lexer: &mut Scanner<'_>) -> Result<(), InsertPrefixError> {
+fn consume_column_list<'sql>(
+    sql: &'sql str,
+    lexer: &mut Scanner<'_>,
+) -> Result<Vec<Cow<'sql, str>>, InsertPrefixError> {
+    let mut columns = Vec::new();
     let mut column = next(lexer, sql.len())?;
     loop {
-        identifier(sql, &column).map_err(|error| match error {
+        columns.push(identifier(sql, &column).map_err(|error| match error {
             TableTargetError::Unsupported(offset) => InsertPrefixError::Unsupported(offset),
             other => other.into(),
-        })?;
+        })?);
         let separator = next(lexer, sql.len())?;
         if is_symbol(sql, &separator, ")") {
-            return Ok(());
+            return Ok(columns);
         }
         if !is_symbol(sql, &separator, ",") {
             return Err(InsertPrefixError::Unsupported(separator.range.start));
         }
         column = next(lexer, sql.len())?;
         if is_symbol(sql, &column, ")") {
-            return Ok(());
+            return Ok(columns);
         }
     }
 }
@@ -407,5 +679,149 @@ mod tests {
                 sql.find(']').unwrap()
             ))
         );
+    }
+}
+
+#[test]
+fn scoped_values_compiler_accepts_only_scalar_literal_rows() {
+    let sql = "INSERT INTO metrics (`value`, note) VALUES (-12, /* safe */ 'quoted; text'), (2, NULL), (0, NULL)";
+    let insert = check_insert_prefix(sql, "events", "history")
+        .unwrap()
+        .into_literal_values()
+        .unwrap();
+    assert_eq!(
+        insert.qualified_sql("events"),
+        "INSERT INTO `events`.`metrics` (`value`, `note`) VALUES (-12, 'quoted; text'), (2, NULL), (0, NULL)"
+    );
+    for sql in [
+        "INSERT INTO metrics VALUES (DEFAULT)",
+        "INSERT INTO metrics VALUES (1 + 2)",
+        "INSERT INTO metrics VALUES (0x10)",
+        "INSERT INTO metrics VALUES (-0x10)",
+        "INSERT INTO metrics VALUES (0b10)",
+        "INSERT INTO metrics VALUES (10_000)",
+        "INSERT INTO metrics VALUES (+10_000)",
+        "INSERT INTO metrics VALUES (+2)",
+        "INSERT INTO metrics VALUES (02)",
+        "INSERT INTO metrics VALUES (-02)",
+        "INSERT INTO metrics VALUES (-0)",
+        "INSERT INTO metrics VALUES (1.2)",
+        "INSERT INTO metrics VALUES (.2)",
+        "INSERT INTO metrics VALUES (1e3)",
+        "INSERT INTO metrics VALUES (1e+)",
+        "INSERT INTO metrics VALUES (now())",
+        "INSERT INTO metrics VALUES ([1])",
+        "INSERT INTO metrics VALUES (1) SETTINGS async_insert = 1",
+        "INSERT INTO metrics VALUES ()",
+        "INSERT INTO metrics VALUES (1), (2, 3)",
+        "INSERT INTO metrics SELECT 1",
+    ] {
+        let parsed = check_insert_prefix(sql, "events", "history").unwrap();
+        assert!(matches!(
+            parsed.into_literal_values(),
+            Err(InsertPrefixError::NonLiteralValues(_)
+                | InsertPrefixError::Lexical(ScanError::InvalidNumber(_)))
+        ));
+    }
+}
+
+#[test]
+fn literal_values_are_checked_against_exact_native_column_types() {
+    let types =
+        |columns: &[(&str, &str)]| {
+            let rows = columns.iter().map(|(name, type_name)| serde_json::json!({
+            "name": name, "type": type_name, "default_type": "", "default_expression": "",
+            "comment": "", "codec_expression": "", "ttl_expression": "",
+        })).collect::<Vec<_>>();
+            serde_json::from_value::<Vec<LiveHistoryColumn>>(serde_json::Value::Array(rows))
+                .unwrap()
+        };
+    let check = |sql: &str, columns: &[(&str, &str)]| {
+        check_insert_prefix(sql, "events", "history")
+            .unwrap()
+            .into_literal_values()
+            .unwrap()
+            .validate_column_types(&types(columns))
+    };
+
+    let uint8 = &[("value", "UInt8")];
+    assert!(check("INSERT INTO metrics VALUES (0), (255)", uint8).is_ok());
+    for sql in [
+        "INSERT INTO metrics VALUES (256)",
+        "INSERT INTO metrics VALUES (-1)",
+        "INSERT INTO metrics VALUES (NULL)",
+        "INSERT INTO metrics VALUES ('0')",
+    ] {
+        assert!(matches!(
+            check(sql, uint8),
+            Err(LiteralTypeError::Value { row: 1, .. })
+        ));
+    }
+    assert!(
+        check(
+            "INSERT INTO metrics VALUES (-128), (127)",
+            &[("value", "Int8")]
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            "INSERT INTO metrics VALUES (NULL), (255)",
+            &[("value", "Nullable(UInt8)")]
+        )
+        .is_ok()
+    );
+    let columns = &[("value", "UInt8"), ("note", "Nullable(String)")];
+    assert!(
+        check(
+            "INSERT INTO metrics (note, value) VALUES ('literal', 255), (NULL, 0)",
+            columns
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        check("INSERT INTO metrics (value) VALUES (1)", columns),
+        Err(LiteralTypeError::Columns)
+    ));
+    assert!(matches!(
+        check("INSERT INTO metrics (value, value) VALUES (1, 2)", columns),
+        Err(LiteralTypeError::Columns)
+    ));
+    assert!(matches!(
+        check(
+            "INSERT INTO metrics (value, missing) VALUES (1, 2)",
+            columns
+        ),
+        Err(LiteralTypeError::Columns)
+    ));
+}
+
+impl InsertPrefix<'_> {
+    pub(super) fn select_sql(&self, database: &str) -> Result<String, InsertPrefixError> {
+        use super::marker_catalog::backquoted;
+        let query = &self.sql[self.data_offset..];
+        let mut lexer = Scanner::new(query);
+        while let Some(token) = lexer.next_token()? {
+            if sources::forbidden_clause(query, &token) {
+                return Err(InsertPrefixError::Unsupported(
+                    self.data_offset + token.range.start,
+                ));
+            }
+        }
+        let columns = self.columns.as_ref().map_or_else(String::new, |columns| {
+            format!(
+                " ({})",
+                columns
+                    .iter()
+                    .map(|name| backquoted(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        Ok(format!(
+            "INSERT INTO {}.{}{columns} {query}",
+            backquoted(database),
+            backquoted(&self.table)
+        ))
     }
 }

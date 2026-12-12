@@ -29,6 +29,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("sort", ""),
     ("additional_result_filter", ""),
     ("additional_table_filters", "{}"),
+    ("implicit_table_at_top_level", ""),
     ("use_query_cache", "0"),
     ("empty_result_for_aggregation_by_empty_set", "0"),
     ("result_overflow_mode", "throw"),
@@ -36,12 +37,17 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("timeout_overflow_mode", "throw"),
     ("run_query_in_background", "0"),
     ("async_insert", "0"),
+    ("deduplicate_insert", "disable"),
+    ("deduplicate_insert_select", "disable"),
     ("parallel_distributed_insert_select", "0"),
     ("enable_parallel_replicas", "0"),
     ("automatic_parallel_replicas_mode", "0"),
     ("make_distributed_plan", "0"),
     ("materialized_views_ignore_errors", "0"),
     ("mutations_sync", "1"),
+    ("apply_mutations_on_fly", "0"),
+    ("apply_patch_parts", "1"),
+    ("apply_deleted_mask", "1"),
     ("alter_sync", "1"),
     (
         "database_atomic_wait_for_drop_and_detach_synchronously",
@@ -49,6 +55,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ),
     ("ignore_drop_queries_probability", "0"),
     ("create_if_not_exists", "0"),
+    ("data_type_default_nullable", "0"),
     ("fsync_metadata", "1"),
     ("log_queries", "1"),
     ("log_queries_min_type", "QUERY_START"),
@@ -62,6 +69,10 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
 pub(super) struct ProtocolUuid(String);
 
 impl ProtocolUuid {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub(super) fn parse(text: &str) -> Result<Self, BootstrapError> {
         let bytes = text.as_bytes();
         if bytes.len() != 36
@@ -216,6 +227,10 @@ impl<'a> PendingBootstrap<'a> {
 }
 
 impl VerifiedSessions<'_> {
+    pub(super) fn has_only_bootstrap_queries(&self) -> bool {
+        self.work_queries == 0 && self.control_queries == 2
+    }
+
     pub(super) fn work_prefix(&self) -> String {
         format!("schemalane-{}-w", self.sessions.run_id.0)
     }
@@ -229,6 +244,10 @@ impl VerifiedSessions<'_> {
                     && sequence <= self.work_queries
                     && query_id == self.sessions.query_id(RequestClass::Work, sequence)
             })
+    }
+
+    pub(super) fn run_id(&self) -> &ProtocolUuid {
+        &self.sessions.run_id
     }
 
     pub(super) fn expected_server(&self) -> &ProtocolUuid {
