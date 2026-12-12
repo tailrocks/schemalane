@@ -1,9 +1,13 @@
+mod views;
+
+pub(super) use views::read_view_destination;
+
 use super::{
     drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
     marker_catalog::backquoted,
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
-    sql_name::{is_keyword, read_local_table},
+    sql_name::{LocalTable, is_keyword, read_local_table},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,41 +46,30 @@ pub(super) struct ObjectChange {
     pub(super) sql: String,
 }
 
-pub(super) fn read_view_destination(
-    definition: &str,
+fn read_create_header<'a>(
+    sql: &'a str,
+    lexer: &mut Scanner<'_>,
+    prefix: &str,
     database: &str,
     history: &str,
-) -> Option<String> {
-    let mut lexer = Scanner::new(definition);
-    let mut destination = None;
-    let mut query = false;
-    while let Some(token) = lexer.next_token().ok()? {
-        if ["POPULATE", "REFRESH", "CLUSTER", "SETTINGS"]
-            .iter()
-            .any(|word| is_keyword(definition, &token, word))
-        {
+) -> Option<(LocalTable<'a>, bool)> {
+    for word in prefix.split_whitespace() {
+        if !is_keyword(sql, &lexer.next_token().ok()??, word) {
             return None;
         }
-        if !query && is_keyword(definition, &token, "TO") {
-            let target = lexer.next_token().ok()??;
-            let local = read_local_table(definition, &mut lexer, target, database, history).ok()?;
-            if destination.replace(local.name.into_owned()).is_some() {
+    }
+    let mut target = lexer.next_token().ok()??;
+    let guarded = is_keyword(sql, &target, "IF");
+    if guarded {
+        for word in ["NOT", "EXISTS"] {
+            if !is_keyword(sql, &lexer.next_token().ok()??, word) {
                 return None;
             }
-            let tail = local.tail?;
-            if is_keyword(definition, &tail, "AS") {
-                query = true;
-            } else if &definition[tail.range] != "(" {
-                return None;
-            }
-        } else if is_keyword(definition, &token, "AS") {
-            query = true;
         }
+        target = lexer.next_token().ok()??;
     }
-    if !query {
-        return None;
-    }
-    destination
+    let object = read_local_table(sql, lexer, target, database, history).ok()?;
+    Some((object, guarded))
 }
 
 impl ObjectChange {
@@ -95,22 +88,7 @@ impl ObjectChange {
             _ => return None,
         };
         let mut lexer = Scanner::new(sql);
-        for word in prefix.split_whitespace() {
-            if !is_keyword(sql, &lexer.next_token().ok()??, word) {
-                return None;
-            }
-        }
-        let mut target = lexer.next_token().ok()??;
-        let guarded = is_keyword(sql, &target, "IF");
-        if guarded {
-            for word in ["NOT", "EXISTS"] {
-                if !is_keyword(sql, &lexer.next_token().ok()??, word) {
-                    return None;
-                }
-            }
-            target = lexer.next_token().ok()??;
-        }
-        let object = read_local_table(sql, &mut lexer, target, database, history).ok()?;
+        let (object, guarded) = read_create_header(sql, &mut lexer, prefix, database, history)?;
         let tail = object.tail?;
         let suffix = &sql[tail.range.start..];
         let mut body = Scanner::new(suffix);
@@ -145,7 +123,7 @@ impl ObjectChange {
         }
         let destination = match kind {
             ObjectKind::MaterializedView if is_keyword(sql, &tail, "TO") => {
-                Some(read_view_destination(sql, database, history)?)
+                Some(views::read_after_to(sql, lexer, database, history)?)
             }
             ObjectKind::View if is_keyword(sql, &tail, "AS") => None,
             ObjectKind::Dictionary if has_source => None,
