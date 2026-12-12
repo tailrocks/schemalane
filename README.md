@@ -518,3 +518,31 @@ client certificates are also not supported yet. Channel binding accepts
 - Rust migration transaction mode is controlled by executor registration.
 - `src/lib.rs` uses `embed_migrations!("./migrations")` to auto-register Rust migration files by script name.
 - generated `src/main.rs` is minimal and uses shared CLI via `embedded::migrations::runner().run().await` (backed by `schemalane-cli`).
+
+### Single-server ClickHouse migrations
+
+Use a dedicated Atomic database on ClickHouse 26.8 and a migration account
+whose profile fixes the empty `filter` setting as constant. Obtain the server
+UUID over a trusted administrative connection and keep it in deployment
+configuration. For example, with `DATABASE_URL` set to a
+`clickhouse+https://` URL, run
+
+```sh
+schemalane migrate --migration-dir ./sql --clickhouse-server-uuid "$SERVER_UUID" up
+schemalane migrate --migration-dir ./sql --clickhouse-server-uuid "$SERVER_UUID" validate
+```
+
+Only literal loopback addresses allow `clickhouse+http://`. Supply versioned
+SQL files directly. The executor supports local table engines, views, local dictionaries,
+literal and SELECT inserts, individual ALTER actions, table comments, drops,
+truncation, renames and exchanges. It rejects
+unsupported statement shapes before recording the file as started.
+
+A failed file keeps its unsuccessful history row. Inspect the database and
+recover any retained marker following the [recovery procedure](plans/designs/clickhouse.md#single-writer-lock).
+For a file declaring `-- schemalane: repeat-safe`, the migrator reserves the
+history table comment for a SHA-256 fingerprint of the file and its history
+identity. This needs `ALTER MODIFY COMMENT` on the history table. A retry
+requires that evidence and the Flyway checksum. A missing fingerprint blocks
+automatic replay. Otherwise reconcile the applied prefix before running
+`repair --confirm yes`. Repair removes only the last unsuccessful row.

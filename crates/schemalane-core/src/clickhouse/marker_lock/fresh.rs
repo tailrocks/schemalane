@@ -1,0 +1,338 @@
+use super::{
+    HeldMarker, LockedHistoryError, RequestClass, TransportError, acquire_releasable_marker,
+    backquoted, confirm_idle_history, send_marker_write, storage_executor::run::apply_under_marker,
+};
+use crate::{
+    CancelToken, SchemalaneError,
+    clickhouse::{
+        ClickHouseMigrator,
+        execution_policy::parse_known_write_shapes,
+        failed,
+        reconciliation::{local_sql_files, select_pending_files},
+        scanner::{Scanner, TokenKind},
+        sql_name::identifier,
+        transport::is_local_storage_engine,
+    },
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Deserialize)]
+pub(super) struct Object {
+    pub(super) database: String,
+    pub(super) name: String,
+    pub(super) engine: String,
+    pub(super) identity: String,
+    pub(super) definition: String,
+    pub(super) dependencies_database: Vec<String>,
+    pub(super) dependencies_table: Vec<String>,
+    pub(super) loading_dependencies_database: Vec<String>,
+    pub(super) loading_dependencies_table: Vec<String>,
+}
+
+fn unsafe_catalog() -> SchemalaneError {
+    SchemalaneError::Validation("ClickHouse fresh requires a dedicated database with visible local objects and no outside dependencies".into())
+}
+
+fn inbound(definition: &str, database: &str) -> Result<bool, SchemalaneError> {
+    if definition.is_empty() {
+        return Err(unsafe_catalog());
+    }
+    let mut scanner = Scanner::new(definition);
+    while let Some(token) = scanner.next_token().map_err(failed)? {
+        match token.kind {
+            TokenKind::Word | TokenKind::QuotedIdentifier => {
+                if identifier(definition, &token).map_err(failed)? == database {
+                    return Ok(true);
+                }
+            }
+            TokenKind::StringLiteral => {
+                let value = definition[token.range].trim_matches('\'');
+                if value.contains('\\')
+                    || value == database
+                    || value
+                        .strip_prefix(database)
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+                {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn drop_order(
+    objects: Vec<Object>,
+    database: &str,
+    history: &str,
+) -> Result<Vec<Object>, SchemalaneError> {
+    let mut local = BTreeMap::new();
+    let mut edges = BTreeSet::new();
+    for item in objects {
+        if item.database != database {
+            if inbound(&item.definition, database)? {
+                return Err(unsafe_catalog());
+            }
+            continue;
+        }
+        if item.name == "__schemalane_lock" {
+            continue;
+        }
+        if !is_local_storage_engine(&item.engine)
+            && !matches!(
+                item.engine.as_str(),
+                "View" | "Dictionary" | "MaterializedView"
+            )
+        {
+            return Err(unsafe_catalog());
+        }
+        if item.dependencies_database.len() != item.dependencies_table.len()
+            || item.loading_dependencies_database.len() != item.loading_dependencies_table.len()
+            || item
+                .dependencies_database
+                .iter()
+                .chain(&item.loading_dependencies_database)
+                .any(|db| db != database)
+        {
+            return Err(unsafe_catalog());
+        }
+        for view in &item.dependencies_table {
+            edges.insert((view.clone(), item.name.clone()));
+        }
+        for target in &item.loading_dependencies_table {
+            edges.insert((item.name.clone(), target.clone()));
+        }
+        if local.insert(item.name.clone(), item).is_some() {
+            return Err(unsafe_catalog());
+        }
+    }
+    if edges
+        .iter()
+        .any(|(from, to)| !local.contains_key(from) || !local.contains_key(to))
+    {
+        return Err(unsafe_catalog());
+    }
+    let mut result = Vec::new();
+    while !local.is_empty() {
+        let key = local
+            .keys()
+            .find(|name| {
+                (name.as_str() != history || local.len() == 1)
+                    && !edges.iter().any(|(_, to)| to == *name)
+            })
+            .ok_or_else(unsafe_catalog)?
+            .clone();
+        edges.retain(|(from, _)| from != &key);
+        result.push(local.remove(&key).ok_or_else(unsafe_catalog)?);
+    }
+    Ok(result)
+}
+
+impl Object {
+    fn kind(&self) -> &'static str {
+        match self.engine.as_str() {
+            "Dictionary" => "DICTIONARY",
+            "View" | "MaterializedView" => "VIEW",
+            _ => "TABLE",
+        }
+    }
+}
+
+impl HeldMarker<'_> {
+    pub(super) async fn fresh_catalog(&mut self) -> Result<Vec<Object>, SchemalaneError> {
+        self.bound
+            .require_no_system_row_policies(0)
+            .await
+            .map_err(failed)?;
+        let sql = "SELECT database, name, engine, toString(uuid) AS identity, create_table_query AS definition, dependencies_database, dependencies_table, loading_dependencies_database, loading_dependencies_table FROM system.tables FORMAT JSON";
+        let (response, id) = self
+            .bound
+            .prepare_checked(RequestClass::Control, 0)
+            .map_err(failed)?
+            .send(sql)
+            .await
+            .map_err(failed)?;
+        response
+            .completed()
+            .read_rows(
+                &id,
+                &[
+                    ("database", "String"),
+                    ("name", "String"),
+                    ("engine", "String"),
+                    ("identity", "String"),
+                    ("definition", "String"),
+                    ("dependencies_database", "Array(String)"),
+                    ("dependencies_table", "Array(String)"),
+                    ("loading_dependencies_database", "Array(String)"),
+                    ("loading_dependencies_table", "Array(String)"),
+                ],
+            )
+            .map_err(failed)
+    }
+    pub(super) async fn check_grant(&mut self, sql: &str) -> Result<(), SchemalaneError> {
+        #[derive(Deserialize)]
+        struct Grant {
+            result: u8,
+        }
+        let (response, id) = self
+            .bound
+            .prepare_json_control(0)
+            .map_err(failed)?
+            .send(sql)
+            .await
+            .map_err(failed)?;
+        let grants = response
+            .completed()
+            .read_rows::<Grant>(&id, &[("result", "UInt8")])
+            .map_err(failed)?;
+        if matches!(grants.as_slice(), [Grant { result: 1 }]) {
+            Ok(())
+        } else {
+            Err(unsafe_catalog())
+        }
+    }
+    async fn fresh_plan(
+        &mut self,
+        config: &ClickHouseMigrator,
+        cancel: &CancelToken,
+    ) -> Result<Vec<Object>, SchemalaneError> {
+        match self.read_history_snapshot(&config.history, cancel).await {
+            Ok(snapshot) => {
+                select_pending_files(
+                    local_sql_files(&config.migrations)?,
+                    &config.migrations,
+                    snapshot.rows(),
+                )?;
+            }
+            Err(LockedHistoryError::Read(TransportError::HistoryMissing)) => {}
+            Err(error) => return Err(failed(error)),
+        }
+        confirm_idle_history(self, cancel).await.map_err(failed)?;
+        self.check_grant("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*")
+            .await?;
+        for object in self
+            .fresh_catalog()
+            .await?
+            .iter()
+            .filter(|object| {
+                object.database == self.bound.database() && object.engine == "MaterializedView"
+            })
+            .map(|object| object.definition.clone())
+            .collect::<Vec<_>>()
+        {
+            let target = crate::clickhouse::object_policy::read_view_destination(
+                &object,
+                self.bound.database(),
+                &config.history,
+            )
+            .ok_or_else(unsafe_catalog)?;
+            self.check_destinations(&target, &config.history, 0).await?;
+        }
+        let plan = drop_order(
+            self.fresh_catalog().await?,
+            self.bound.database(),
+            &config.history,
+        )?;
+        self.bound
+            .require_history_create_grants(&config.history, 0)
+            .await
+            .map_err(failed)?;
+        self.bound
+            .require_history_migration_grants(&config.history, 0)
+            .await
+            .map_err(failed)?;
+        for item in &plan {
+            self.check_grant(&format!(
+                "CHECK GRANT DROP {} ON {}.{}",
+                item.kind(),
+                backquoted(self.bound.database()),
+                backquoted(&item.name)
+            ))
+            .await?;
+        }
+        Ok(plan)
+    }
+    async fn remove_object(
+        &mut self,
+        item: &Object,
+        cancel: &CancelToken,
+    ) -> Result<(), SchemalaneError> {
+        self.require_storage_write_marker(cancel)
+            .await
+            .map_err(failed)?;
+        if !self.fresh_catalog().await?.iter().any(|object| {
+            object.database == item.database
+                && object.name == item.name
+                && object.identity == item.identity
+        }) {
+            return Err(unsafe_catalog());
+        }
+        let sql = format!(
+            "DROP {} {}.{} SYNC",
+            item.kind(),
+            backquoted(&item.database),
+            backquoted(&item.name)
+        );
+        let post = self
+            .bound
+            .prepare_checked(RequestClass::Work, 0)
+            .map_err(failed)?;
+        let work = post.query_id().to_owned();
+        if let Err(error) = send_marker_write(post, &sql, cancel).await {
+            self.bound
+                .cancel_and_observe_empty_work(&work, 0)
+                .await
+                .map_err(failed)?;
+            return Err(failed(error));
+        }
+        if self.fresh_catalog().await?.iter().any(|object| {
+            object.identity == item.identity
+                || (object.database == item.database && object.name == item.name)
+        }) {
+            return Err(unsafe_catalog());
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::clickhouse) async fn run_fresh(
+    config: &ClickHouseMigrator,
+    now: i64,
+    cancel: &CancelToken,
+) -> Result<usize, SchemalaneError> {
+    let files = local_sql_files(&config.migrations)?;
+    for file in &files {
+        parse_known_write_shapes(file.source, config.target.database(), &config.history)
+            .map_err(failed)?;
+    }
+    let mut marker = acquire_releasable_marker(config.connect().await?, cancel)
+        .await
+        .map_err(failed)?;
+    let plan = match marker.fresh_plan(config, cancel).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            if !cancel.is_cancelled() {
+                marker.release_unused(cancel).await.map_err(failed)?;
+            }
+            return Err(error);
+        }
+    };
+    for item in &plan {
+        marker.cleanup_started = true;
+        marker.remove_object(item, cancel).await?;
+    }
+    apply_under_marker(
+        marker,
+        files,
+        &config.migrations,
+        &config.history,
+        &config.installed_by,
+        now,
+        cancel,
+    )
+    .await
+    .map_err(failed)
+}

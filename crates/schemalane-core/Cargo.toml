@@ -28,12 +28,11 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 pg_query = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "net"] }
 tokio-postgres = { workspace = true }
 tokio-util = { workspace = true }
 url = "2.5.9"
 
-[dev-dependencies]
 base64 = { workspace = true }
 getrandom = { workspace = true }
 http-body-util = { workspace = true }
@@ -42,6 +41,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 tokio-rustls = { workspace = true }
+[dev-dependencies]
 tempfile = "=3.27.0"
 testcontainers = { version = "=0.28.0", default-features = false, features = ["blocking", "aws-lc-rs"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }

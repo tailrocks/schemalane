@@ -45,8 +45,11 @@ pub(crate) struct MigrateArgs {
     /// Migration script directory.
     #[arg(short = 'd', long = "migration-dir", env = "MIGRATION_DIR", default_value = DEFAULT_MIGRATION_DIR)]
     pub(crate) migration_dir: PathBuf,
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: Option<String>,
+    /// Trusted UUID of the target ClickHouse server.
+    #[arg(long)]
+    pub(crate) clickhouse_server_uuid: Option<String>,
     #[command(flatten)]
     pub(crate) common: CommonDbArgs,
     #[command(subcommand)]
@@ -75,8 +78,8 @@ fn parse_lock_timeout(value: &str) -> Result<String, String> {
 
 #[derive(Debug, Args)]
 pub(crate) struct CommonDbArgs {
-    #[arg(long, default_value = "public")]
-    pub(crate) schema: String,
+    #[arg(long)]
+    pub(crate) schema: Option<String>,
     #[arg(long, default_value = "flyway_schema_history")]
     pub(crate) history_table: String,
     /// Trust an exact Schemalane history table owned by a superuser, or by a role the
@@ -157,6 +160,9 @@ pub(crate) enum MigrateCommand {
     },
     /// Remove failed history rows so a later migrate can retry them.
     Repair {
+        /// Confirm reconciliation of any applied ClickHouse prefix.
+        #[arg(long)]
+        confirm: Option<String>,
         #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
         format: StatusFormat,
     },
@@ -243,7 +249,7 @@ pub(crate) enum StatusFormat {
 #[derive(Debug, Parser)]
 #[command(styles = HELP_STYLES)]
 pub(crate) struct EmbeddedCli {
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: String,
     #[command(flatten)]
     pub(crate) common: CommonDbArgs,
