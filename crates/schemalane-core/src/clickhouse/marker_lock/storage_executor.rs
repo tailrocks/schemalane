@@ -43,7 +43,7 @@ struct StorageWrite<'sql> {
 
 enum StorageEffect<'sql> {
     Insert,
-    Alter,
+    Alter { requires_merge_tree: bool },
     Truncate,
     Drop,
     Create(PlainCreate<'sql>),
@@ -58,7 +58,7 @@ impl StorageEffect<'_> {
         match self {
             Self::Object(..) => StoragePrivilege::Object,
             Self::Insert => StoragePrivilege::Insert,
-            Self::Alter => StoragePrivilege::Alter,
+            Self::Alter { .. } => StoragePrivilege::Alter,
             Self::Truncate => StoragePrivilege::Truncate,
             Self::Drop => StoragePrivilege::DropTable,
             Self::Create(_) => StoragePrivilege::CreateTable,
@@ -171,7 +171,7 @@ impl<'target> HeldMarker<'target> {
         let shapes = parse_known_write_shapes(source, self.bound.database(), history)?;
         let isolated = shapes.len() == 1;
         let mut projected = HashMap::new();
-        let mut statements = Vec::with_capacity(shapes.len());
+        let mut statements: Vec<StorageWrite<'sql>> = Vec::with_capacity(shapes.len());
         self.require_storage_write_marker(cancel).await?;
         for shape in shapes {
             let ordinal = u32::try_from(shape.ordinal)
@@ -218,16 +218,40 @@ impl<'target> HeldMarker<'target> {
                         backquoted(&alter.table),
                         alter.action
                     );
-                    self.plan_existing(
-                        alter.table,
-                        sql,
-                        StorageEffect::Alter,
-                        &projected,
-                        history,
-                        ordinal,
-                        cancel,
-                    )
-                    .await?
+                    let statement = self
+                        .plan_existing(
+                            alter.table,
+                            sql,
+                            StorageEffect::Alter {
+                                requires_merge_tree: alter.requires_merge_tree,
+                            },
+                            &projected,
+                            history,
+                            ordinal,
+                            cancel,
+                        )
+                        .await?;
+                    if alter.requires_merge_tree {
+                        for target in &statement.targets {
+                            // Plain CREATE emits MergeTree. IF NOT EXISTS can instead reuse
+                            // a live table, possibly renamed later in this file.
+                            if let Some(ProjectedName::Created { index, .. }) =
+                                projected.get(&target.name)
+                            {
+                                let creation = statements
+                                    .get(*index)
+                                    .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
+                                for original in &creation.targets {
+                                    if matches!(original.expected, TargetExpectation::Live(_)) {
+                                        self.require_merge_tree(&original.name).await?;
+                                    }
+                                }
+                            } else {
+                                self.require_merge_tree(&target.name).await?;
+                            }
+                        }
+                    }
+                    statement
                 }
                 OperationShape::Insert(insert) if insert.data == InsertSource::Select => {
                     let sql = insert
@@ -766,7 +790,7 @@ impl<'target> HeldMarker<'target> {
                 self.inspect_object(&change, history, ordinal, true).await?;
             }
             StorageEffect::Insert => {}
-            StorageEffect::Alter | StorageEffect::Truncate => {
+            StorageEffect::Alter { .. } | StorageEffect::Truncate => {
                 super::confirm_idle_history(self, cancel)
                     .await
                     .map_err(|_| StorageWriteError::UnsettledAlter { ordinal })?;
@@ -1060,6 +1084,14 @@ impl<'target> PendingStorageWrites<'target, '_> {
                         name: target.name.clone().into_owned(),
                     });
                 }
+                if matches!(
+                    statement.effect,
+                    StorageEffect::Alter {
+                        requires_merge_tree: true
+                    }
+                ) {
+                    marker.require_merge_tree(&target.name).await?;
+                }
             }
             let post = marker
                 .bound
@@ -1079,7 +1111,7 @@ impl<'target> PendingStorageWrites<'target, '_> {
                         .map_err(|source| StorageWriteError::Settlement { ordinal, source })?;
                     if matches!(
                         statement.effect,
-                        StorageEffect::Alter | StorageEffect::Comment(_)
+                        StorageEffect::Alter { .. } | StorageEffect::Comment(_)
                     ) && matches!(
                         source,
                         MarkerWriteError::Transport(TransportError::Timeout)
