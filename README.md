@@ -534,7 +534,8 @@ schemalane migrate --migration-dir ./sql --clickhouse-server-uuid "$SERVER_UUID"
 
 Only literal loopback addresses allow `clickhouse+http://`. Supply versioned
 SQL files directly. The current executor supports simple MergeTree tables,
-literal inserts, table comments, drops and same-file renames. It rejects
+literal and SELECT inserts, individual ALTER actions, table comments, drops,
+truncation, renames and exchanges. It rejects
 unsupported statement shapes before recording the file as started.
 
 A failed file keeps its unsuccessful history row. Inspect the database and

@@ -22,6 +22,7 @@ use crate::clickhouse::{
     insert_policy::{InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError},
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
+    rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
     response::ResponseError,
     transport::{StorageObservation, StoragePrivilege, TransportError},
@@ -47,6 +48,7 @@ enum StorageEffect<'sql> {
     Create(PlainCreate<'sql>),
     Comment(String),
     Rename,
+    LiveMove(HashMap<String, Option<ProtocolUuid>>),
 }
 
 impl StorageEffect<'_> {
@@ -58,7 +60,7 @@ impl StorageEffect<'_> {
             Self::Drop => StoragePrivilege::DropTable,
             Self::Create(_) => StoragePrivilege::CreateTable,
             Self::Comment(_) => StoragePrivilege::AlterComment,
-            Self::Rename => StoragePrivilege::RenameSource,
+            Self::Rename | Self::LiveMove(_) => StoragePrivilege::RenameSource,
         }
     }
 }
@@ -163,6 +165,7 @@ impl<'target> HeldMarker<'target> {
             return Err(StorageWriteError::Checksum);
         }
         let shapes = parse_known_write_shapes(source, self.bound.database(), history)?;
+        let isolated = shapes.len() == 1;
         let mut projected = HashMap::new();
         let mut statements = Vec::with_capacity(shapes.len());
         self.require_storage_write_marker(cancel).await?;
@@ -261,6 +264,10 @@ impl<'target> HeldMarker<'target> {
                     )
                     .await?
                 }
+                OperationShape::Move(moves) if isolated => {
+                    self.plan_live_move(&moves, history, ordinal, cancel)
+                        .await?
+                }
                 OperationShape::Move(moves) => {
                     self.plan_created_rename(moves, &mut projected, history, ordinal, cancel)
                         .await?
@@ -322,20 +329,35 @@ impl<'target> HeldMarker<'target> {
         let privilege = StoragePrivilege::CreateTable;
         self.require_storage_write_access(&create.table, ordinal, privilege, cancel)
             .await?;
-        let vacant = match projected.get(&create.table) {
-            Some(ProjectedName::Vacant) => true,
-            Some(ProjectedName::Created { .. }) => false,
-            None => self
+        let expected = match projected.get(&create.table) {
+            Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
+            Some(ProjectedName::Created { .. }) => {
+                return Err(StorageWriteError::TargetChanged {
+                    ordinal,
+                    name: create.table.into_owned(),
+                });
+            }
+            None => match self
                 .observe_write_target(&create.table, history, ordinal, privilege, cancel)
                 .await?
-                .is_none(),
+            {
+                None => TargetExpectation::Vacant,
+                Some(target)
+                    if create.if_not_exists
+                        && target.order.as_ref().is_some_and(|order| {
+                            create.confirms_layout(&target.columns, order)
+                        }) =>
+                {
+                    TargetExpectation::Live(target)
+                }
+                Some(_) => {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: create.table.into_owned(),
+                    });
+                }
+            },
         };
-        if !vacant {
-            return Err(StorageWriteError::TargetChanged {
-                ordinal,
-                name: create.table.into_owned(),
-            });
-        }
         projected.insert(
             create.table.clone(),
             ProjectedName::Created {
@@ -349,9 +371,107 @@ impl<'target> HeldMarker<'target> {
             sql,
             targets: vec![ExpectedStorageTarget {
                 name: create.table.clone(),
-                expected: TargetExpectation::Vacant,
+                expected,
             }],
             effect: StorageEffect::Create(create),
+        })
+    }
+
+    async fn plan_live_move<'sql>(
+        &mut self,
+        moves: &[TableMove<'sql>],
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let mut names = HashMap::new();
+        let mut identities = HashMap::new();
+        let mut targets = Vec::new();
+        let mut pairs = Vec::new();
+        let database = backquoted(self.bound.database());
+        let exchange = moves
+            .first()
+            .is_some_and(|pair| pair.operation == MoveOperation::Exchange);
+        for pair in moves {
+            for (name, privilege) in [
+                (&pair.source, StoragePrivilege::RenameSource),
+                (&pair.destination, StoragePrivilege::RenameDestination),
+            ] {
+                self.require_storage_write_access(name, ordinal, privilege, cancel)
+                    .await?;
+                if exchange {
+                    self.require_storage_write_access(
+                        name,
+                        ordinal,
+                        StoragePrivilege::RenameSource,
+                        cancel,
+                    )
+                    .await?;
+                    self.require_storage_write_access(
+                        name,
+                        ordinal,
+                        StoragePrivilege::RenameDestination,
+                        cancel,
+                    )
+                    .await?;
+                }
+                if names.contains_key(name.as_ref()) {
+                    continue;
+                }
+                let observed = self
+                    .observe_write_target(
+                        name,
+                        history,
+                        ordinal,
+                        StoragePrivilege::RenameSource,
+                        cancel,
+                    )
+                    .await?;
+                let state = match &observed {
+                    None => CatalogMoveName::Vacant,
+                    Some(target) if target.order.is_some() => {
+                        identities.insert(name.as_ref(), target.uuid.clone());
+                        CatalogMoveName::Eligible
+                    }
+                    Some(_) => CatalogMoveName::Blocked,
+                };
+                names.insert(name.as_ref(), state);
+                targets.push(ExpectedStorageTarget {
+                    name: name.clone(),
+                    expected: observed.map_or(TargetExpectation::Vacant, TargetExpectation::Live),
+                });
+            }
+            let guard = if pair.operation == MoveOperation::RenameIfExists {
+                "IF EXISTS "
+            } else {
+                ""
+            };
+            let operator = if exchange { "AND" } else { "TO" };
+            pairs.push(format!(
+                "{guard}{database}.{} {operator} {database}.{}",
+                backquoted(&pair.source),
+                backquoted(&pair.destination)
+            ));
+        }
+        let expected = predict_move_names(moves, &names)?
+            .into_iter()
+            .map(|(name, source)| {
+                (
+                    name.to_owned(),
+                    source.and_then(|key| identities.get(key)).cloned(),
+                )
+            })
+            .collect();
+        let operation = if exchange {
+            "EXCHANGE TABLES"
+        } else {
+            "RENAME TABLE"
+        };
+        Ok(StorageWrite {
+            ordinal,
+            sql: format!("{operation} {}", pairs.join(", ")),
+            targets,
+            effect: StorageEffect::LiveMove(expected),
         })
     }
 
@@ -657,6 +777,16 @@ impl<'target> HeldMarker<'target> {
                     }
                 }
             }
+            StorageEffect::LiveMove(expected) => {
+                for (name, uuid) in expected {
+                    let current = self
+                        .observe_write_target(&name, history, ordinal, privilege, cancel)
+                        .await?;
+                    if current.map(|target| target.uuid) != uuid {
+                        return Err(StorageWriteError::TargetChanged { ordinal, name });
+                    }
+                }
+            }
             StorageEffect::Rename => {
                 let [source, destination] = statement.targets.as_slice() else {
                     return Err(StorageWriteError::Unsupported(ordinal as usize));
@@ -903,6 +1033,8 @@ impl<'target> PendingStorageWrites<'target, '_> {
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::clickhouse) enum StorageWriteError {
+    #[error(transparent)]
+    Move(#[from] MoveCatalogError),
     #[error("the supplied ClickHouse migration checksum differs from the staged file")]
     Checksum,
     #[error(transparent)]
