@@ -1,3 +1,7 @@
+mod sources;
+
+pub(super) use sources::read_sources;
+
 use std::fmt;
 use std::{borrow::Cow, collections::HashSet};
 
@@ -798,11 +802,7 @@ impl InsertPrefix<'_> {
         let query = &self.sql[self.data_offset..];
         let mut lexer = Scanner::new(query);
         while let Some(token) = lexer.next_token()? {
-            if token.kind == TokenKind::Word
-                && ["SETTINGS", "CLUSTER", "FORMAT", "OUTFILE", "INFILE"]
-                    .iter()
-                    .any(|word| is_keyword(query, &token, word))
-            {
+            if sources::forbidden_clause(query, &token) {
                 return Err(InsertPrefixError::Unsupported(
                     self.data_offset + token.range.start,
                 ));
