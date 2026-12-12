@@ -10,6 +10,7 @@ mod insert_policy;
 mod literal_insert_layout;
 mod marker_catalog;
 mod marker_lock;
+mod object_policy;
 mod policy;
 mod read_only;
 mod reconciliation;

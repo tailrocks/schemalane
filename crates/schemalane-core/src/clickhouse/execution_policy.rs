@@ -17,6 +17,7 @@ pub(super) struct StatementShape<'sql> {
 }
 
 pub(super) enum OperationShape<'sql> {
+    Object(super::object_policy::ObjectChange),
     Insert(InsertPrefix<'sql>),
     Create(PlainCreate<'sql>),
     Comment(TableComment<'sql>),
@@ -140,9 +141,15 @@ pub(super) fn parse_known_write_shapes<'sql>(
                 }
                 StatementFamily::CreateDictionary
                 | StatementFamily::CreateMaterializedView
-                | StatementFamily::CreateView => {
-                    return Err(ShapeError::Unsupported { ordinal, offset });
-                }
+                | StatementFamily::CreateView => OperationShape::Object(
+                    super::object_policy::ObjectChange::parse(
+                        sql,
+                        classified.family,
+                        database,
+                        history,
+                    )
+                    .ok_or(ShapeError::Unsupported { ordinal, offset })?,
+                ),
             };
             Ok(StatementShape {
                 ordinal,

@@ -26,6 +26,7 @@ pub(in crate::clickhouse) enum StorageObservation {
 
 #[derive(Clone, Copy)]
 pub(in crate::clickhouse) enum StoragePrivilege {
+    Object,
     Insert,
     DropTable,
     CreateTable,
@@ -203,6 +204,7 @@ impl<'target> BoundTransport<'target> {
     ) -> Result<(), TransportError> {
         let qualified = format!("{}.{}", backquoted(self.database()), backquoted(target));
         let sql = match privilege {
+            StoragePrivilege::Object => return Err(TransportError::WriteCatalogTarget),
             StoragePrivilege::Insert => format!("CHECK GRANT INSERT ON {qualified}"),
             StoragePrivilege::DropTable => format!("CHECK GRANT DROP TABLE ON {qualified}"),
             StoragePrivilege::RenameSource => {

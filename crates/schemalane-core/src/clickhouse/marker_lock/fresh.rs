@@ -18,16 +18,16 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
-struct Object {
-    database: String,
-    name: String,
-    engine: String,
-    identity: String,
-    definition: String,
-    dependencies_database: Vec<String>,
-    dependencies_table: Vec<String>,
-    loading_dependencies_database: Vec<String>,
-    loading_dependencies_table: Vec<String>,
+pub(super) struct Object {
+    pub(super) database: String,
+    pub(super) name: String,
+    pub(super) engine: String,
+    pub(super) identity: String,
+    pub(super) definition: String,
+    pub(super) dependencies_database: Vec<String>,
+    pub(super) dependencies_table: Vec<String>,
+    pub(super) loading_dependencies_database: Vec<String>,
+    pub(super) loading_dependencies_table: Vec<String>,
 }
 
 fn unsafe_catalog() -> SchemalaneError {
@@ -81,7 +81,10 @@ fn drop_order(
             continue;
         }
         if !is_local_storage_engine(&item.engine)
-            && !matches!(item.engine.as_str(), "View" | "Dictionary")
+            && !matches!(
+                item.engine.as_str(),
+                "View" | "Dictionary" | "MaterializedView"
+            )
         {
             return Err(unsafe_catalog());
         }
@@ -131,14 +134,14 @@ impl Object {
     fn kind(&self) -> &'static str {
         match self.engine.as_str() {
             "Dictionary" => "DICTIONARY",
-            "View" => "VIEW",
+            "View" | "MaterializedView" => "VIEW",
             _ => "TABLE",
         }
     }
 }
 
 impl HeldMarker<'_> {
-    async fn fresh_catalog(&mut self) -> Result<Vec<Object>, SchemalaneError> {
+    pub(super) async fn fresh_catalog(&mut self) -> Result<Vec<Object>, SchemalaneError> {
         self.bound
             .require_no_system_row_policies(0)
             .await
@@ -169,7 +172,7 @@ impl HeldMarker<'_> {
             )
             .map_err(failed)
     }
-    async fn check_grant(&mut self, sql: &str) -> Result<(), SchemalaneError> {
+    pub(super) async fn check_grant(&mut self, sql: &str) -> Result<(), SchemalaneError> {
         #[derive(Deserialize)]
         struct Grant {
             result: u8,
@@ -210,6 +213,24 @@ impl HeldMarker<'_> {
         confirm_idle_history(self, cancel).await.map_err(failed)?;
         self.check_grant("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*")
             .await?;
+        for object in self
+            .fresh_catalog()
+            .await?
+            .iter()
+            .filter(|object| {
+                object.database == self.bound.database() && object.engine == "MaterializedView"
+            })
+            .map(|object| object.definition.clone())
+            .collect::<Vec<_>>()
+        {
+            let target = crate::clickhouse::object_policy::read_view_destination(
+                &object,
+                self.bound.database(),
+                &config.history,
+            )
+            .ok_or_else(unsafe_catalog)?;
+            self.check_destinations(&target, &config.history, 0).await?;
+        }
         let plan = drop_order(
             self.fresh_catalog().await?,
             self.bound.database(),

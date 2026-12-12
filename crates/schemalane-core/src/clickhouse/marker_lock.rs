@@ -1,5 +1,6 @@
 mod alter_outcome;
 mod fresh;
+mod objects;
 pub(super) use fresh::run_fresh;
 mod history_initialization;
 mod repair;
