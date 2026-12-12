@@ -8,6 +8,7 @@ use super::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObjectKind {
+    Table(&'static str),
     View,
     MaterializedView,
     Dictionary,
@@ -16,6 +17,7 @@ pub(super) enum ObjectKind {
 impl ObjectKind {
     pub(super) fn engine(self) -> &'static str {
         match self {
+            Self::Table(engine) => engine,
             Self::View => "View",
             Self::MaterializedView => "MaterializedView",
             Self::Dictionary => "Dictionary",
@@ -24,6 +26,7 @@ impl ObjectKind {
 
     pub(super) fn grant(self) -> &'static str {
         match self {
+            Self::Table(_) => "TABLE",
             Self::View | Self::MaterializedView => "VIEW",
             Self::Dictionary => "DICTIONARY",
         }
@@ -206,5 +209,149 @@ impl ObjectChange {
             DropOperation::View
         };
         operation.accepts_catalog_kind(kind)
+    }
+}
+
+impl ObjectChange {
+    pub(super) fn storage(sql: &str, database: &str, history: &str) -> Option<Self> {
+        use super::{
+            history_definition::history_column_names,
+            sql_name::{identifier, is_symbol},
+            transport::local_engine,
+        };
+        let mut lexer = Scanner::new(sql);
+        for keyword in ["CREATE", "TABLE"] {
+            if !is_keyword(sql, &lexer.next_token().ok()??, keyword) {
+                return None;
+            }
+        }
+        let mut target = lexer.next_token().ok()??;
+        let guarded = is_keyword(sql, &target, "IF");
+        if guarded {
+            for keyword in ["NOT", "EXISTS"] {
+                if !is_keyword(sql, &lexer.next_token().ok()??, keyword) {
+                    return None;
+                }
+            }
+            target = lexer.next_token().ok()??;
+        }
+        let object = read_local_table(sql, &mut lexer, target, database, history).ok()?;
+        let opening = object.tail?;
+        if !is_symbol(sql, &opening, "(") {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut engine = None;
+        let mut names = std::collections::HashSet::new();
+        let mut column_start = true;
+        while let Some(token) = lexer.next_token().ok()? {
+            if token.kind == TokenKind::Separator
+                || [
+                    "CLUSTER", "OUTFILE", "INFILE", "FUNCTION", "POPULATE", "REFRESH", "FORMAT",
+                ]
+                .iter()
+                .any(|word| is_keyword(sql, &token, word))
+            {
+                return None;
+            }
+            if column_start {
+                let name = identifier(sql, &token).ok()?;
+                if !["INDEX", "CONSTRAINT", "PROJECTION"]
+                    .iter()
+                    .any(|word| name.eq_ignore_ascii_case(word))
+                    && !names.insert(name)
+                {
+                    return None;
+                }
+                column_start = false;
+            }
+            if is_symbol(sql, &token, "(") {
+                depth += 1;
+                continue;
+            }
+            if is_symbol(sql, &token, ")") {
+                depth = depth.checked_sub(1)?;
+                continue;
+            }
+            if is_symbol(sql, &token, ",") && depth == 1 && engine.is_none() {
+                column_start = true;
+            }
+            if is_keyword(sql, &token, "ENGINE") {
+                if depth != 0 || engine.is_some() {
+                    return None;
+                }
+                let mut next = lexer.next_token().ok()??;
+                if is_symbol(sql, &next, "=") {
+                    next = lexer.next_token().ok()??;
+                }
+                if next.kind != TokenKind::Word {
+                    return None;
+                }
+                engine = Some(local_engine(&sql[next.range])?);
+            } else if is_keyword(sql, &token, "SETTINGS") {
+                if depth != 0 || engine.is_none() {
+                    return None;
+                }
+                loop {
+                    let setting = lexer.next_token().ok()??;
+                    if ![
+                        "index_granularity",
+                        "number_of_free_entries_in_pool_to_execute_mutation",
+                        "non_replicated_deduplication_window",
+                        "fsync_after_insert",
+                        "fsync_part_directory",
+                        "min_rows_to_fsync_after_merge",
+                    ]
+                    .iter()
+                    .any(|word| is_keyword(sql, &setting, word))
+                    {
+                        return None;
+                    }
+                    if !is_symbol(sql, &lexer.next_token().ok()??, "=") {
+                        return None;
+                    }
+                    let value = lexer.next_token().ok()??;
+                    if value.kind != TokenKind::Number || sql[value.range].parse::<u64>().is_err() {
+                        return None;
+                    }
+                    let Some(separator) = lexer.next_token().ok()? else {
+                        break;
+                    };
+                    if !is_symbol(sql, &separator, ",") {
+                        return None;
+                    }
+                }
+                break;
+            } else if depth == 0
+                && ["AS", "SELECT", "EMPTY", "UUID"]
+                    .iter()
+                    .any(|word| is_keyword(sql, &token, word))
+            {
+                return None;
+            }
+        }
+        if depth != 0
+            || names.is_empty()
+            || history_column_names()
+                .iter()
+                .all(|name| names.contains(*name))
+        {
+            return None;
+        }
+        let guard = if guarded { "IF NOT EXISTS " } else { "" };
+        let sql = format!(
+            "CREATE TABLE {guard}{}.{} {}",
+            backquoted(database),
+            backquoted(&object.name),
+            &sql[opening.range.start..]
+        );
+        Some(Self {
+            kind: ObjectKind::Table(engine.unwrap_or("MergeTree")),
+            name: object.name.into_owned(),
+            create: true,
+            guarded,
+            sql,
+            destination: None,
+        })
     }
 }

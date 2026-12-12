@@ -45,21 +45,25 @@ struct StorageCatalogRow {
     dependencies_table: Vec<String>,
 }
 
+pub(in crate::clickhouse) fn local_engine(engine: &str) -> Option<&'static str> {
+    [
+        "MergeTree",
+        "ReplacingMergeTree",
+        "SummingMergeTree",
+        "AggregatingMergeTree",
+        "CollapsingMergeTree",
+        "VersionedCollapsingMergeTree",
+        "Log",
+        "TinyLog",
+        "StripeLog",
+        "Memory",
+        "Null",
+    ]
+    .into_iter()
+    .find(|candidate| *candidate == engine)
+}
 pub(in crate::clickhouse) fn is_local_storage_engine(engine: &str) -> bool {
-    matches!(
-        engine,
-        "MergeTree"
-            | "ReplacingMergeTree"
-            | "SummingMergeTree"
-            | "AggregatingMergeTree"
-            | "CollapsingMergeTree"
-            | "VersionedCollapsingMergeTree"
-            | "Log"
-            | "TinyLog"
-            | "StripeLog"
-            | "Memory"
-            | "Null"
-    )
+    local_engine(engine).is_some()
 }
 
 impl<'target> BoundTransport<'target> {

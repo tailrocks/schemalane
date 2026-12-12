@@ -109,6 +109,14 @@ pub(super) fn parse_known_write_shapes<'sql>(
                         },
                     )?)
                 }
+                StatementFamily::CreateTable
+                    if isolated
+                        && check_plain_create(sql, database, history).is_err()
+                        && let Some(change) =
+                            super::object_policy::ObjectChange::storage(sql, database, history) =>
+                {
+                    OperationShape::Object(change)
+                }
                 StatementFamily::CreateTable => {
                     OperationShape::Create(check_plain_create(sql, database, history).map_err(
                         |source| ShapeError::Create {
