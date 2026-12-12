@@ -10,6 +10,7 @@ use super::{
 
 pub(super) struct PlainCreate<'sql> {
     pub(super) table: Cow<'sql, str>,
+    pub(super) if_not_exists: bool,
     columns: Vec<CreateColumn<'sql>>,
     order: Option<String>,
 }
@@ -31,8 +32,13 @@ impl PlainCreate<'_> {
             .order
             .as_deref()
             .map_or_else(|| "tuple()".into(), backquoted);
+        let guard = if self.if_not_exists {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
         format!(
-            "CREATE TABLE {}.{} ({columns}) ENGINE = MergeTree ORDER BY {order}",
+            "CREATE TABLE {guard}{}.{} ({columns}) ENGINE = MergeTree ORDER BY {order}",
             backquoted(database),
             backquoted(&self.table),
         )
@@ -82,7 +88,13 @@ pub(super) fn check_plain_create<'sql>(
     for keyword in ["CREATE", "TABLE"] {
         require_keyword(sql, &mut lexer, keyword)?;
     }
-    let target = next(&mut lexer, sql.len())?;
+    let mut target = next(&mut lexer, sql.len())?;
+    let if_not_exists = is_keyword(sql, &target, "IF");
+    if if_not_exists {
+        require_keyword(sql, &mut lexer, "NOT")?;
+        require_keyword(sql, &mut lexer, "EXISTS")?;
+        target = next(&mut lexer, sql.len())?;
+    }
     let LocalTable { name: table, tail } =
         read_local_table(sql, &mut lexer, target, database, history)?;
     let opening = tail.ok_or(CreateError::Unsupported(sql.len()))?;
@@ -148,6 +160,7 @@ pub(super) fn check_plain_create<'sql>(
         Some(name.into_owned())
     };
     Ok(PlainCreate {
+        if_not_exists,
         table,
         columns,
         order,
@@ -177,6 +190,16 @@ fn read_column_type(sql: &str, lexer: &mut Scanner<'_>) -> Result<String, Create
                 | "UInt32"
                 | "UInt64"
                 | "UInt128"
+                | "UInt256"
+                | "Int256"
+                | "Float32"
+                | "Float64"
+                | "UUID"
+                | "Date"
+                | "Date32"
+                | "DateTime"
+                | "IPv4"
+                | "IPv6"
                 | "String"
                 | "Bool"
         )
