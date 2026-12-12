@@ -4,7 +4,7 @@ use super::{
     },
     create_policy::{CreateError, PlainCreate, check_plain_create},
     drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
-    insert_policy::{InsertPrefix, InsertPrefixError, check_insert_boundaries},
+    insert_policy::{InsertPrefix, InsertPrefixError, InsertSource, check_insert_boundaries, read_sources},
     policy::{FamilyError, StatementFamily, classify_families},
     rename_policy::{RenameSyntaxError, TableMove, check_rename_syntax},
 };
@@ -159,6 +159,16 @@ pub(super) fn parse_known_write_shapes<'sql>(
                     .ok_or(ShapeError::Unsupported { ordinal, offset })?,
                 ),
             };
+            let reads_query = matches!(
+                classified.family,
+                StatementFamily::CreateView | StatementFamily::CreateMaterializedView
+            ) || matches!(
+                &operation,
+                OperationShape::Insert(insert) if insert.data == InsertSource::Select
+            );
+            if reads_query && read_sources(sql, database, history).is_none() {
+                return Err(ShapeError::Unsupported { ordinal, offset });
+            }
             Ok(StatementShape {
                 ordinal,
                 offset,
