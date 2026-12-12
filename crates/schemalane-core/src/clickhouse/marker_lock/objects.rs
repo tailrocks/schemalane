@@ -1,10 +1,10 @@
-use super::{HeldMarker, ProtocolUuid, backquoted};
+use super::{HeldMarker, ProtocolUuid, backquoted, fresh::Object};
 use crate::{
     SchemalaneError,
     clickhouse::{
         failed,
         object_policy::{ObjectChange, read_view_destination},
-        transport::{StorageObservation, StoragePrivilege},
+        transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +22,28 @@ pub(super) struct ObjectEvidence {
 }
 
 impl HeldMarker<'_> {
+    async fn catalog_object(&mut self, name: &str) -> Result<Option<Object>, SchemalaneError> {
+        let catalog = self.fresh_catalog().await?;
+        let database = self.bound.database();
+        let mut matches = catalog
+            .into_iter()
+            .filter(|object| object.database == database && object.name == name);
+        let observed = matches.next();
+        if matches.next().is_some() {
+            return Err(unsupported());
+        }
+        Ok(observed)
+    }
+
+    pub(super) async fn require_merge_tree(&mut self, name: &str) -> Result<(), SchemalaneError> {
+        let object = self.catalog_object(name).await?.ok_or_else(unsupported)?;
+        if !is_local_storage_engine(&object.engine) || !object.engine.ends_with("MergeTree") {
+            return Err(unsupported());
+        }
+        ProtocolUuid::parse(&object.identity).map_err(failed)?;
+        Ok(())
+    }
+
     pub(super) async fn inspect_object(
         &mut self,
         change: &ObjectChange,
@@ -54,16 +76,7 @@ impl HeldMarker<'_> {
         {
             return Err(unsupported());
         }
-        let mut catalog = self
-            .fresh_catalog()
-            .await?
-            .into_iter()
-            .filter(|object| object.database == database && object.name == change.name);
-        let observed = catalog.next();
-        if catalog.next().is_some() {
-            return Err(unsupported());
-        }
-        let identity = if let Some(object) = observed {
+        let identity = if let Some(object) = self.catalog_object(&change.name).await? {
             if !change.matches_engine(&object.engine)
                 || (after && !change.create)
                 || (!after && change.create && !change.guarded)
@@ -167,7 +180,8 @@ impl HeldMarker<'_> {
                 }
                 let next = read_view_destination(&view.definition, &database, history)
                     .ok_or_else(unsupported)?;
-                result.insert(view_name.clone(), view.identity.clone());
+                let identity = ProtocolUuid::parse(&view.identity).map_err(failed)?;
+                result.insert(view_name.clone(), identity.as_str().to_owned());
                 work.push(next);
             }
         }
