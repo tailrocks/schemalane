@@ -1,3 +1,4 @@
+mod alter_outcome;
 mod fresh;
 pub(super) use fresh::run_fresh;
 mod history_initialization;

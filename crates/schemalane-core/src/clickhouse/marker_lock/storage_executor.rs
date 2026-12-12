@@ -1018,7 +1018,35 @@ impl<'target> PendingStorageWrites<'target, '_> {
                         .cancel_and_observe_empty_work(&work_id, ordinal)
                         .await
                         .map_err(|source| StorageWriteError::Settlement { ordinal, source })?;
-                    return Err(StorageWriteError::Write { ordinal, source });
+                    if matches!(
+                        statement.effect,
+                        StorageEffect::Alter | StorageEffect::Comment(_)
+                    ) && matches!(
+                        source,
+                        MarkerWriteError::Transport(TransportError::Timeout)
+                            | MarkerWriteError::Cancelled
+                    ) {
+                        let outcome = marker
+                            .alter_outcome(&work_id, ordinal)
+                            .await
+                            .map_err(|source| StorageWriteError::Settlement { ordinal, source })?;
+                        match outcome {
+                            super::alter_outcome::AlterOutcome::Complete
+                                if !cancel.is_cancelled() => {}
+                            super::alter_outcome::AlterOutcome::Complete => {
+                                return Err(StorageWriteError::Cancelled);
+                            }
+                            super::alter_outcome::AlterOutcome::Uncertain(details) => {
+                                return Err(StorageWriteError::AlterOutcome {
+                                    ordinal,
+                                    work_id,
+                                    details,
+                                });
+                            }
+                        }
+                    } else {
+                        return Err(StorageWriteError::Write { ordinal, source });
+                    }
                 }
             }
             marker
@@ -1033,6 +1061,14 @@ impl<'target> PendingStorageWrites<'target, '_> {
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::clickhouse) enum StorageWriteError {
+    #[error(
+        "ClickHouse ALTER statement {ordinal} ({work_id}): {details}. Marker retained for reconciliation"
+    )]
+    AlterOutcome {
+        ordinal: u32,
+        work_id: String,
+        details: String,
+    },
     #[error(transparent)]
     Move(#[from] MoveCatalogError),
     #[error("the supplied ClickHouse migration checksum differs from the staged file")]

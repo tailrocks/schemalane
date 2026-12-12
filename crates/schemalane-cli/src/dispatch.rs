@@ -152,12 +152,30 @@ async fn run_clickhouse(
     migrator: &schemalane_core::ClickHouseMigrator,
     command: MigrateCommand,
 ) -> Result<(), SchemalaneError> {
+    let cancel = schemalane_core::CancelToken::new();
+    let operation = execute_clickhouse(migrator, command, cancel.clone());
+    tokio::pin!(operation);
+    tokio::select! {
+        result=&mut operation=>result,
+        signal=tokio::signal::ctrl_c()=>{
+            cancel.cancel();
+            let result=operation.await;
+            signal?;
+            result
+        }
+    }
+}
+
+async fn execute_clickhouse(
+    migrator: &schemalane_core::ClickHouseMigrator,
+    command: MigrateCommand,
+    cancel: schemalane_core::CancelToken,
+) -> Result<(), SchemalaneError> {
     use crate::{
         args::StatusFormat,
         render::{print_status_overview, print_status_table, sanitize_terminal},
     };
-    use schemalane_core::{CancelToken, should_fail_on_pending};
-    let cancel = CancelToken::new();
+    use schemalane_core::should_fail_on_pending;
     match command {
         MigrateCommand::Fresh { confirm, deferral } if !deferral.defer => {
             use std::io::IsTerminal;
