@@ -140,18 +140,25 @@ pub(in crate::clickhouse::marker_lock) async fn apply_under_marker<'sql>(
             return Err(release_after_read_only_failure(marker, failure, cancel).await);
         }
     };
-    let durable = marker
+    let mut durable = marker
         .reassert_history_durability(history, &before, cancel)
         .await
         .map_err(StorageWriteError::Durability)?;
-    let pending = durable
-        .record_pending_after(
-            first.history_entry(installed_by, installed_on_ms),
-            Some(&snapshot),
-            cancel,
-        )
-        .await
-        .map_err(StorageWriteError::Pending)?;
+    let pending = if snapshot.sole_trailing_failure().is_some() {
+        durable.resume_file(&snapshot, first, cancel).await?
+    } else {
+        durable
+            .stamp_file(&snapshot, first, installed_by, installed_on_ms, cancel)
+            .await?;
+        durable
+            .record_pending_after(
+                first.history_entry(installed_by, installed_on_ms),
+                Some(&snapshot),
+                cancel,
+            )
+            .await
+            .map_err(StorageWriteError::Pending)?
+    };
     let pending = PendingStorageWrites {
         pending,
         statements,
@@ -206,6 +213,16 @@ async fn apply_remaining_files(
             }
         };
         let start = Instant::now();
+        completed
+            .durable
+            .stamp_file(
+                &completed.snapshot,
+                next,
+                installed_by,
+                installed_on_ms,
+                cancel,
+            )
+            .await?;
         let pending = completed
             .begin_planned_next_migration(statements, entry, cancel)
             .await?;
@@ -247,7 +264,23 @@ async fn stage_first_file<'sql>(
     let rows = snapshot
         .as_ref()
         .map_or_else(|| &[][..], HistorySnapshot::rows);
-    let selected = select_pending_files(files, migrations, rows)?;
+    let selected = if let Some(snapshot) = &snapshot
+        && let Some(failed_row) = snapshot.sole_trailing_failure()
+    {
+        let prior = &rows[..rows.len() - 1];
+        let pending = select_pending_files(files, migrations, prior)?;
+        if !pending
+            .first()
+            .map(|file| file.can_replay(snapshot))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Err(SchemalaneError::FailedHistory(failed_row.script.clone()).into());
+        }
+        pending
+    } else {
+        select_pending_files(files, migrations, rows)?
+    };
     let statements = if let Some(first) = selected.first() {
         let entry = first.history_entry(installed_by, installed_on_ms);
         marker

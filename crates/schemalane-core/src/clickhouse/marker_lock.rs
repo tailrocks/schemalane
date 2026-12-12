@@ -2,13 +2,14 @@ mod fresh;
 pub(super) use fresh::run_fresh;
 mod history_initialization;
 mod repair;
+mod replay;
 mod storage_executor;
 
 pub(super) use history_initialization::HistoryInitializationError;
-pub(super) use repair::{
-    RepairConfirmation, RepairError, RepairFileAudit, RepairRepeatRisk, run_history_repair,
-};
-pub(super) use storage_executor::{StorageUpError, StorageWriteError, run_storage_up};
+pub(super) use repair::{RepairConfirmation, RepairFileAudit, run_history_repair};
+#[cfg(test)]
+pub(super) use storage_executor::StorageWriteError;
+pub(super) use storage_executor::{StorageUpError, run_storage_up};
 
 use std::pin::pin;
 

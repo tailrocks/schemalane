@@ -70,6 +70,7 @@ pub(super) enum HistoryDefinitionError {
 }
 
 pub(super) struct PersistedHistoryDefinition {
+    comment: Option<String>,
     table_uuid: ProtocolUuid,
 }
 
@@ -117,7 +118,7 @@ impl LiveHistoryColumn {
 
 pub(super) struct VerifiedHistoryTable(PersistedHistoryDefinition);
 
-pub(super) struct VerifiedHistoryLayout(ProtocolUuid);
+pub(super) struct VerifiedHistoryLayout(ProtocolUuid, pub(super) Option<String>);
 
 impl PersistedHistoryDefinition {
     pub(super) fn verify_live_table(
@@ -168,7 +169,7 @@ impl VerifiedHistoryTable {
                 return Err(HistoryDefinitionError::Columns);
             }
         }
-        Ok(VerifiedHistoryLayout(self.0.table_uuid))
+        Ok(VerifiedHistoryLayout(self.0.table_uuid, self.0.comment))
     }
 }
 
@@ -263,7 +264,16 @@ pub(super) fn parse_history_definition(
         return Err(HistoryDefinitionError::Settings);
     };
     check_settings(rest).ok_or(HistoryDefinitionError::Settings)?;
-    Ok(PersistedHistoryDefinition { table_uuid })
+    let comment = match tokens.as_slice() {
+        [.., (Word, "COMMENT"), (StringLiteral, text)] => {
+            Some(text.trim_matches(char::from(39)).to_owned())
+        }
+        _ => None,
+    };
+    Ok(PersistedHistoryDefinition {
+        table_uuid,
+        comment,
+    })
 }
 
 fn after_rank_key<'a, 'sql>(tokens: &'a [Lexeme<'sql>]) -> Option<&'a [Lexeme<'sql>]> {

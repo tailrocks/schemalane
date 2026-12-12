@@ -235,6 +235,9 @@ impl HistorySnapshot {
         self.layout.table_uuid()
     }
 
+    pub(super) fn comment(&self) -> Option<&str> {
+        self.layout.1.as_deref()
+    }
     pub(super) fn rows(&self) -> &[HistoryRecord] {
         &self.rows
     }

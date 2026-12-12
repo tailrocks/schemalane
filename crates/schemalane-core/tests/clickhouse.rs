@@ -154,3 +154,27 @@ fn clickhouse_started_migration_is_refused() -> Result {
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 1);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_repeat_safe_reuses_the_failed_rank() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V3__metadata.sql",
+        "-- schemalane: repeat-safe\nALTER TABLE events MODIFY COMMENT 'event ids';",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    let migrator = fixture.migrator()?;
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.sql("ALTER TABLE flyway_schema_history UPDATE success = false WHERE installed_rank = 3 SETTINGS mutations_sync = 1")?;
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 1);
+    assert_eq!(
+        fixture.sql(
+            "SELECT installed_rank FROM flyway_schema_history WHERE success ORDER BY installed_rank"
+        )?,
+        "1\n2\n3"
+    );
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);
+    Ok(())
+}
