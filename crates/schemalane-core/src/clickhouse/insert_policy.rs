@@ -791,3 +791,37 @@ fn literal_values_are_checked_against_exact_native_column_types() {
         Err(LiteralTypeError::Columns)
     ));
 }
+
+impl InsertPrefix<'_> {
+    pub(super) fn select_sql(&self, database: &str) -> Result<String, InsertPrefixError> {
+        use super::marker_catalog::backquoted;
+        let query = &self.sql[self.data_offset..];
+        let mut lexer = Scanner::new(query);
+        while let Some(token) = lexer.next_token()? {
+            if token.kind == TokenKind::Word
+                && ["SETTINGS", "CLUSTER", "FORMAT", "OUTFILE", "INFILE"]
+                    .iter()
+                    .any(|word| is_keyword(query, &token, word))
+            {
+                return Err(InsertPrefixError::Unsupported(
+                    self.data_offset + token.range.start,
+                ));
+            }
+        }
+        let columns = self.columns.as_ref().map_or_else(String::new, |columns| {
+            format!(
+                " ({})",
+                columns
+                    .iter()
+                    .map(|name| backquoted(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        Ok(format!(
+            "INSERT INTO {}.{}{columns} {query}",
+            backquoted(database),
+            backquoted(&self.table)
+        ))
+    }
+}

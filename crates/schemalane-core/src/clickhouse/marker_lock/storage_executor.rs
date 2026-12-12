@@ -19,7 +19,7 @@ use crate::clickhouse::{
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
     history_definition::LiveHistoryColumn,
-    insert_policy::{InsertPrefixError, LiteralInsert, LiteralTypeError},
+    insert_policy::{InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError},
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
     rename_policy::{MoveOperation, TableMove},
@@ -41,6 +41,8 @@ struct StorageWrite<'sql> {
 
 enum StorageEffect<'sql> {
     Insert,
+    Alter,
+    Truncate,
     Drop,
     Create(PlainCreate<'sql>),
     Comment(String),
@@ -51,6 +53,8 @@ impl StorageEffect<'_> {
     fn privilege(&self) -> StoragePrivilege {
         match self {
             Self::Insert => StoragePrivilege::Insert,
+            Self::Alter => StoragePrivilege::Alter,
+            Self::Truncate => StoragePrivilege::Truncate,
             Self::Drop => StoragePrivilege::DropTable,
             Self::Create(_) => StoragePrivilege::CreateTable,
             Self::Comment(_) => StoragePrivilege::AlterComment,
@@ -103,8 +107,10 @@ impl TargetExpectation {
                     .is_some_and(|(actual, expected)| {
                         actual.uuid == expected.uuid
                             && actual.columns == expected.columns
-                            && (matches!(privilege, StoragePrivilege::DropTable)
-                                || actual.order == expected.order)
+                            && (matches!(
+                                privilege,
+                                StoragePrivilege::DropTable | StoragePrivilege::Truncate
+                            ) || actual.order == expected.order)
                     })
             }
         }
@@ -184,6 +190,62 @@ impl<'target> HeldMarker<'target> {
                     self.plan_table_comment(comment, projection, history, ordinal, cancel)
                         .await?
                 }
+                OperationShape::Alter(alter) => {
+                    let sql = format!(
+                        "ALTER TABLE {}.{} {}",
+                        backquoted(self.bound.database()),
+                        backquoted(&alter.table),
+                        alter.action
+                    );
+                    self.plan_existing(
+                        alter.table,
+                        sql,
+                        StorageEffect::Alter,
+                        &projected,
+                        history,
+                        ordinal,
+                        cancel,
+                    )
+                    .await?
+                }
+                OperationShape::Insert(insert) if insert.data == InsertSource::Select => {
+                    let sql = insert
+                        .select_sql(self.bound.database())
+                        .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+                    self.plan_existing(
+                        insert.table,
+                        sql,
+                        StorageEffect::Insert,
+                        &projected,
+                        history,
+                        ordinal,
+                        cancel,
+                    )
+                    .await?
+                }
+                OperationShape::Drop(syntax)
+                    if syntax.operation == DropOperation::TruncateTable
+                        && syntax.targets.len() == 1 =>
+                {
+                    let Some(name) = syntax.targets.into_iter().next() else {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    };
+                    let sql = format!(
+                        "TRUNCATE TABLE {}.{} SYNC",
+                        backquoted(self.bound.database()),
+                        backquoted(&name)
+                    );
+                    self.plan_existing(
+                        name,
+                        sql,
+                        StorageEffect::Truncate,
+                        &projected,
+                        history,
+                        ordinal,
+                        cancel,
+                    )
+                    .await?
+                }
                 OperationShape::Insert(insert) => {
                     let insert = insert
                         .into_literal_values()
@@ -208,6 +270,44 @@ impl<'target> HeldMarker<'target> {
             statements.push(statement);
         }
         Ok(statements)
+    }
+
+    async fn plan_existing<'sql>(
+        &mut self,
+        name: Cow<'sql, str>,
+        sql: String,
+        effect: StorageEffect<'sql>,
+        projected: &HashMap<Cow<'sql, str>, ProjectedName>,
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let privilege = effect.privilege();
+        self.require_storage_write_access(&name, ordinal, privilege, cancel)
+            .await?;
+        let expected = match projected.get(&name) {
+            Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(*ordinal),
+            Some(ProjectedName::Vacant) => {
+                return Err(StorageWriteError::TargetChanged {
+                    ordinal,
+                    name: name.into_owned(),
+                });
+            }
+            None => TargetExpectation::Live(
+                self.observe_write_target(&name, history, ordinal, privilege, cancel)
+                    .await?
+                    .ok_or_else(|| StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: name.to_string(),
+                    })?,
+            ),
+        };
+        Ok(StorageWrite {
+            ordinal,
+            sql,
+            targets: vec![ExpectedStorageTarget { name, expected }],
+            effect,
+        })
     }
 
     async fn plan_plain_create<'sql>(
@@ -508,6 +608,24 @@ impl<'target> HeldMarker<'target> {
         let privilege = statement.effect.privilege();
         match statement.effect {
             StorageEffect::Insert => {}
+            StorageEffect::Alter | StorageEffect::Truncate => {
+                super::confirm_idle_history(self, cancel)
+                    .await
+                    .map_err(|_| StorageWriteError::UnsettledAlter { ordinal })?;
+                for target in statement.targets {
+                    let observed = self
+                        .observe_write_target(&target.name, history, ordinal, privilege, cancel)
+                        .await?;
+                    if observed.as_ref().map(|evidence| &evidence.uuid)
+                        != target.expected.expected_uuid(created)
+                    {
+                        return Err(StorageWriteError::TargetChanged {
+                            ordinal,
+                            name: target.name.into_owned(),
+                        });
+                    }
+                }
+            }
             StorageEffect::Create(create) => {
                 let observed = self
                     .observe_write_target(&create.table, history, ordinal, privilege, cancel)

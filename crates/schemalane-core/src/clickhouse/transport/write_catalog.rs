@@ -30,6 +30,8 @@ pub(in crate::clickhouse) enum StoragePrivilege {
     DropTable,
     CreateTable,
     AlterComment,
+    Alter,
+    Truncate,
     RenameSource,
     RenameDestination,
 }
@@ -209,6 +211,8 @@ impl<'target> BoundTransport<'target> {
             StoragePrivilege::RenameDestination => {
                 format!("CHECK GRANT CREATE TABLE, INSERT, SHOW COLUMNS ON {qualified}")
             }
+            StoragePrivilege::Alter => format!("CHECK GRANT ALTER TABLE ON {qualified}"),
+            StoragePrivilege::Truncate => format!("CHECK GRANT TRUNCATE ON {qualified}"),
             StoragePrivilege::AlterComment => {
                 format!("CHECK GRANT ALTER MODIFY COMMENT ON {qualified}")
             }
