@@ -289,7 +289,7 @@ impl ObjectChange {
                 }
                 engine = Some(local_engine(&sql[next.range])?);
             } else if is_keyword(sql, &token, "SETTINGS") {
-                if depth != 0 || engine.is_none() {
+                if depth != 0 || !engine?.ends_with("MergeTree") {
                     return None;
                 }
                 loop {
