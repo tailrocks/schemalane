@@ -1,3 +1,5 @@
+#[path = "objects/readers.rs"]
+mod readers;
 pub(super) mod run;
 
 pub(in crate::clickhouse) use run::{StorageUpError, run_storage_up};
@@ -22,7 +24,7 @@ use crate::clickhouse::{
     insert_policy::{InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError},
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
-    object_policy::ObjectChange,
+    object_policy::{ObjectChange, ObjectKind},
     rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
     response::ResponseError,
@@ -42,7 +44,7 @@ struct StorageWrite<'sql> {
 }
 
 enum StorageEffect<'sql> {
-    Insert,
+    Insert(InsertSource),
     Alter { requires_merge_tree: bool },
     Truncate,
     Drop,
@@ -54,10 +56,25 @@ enum StorageEffect<'sql> {
 }
 
 impl StorageEffect<'_> {
+    fn reads_sources(&self) -> bool {
+        matches!(
+            self,
+            Self::Insert(InsertSource::Select)
+                | Self::Object(
+                    ObjectChange {
+                        create: true,
+                        kind: ObjectKind::View | ObjectKind::MaterializedView,
+                        ..
+                    },
+                    _
+                )
+        )
+    }
+
     fn privilege(&self) -> StoragePrivilege {
         match self {
             Self::Object(..) => StoragePrivilege::Object,
-            Self::Insert => StoragePrivilege::Insert,
+            Self::Insert(_) => StoragePrivilege::Insert,
             Self::Alter { .. } => StoragePrivilege::Alter,
             Self::Truncate => StoragePrivilege::Truncate,
             Self::Drop => StoragePrivilege::DropTable,
@@ -260,7 +277,7 @@ impl<'target> HeldMarker<'target> {
                     self.plan_existing(
                         insert.table,
                         sql,
-                        StorageEffect::Insert,
+                        StorageEffect::Insert(insert.data),
                         &projected,
                         history,
                         ordinal,
@@ -316,6 +333,10 @@ impl<'target> HeldMarker<'target> {
                 }
                 _ => return Err(StorageWriteError::Unsupported(shape.ordinal)),
             };
+            if statement.effect.reads_sources() {
+                self.check_read_sources(&statement.sql, history, ordinal)
+                    .await?;
+            }
             statements.push(statement);
         }
         Ok(statements)
@@ -706,7 +727,7 @@ impl<'target> HeldMarker<'target> {
                 name: insert.table,
                 expected,
             }],
-            effect: StorageEffect::Insert,
+            effect: StorageEffect::Insert(InsertSource::Values),
         })
     }
 
@@ -789,7 +810,7 @@ impl<'target> HeldMarker<'target> {
             StorageEffect::Object(change, _) => {
                 self.inspect_object(&change, history, ordinal, true).await?;
             }
-            StorageEffect::Insert => {}
+            StorageEffect::Insert(_) => {}
             StorageEffect::Alter { .. } | StorageEffect::Truncate => {
                 super::confirm_idle_history(self, cancel)
                     .await
@@ -1092,6 +1113,11 @@ impl<'target> PendingStorageWrites<'target, '_> {
                 ) {
                     marker.require_merge_tree(&target.name).await?;
                 }
+            }
+            if statement.effect.reads_sources() {
+                marker
+                    .check_read_sources(&statement.sql, history, ordinal)
+                    .await?;
             }
             let post = marker
                 .bound
