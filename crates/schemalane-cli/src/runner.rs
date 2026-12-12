@@ -54,6 +54,19 @@ impl EmbeddedRunner {
         T: Into<OsString> + Clone,
     {
         let cli = EmbeddedCli::parse_from(args);
+        if cli.database_url.starts_with("clickhouse+")
+            || matches!(
+                cli.command,
+                crate::args::MigrateCommand::Repair {
+                    confirm: Some(_),
+                    ..
+                }
+            )
+        {
+            return Err(SchemalaneError::Validation(
+                "ClickHouse migrations require the standalone CLI and a SQL directory".into(),
+            ));
+        }
 
         let pool = connect_with_feedback(&cli.database_url, cli.command.label()).await?;
         let migrations_dir = cli
@@ -62,7 +75,7 @@ impl EmbeddedRunner {
             .unwrap_or_else(|| PathBuf::from(self.migrations_dir));
 
         let config = SchemalaneConfig::new()
-            .with_schema(cli.common.schema)
+            .with_schema(cli.common.schema.unwrap_or_else(|| "public".into()))
             .with_history_table(cli.common.history_table)
             .with_allow_delegated_history_owner(cli.common.allow_delegated_history_owner)
             .with_history_lock_timeout(cli.common.history_lock_timeout)
