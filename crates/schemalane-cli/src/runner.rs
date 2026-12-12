@@ -62,7 +62,7 @@ impl EmbeddedRunner {
             .unwrap_or_else(|| PathBuf::from(self.migrations_dir));
 
         let config = SchemalaneConfig::new()
-            .with_schema(cli.common.schema)
+            .with_schema(cli.common.schema.unwrap_or_else(|| "public".into()))
             .with_history_table(cli.common.history_table)
             .with_allow_delegated_history_owner(cli.common.allow_delegated_history_owner)
             .with_history_lock_timeout(cli.common.history_lock_timeout)

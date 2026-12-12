@@ -176,7 +176,7 @@ pub(crate) async fn run_db_command(
                 ));
             }
         }
-        MigrateCommand::Repair { format } => {
+        MigrateCommand::Repair { format, .. } => {
             render_repair(&migrator.repair(pool).await?, format)?;
         }
     }
