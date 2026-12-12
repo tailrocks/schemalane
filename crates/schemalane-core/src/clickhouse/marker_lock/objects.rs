@@ -34,6 +34,10 @@ impl HeldMarker<'_> {
         self.check_grant(&format!("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON {db}.*"))
             .await?;
         if !after {
+            if let crate::clickhouse::object_policy::ObjectKind::Table(engine) = change.kind {
+                self.check_grant(&format!("CHECK GRANT TABLE ENGINE ON {engine}"))
+                    .await?;
+            }
             let action = if change.create { "CREATE" } else { "DROP" };
             self.check_grant(&format!(
                 "CHECK GRANT {action} {} ON {db}.{}",
@@ -65,6 +69,13 @@ impl HeldMarker<'_> {
                 || (!after && change.create && !change.guarded)
             {
                 return Err(unsupported());
+            }
+            if matches!(
+                change.kind,
+                crate::clickhouse::object_policy::ObjectKind::Table(_)
+            ) {
+                self.check_destinations(&change.name, history, ordinal)
+                    .await?;
             }
             if object.engine == "MaterializedView" {
                 let destination = read_view_destination(&object.definition, &database, history)
