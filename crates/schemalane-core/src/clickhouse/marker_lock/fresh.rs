@@ -1,6 +1,7 @@
 use super::{
-    HeldMarker, LockedHistoryError, RequestClass, TransportError, acquire_releasable_marker,
-    backquoted, confirm_idle_history, send_marker_write, storage_executor::run::apply_under_marker,
+    HeldMarker, LockedHistoryError, ProtocolUuid, RequestClass, TransportError,
+    acquire_releasable_marker, backquoted, confirm_idle_history, send_marker_write,
+    storage_executor::run::apply_under_marker,
 };
 use crate::{
     CancelToken, SchemalaneError,
@@ -8,10 +9,11 @@ use crate::{
         ClickHouseMigrator,
         execution_policy::parse_known_write_shapes,
         failed,
+        object_policy::read_view_destination,
         reconciliation::{local_sql_files, select_pending_files},
         scanner::{Scanner, TokenKind},
         sql_name::identifier,
-        transport::is_local_storage_engine,
+        transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
 };
 use serde::Deserialize;
@@ -67,17 +69,38 @@ fn drop_order(
     objects: Vec<Object>,
     database: &str,
     history: &str,
+    marker: &ProtocolUuid,
 ) -> Result<Vec<Object>, SchemalaneError> {
     let mut local = BTreeMap::new();
     let mut edges = BTreeSet::new();
+    let mut identities = BTreeSet::new();
+    let mut found_marker = false;
     for item in objects {
         if item.database != database {
-            if inbound(&item.definition, database)? {
+            if item
+                .dependencies_database
+                .iter()
+                .chain(&item.loading_dependencies_database)
+                .any(|db| db == database)
+                || inbound(&item.definition, database)?
+            {
                 return Err(unsafe_catalog());
             }
             continue;
         }
+        let uuid = ProtocolUuid::parse(&item.identity).map_err(|_| unsafe_catalog())?;
+        if uuid.as_str() != item.identity
+            || !identities.insert(item.identity.clone())
+            || item.name.is_empty()
+            || item.definition.trim().is_empty()
+        {
+            return Err(unsafe_catalog());
+        }
         if item.name == "__schemalane_lock" {
+            if &uuid != marker || item.engine != "Null" {
+                return Err(unsafe_catalog());
+            }
+            found_marker = true;
             continue;
         }
         if !is_local_storage_engine(&item.engine)
@@ -108,9 +131,28 @@ fn drop_order(
             return Err(unsafe_catalog());
         }
     }
-    if edges
-        .iter()
-        .any(|(from, to)| !local.contains_key(from) || !local.contains_key(to))
+    for item in local.values() {
+        if item.engine == "MaterializedView" {
+            let target = read_view_destination(&item.definition, database, history)
+                .ok_or_else(unsafe_catalog)?;
+            if !local
+                .get(&target)
+                .is_some_and(|table| is_local_storage_engine(&table.engine))
+            {
+                return Err(unsafe_catalog());
+            }
+            edges.insert((item.name.clone(), target));
+        }
+        for name in &item.dependencies_table {
+            if !local.get(name).is_some_and(|view| view.engine == "MaterializedView") {
+                return Err(unsafe_catalog());
+            }
+        }
+    }
+    if !found_marker
+        || edges
+            .iter()
+            .any(|(from, to)| !local.contains_key(from) || !local.contains_key(to))
     {
         return Err(unsafe_catalog());
     }
@@ -199,43 +241,50 @@ impl HeldMarker<'_> {
         config: &ClickHouseMigrator,
         cancel: &CancelToken,
     ) -> Result<Vec<Object>, SchemalaneError> {
-        match self.read_history_snapshot(&config.history, cancel).await {
+        let history_uuid = match self.read_history_snapshot(&config.history, cancel).await {
             Ok(snapshot) => {
                 select_pending_files(
                     local_sql_files(&config.migrations)?,
                     &config.migrations,
                     snapshot.rows(),
                 )?;
+                Some(snapshot.table_uuid().as_str().to_owned())
             }
-            Err(LockedHistoryError::Read(TransportError::HistoryMissing)) => {}
+            Err(LockedHistoryError::Read(TransportError::HistoryMissing)) => None,
             Err(error) => return Err(failed(error)),
-        }
+        };
         confirm_idle_history(self, cancel).await.map_err(failed)?;
         self.check_grant("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*")
             .await?;
-        for object in self
-            .fresh_catalog()
-            .await?
-            .iter()
-            .filter(|object| {
-                object.database == self.bound.database() && object.engine == "MaterializedView"
-            })
-            .map(|object| object.definition.clone())
-            .collect::<Vec<_>>()
-        {
-            let target = crate::clickhouse::object_policy::read_view_destination(
-                &object,
-                self.bound.database(),
-                &config.history,
-            )
-            .ok_or_else(unsafe_catalog)?;
-            self.check_destinations(&target, &config.history, 0).await?;
-        }
         let plan = drop_order(
             self.fresh_catalog().await?,
             self.bound.database(),
             &config.history,
+            &self.table_uuid,
         )?;
+        let planned_history = plan.iter().find(|item| item.name == config.history);
+        if planned_history.map(|item| item.identity.as_str()) != history_uuid.as_deref() {
+            return Err(unsafe_catalog());
+        }
+        let mut destinations = BTreeSet::new();
+        for view in plan.iter().filter(|item| item.engine == "MaterializedView") {
+            let target = read_view_destination(&view.definition, &view.database, &config.history)
+                .ok_or_else(unsafe_catalog)?;
+            destinations.insert(target);
+        }
+        for table in plan.iter().filter(|item| destinations.contains(&item.name)) {
+            let StorageObservation::Local { uuid, .. } = self
+                .bound
+                .observe_storage_target(&table.name, &config.history, StoragePrivilege::Alter, 0)
+                .await
+                .map_err(failed)?
+            else {
+                return Err(unsafe_catalog());
+            };
+            if uuid.as_str() != table.identity {
+                return Err(unsafe_catalog());
+            }
+        }
         self.bound
             .require_history_create_grants(&config.history, 0)
             .await
@@ -257,17 +306,28 @@ impl HeldMarker<'_> {
     }
     async fn remove_object(
         &mut self,
-        item: &Object,
+        remaining: &[Object],
+        history: &str,
         cancel: &CancelToken,
     ) -> Result<(), SchemalaneError> {
+        let item = remaining.first().ok_or_else(unsafe_catalog)?;
         self.require_storage_write_marker(cancel)
             .await
             .map_err(failed)?;
-        if !self.fresh_catalog().await?.iter().any(|object| {
-            object.database == item.database
-                && object.name == item.name
-                && object.identity == item.identity
-        }) {
+        let live = drop_order(
+            self.fresh_catalog().await?,
+            self.bound.database(),
+            history,
+            &self.table_uuid,
+        )?;
+        if live.len() != remaining.len()
+            || live.iter().zip(remaining).any(|(object, expected)| {
+                object.name != expected.name
+                    || object.identity != expected.identity
+                    || object.engine != expected.engine
+                    || object.definition != expected.definition
+            })
+        {
             return Err(unsafe_catalog());
         }
         let sql = format!(
@@ -320,9 +380,11 @@ pub(in crate::clickhouse) async fn run_fresh(
             return Err(error);
         }
     };
-    for item in &plan {
+    for index in 0..plan.len() {
         marker.cleanup_started = true;
-        marker.remove_object(item, cancel).await?;
+        marker
+            .remove_object(&plan[index..], &config.history, cancel)
+            .await?;
     }
     apply_under_marker(
         marker,
