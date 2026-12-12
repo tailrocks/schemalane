@@ -36,6 +36,7 @@ enum HistoryWriteIntent {
 }
 
 pub(super) struct HeldMarker<'target> {
+    cleanup_started: bool,
     bound: BoundTransport<'target>,
     table_uuid: ProtocolUuid,
 }
@@ -49,23 +50,28 @@ pub(super) struct DurableHistory<'target> {
 }
 
 impl<'target> DurableHistory<'target> {
+    #[cfg(test)]
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         self.layout.table_uuid()
     }
 
+    #[cfg(test)]
     pub(super) fn marker_uuid(&self) -> &ProtocolUuid {
         self.marker.table_uuid()
     }
 
+    #[cfg(test)]
     pub(super) fn table(&self) -> &str {
         &self.table
     }
 
+    #[cfg(test)]
     pub(super) fn database(&self) -> &str {
         self.marker.bound.database()
     }
 
     /// Record the failure-by-default row and verify it before returning the run capability.
+    #[cfg(test)]
     pub(super) async fn record_pending(
         self,
         entry: MigrationHistoryEntry<'_>,
@@ -166,10 +172,12 @@ impl<'target> RecordedPendingHistory<'target> {
         ExecutedMigration { pending: self }
     }
 
+    #[cfg(test)]
     pub(super) fn installed_rank(&self) -> i32 {
         self.row.installed_rank
     }
 
+    #[cfg(test)]
     pub(super) fn history_uuid(&self) -> &ProtocolUuid {
         self.durable.table_uuid()
     }
@@ -259,6 +267,7 @@ pub(super) struct VerifiedMigration<'target> {
 }
 
 impl VerifiedMigration<'_> {
+    #[cfg(test)]
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         self.durable.table_uuid()
     }
@@ -400,6 +409,7 @@ pub(super) enum LockedHistoryError {
 }
 
 impl<'target> HeldMarker<'target> {
+    #[cfg(test)]
     pub(super) fn table_uuid(&self) -> &ProtocolUuid {
         &self.table_uuid
     }
@@ -436,6 +446,7 @@ impl<'target> HeldMarker<'target> {
     }
 
     /// Verify the grants and live durability settings under this held marker.
+    #[cfg(test)]
     pub(super) async fn prepare_durable_history_for_migration(
         mut self,
         history: &str,
@@ -663,6 +674,7 @@ pub(super) enum MarkerWriteError {
 /// Acquire the database marker with one create attempt and positive identity readback.
 /// Taking ownership of the sessions prevents reacquisition after an uncertain result.
 /// The caller signals cancellation and awaits this future through bounded cleanup.
+#[cfg(test)]
 pub(super) async fn acquire_marker<'target>(
     bound: BoundTransport<'target>,
     cancel: &CancelToken,
@@ -751,7 +763,11 @@ async fn acquire_marker_inner<'target>(
     )
     .await?
     {
-        CatalogMarker::Owned { table_uuid } => Ok(HeldMarker { bound, table_uuid }),
+        CatalogMarker::Owned { table_uuid } => Ok(HeldMarker {
+            bound,
+            table_uuid,
+            cleanup_started: false,
+        }),
         CatalogMarker::Absent | CatalogMarker::Busy { .. } => match acknowledgement {
             Ok(()) => Err(AcquireError::Lost),
             Err(error) => Err(AcquireError::Unconfirmed(error)),
