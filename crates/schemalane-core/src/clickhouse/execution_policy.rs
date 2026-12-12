@@ -1,5 +1,7 @@
 use super::{
-    alter_policy::{TableComment, TableCommentError, check_table_comment},
+    alter_policy::{
+        LocalAlter, TableComment, TableCommentError, check_local_alter, check_table_comment,
+    },
     create_policy::{CreateError, PlainCreate, check_plain_create},
     drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
     insert_policy::{InsertPrefix, InsertPrefixError, check_insert_boundaries},
@@ -18,6 +20,7 @@ pub(super) enum OperationShape<'sql> {
     Insert(InsertPrefix<'sql>),
     Create(PlainCreate<'sql>),
     Comment(TableComment<'sql>),
+    Alter(LocalAlter<'sql>),
     Drop(DropSyntax<'sql>),
     Move(Vec<TableMove<'sql>>),
 }
@@ -72,7 +75,9 @@ pub(super) fn parse_known_write_shapes<'sql>(
     database: &str,
     history: &str,
 ) -> Result<Vec<StatementShape<'sql>>, ShapeError> {
-    classify_families(script)?
+    let classified = classify_families(script)?;
+    let isolated = classified.len() == 1;
+    classified
         .into_iter()
         .map(|classified| {
             let ordinal = classified.statement.ordinal;
@@ -88,6 +93,11 @@ pub(super) fn parse_known_write_shapes<'sql>(
                     let insert =
                         check_insert_boundaries(sql, database, history).map_err(insert_error)?;
                     OperationShape::Insert(insert)
+                }
+                StatementFamily::AlterTable
+                    if isolated && let Ok(alter) = check_local_alter(sql, database, history) =>
+                {
+                    OperationShape::Alter(alter)
                 }
                 StatementFamily::AlterTable => {
                     OperationShape::Comment(check_table_comment(sql, database, history).map_err(

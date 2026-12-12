@@ -118,3 +118,87 @@ mod tests {
         }
     }
 }
+
+pub(super) struct LocalAlter<'sql> {
+    pub(super) table: Cow<'sql, str>,
+    pub(super) action: &'sql str,
+}
+
+pub(super) fn check_local_alter<'sql>(
+    sql: &'sql str,
+    database: &str,
+    history: &str,
+) -> Result<LocalAlter<'sql>, TableCommentError> {
+    let mut lexer = Scanner::new(sql);
+    for word in ["ALTER", "TABLE"] {
+        let token = lexer
+            .next_token()?
+            .ok_or(TableCommentError::Unsupported(sql.len()))?;
+        if !is_keyword(sql, &token, word) {
+            return Err(TableCommentError::Unsupported(token.range.start));
+        }
+    }
+    let target = lexer
+        .next_token()?
+        .ok_or(TableCommentError::Unsupported(sql.len()))?;
+    let LocalTable { name: table, tail } =
+        read_local_table(sql, &mut lexer, target, database, history)?;
+    let first = tail.ok_or(TableCommentError::Unsupported(sql.len()))?;
+    let second = lexer
+        .next_token()?
+        .ok_or(TableCommentError::Unsupported(sql.len()))?;
+    let start = first.range.start;
+    let allowed = match sql[first.range.clone()].to_ascii_uppercase().as_str() {
+        "ADD" | "DROP" => &["COLUMN", "INDEX", "PROJECTION"][..],
+        "MODIFY" => &["COLUMN", "TTL", "SETTING"],
+        "MATERIALIZE" => &["COLUMN", "INDEX", "PROJECTION", "TTL"],
+        "CLEAR" => &["INDEX", "PROJECTION"],
+        "RENAME" | "COMMENT" => &["COLUMN"],
+        "RESET" => &["SETTING"],
+        "REMOVE" => &["TTL"],
+        "DELETE" => &["WHERE"],
+        "UPDATE" => &[],
+        _ => return Err(TableCommentError::Unsupported(start)),
+    };
+    if first.kind != TokenKind::Word
+        || !(allowed.is_empty() || allowed.iter().any(|word| is_keyword(sql, &second, word)))
+    {
+        return Err(TableCommentError::Unsupported(start));
+    }
+    let action = &sql[start..];
+    let mut lexer = Scanner::new(action);
+    let mut depth = 0usize;
+    while let Some(token) = lexer.next_token()? {
+        let text = &action[token.range.clone()];
+        let invalid = TableCommentError::Unsupported(start + token.range.start);
+        if token.kind == TokenKind::Word
+            && [
+                "SETTINGS",
+                "CLUSTER",
+                "PARTITION",
+                "FORMAT",
+                "OUTFILE",
+                "FUNCTION",
+                "ATTACH",
+                "DETACH",
+            ]
+            .iter()
+            .any(|word| text.eq_ignore_ascii_case(word))
+        {
+            return Err(invalid);
+        }
+        if token.kind == TokenKind::Symbol {
+            match text {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.checked_sub(1).ok_or(invalid)?,
+                "," if depth == 0 => return Err(invalid),
+                "{" | "}" => return Err(invalid),
+                _ => {}
+            }
+        }
+    }
+    if depth != 0 {
+        return Err(TableCommentError::Unsupported(start));
+    }
+    Ok(LocalAlter { table, action })
+}
