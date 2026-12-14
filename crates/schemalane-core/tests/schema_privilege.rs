@@ -255,6 +255,95 @@ async fn interrupted_history_creation_leaves_no_history(
 
     assert_eq!(migrator.plan_up(&admin).await?.migrations.len(), 1);
     assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+
+    // A table that an earlier release left without its index: everything but `up` refuses
+    // and says to run `up`.
+    apply_sql(&admin, "DROP INDEX interrupted.flyway_schema_history_s_idx").await?;
+    for (operation, result) in [
+        ("status", migrator.status(&admin).await.map(|_| ())),
+        ("validate", migrator.validate(&admin).await.map(|_| ())),
+        ("plan_up", migrator.plan_up(&admin).await.map(|_| ())),
+        ("repair", migrator.repair(&admin).await.map(|_| ())),
+        ("fresh", migrator.fresh(&admin, true).await.map(|_| ())),
+    ] {
+        let error = result.expect_err(operation);
+        assert!(
+            matches!(error, SchemalaneError::Validation(ref message)
+                if message.contains("Run `up` as the table owner")),
+            "{operation}: {}",
+            error_chain(&error)
+        );
+    }
+    assert!(relation_present(&admin, "interrupted.items").await?);
+    migrator.up(&admin).await?;
+    migrator.validate(&admin).await?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn interrupted_history_creation_untrusted_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "14",
+        "history-untrusted",
+        &untrusted_new_history_is_rolled_back,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn interrupted_history_creation_untrusted_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "19",
+        "history-untrusted",
+        &untrusted_new_history_is_rolled_back,
+    )
+}
+
+/// `fresh` never reads the history before it applies migrations, so creation must refuse an
+/// untrusted new table itself. `CREATE INDEX CONCURRENTLY` cannot be rolled back afterwards.
+async fn untrusted_new_history_is_rolled_back(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items_index.sql"),
+        "CREATE INDEX CONCURRENTLY items_id_idx ON public.items (id);\n",
+    )?;
+    let migrator = configured("untrusted", dir.path());
+    apply_sql(
+        &admin,
+        "CREATE TABLE public.items (id int);
+         CREATE FUNCTION public.secure_history() RETURNS event_trigger LANGUAGE plpgsql AS $$
+         DECLARE command record;
+         BEGIN
+             FOR command IN SELECT * FROM pg_catalog.pg_event_trigger_ddl_commands()
+                 WHERE command_tag = 'CREATE TABLE'
+                   AND object_identity LIKE '%flyway_schema_history'
+             LOOP
+                 EXECUTE 'ALTER TABLE ' || command.object_identity || ' ENABLE ROW LEVEL SECURITY';
+             END LOOP;
+         END $$;
+         CREATE EVENT TRIGGER secure_history ON ddl_command_end
+         WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION public.secure_history()",
+    )
+    .await?;
+
+    let error = migrator
+        .fresh(&admin, true)
+        .await
+        .expect_err("a history table with row-level security is refused");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+            if message.contains("disable row-level security")),
+        "{}",
+        error_chain(&error)
+    );
+    assert!(!relation_present(&admin, "public.items_id_idx").await?);
+    assert!(!relation_present(&admin, "untrusted.flyway_schema_history").await?);
+
+    apply_sql(&admin, "DROP EVENT TRIGGER secure_history").await?;
+    assert_eq!(migrator.fresh(&admin, true).await?.applied.len(), 1);
+    assert!(relation_present(&admin, "public.items_id_idx").await?);
     Ok(())
 }
 
@@ -2661,7 +2750,7 @@ async fn missing_index_requires_table_ownership(
         .expect_err("delegated history must already contain the success index");
     assert!(
         matches!(error, SchemalaneError::Validation(ref message)
-            if message == "\"owned_table\".\"flyway_schema_history\" is not a trusted migration history relation: the table does not match the Schemalane history table structure"),
+            if message == "\"owned_table\".\"flyway_schema_history\" is not a trusted migration history relation: the table does not match the Schemalane history table structure: the success index is missing. Run `up` as the table owner to create it"),
         "{error}"
     );
     assert!(!relation_present(admin, "owned_table.flyway_schema_history_s_idx").await?);

@@ -132,9 +132,13 @@ All notable changes to Schemalane are documented here.
 
 ### Fixed
 
-- A new history table and its success index are created in one transaction. In
-  0.5.0 they committed separately, so a run that stopped in between left a table
-  that `status`, `info`, `validate` and `plan_up` rejected until the next `up`.
+- A new history table and its success index are created in one transaction, and
+  the table is validated under its write lock before that transaction commits. An
+  untrusted new table, such as one an event trigger gave row-level security, is
+  rolled back before any migration runs. In 0.5.0 the table and the index
+  committed separately, so a run could stop in between. On such a half-created
+  table `status`, `validate`, `plan_up`, `repair` and `fresh` refuse until the
+  table owner runs `up`, and the error says so.
 - A fired `CancelToken` now interrupts a run that waits for a history-table lock. The
   wait runs as 200 ms `lock_timeout` slices and the token is checked between them, so
   the run ends with `Cancelled` within about that time, without a second connection or
