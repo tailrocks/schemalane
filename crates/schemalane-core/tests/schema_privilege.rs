@@ -205,6 +205,61 @@ fn history_lock_wait_keeps_first_snapshot_after_lock() -> Result<(), Box<dyn Err
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn interrupted_history_creation_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "14",
+        "history-creation",
+        &interrupted_history_creation_leaves_no_history,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn interrupted_history_creation_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres(
+        "19",
+        "history-creation",
+        &interrupted_history_creation_leaves_no_history,
+    )
+}
+
+/// A run that stops while it creates the history must not leave a history that the read-only
+/// commands refuse.
+async fn interrupted_history_creation_leaves_no_history(
+    admin_url: &str,
+) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE items (id int);\n",
+    )?;
+    let migrator = configured("interrupted", dir.path());
+    apply_sql(
+        &admin,
+        "CREATE FUNCTION public.stop_at_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'stopped at the history index'; END $$;
+         CREATE EVENT TRIGGER stop_at_index ON ddl_command_end
+         WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION public.stop_at_index()",
+    )
+    .await?;
+    let error = migrator
+        .up(&admin)
+        .await
+        .expect_err("the trigger stops history creation");
+    assert!(
+        format!("{error:?}").contains("stopped at the history index"),
+        "{error:?}"
+    );
+    apply_sql(&admin, "DROP EVENT TRIGGER stop_at_index").await?;
+
+    assert_eq!(migrator.plan_up(&admin).await?.migrations.len(), 1);
+    assert_eq!(migrator.up(&admin).await?.applied.len(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_trust_postgres_18() -> Result<(), Box<dyn Error>> {
     with_postgres("18", "history-trust", &history_trust)
 }
@@ -2571,7 +2626,7 @@ async fn success_index_name_collision(admin: &Pool) -> Result<(), Box<dyn Error>
         .expect_err("a relation that owns the success-index name is not that index");
     let message = expect_duplicate(error);
     assert!(message.contains("flyway_schema_history_s_idx"), "{message}");
-    assert!(relation_present(admin, "idx_name.flyway_schema_history").await?);
+    assert!(!relation_present(admin, "idx_name.flyway_schema_history").await?);
     assert_eq!(
         relation_kind(admin, "idx_name", "flyway_schema_history_s_idx").await?,
         Some("r".to_owned())

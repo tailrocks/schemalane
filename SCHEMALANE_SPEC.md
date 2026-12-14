@@ -634,7 +634,8 @@ CREATE INDEX "flyway_schema_history_s_idx"
 
 Schemalane checks for the history table and its success index before issuing
 DDL. Initialization requires the appropriate creation privileges only when an
-object is missing.
+object is missing. A new table and its success index are created in one
+transaction.
 
 ### 6.2 Write Semantics
 

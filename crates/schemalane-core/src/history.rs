@@ -894,6 +894,8 @@ impl HistoryRepository {
         self.require_schema_usage(client).await?;
         let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         if self.probe(&transaction).await?.is_none() {
+            // The table and its index commit together. A stopped run leaves no history
+            // that the read-only commands would refuse for the missing index.
             let ddl = format!(
                 "\
 CREATE TABLE {table} (\
@@ -908,9 +910,12 @@ CREATE TABLE {table} (\
 \"execution_time\" INTEGER NOT NULL,\
 \"success\" BOOLEAN NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
-)",
+);\
+CREATE INDEX {success_idx} ON {table} (\"success\")",
                 table = self.qualified,
                 pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
+                success_idx =
+                    quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx")),
             );
             create_in_transaction(
                 &mut transaction,
