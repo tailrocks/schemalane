@@ -1,0 +1,12 @@
+Cargo.toml	pg_query_fmt	crates/pg_query_fmt/Cargo.toml
+Cargo.toml	schemalane-cli	crates/schemalane-cli/Cargo.toml
+Cargo.toml	schemalane-core	crates/schemalane-core/Cargo.toml
+Cargo.toml	schemalane-embed-tests	crates/schemalane-embed-tests/Cargo.toml
+Cargo.toml	schemalane-macros	crates/schemalane-macros/Cargo.toml
+Cargo.toml	schemalane-version	crates/schemalane-version/Cargo.toml
+clippy.toml	pg_query_fmt	crates/pg_query_fmt/Cargo.toml
+clippy.toml	schemalane-cli	crates/schemalane-cli/Cargo.toml
+clippy.toml	schemalane-core	crates/schemalane-core/Cargo.toml
+clippy.toml	schemalane-embed-tests	crates/schemalane-embed-tests/Cargo.toml
+clippy.toml	schemalane-macros	crates/schemalane-macros/Cargo.toml
+clippy.toml	schemalane-version	crates/schemalane-version/Cargo.toml
