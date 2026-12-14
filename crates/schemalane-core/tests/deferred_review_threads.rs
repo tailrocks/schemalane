@@ -324,6 +324,16 @@ fn plpgsql_quoted_identifier_type_matches_plain() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn quoted_regclass_literal_matches_plain() -> TestResult {
+    same_catalog(
+        "quoted_regclass_literal",
+        r#"CREATE TABLE t(a int); CREATE INDEX "a""b" ON t(a);
+           CREATE VIEW v AS SELECT '"a""b"'::regclass;"#,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",

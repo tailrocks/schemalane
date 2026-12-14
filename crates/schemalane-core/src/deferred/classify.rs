@@ -1066,7 +1066,7 @@ fn function_body_names(function: &CreateFunctionStmt) -> Option<Vec<String>> {
         for body in items.items.iter().map(node_text) {
             let body = body?;
             if language == "plpgsql" {
-                if body.to_ascii_lowercase().contains("u&\"") || body.contains("\"\"") {
+                if body.to_ascii_lowercase().contains("u&\"") {
                     return None;
                 }
                 continue;
@@ -1088,9 +1088,10 @@ fn definition_observations<'a>(
 ) -> Vec<&'a DeferredEntry> {
     let idents: Vec<String> = idents_in(node).into_iter().chain(body).collect();
     let texts: Vec<String> = idents.iter().map(|text| text.to_lowercase()).collect();
+    let escaped_identifiers = texts.iter().any(|text| text.contains("\"\""));
     let mentioned = |name: &str| {
         let name = name.to_lowercase();
-        texts.iter().any(|text| text.contains(&name))
+        escaped_identifiers || texts.iter().any(|text| text.contains(&name))
     };
     pending
         .iter()
@@ -2191,12 +2192,15 @@ mod tests {
     }
 
     #[test]
-    fn plpgsql_escaped_identifiers_flush_conservatively() {
+    fn escaped_identifiers_flush_conservatively() {
         let pending = vec![pending_entry(DeferredKind::Index, "t", Some("a\"b"))];
-        let node = node_of(
+        for sql in [
             r#"CREATE FUNCTION row_type() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v "a""b".a%TYPE; BEGIN RETURN 1; END $$"#,
-        );
-        assert_eq!(entries_to_flush(&node, &pending).len(), 1);
+            r#"CREATE VIEW v AS SELECT '"a""b"'::regclass"#,
+            r#"CREATE FUNCTION quoted_oid() RETURNS regclass LANGUAGE sql AS $$ SELECT '"a""b"'::regclass $$"#,
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
     }
 
     #[test]
