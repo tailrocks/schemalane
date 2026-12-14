@@ -160,8 +160,8 @@ pub(super) fn check_plain_create<'sql>(
         Some(name.into_owned())
     };
     Ok(PlainCreate {
-        if_not_exists,
         table,
+        if_not_exists,
         columns,
         order,
     })

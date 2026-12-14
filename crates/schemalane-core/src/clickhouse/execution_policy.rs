@@ -4,15 +4,15 @@ use super::{
     },
     create_policy::{CreateError, PlainCreate, check_plain_create},
     drop_policy::{DropSyntax, DropSyntaxError, check_drop_syntax},
-    insert_policy::{InsertPrefix, InsertPrefixError, InsertSource, check_insert_boundaries, read_sources},
+    insert_policy::{
+        InsertPrefix, InsertPrefixError, InsertSource, check_insert_boundaries, read_sources,
+    },
     policy::{FamilyError, StatementFamily, classify_families},
     rename_policy::{RenameSyntaxError, TableMove, check_rename_syntax},
 };
 
 pub(super) struct StatementShape<'sql> {
     pub(super) ordinal: usize,
-    pub(super) offset: usize,
-    pub(super) sql: &'sql str,
     pub(super) operation: OperationShape<'sql>,
 }
 
@@ -169,12 +169,7 @@ pub(super) fn parse_known_write_shapes<'sql>(
             if reads_query && read_sources(sql, database, history).is_none() {
                 return Err(ShapeError::Unsupported { ordinal, offset });
             }
-            Ok(StatementShape {
-                ordinal,
-                offset,
-                sql,
-                operation,
-            })
+            Ok(StatementShape { ordinal, operation })
         })
         .collect()
 }
@@ -184,7 +179,7 @@ mod tests {
     use super::{OperationShape, ShapeError, parse_known_write_shapes};
 
     #[test]
-    fn keeps_each_shape_bound_to_its_original_sql_and_resolved_targets() {
+    fn keeps_each_shape_bound_to_its_ordinal_and_resolved_targets() {
         let script =
             "INSERT INTO events.new VALUES (3);\nDROP TABLE old SYNC;\nRENAME TABLE new TO main;";
         let parsed = parse_known_write_shapes(script, "events", "history").unwrap();
@@ -194,8 +189,6 @@ mod tests {
         assert_eq!(insert.ordinal, 1);
         assert_eq!(drop.ordinal, 2);
         assert_eq!(rename.ordinal, 3);
-        assert_eq!(rename.offset, script.find("RENAME").unwrap());
-        assert_eq!(rename.sql, "RENAME TABLE new TO main");
         assert!(
             matches!(&insert.operation, OperationShape::Insert(insert) if insert.table == "new")
         );

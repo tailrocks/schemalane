@@ -163,7 +163,7 @@ impl HistorySnapshot {
 
     pub(super) fn next_pending(
         &self,
-        entry: MigrationHistoryEntry<'_>,
+        entry: &MigrationHistoryEntry<'_>,
     ) -> Result<HistoryRecord, PendingRowError> {
         if self.rows.iter().any(|row| !row.success) {
             return Err(PendingRowError::UnsuccessfulHistory);
@@ -252,12 +252,13 @@ fn decode_text(encoded: &str) -> Result<String, HistoryContentError> {
         }
     }
 
-    let pairs = encoded.as_bytes().chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = encoded.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(HistoryContentError::Text);
     }
     let decoded = pairs
-        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .iter()
+        .map(|&[high, low]| Some((nibble(high)? << 4) | nibble(low)?))
         .collect::<Option<Vec<u8>>>()
         .ok_or(HistoryContentError::Text)?;
     String::from_utf8(decoded).map_err(|_| HistoryContentError::Text)

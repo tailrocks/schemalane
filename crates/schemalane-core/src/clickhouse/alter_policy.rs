@@ -84,41 +84,6 @@ fn simple_string_literal(kind: TokenKind, text: &str) -> Option<String> {
     Some(inner.replace("''", "'"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::check_table_comment;
-
-    #[test]
-    fn only_accepts_one_scoped_literal_comment_change() {
-        let statement = check_table_comment(
-            "ALTER TABLE events.changes MODIFY COMMENT 'Owner''s events'",
-            "events",
-            "history",
-        )
-        .unwrap();
-        assert_eq!(statement.comment, "Owner's events");
-        assert_eq!(
-            statement.qualified_sql("events"),
-            "ALTER TABLE `events`.`changes` MODIFY COMMENT 'Owner''s events'"
-        );
-        for sql in [
-            "ALTER TABLE changes MODIFY COMMENT concat('a', 'b')",
-            "ALTER TABLE changes MODIFY COMMENT 'a\\n'",
-            "ALTER TABLE changes MODIFY COMMENT 'a', DELETE WHERE true",
-            "ALTER TABLE changes MODIFY COMMENT 'a' SETTINGS mutations_sync = 0",
-            "ALTER TABLE changes ON CLUSTER all MODIFY COMMENT 'a'",
-            "ALTER TABLE changes ADD COLUMN x UInt8",
-            "ALTER TABLE history MODIFY COMMENT 'a'",
-            "ALTER TABLE foreign.changes MODIFY COMMENT 'a'",
-        ] {
-            assert!(
-                check_table_comment(sql, "events", "history").is_err(),
-                "{sql}"
-            );
-        }
-    }
-}
-
 pub(super) struct LocalAlter<'sql> {
     pub(super) table: Cow<'sql, str>,
     pub(super) action: &'sql str,
@@ -258,6 +223,41 @@ fn check_setting_list(
         };
         if !is_symbol(sql, &separator, ",") {
             return Err(TableCommentError::Unsupported(separator.range.start));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_table_comment;
+
+    #[test]
+    fn only_accepts_one_scoped_literal_comment_change() {
+        let statement = check_table_comment(
+            "ALTER TABLE events.changes MODIFY COMMENT 'Owner''s events'",
+            "events",
+            "history",
+        )
+        .unwrap();
+        assert_eq!(statement.comment, "Owner's events");
+        assert_eq!(
+            statement.qualified_sql("events"),
+            "ALTER TABLE `events`.`changes` MODIFY COMMENT 'Owner''s events'"
+        );
+        for sql in [
+            "ALTER TABLE changes MODIFY COMMENT concat('a', 'b')",
+            "ALTER TABLE changes MODIFY COMMENT 'a\\n'",
+            "ALTER TABLE changes MODIFY COMMENT 'a', DELETE WHERE true",
+            "ALTER TABLE changes MODIFY COMMENT 'a' SETTINGS mutations_sync = 0",
+            "ALTER TABLE changes ON CLUSTER all MODIFY COMMENT 'a'",
+            "ALTER TABLE changes ADD COLUMN x UInt8",
+            "ALTER TABLE history MODIFY COMMENT 'a'",
+            "ALTER TABLE foreign.changes MODIFY COMMENT 'a'",
+        ] {
+            assert!(
+                check_table_comment(sql, "events", "history").is_err(),
+                "{sql}"
+            );
         }
     }
 }

@@ -11,6 +11,14 @@ use testcontainers::{
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+const CLICKHOUSE_TAG: &str =
+    "26.8.58.3@sha256:7688192a3311f664cc0ca0629a1f8e6b89ccfd37c13622e4e7cbd9a779155f82";
+const USERS_XML: &str = "<clickhouse><profiles><default><constraints><filter><const/></filter>\
+    </constraints></default></profiles><users><default>\
+    <password replace='replace'>fixture</password></default></users></clickhouse>";
+const FAIL_RANK_3: &str = "ALTER TABLE flyway_schema_history UPDATE success = false \
+    WHERE installed_rank = 3 SETTINGS mutations_sync = 1";
+
 struct Fixture {
     node: Container<GenericImage>,
     files: tempfile::TempDir,
@@ -20,10 +28,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let node=GenericImage::new("clickhouse/clickhouse-server","26.8.58.3@sha256:7688192a3311f664cc0ca0629a1f8e6b89ccfd37c13622e4e7cbd9a779155f82")
+        let node = GenericImage::new("clickhouse/clickhouse-server", CLICKHOUSE_TAG)
             .with_exposed_port(8123.tcp())
-            .with_env_var("CLICKHOUSE_SKIP_USER_SETUP","1")
-            .with_copy_to("/etc/clickhouse-server/users.d/filter.xml",b"<clickhouse><profiles><default><constraints><filter><const/></filter></constraints></default></profiles><users><default><password replace='replace'>fixture</password></default></users></clickhouse>".to_vec())
+            .with_env_var("CLICKHOUSE_SKIP_USER_SETUP", "1")
+            .with_copy_to(
+                "/etc/clickhouse-server/users.d/filter.xml",
+                USERS_XML.as_bytes().to_vec(),
+            )
             .start()?;
         let port = node.get_host_port_ipv4(8123)?;
         let files = tempfile::tempdir()?;
@@ -41,7 +52,7 @@ impl Fixture {
                     break;
                 }
                 Err(_) if start.elapsed() < Duration::from_secs(90) => {
-                    std::thread::sleep(Duration::from_millis(250))
+                    std::thread::sleep(Duration::from_millis(250));
                 }
                 Err(error) => return Err(error),
             }
@@ -140,7 +151,7 @@ fn clickhouse_started_migration_is_refused() -> Result {
     let cancel = CancelToken::new();
     let migrator = fixture.migrator()?;
     runtime.block_on(migrator.up(&cancel))?;
-    fixture.sql("ALTER TABLE flyway_schema_history UPDATE success = false WHERE installed_rank = 3 SETTINGS mutations_sync = 1")?;
+    fixture.sql(FAIL_RANK_3)?;
     let error = runtime
         .block_on(migrator.up(&cancel))
         .expect_err("accepted failed history");
@@ -167,7 +178,7 @@ fn clickhouse_repeat_safe_reuses_the_failed_rank() -> Result {
     let cancel = CancelToken::new();
     let migrator = fixture.migrator()?;
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
-    fixture.sql("ALTER TABLE flyway_schema_history UPDATE success = false WHERE installed_rank = 3 SETTINGS mutations_sync = 1")?;
+    fixture.sql(FAIL_RANK_3)?;
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 1);
     assert_eq!(
         fixture.sql(

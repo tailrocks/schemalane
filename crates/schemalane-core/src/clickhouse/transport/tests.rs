@@ -134,6 +134,15 @@ fn refuses_duplicate_identity_headers_and_oversize_bodies() {
     });
 }
 
+fn grant_response(result: u8) -> String {
+    serde_json::json!({
+        "meta": [{"name": "result", "type": "UInt8"}],
+        "rows": 1,
+        "data": [{"result": result}],
+    })
+    .to_string()
+}
+
 fn request_parameters(headers: &str) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
     let target = headers.lines().next().unwrap().split(' ').nth(1).unwrap();
     let query = target.strip_prefix("/?").unwrap();
@@ -857,9 +866,7 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
         .await
         .unwrap();
     let result = inspect_marker(&mut bound).await;
-    if granted != 1 {
-        assert!(matches!(result, Err(CatalogMarkerError::Visibility)));
-    } else {
+    if granted == 1 {
         match scenario {
             MarkerScenario::Absent => assert!(matches!(result, Ok(CatalogMarker::Absent))),
             MarkerScenario::Owned | MarkerScenario::QuotedDatabase => {
@@ -875,6 +882,8 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
             }
             _ => assert!(matches!(result, Err(CatalogMarkerError::Collision))),
         }
+    } else {
+        assert!(matches!(result, Err(CatalogMarkerError::Visibility)));
     }
     tokio::time::timeout(Duration::from_secs(4), server)
         .await
@@ -3829,13 +3838,13 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
         | PendingInsertProbe::ReadOnlyTwoFailures
         | PendingInsertProbe::ReplayWithoutExactEvidence => unreachable!(),
         PendingInsertProbe::ChangedRow => {
-            assert!(matches!(result, Err(RecordPendingError::HistoryChanged)))
+            assert!(matches!(result, Err(RecordPendingError::HistoryChanged)));
         }
         PendingInsertProbe::TriggeredView => {
-            assert!(matches!(result, Err(RecordPendingError::Target)))
+            assert!(matches!(result, Err(RecordPendingError::Target)));
         }
         PendingInsertProbe::LostAcknowledgement => {
-            assert!(matches!(result, Err(RecordPendingError::Write(_))))
+            assert!(matches!(result, Err(RecordPendingError::Write(_))));
         }
     }
     tokio::time::timeout(Duration::from_secs(4), server)
@@ -3909,14 +3918,6 @@ async fn serve_named_storage_target(
     serve_system_policy_probe(listener, control, start, PolicyProbe::Empty).await;
     serve_mutation_database_definition(listener, control, MutationProbe::Empty, start + 1).await;
     let result = u8::from(!matches!(probe, WriteTargetProbe::MissingGrant));
-    let grant_response = |result| {
-        json!({
-            "meta": [{"name": "result", "type": "UInt8"}],
-            "rows": 1,
-            "data": [{"result": result}],
-        })
-        .to_string()
-    };
     serve_history_durability_read(
         listener,
         control,
@@ -5008,7 +5009,7 @@ async fn serve_rename_step(
     };
     serve_named_storage_target(listener, control, start + 24, catalog, destination).await;
     serve_named_insert_definition(listener, control, start + 32, definition, destination).await;
-    query_id.clone()
+    query_id.clone().into_owned()
 }
 
 async fn serve_second_storage_file(
@@ -6218,7 +6219,7 @@ async fn storage_up_history_initialization(probe: HistoryInitProbe) {
                         crate::clickhouse::response::ResponseError::QueryException { code: Some(code) }
                     ))
                 ))) if code.get() == 497,
-            ))
+            ));
         }
         HistoryInitProbe::ReadPinDenied => assert!(matches!(
             result,

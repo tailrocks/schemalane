@@ -85,7 +85,7 @@ impl<'target> DurableHistory<'target> {
             ));
         }
         let row = snapshot
-            .next_pending(file.history_entry(installed_by, now))
+            .next_pending(&file.history_entry(installed_by, now))
             .map_err(failed)?;
         let proof = fingerprint(snapshot, &row, file.source)?;
         self.marker

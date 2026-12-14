@@ -1,5 +1,7 @@
 use super::{Scanner, TokenKind, is_keyword, read_create_header, read_local_table};
-use crate::clickhouse::{bootstrap::ProtocolUuid, insert_policy::read_sources, sql_name::is_symbol};
+use crate::clickhouse::{
+    bootstrap::ProtocolUuid, insert_policy::read_sources, sql_name::is_symbol,
+};
 
 pub(in crate::clickhouse) fn read_view_destination(
     sql: &str,
@@ -7,8 +9,13 @@ pub(in crate::clickhouse) fn read_view_destination(
     history: &str,
 ) -> Option<String> {
     let mut lexer = Scanner::new(sql);
-    let (view, _) =
-        read_create_header(sql, &mut lexer, "CREATE MATERIALIZED VIEW", database, history)?;
+    let (view, _) = read_create_header(
+        sql,
+        &mut lexer,
+        "CREATE MATERIALIZED VIEW",
+        database,
+        history,
+    )?;
     let mut tail = view.tail?;
     if is_keyword(sql, &tail, "UUID") {
         let uuid = lexer.next_token().ok()??;

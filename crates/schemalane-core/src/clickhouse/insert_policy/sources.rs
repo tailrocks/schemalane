@@ -34,9 +34,11 @@ pub(in crate::clickhouse) fn read_sources(
                 }
             } else {
                 let table = read_local_table(sql, &mut lexer, token, database, history).ok()?;
-                if table.tail.as_ref().is_some_and(|tail| {
-                    is_symbol(sql, tail, "(") || is_symbol(sql, tail, ".")
-                }) {
+                if table
+                    .tail
+                    .as_ref()
+                    .is_some_and(|tail| is_symbol(sql, tail, "(") || is_symbol(sql, tail, "."))
+                {
                     return None;
                 }
                 sources.push(table.name.into_owned());
@@ -81,8 +83,18 @@ pub(in crate::clickhouse) fn read_sources(
 
 fn ends_tables(sql: &str, token: &Token) -> bool {
     [
-        "PREWHERE", "WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER", "LIMIT", "OFFSET",
-        "UNION", "EXCEPT", "INTERSECT",
+        "PREWHERE",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "WINDOW",
+        "QUALIFY",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "UNION",
+        "EXCEPT",
+        "INTERSECT",
     ]
     .iter()
     .any(|word| is_keyword(sql, token, word))

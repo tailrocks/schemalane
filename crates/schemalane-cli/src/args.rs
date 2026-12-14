@@ -36,7 +36,7 @@ pub(crate) enum RootCommand {
         force: bool,
     },
     /// Run database migrations.
-    Migrate(MigrateArgs),
+    Migrate(Box<MigrateArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -47,7 +47,7 @@ pub(crate) struct MigrateArgs {
     pub(crate) migration_dir: PathBuf,
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: Option<String>,
-    /// Trusted UUID of the target ClickHouse server.
+    /// Trusted UUID of the target `ClickHouse` server.
     #[arg(long)]
     pub(crate) clickhouse_server_uuid: Option<String>,
     #[command(flatten)]
@@ -160,7 +160,7 @@ pub(crate) enum MigrateCommand {
     },
     /// Remove failed history rows so a later migrate can retry them.
     Repair {
-        /// Confirm reconciliation of any applied ClickHouse prefix.
+        /// Confirm reconciliation of any applied `ClickHouse` prefix.
         #[arg(long)]
         confirm: Option<String>,
         #[arg(long, value_enum, default_value_t = StatusFormat::Table)]

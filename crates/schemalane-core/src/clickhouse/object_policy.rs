@@ -145,7 +145,7 @@ impl ObjectChange {
         })
     }
 
-    pub(super) fn drop_object(syntax: DropSyntax<'_>, database: &str) -> Option<Self> {
+    pub(super) fn drop_object(syntax: &DropSyntax<'_>, database: &str) -> Option<Self> {
         let [name] = syntax.targets.as_slice() else {
             return None;
         };

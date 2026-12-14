@@ -148,7 +148,10 @@ impl<'target> BoundTransport<'target> {
         )
         .await?;
         let columns = self.describe_object(target, ordinal).await?;
-        let names: HashSet<&str> = columns.iter().map(|column| column.name()).collect();
+        let names: HashSet<&str> = columns
+            .iter()
+            .map(super::super::history_definition::LiveHistoryColumn::name)
+            .collect();
         if names.is_empty()
             || names.contains("")
             || names.len() != columns.len()

@@ -38,7 +38,8 @@ impl HeldMarker<'_> {
         .await?;
         let mut catalog = BTreeMap::new();
         for object in self.fresh_catalog().await? {
-            if object.database == database && catalog.insert(object.name.clone(), object).is_some() {
+            if object.database == database && catalog.insert(object.name.clone(), object).is_some()
+            {
                 return Err(unsupported());
             }
         }
@@ -65,7 +66,11 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
-    async fn check_read_columns(&mut self, name: &str, ordinal: u32) -> Result<(), SchemalaneError> {
+    async fn check_read_columns(
+        &mut self,
+        name: &str,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
         #[derive(Deserialize)]
         struct Column {
             name: String,
@@ -93,7 +98,11 @@ impl HeldMarker<'_> {
                 return Err(unsupported());
             }
         }
-        if names.is_empty() || history_column_names().iter().all(|name| names.contains(*name)) {
+        if names.is_empty()
+            || history_column_names()
+                .iter()
+                .all(|name| names.contains(*name))
+        {
             return Err(unsupported());
         }
         Ok(())

@@ -38,7 +38,7 @@ pub struct HistoryRelationIdentity {
 #[non_exhaustive]
 /// Errors produced by configuration, validation, execution, and CLI delegation.
 pub enum SchemalaneError {
-    /// A verified ClickHouse request or catalog check failed.
+    /// A verified `ClickHouse` request or catalog check failed.
     #[error("ClickHouse migration failed: {0}")]
     ClickHouse(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// A migration source or scaffold file could not be read or written.

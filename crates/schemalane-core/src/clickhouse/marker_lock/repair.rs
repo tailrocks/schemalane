@@ -3,10 +3,10 @@ use std::pin::pin;
 use futures_util::future::{Either, select};
 
 use super::{
-    AcquireError, DurableHistory, HeldMarker, HistoryDurabilityError, HistoryWriteIntent,
-    LockedHistoryError, MarkerWriteError, RecordSuccessError, ReleaseError, RequestClass,
-    ResponseError, TransportError, acquire_releasable_marker, backquoted, confirm_idle_history,
-    send_marker_write,
+    AcquireError, BoundTransport, DurableHistory, HeldMarker, HistoryDurabilityError,
+    HistoryWriteIntent, LockedHistoryError, MarkerWriteError, RecordSuccessError, ReleaseError,
+    RequestClass, ResponseError, TransportError, acquire_releasable_marker, backquoted,
+    confirm_idle_history, send_marker_write,
 };
 use crate::{
     CancelToken,

@@ -144,7 +144,10 @@ fn drop_order(
             edges.insert((item.name.clone(), target));
         }
         for name in &item.dependencies_table {
-            if !local.get(name).is_some_and(|view| view.engine == "MaterializedView") {
+            if local
+                .get(name)
+                .is_none_or(|view| view.engine != "MaterializedView")
+            {
                 return Err(unsafe_catalog());
             }
         }

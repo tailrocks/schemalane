@@ -72,9 +72,9 @@ pub(in crate::clickhouse) async fn run_storage_up(
     .await
 }
 
-pub(in crate::clickhouse::marker_lock) async fn apply_under_marker<'sql>(
+pub(in crate::clickhouse::marker_lock) async fn apply_under_marker(
     mut marker: HeldMarker<'_>,
-    files: Vec<SelectedFile<'sql>>,
+    files: Vec<SelectedFile<'_>>,
     migrations: &[DiscoveredMigration],
     history: &str,
     installed_by: &str,

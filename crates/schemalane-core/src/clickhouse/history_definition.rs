@@ -271,8 +271,8 @@ pub(super) fn parse_history_definition(
         _ => None,
     };
     Ok(PersistedHistoryDefinition {
-        table_uuid,
         comment,
+        table_uuid,
     })
 }
 

@@ -185,7 +185,7 @@ mod tests {
 
     fn unwrap_migrate(cli: Cli) -> MigrateArgs {
         match cli.command {
-            RootCommand::Migrate(args) => args,
+            RootCommand::Migrate(args) => *args,
             other @ RootCommand::Init { .. } => panic!("expected Migrate, got {other:?}"),
         }
     }

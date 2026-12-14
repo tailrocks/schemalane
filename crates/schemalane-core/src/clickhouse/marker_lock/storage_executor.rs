@@ -1,4 +1,3 @@
-#[path = "objects/readers.rs"]
 mod readers;
 pub(super) mod run;
 
@@ -40,6 +39,12 @@ struct StorageWrite<'sql> {
     ordinal: u32,
     sql: String,
     targets: Vec<ExpectedStorageTarget<'sql>>,
+    effect: StorageEffect<'sql>,
+}
+
+struct ExistingWrite<'sql> {
+    name: Cow<'sql, str>,
+    sql: String,
     effect: StorageEffect<'sql>,
 }
 
@@ -146,9 +151,9 @@ struct StorageTargetEvidence {
     order: Option<PlainStorageOrder>,
 }
 
+#[cfg(test)]
 impl<'target> HeldMarker<'target> {
     /// Stage supported local storage writes and verify the complete file before pending history.
-    #[cfg(test)]
     pub(in crate::clickhouse) async fn prepare_local_storage_migration<'sql>(
         mut self,
         source: &'sql str,
@@ -172,7 +177,9 @@ impl<'target> HeldMarker<'target> {
             statements,
         })
     }
+}
 
+impl HeldMarker<'_> {
     async fn plan_local_storage_migration<'sql>(
         &mut self,
         source: &'sql str,
@@ -204,7 +211,7 @@ impl<'target> HeldMarker<'target> {
                             DropOperation::View | DropOperation::Dictionary
                         ) =>
                 {
-                    let change = ObjectChange::drop_object(syntax, self.bound.database())
+                    let change = ObjectChange::drop_object(&syntax, self.bound.database())
                         .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
                     self.plan_object(change, history, ordinal).await?
                 }
@@ -229,44 +236,31 @@ impl<'target> HeldMarker<'target> {
                         .await?
                 }
                 OperationShape::Alter(alter) => {
+                    let requires_merge_tree = alter.requires_merge_tree;
                     let sql = format!(
                         "ALTER TABLE {}.{} {}",
                         backquoted(self.bound.database()),
                         backquoted(&alter.table),
                         alter.action
                     );
+                    let write = ExistingWrite {
+                        name: alter.table,
+                        sql,
+                        effect: StorageEffect::Alter {
+                            requires_merge_tree,
+                        },
+                    };
                     let statement = self
-                        .plan_existing(
-                            alter.table,
-                            sql,
-                            StorageEffect::Alter {
-                                requires_merge_tree: alter.requires_merge_tree,
-                            },
+                        .plan_existing(write, &projected, history, ordinal, cancel)
+                        .await?;
+                    if requires_merge_tree {
+                        self.require_planned_merge_tree(
+                            &statement,
                             &projected,
-                            history,
-                            ordinal,
-                            cancel,
+                            &statements,
+                            shape.ordinal,
                         )
                         .await?;
-                    if alter.requires_merge_tree {
-                        for target in &statement.targets {
-                            // Plain CREATE emits MergeTree. IF NOT EXISTS can instead reuse
-                            // a live table, possibly renamed later in this file.
-                            if let Some(ProjectedName::Created { index, .. }) =
-                                projected.get(&target.name)
-                            {
-                                let creation = statements
-                                    .get(*index)
-                                    .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
-                                for original in &creation.targets {
-                                    if matches!(original.expected, TargetExpectation::Live(_)) {
-                                        self.require_merge_tree(&original.name).await?;
-                                    }
-                                }
-                            } else {
-                                self.require_merge_tree(&target.name).await?;
-                            }
-                        }
                     }
                     statement
                 }
@@ -274,16 +268,13 @@ impl<'target> HeldMarker<'target> {
                     let sql = insert
                         .select_sql(self.bound.database())
                         .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
-                    self.plan_existing(
-                        insert.table,
+                    let write = ExistingWrite {
+                        name: insert.table,
                         sql,
-                        StorageEffect::Insert(insert.data),
-                        &projected,
-                        history,
-                        ordinal,
-                        cancel,
-                    )
-                    .await?
+                        effect: StorageEffect::Insert(insert.data),
+                    };
+                    self.plan_existing(write, &projected, history, ordinal, cancel)
+                        .await?
                 }
                 OperationShape::Drop(syntax)
                     if syntax.operation == DropOperation::TruncateTable
@@ -297,16 +288,13 @@ impl<'target> HeldMarker<'target> {
                         backquoted(self.bound.database()),
                         backquoted(&name)
                     );
-                    self.plan_existing(
+                    let write = ExistingWrite {
                         name,
                         sql,
-                        StorageEffect::Truncate,
-                        &projected,
-                        history,
-                        ordinal,
-                        cancel,
-                    )
-                    .await?
+                        effect: StorageEffect::Truncate,
+                    };
+                    self.plan_existing(write, &projected, history, ordinal, cancel)
+                        .await?
                 }
                 OperationShape::Insert(insert) => {
                     let insert = insert
@@ -359,11 +347,35 @@ impl<'target> HeldMarker<'target> {
         })
     }
 
+    async fn require_planned_merge_tree(
+        &mut self,
+        statement: &StorageWrite<'_>,
+        projected: &HashMap<Cow<'_, str>, ProjectedName>,
+        statements: &[StorageWrite<'_>],
+        shape_ordinal: usize,
+    ) -> Result<(), StorageWriteError> {
+        for target in &statement.targets {
+            // Plain CREATE emits MergeTree. IF NOT EXISTS can instead reuse
+            // a live table, possibly renamed later in this file.
+            if let Some(ProjectedName::Created { index, .. }) = projected.get(&target.name) {
+                let creation = statements
+                    .get(*index)
+                    .ok_or(StorageWriteError::Unsupported(shape_ordinal))?;
+                for original in &creation.targets {
+                    if matches!(original.expected, TargetExpectation::Live(_)) {
+                        self.require_merge_tree(&original.name).await?;
+                    }
+                }
+            } else {
+                self.require_merge_tree(&target.name).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn plan_existing<'sql>(
         &mut self,
-        name: Cow<'sql, str>,
-        sql: String,
-        effect: StorageEffect<'sql>,
+        ExistingWrite { name, sql, effect }: ExistingWrite<'sql>,
         projected: &HashMap<Cow<'sql, str>, ProjectedName>,
         history: &str,
         ordinal: u32,

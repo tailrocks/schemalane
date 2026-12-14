@@ -65,7 +65,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("alter_update_mode", "heavy"),
 ];
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ProtocolUuid(String);
 
 impl ProtocolUuid {

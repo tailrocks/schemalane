@@ -96,7 +96,7 @@ impl<'target> DurableHistory<'target> {
         {
             return Err(RecordPendingError::HistoryChanged);
         }
-        let expected = before.next_pending(entry)?;
+        let expected = before.next_pending(&entry)?;
         let marker_uuid = &self.marker.table_uuid;
         let expected_uuid = self.layout.table_uuid();
         let proof = async {
@@ -166,18 +166,16 @@ pub(super) struct RecordedPendingHistory<'target> {
     snapshot: HistorySnapshot,
 }
 
+#[cfg(test)]
 impl<'target> RecordedPendingHistory<'target> {
-    #[cfg(test)]
     pub(super) fn simulate_completed_work_for_fixture(self) -> ExecutedMigration<'target> {
         ExecutedMigration { pending: self }
     }
 
-    #[cfg(test)]
     pub(super) fn installed_rank(&self) -> i32 {
         self.row.installed_rank
     }
 
-    #[cfg(test)]
     pub(super) fn history_uuid(&self) -> &ProtocolUuid {
         self.durable.table_uuid()
     }
