@@ -132,7 +132,12 @@ fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
         };
         if !matches!(
             *name,
-            "index_granularity" | "non_replicated_deduplication_window"
+            "index_granularity"
+                | "number_of_free_entries_in_pool_to_execute_mutation"
+                | "non_replicated_deduplication_window"
+                | "fsync_after_insert"
+                | "fsync_part_directory"
+                | "min_rows_to_fsync_after_merge"
         ) || !seen.insert(*name)
             || value.parse::<u64>().ok().is_none()
         {
@@ -164,6 +169,9 @@ mod tests {
         };
         assert!(prove(
             "(`value` Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 100"
+        ));
+        assert!(prove(
+            "(value Int32) ENGINE = MergeTree ORDER BY value SETTINGS number_of_free_entries_in_pool_to_execute_mutation = 0, fsync_after_insert = 1, fsync_part_directory = 1, min_rows_to_fsync_after_merge = 1"
         ));
         assert!(prove(
             "(value Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"

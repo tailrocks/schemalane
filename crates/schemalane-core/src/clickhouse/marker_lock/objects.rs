@@ -121,6 +121,43 @@ impl HeldMarker<'_> {
         })
     }
 
+    pub(super) async fn check_object_move(
+        &mut self,
+        name: &str,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
+        let database = self.bound.database().to_owned();
+        let object = self.catalog_object(name).await?.ok_or_else(unsupported)?;
+        if object.dependencies_database.len() != object.dependencies_table.len()
+            || object.loading_dependencies_database.len() != object.loading_dependencies_table.len()
+            || object
+                .dependencies_database
+                .iter()
+                .chain(&object.loading_dependencies_database)
+                .any(|dependency| dependency != &database)
+            || object
+                .dependencies_table
+                .iter()
+                .chain(&object.loading_dependencies_table)
+                .any(String::is_empty)
+        {
+            return Err(unsupported());
+        }
+        ProtocolUuid::parse(&object.identity).map_err(failed)?;
+        match object.engine.as_str() {
+            "View" | "Dictionary" => {}
+            "MaterializedView" => {
+                let destination = read_view_destination(&object.definition, &database, history)
+                    .ok_or_else(unsupported)?;
+                self.check_destinations(&destination, history, ordinal)
+                    .await?;
+            }
+            _ => return Err(unsupported()),
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_destinations(
         &mut self,
         target: &str,

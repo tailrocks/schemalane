@@ -16,9 +16,13 @@ All notable changes to Schemalane are documented here.
   started, and `fresh` refuses them before it drops existing objects. An
   `ALTER TABLE` that would add a column default, alias, materialized, or
   ephemeral expression is refused before it runs. Plain-engine verification
-  accepts the quoted engine name ClickHouse 26.8 returns, and system
-  row-policy probes use the configured request timeout. A `-- schemalane: repeat-safe` file can replay its failed rank once
-  the history table comment proves the original file. `ClickHouseMigrator` and
+  accepts the quoted engine name ClickHouse 26.8 returns, and system probes use
+  the configured request timeout. Persisted-layout checks accept every supported
+  ALTER setting, and rename and exchange accept the supported view and
+  dictionary object kinds. An explicit `--migration-dir` is preserved, including
+  `./migration`; only an omitted option falls back to `./migrations`. A
+  `-- schemalane: repeat-safe` file can replay its failed rank once the history
+  table comment proves the original file. `ClickHouseMigrator` and
   `ClickHouseStatus` expose the same operations from the library. See
   `plans/designs/clickhouse.md`.
 - `--defer-constraints` defers primary keys, unique constraints, and unique

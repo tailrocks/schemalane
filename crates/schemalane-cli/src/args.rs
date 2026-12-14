@@ -43,8 +43,8 @@ pub(crate) enum RootCommand {
 #[command(disable_help_subcommand = true, long_about = None)]
 pub(crate) struct MigrateArgs {
     /// Migration script directory.
-    #[arg(short = 'd', long = "migration-dir", env = "MIGRATION_DIR", default_value = DEFAULT_MIGRATION_DIR)]
-    pub(crate) migration_dir: PathBuf,
+    #[arg(short = 'd', long = "migration-dir", env = "MIGRATION_DIR")]
+    pub(crate) migration_dir: Option<PathBuf>,
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     pub(crate) database_url: Option<String>,
     /// Trusted UUID of the target `ClickHouse` server.

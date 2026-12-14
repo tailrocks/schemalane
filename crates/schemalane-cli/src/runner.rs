@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crate::args::{Cli, EmbeddedCli};
 
 #[cfg(test)]
-use crate::args::{DEFAULT_MIGRATION_DIR, MigrateArgs, MigrateCommand, RootCommand};
+use crate::args::{MigrateArgs, MigrateCommand, RootCommand};
 
 #[cfg(test)]
 use crate::connect::{format_postgres_target, parse_postgres_target, wants_tls};
@@ -129,9 +129,9 @@ use crate::render::latest_database_version;
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, DEFAULT_MIGRATION_DIR, DelegationOptions, MigrateArgs, MigrateCommand, RootCommand,
-        StatusFormat, Verbosity, delegation_command_parts, format_postgres_target,
-        latest_database_version, parse_postgres_target,
+        Cli, DelegationOptions, MigrateArgs, MigrateCommand, RootCommand, StatusFormat, Verbosity,
+        delegation_command_parts, format_postgres_target, latest_database_version,
+        parse_postgres_target,
     };
     use crate::args::{DeferArgs, EmbeddedCli};
     use clap::{Parser, error::ErrorKind};
@@ -597,7 +597,7 @@ mod tests {
             let args = unwrap_migrate(
                 Cli::try_parse_from(["schemalane", "migrate", "up"]).expect("parse"),
             );
-            assert_eq!(args.migration_dir, PathBuf::from("/tmp/envdir"));
+            assert_eq!(args.migration_dir, Some(PathBuf::from("/tmp/envdir")));
         });
     }
 
@@ -631,8 +631,18 @@ mod tests {
         let cli = Cli::try_parse_from(["schemalane", "migrate", "-d", "test2/migration", "up"])
             .expect("CLI args should parse");
         let args = unwrap_migrate(cli);
-        assert_eq!(args.migration_dir, PathBuf::from("test2/migration"));
+        assert_eq!(args.migration_dir, Some(PathBuf::from("test2/migration")));
         assert!(matches!(args.command, Some(MigrateCommand::Up { .. })));
+    }
+
+    #[test]
+    fn parse_explicit_default_migration_dir() {
+        let cli = Cli::try_parse_from(["schemalane", "migrate", "-d", "./migration", "up"])
+            .expect("CLI args should parse");
+        assert_eq!(
+            unwrap_migrate(cli).migration_dir,
+            Some(PathBuf::from("./migration"))
+        );
     }
 
     #[test]
@@ -641,7 +651,7 @@ mod tests {
             let cli = Cli::try_parse_from(["schemalane", "migrate", "status"])
                 .expect("CLI args should parse");
             let args = unwrap_migrate(cli);
-            assert_eq!(args.migration_dir, PathBuf::from(DEFAULT_MIGRATION_DIR));
+            assert_eq!(args.migration_dir, None);
             assert!(matches!(args.command, Some(MigrateCommand::Status { .. })));
         });
     }
@@ -708,7 +718,7 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["schemalane", "migrate"]).expect("CLI args should parse");
             let args = unwrap_migrate(cli);
-            assert_eq!(args.migration_dir, PathBuf::from(DEFAULT_MIGRATION_DIR));
+            assert_eq!(args.migration_dir, None);
             assert!(args.command.is_none(), "no subcommand means implicit up");
         });
     }

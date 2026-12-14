@@ -129,6 +129,41 @@ fn clickhouse_up_is_idempotent() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__settings.sql",
+        "ALTER TABLE events MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 0, fsync_after_insert = 1, fsync_part_directory = 1, min_rows_to_fsync_after_merge = 1;",
+    )?;
+    fixture.write("V5__more.sql", "INSERT INTO events VALUES (43);")?;
+    fixture.write(
+        "V6__view.sql",
+        "CREATE VIEW event_view AS SELECT id FROM events;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    let migrator = fixture.migrator()?;
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 6);
+    let identity = fixture.sql(
+        "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 'event_view'",
+    )?;
+    fixture.write(
+        "V7__rename.sql",
+        "RENAME TABLE event_view TO renamed_events;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(
+        fixture.sql(
+            "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 'renamed_events'",
+        )?,
+        identity
+    );
+    assert_eq!(fixture.sql("SELECT count() FROM renamed_events")?, "2");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_checksum_change_fails_validate() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

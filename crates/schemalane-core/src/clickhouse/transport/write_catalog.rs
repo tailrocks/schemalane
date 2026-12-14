@@ -17,6 +17,7 @@ pub(in crate::clickhouse) enum StorageObservation {
     Vacant,
     Local {
         uuid: ProtocolUuid,
+        engine: String,
         has_triggered_views: bool,
         has_column_expressions: bool,
         columns: Vec<LiveHistoryColumn>,
@@ -129,13 +130,26 @@ impl<'target> BoundTransport<'target> {
         privilege: StoragePrivilege,
         ordinal: u32,
     ) -> Result<StorageObservation, TransportError> {
-        if !is_local_storage_engine(&row.engine)
+        let local_storage = is_local_storage_engine(&row.engine);
+        let object_move = matches!(
+            privilege,
+            StoragePrivilege::RenameSource | StoragePrivilege::RenameDestination
+        ) && matches!(
+            row.engine.as_str(),
+            "View" | "MaterializedView" | "Dictionary"
+        );
+        if (!local_storage && !object_move)
             || row.dependencies_database.len() != row.dependencies_table.len()
             || row
                 .dependencies_database
                 .iter()
                 .chain(&row.dependencies_table)
                 .any(String::is_empty)
+            || (object_move
+                && row
+                    .dependencies_database
+                    .iter()
+                    .any(|database| database != self.database()))
         {
             return Err(TransportError::WriteCatalogTarget);
         }
@@ -163,13 +177,15 @@ impl<'target> BoundTransport<'target> {
         }
         let has_triggered_views = !row.dependencies_table.is_empty();
         let has_column_expressions = columns.iter().any(LiveHistoryColumn::has_expression);
-        let order = if matches!(
-            privilege,
-            StoragePrivilege::Insert
-                | StoragePrivilege::CreateTable
-                | StoragePrivilege::AlterComment
-                | StoragePrivilege::RenameSource
-        ) && !has_triggered_views
+        let order = if local_storage
+            && matches!(
+                privilege,
+                StoragePrivilege::Insert
+                    | StoragePrivilege::CreateTable
+                    | StoragePrivilege::AlterComment
+                    | StoragePrivilege::RenameSource
+            )
+            && !has_triggered_views
             && !has_column_expressions
         {
             let sql = format!("SHOW CREATE TABLE {qualified} FORMAT JSON");
@@ -196,6 +212,7 @@ impl<'target> BoundTransport<'target> {
         };
         Ok(StorageObservation::Local {
             uuid,
+            engine: row.engine.clone(),
             has_triggered_views,
             has_column_expressions,
             columns,

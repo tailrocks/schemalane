@@ -33,6 +33,7 @@ pub(crate) async fn run_root_cli(cli: Cli) -> Result<(), SchemalaneError> {
 }
 
 async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
+    let migration_dir_explicit = args.migration_dir.is_some();
     let MigrateArgs {
         migration_dir,
         database_url,
@@ -49,6 +50,7 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
             },
         command,
     } = args;
+    let migration_dir = migration_dir.unwrap_or_else(|| Path::new(DEFAULT_MIGRATION_DIR).into());
     let command = command.unwrap_or(MigrateCommand::Up {
         dry_run: false,
         format: crate::args::StatusFormat::Table,
@@ -69,10 +71,10 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
                 "ClickHouse requires standalone SQL without PostgreSQL options".into(),
             ));
         }
-        let dir = if migration_dir == Path::new(DEFAULT_MIGRATION_DIR) {
-            Path::new(DEFAULT_SQL_DIR).to_owned()
-        } else {
+        let dir = if migration_dir_explicit {
             migration_dir
+        } else {
+            Path::new(DEFAULT_SQL_DIR).to_owned()
         };
         let config = SchemalaneConfig::new()
             .with_history_table(history_table)

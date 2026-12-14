@@ -191,6 +191,7 @@ impl TargetExpectation {
 #[derive(PartialEq, Eq)]
 struct StorageTargetEvidence {
     uuid: ProtocolUuid,
+    engine: String,
     columns: Vec<LiveHistoryColumn>,
     order: Option<PlainStorageOrder>,
 }
@@ -568,7 +569,13 @@ impl HeldMarker<'_> {
                     .await?;
                 let state = match &observed {
                     None => CatalogMoveName::Vacant,
-                    Some(target) if target.order.is_some() => {
+                    Some(target)
+                        if target.order.is_some()
+                            || matches!(
+                                target.engine.as_str(),
+                                "View" | "MaterializedView" | "Dictionary"
+                            ) =>
+                    {
                         identities.insert(name.as_ref(), target.uuid.clone());
                         CatalogMoveName::Eligible
                     }
@@ -1051,12 +1058,15 @@ impl HeldMarker<'_> {
             StorageObservation::Vacant => Ok(None),
             StorageObservation::Local {
                 uuid,
+                engine,
                 has_triggered_views,
                 has_column_expressions,
                 columns,
                 order,
             } if matches!(privilege, StoragePrivilege::DropTable) || !has_column_expressions => {
-                if has_triggered_views {
+                if matches!(engine.as_str(), "View" | "MaterializedView" | "Dictionary") {
+                    self.check_object_move(name, history, ordinal).await?;
+                } else if has_triggered_views {
                     if !matches!(privilege, StoragePrivilege::Insert) {
                         return Err(StorageWriteError::TargetChanged {
                             ordinal,
@@ -1078,6 +1088,7 @@ impl HeldMarker<'_> {
                 }
                 Ok(Some(StorageTargetEvidence {
                     uuid,
+                    engine,
                     columns,
                     order,
                 }))

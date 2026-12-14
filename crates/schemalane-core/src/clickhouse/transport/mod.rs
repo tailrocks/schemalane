@@ -597,7 +597,7 @@ impl<'target> BoundTransport<'target> {
         );
         let (response, id) = self
             .prepare_checked(RequestClass::Control, ordinal)?
-            .send_once(&sql)
+            .send(&sql)
             .await?;
         let rows = response
             .completed()
