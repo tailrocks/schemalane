@@ -614,7 +614,7 @@
     "Cargo.toml": "f24dc78358f4dcc4fa390b5182018a11899081a7294ecb90a74625d856e7ae2c",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
     "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
-    "crates/schemalane-core/Cargo.toml": "37039142a8cacfed06704aef4dfe94e5276bbe874523dfaf1264a246209cde52",
+    "crates/schemalane-core/Cargo.toml": "ad59a870ec84a64a53f211320e79aebd73358135ab402d38ce006e99f79d03ed",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "0d8a13817805e7830be273b445eb859ef2bbe886db304b00c807c7f4c540542b",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
