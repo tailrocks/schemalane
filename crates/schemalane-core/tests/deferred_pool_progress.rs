@@ -233,7 +233,7 @@ fn index_worker_is_released_before_waiting_on_foreign_key() -> Result<(), Box<dy
     let temp = tempfile::TempDir::new()?;
     fs::write(
         temp.path().join("V1__index_fk.sql"),
-        "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(id int); CREATE INDEX c_idx ON c(id); ALTER TABLE c ADD FOREIGN KEY(id) REFERENCES p(id);",
+        "CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(id int); CREATE INDEX c_idx ON c(id) WHERE id IS NOT NULL; ALTER TABLE c ADD FOREIGN KEY(id) REFERENCES p(id);",
     )?;
     tokio::runtime::Runtime::new()?.block_on(async {
         let mut config: tokio_postgres::Config = url.parse()?;
