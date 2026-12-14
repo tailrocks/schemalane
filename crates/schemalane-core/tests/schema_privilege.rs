@@ -349,6 +349,125 @@ async fn untrusted_new_history_is_rolled_back(admin_url: &str) -> Result<(), Box
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn uncommitted_index_loss_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres("14", "index-loss", &uncommitted_index_loss_gives_no_advice)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn uncommitted_index_loss_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "index-loss", &uncommitted_index_loss_gives_no_advice)
+}
+
+const DROP_NEW_SUCCESS_INDEX: &str = "\
+CREATE OR REPLACE FUNCTION public.drop_success_index() RETURNS event_trigger
+LANGUAGE plpgsql AS $$
+DECLARE command record;
+BEGIN
+    FOR command IN SELECT * FROM pg_catalog.pg_event_trigger_ddl_commands()
+        WHERE object_identity LIKE '%flyway_schema_history_s_idx'
+    LOOP
+        EXECUTE 'DROP INDEX ' || command.object_identity;
+    END LOOP;
+END $$;
+CREATE EVENT TRIGGER drop_success_index ON ddl_command_end
+WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION public.drop_success_index()";
+
+/// `up` cannot repair a success index that its own transaction lost, so the error must not
+/// tell the user to run it.
+async fn uncommitted_index_loss_gives_no_advice(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    fn expect_no_advice(case: &str, result: Result<RunReport, SchemalaneError>) {
+        let error = result.expect_err(case);
+        let detail = error_chain(&error);
+        assert!(
+            detail.contains("does not match the Schemalane history table structure"),
+            "{case}: {detail}"
+        );
+        assert!(!detail.contains("Run `up`"), "{case}: {detail}");
+    }
+
+    let admin = pool(admin_url, 2)?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE public.items (id int);\n",
+    )?;
+    let migrator = configured("index_loss", dir.path());
+
+    apply_sql(&admin, DROP_NEW_SUCCESS_INDEX).await?;
+    expect_no_advice("new table", migrator.up(&admin).await);
+    assert!(!relation_present(&admin, "index_loss.flyway_schema_history").await?);
+    apply_sql(&admin, "DROP EVENT TRIGGER drop_success_index").await?;
+    migrator.up(&admin).await?;
+
+    apply_sql(&admin, "DROP INDEX index_loss.flyway_schema_history_s_idx").await?;
+    apply_sql(&admin, DROP_NEW_SUCCESS_INDEX).await?;
+    expect_no_advice("index repair", migrator.up(&admin).await);
+    apply_sql(&admin, "DROP EVENT TRIGGER drop_success_index").await?;
+    migrator.up(&admin).await?;
+
+    fs::write(
+        dir.path().join("V2__drop_index.sql"),
+        "DROP INDEX index_loss.flyway_schema_history_s_idx;\n",
+    )?;
+    expect_no_advice("history insert", migrator.up(&admin).await);
+    assert!(relation_present(&admin, "index_loss.flyway_schema_history_s_idx").await?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn moved_new_history_postgres_14() -> Result<(), Box<dyn Error>> {
+    with_postgres("14", "moved-history", &moved_new_history_is_rolled_back)
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn moved_new_history_postgres_19() -> Result<(), Box<dyn Error>> {
+    with_postgres("19", "moved-history", &moved_new_history_is_rolled_back)
+}
+
+/// A new history table that is gone from its name cannot be validated, so its creation must
+/// not commit.
+async fn moved_new_history_is_rolled_back(admin_url: &str) -> Result<(), Box<dyn Error>> {
+    let admin = pool(admin_url, 2)?;
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.path().join("V1__items.sql"),
+        "CREATE TABLE public.items (id int);\n",
+    )?;
+    let migrator = configured("moved", dir.path());
+    apply_sql(
+        &admin,
+        "CREATE SCHEMA elsewhere;
+         CREATE FUNCTION public.move_history() RETURNS event_trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF pg_catalog.to_regclass('moved.flyway_schema_history') IS NOT NULL THEN
+                 ALTER TABLE moved.flyway_schema_history SET SCHEMA elsewhere;
+             END IF;
+         END $$;
+         CREATE EVENT TRIGGER move_history ON ddl_command_end
+         WHEN TAG IN ('CREATE INDEX') EXECUTE FUNCTION public.move_history()",
+    )
+    .await?;
+
+    let error = migrator
+        .up(&admin)
+        .await
+        .expect_err("the new history table left its name");
+    assert!(
+        matches!(error, SchemalaneError::Validation(ref message)
+            if message.contains("the new table is not at this name")),
+        "{}",
+        error_chain(&error)
+    );
+    assert!(!relation_present(&admin, "elsewhere.flyway_schema_history").await?);
+    assert!(!relation_present(&admin, "public.items").await?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn history_trust_postgres_18() -> Result<(), Box<dyn Error>> {
     with_postgres("18", "history-trust", &history_trust)
 }
