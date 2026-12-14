@@ -6,6 +6,17 @@ All notable changes to Schemalane are documented here.
 
 ### Added
 
+- `schemalane migrate --clickhouse-server-uuid <uuid>` applies versioned SQL
+  files to a single-server ClickHouse 26.8 database named by a
+  `clickhouse+https://` `DATABASE_URL` (`clickhouse+http://` only on a literal
+  loopback address). `up`, `status`, `validate`, dry run, `repair` and `fresh`
+  bind both sessions to the trusted server UUID, take a catalog marker table as
+  the single-writer lock and keep a Flyway-compatible `flyway_schema_history`.
+  Unsupported statement shapes are refused before the file is recorded as
+  started. A `-- schemalane: repeat-safe` file can replay its failed rank once
+  the history table comment proves the original file. `ClickHouseMigrator` and
+  `ClickHouseStatus` expose the same operations from the library. See
+  `plans/designs/clickhouse.md`.
 - `--defer-constraints` defers primary keys, unique constraints, and unique
   indexes. Apply builds each key with `CREATE UNIQUE INDEX`, then promotes it
   with `ADD CONSTRAINT ... USING INDEX`. The flag is off unless requested.

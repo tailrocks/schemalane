@@ -266,8 +266,19 @@ mod tests {
             )
             .is_ok()
         );
-        for sql in [
+        let guarded = check_plain_create(
             "CREATE TABLE IF NOT EXISTS sample (reading UInt8) ENGINE = MergeTree ORDER BY reading",
+            "events",
+            "history",
+        )
+        .unwrap();
+        assert!(guarded.if_not_exists);
+        assert_eq!(
+            guarded.qualified_sql("events"),
+            "CREATE TABLE IF NOT EXISTS `events`.`sample` (`reading` UInt8) ENGINE = MergeTree ORDER BY `reading`"
+        );
+        for sql in [
+            "CREATE TABLE IF EXISTS sample (reading UInt8) ENGINE = MergeTree ORDER BY reading",
             "CREATE TABLE other.sample (reading UInt8) ENGINE = MergeTree ORDER BY reading",
             "CREATE TABLE history (reading UInt8) ENGINE = MergeTree ORDER BY reading",
             "CREATE TABLE sample AS other.source",
