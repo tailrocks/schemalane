@@ -170,6 +170,10 @@ pub(super) fn backquoted(identifier: &str) -> String {
     format!("`{}`", identifier.replace('\\', "\\\\").replace('`', "\\`"))
 }
 
+fn null_engine_full(engine_full: &str) -> bool {
+    matches!(engine_full, "Null" | "Null()" | "`Null`" | "`Null`()")
+}
+
 fn marker_definition_matches(
     statement: &str,
     database: &str,
@@ -207,11 +211,18 @@ fn marker_definition_matches(
         (TokenKind::Symbol, ")"),
         (TokenKind::Word, "ENGINE"),
         (TokenKind::Symbol, "="),
-        (TokenKind::Word, "Null"),
     ] {
         if next() != Ok(Some(expected)) {
             return false;
         }
+    }
+    if !matches!(
+        next(),
+        Ok(Some(
+            (TokenKind::Word, "Null") | (TokenKind::QuotedIdentifier, "`Null`")
+        ))
+    ) {
+        return false;
     }
     let mut end = next();
     if end == Ok(Some((TokenKind::Symbol, "("))) {
@@ -254,7 +265,7 @@ impl CatalogSnapshot {
             return Err(CatalogMarkerError::Collision);
         };
         if engine != "Null"
-            || !matches!(engine_full.as_str(), "Null" | "Null()")
+            || !null_engine_full(engine_full)
             || self.marker_columns != [["marker", "UInt8", "", ""]]
         {
             return Err(CatalogMarkerError::Collision);
@@ -322,6 +333,10 @@ mod tests {
 
     #[test]
     fn marker_classification_is_scoped_to_the_verified_server_and_run() {
+        let mut quoted = snapshot();
+        quoted.marker_objects[0][1] = "`Null`".to_owned();
+        assert!(matches!(classify(&quoted), Ok(CatalogMarker::Owned { .. })));
+
         let mut snapshot = snapshot();
         let CatalogMarker::Owned { table_uuid } = classify(&snapshot).unwrap() else {
             panic!("expected a marker owned by the current run");
