@@ -894,8 +894,6 @@ impl HistoryRepository {
         self.require_schema_usage(client).await?;
         let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
         if self.probe(&transaction).await?.is_none() {
-            // The table and its index commit together. A stopped run leaves no history
-            // that the read-only commands would refuse for the missing index.
             let ddl = format!(
                 "\
 CREATE TABLE {table} (\
