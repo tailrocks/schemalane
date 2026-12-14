@@ -129,6 +129,11 @@ All notable changes to Schemalane are documented here.
   the schema.
 - History and deferred catalog SQL that Schemalane sends schema-qualifies its
   operators and functions.
+- `up --defer` keeps pending indexes and foreign keys across `CREATE FUNCTION`
+  and `CREATE PROCEDURE` in `sql` or `plpgsql` and across `CREATE VIEW` (#49).
+  It flushes first only the pending objects such a statement names, and the
+  primary and unique keys of tables a view or SQL body reads. `CREATE OR
+  REPLACE` keeps pending work only for trigger functions and procedures.
 
 ### Fixed
 

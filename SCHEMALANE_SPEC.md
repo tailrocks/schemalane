@@ -185,9 +185,19 @@ or unsupported column types also run in migration order. `IF NOT EXISTS`,
 `NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. A later
 statement flushes pending indexes and foreign keys when it can execute SQL or
 when Schemalane cannot establish which catalog names it resolves or creates.
-Row writes, function definitions, and `ALTER TABLE` flush pending work before
-execution. A basic heap table definition can retain pending work when its names
-are independent. For a single unnamed primary or unique key, Schemalane compares
+Row writes and `ALTER TABLE` flush pending work before execution. A
+`CREATE FUNCTION` or `CREATE PROCEDURE` in `sql` or `plpgsql`, whose language
+uses the built-in validator, and a `CREATE VIEW` retain pending work. Before
+they run, Schemalane flushes each pending object whose name appears anywhere in
+the statement or in its parsed SQL body, and each pending primary or unique key
+on a table that the view or SQL body names, because PostgreSQL resolves
+`regclass` literals, `%TYPE` references, `ON CONFLICT ON CONSTRAINT` names, and
+grouping by a primary key when it creates them. `CREATE OR REPLACE` retains
+pending work only for trigger functions and procedures. Other replacements,
+other languages, a SQL body that cannot be parsed, and a PL/pgSQL body with
+Unicode-escaped identifiers flush pending work. A basic heap table definition
+can retain pending work when its names are independent. For a single unnamed
+primary or unique key, Schemalane compares
 the PostgreSQL-generated name with and without the pending reservations and
 flushes if the result changes. Definitions with defaults, checks, inherited
 columns, or aspects of name generation that cannot be established flush first.
