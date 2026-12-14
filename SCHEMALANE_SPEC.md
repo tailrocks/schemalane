@@ -231,7 +231,9 @@ role. Ordinary operations with `--allow-delegated-history-owner` also trust a
 superuser, or a role the current role can `SET ROLE` to
 (`pg_has_role(..., 'SET')`; before PostgreSQL 16, any membership). On
 PostgreSQL 16 and newer, membership without the `SET` option is insufficient.
-No other owner is trusted. A superuser owner needs no membership, so the runner
+No other owner is trusted. In every mode, no other login role may use the owner,
+or a role with table privileges other than `SELECT`, through membership; see
+§6.2. A superuser owner needs no membership, so the runner
 can hold append-only grants. Change the history owner outside a migration. If a
 migration transfers ownership away from the effective role in the same
 transaction as the history write, the write is refused and that transaction
@@ -650,7 +652,13 @@ History bookkeeping resolves names against PostgreSQL's catalogs. `up` and
 `fresh` add the trusted schema to the migration search path for user SQL.
 Another role, including `PUBLIC`, may have table or column `SELECT` on
 history. Other table and column privileges, and a grant option on any
-privilege, may be granted only to the owner and the effective role. The lock follows the table's owner, not the opt-in flag.
+privilege, may be granted only to the owner and the effective role. No login
+role other than the owner, a superuser, a role that can `SET ROLE` to a superuser, or a
+role that inherits or can `SET ROLE` to the effective role may inherit or `SET
+ROLE` to the owner or to any non-superuser role holding such privileges
+(before PostgreSQL 16, be a member of it). This includes predefined roles such as
+`pg_write_all_data` and `pg_maintain`, and roles reached through intermediate
+groups. A group owner whose other members can log in is refused. The lock follows the table's owner, not the opt-in flag.
 A history table owned by
 the effective role is read under `ACCESS SHARE`, so `status`, `validate` and
 `plan_up` also work on a hot standby, and is written under `SHARE UPDATE
