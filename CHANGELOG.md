@@ -135,8 +135,10 @@ All notable changes to Schemalane are documented here.
   primary and unique keys of tables a view or SQL body reads. `CREATE OR
   REPLACE` keeps pending work only for trigger functions and procedures. An
   `ALTER TABLE` that only adds foreign keys is recorded without flushing
-  pending indexes it does not name. A heap table with `text` or `timestamptz`
-  columns keeps unrelated pending keys when its generated names do not change.
+  pending indexes it does not name. PL/pgSQL bodies with doubled-quote
+  identifier escapes flush pending work so quoted `%TYPE` references resolve.
+  A heap table with `text` or `timestamptz` columns keeps unrelated pending
+  keys when its generated names do not change.
 
 ### Fixed
 

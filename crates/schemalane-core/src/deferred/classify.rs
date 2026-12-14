@@ -1066,7 +1066,7 @@ fn function_body_names(function: &CreateFunctionStmt) -> Option<Vec<String>> {
         for body in items.items.iter().map(node_text) {
             let body = body?;
             if language == "plpgsql" {
-                if body.to_ascii_lowercase().contains("u&\"") {
+                if body.to_ascii_lowercase().contains("u&\"") || body.contains("\"\"") {
                     return None;
                 }
                 continue;
@@ -2188,6 +2188,15 @@ mod tests {
         ] {
             assert_eq!(flush(sql), 1, "{sql}");
         }
+    }
+
+    #[test]
+    fn plpgsql_escaped_identifiers_flush_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("a\"b"))];
+        let node = node_of(
+            r#"CREATE FUNCTION row_type() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v "a""b".a%TYPE; BEGIN RETURN 1; END $$"#,
+        );
+        assert_eq!(entries_to_flush(&node, &pending).len(), 1);
     }
 
     #[test]

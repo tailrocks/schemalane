@@ -313,6 +313,17 @@ fn plpgsql_regclass_body_flushes_pending_index() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn plpgsql_quoted_identifier_type_matches_plain() -> TestResult {
+    same_catalog(
+        "plpgsql_quoted_type",
+        r#"CREATE TABLE t(a int); CREATE INDEX "a""b" ON t(a);
+           CREATE FUNCTION row_type() RETURNS int LANGUAGE plpgsql AS $$
+           DECLARE v "a""b".a%TYPE; BEGIN RETURN 1; END $$;"#,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",
