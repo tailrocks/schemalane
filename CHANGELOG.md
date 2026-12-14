@@ -103,6 +103,12 @@ All notable changes to Schemalane are documented here.
 - Change the history owner outside a migration. If a migration transfers
   ownership away from the runner in the same transaction as the history
   write, the write is refused and that transaction rolls back.
+- The history trust check follows role membership (#135). A history table is
+  refused when another login role, other than the owner, a superuser, or a role that can
+  assume the runner or a superuser, inherits or can `SET ROLE` to its owner or
+  to a role with table privileges other than `SELECT`, such as
+  `pg_write_all_data`. A history table owned by a group with other login
+  members, which earlier releases accepted, is refused.
 
 ### Changed
 

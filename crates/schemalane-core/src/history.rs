@@ -95,8 +95,58 @@ struct RelationProbe {
     role: HistoryOwnerRole,
     ordinary: bool,
     extra_grants: bool,
+    other_writer: Option<String>,
     owner: String,
 }
+
+fn other_writer_reason(role: &str) -> String {
+    format!(
+        "login role {} can use the owner or a role with table privileges other than SELECT through membership. Revoke that membership",
+        quote_ident(role)
+    )
+}
+
+const OTHER_WRITER: &str = "(SELECT login.rolname::pg_catalog.text
+    FROM pg_catalog.pg_roles login
+    WHERE login.rolcanlogin AND NOT login.rolsuper
+      AND login.oid OPERATOR(pg_catalog.<>) c.relowner
+      AND NOT CASE
+          WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+              THEN pg_catalog.pg_has_role(login.oid, actor.oid, 'USAGE')
+                  OR pg_catalog.pg_has_role(login.oid, actor.oid, 'SET')
+          ELSE pg_catalog.pg_has_role(login.oid, actor.oid, 'MEMBER')
+      END
+      AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_roles superuser
+          WHERE superuser.rolsuper AND CASE
+              WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+                  THEN pg_catalog.pg_has_role(login.oid, superuser.oid, 'SET')
+              ELSE pg_catalog.pg_has_role(login.oid, superuser.oid, 'MEMBER')
+          END
+      )
+      AND EXISTS (
+          SELECT 1 FROM pg_catalog.pg_roles writer
+          WHERE (
+              writer.oid OPERATOR(pg_catalog.=) c.relowner
+              OR (NOT writer.rolsuper AND (
+                  pg_catalog.has_table_privilege(writer.oid, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, SELECT WITH GRANT OPTION')
+                  OR pg_catalog.has_any_column_privilege(writer.oid, c.oid, 'INSERT, UPDATE, REFERENCES, SELECT WITH GRANT OPTION')
+                  OR CASE
+                      WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 170000
+                          THEN pg_catalog.has_table_privilege(writer.oid, c.oid, 'MAINTAIN')
+                      ELSE false
+                  END
+              ))
+          )
+          AND CASE
+              WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
+                  THEN pg_catalog.pg_has_role(login.oid, writer.oid, 'USAGE')
+                      OR pg_catalog.pg_has_role(login.oid, writer.oid, 'SET')
+              ELSE pg_catalog.pg_has_role(login.oid, writer.oid, 'MEMBER')
+          END
+      )
+    ORDER BY login.rolname
+    LIMIT 1)";
 
 /// Whether delegation may trust an `owner` other than `actor`: a superuser, which already
 /// controls the database, or a role `actor` can `SET ROLE` to. A superuser-owned table lets
@@ -277,7 +327,8 @@ impl HistoryRepository {
                               AND x.grantee OPERATOR(pg_catalog.<>) c.relowner
                               AND x.grantee OPERATOR(pg_catalog.<>) actor.oid
                               AND (x.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR x.is_grantable)
-                        ) AS extra_grants
+                        ) AS extra_grants,
+                        {OTHER_WRITER} AS other_writer
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
@@ -288,6 +339,7 @@ impl HistoryRepository {
             role: HistoryOwnerRole::from_catalog(row.get("is_owner"), row.get("delegable_owner")),
             ordinary: row.get("ordinary"),
             extra_grants: row.get("extra_grants"),
+            other_writer: row.get("other_writer"),
             owner: row.get("owner"),
         });
         if let Some(probe) = &probe {
@@ -348,7 +400,8 @@ impl HistoryRepository {
                               AND x.grantee OPERATOR(pg_catalog.<>) c.relowner
                               AND x.grantee OPERATOR(pg_catalog.<>) actor.oid
                               AND (x.privilege_type OPERATOR(pg_catalog.<>) 'SELECT' OR x.is_grantable)
-                        ) AS extra_grants
+                        ) AS extra_grants,
+                        {OTHER_WRITER} AS other_writer
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_roles owner ON owner.oid OPERATOR(pg_catalog.=) c.relowner
                  JOIN pg_catalog.pg_roles actor ON actor.rolname OPERATOR(pg_catalog.=) current_user
@@ -482,7 +535,8 @@ impl HistoryRepository {
         if row.get::<_, bool>("extra_grants") {
             return Some(EXTRA_GRANTS_REASON.to_owned());
         }
-        None
+        row.get::<_, Option<&str>>("other_writer")
+            .map(other_writer_reason)
     }
 
     fn reject_untrusted_schema(
@@ -534,8 +588,10 @@ impl HistoryRepository {
         // Read from the catalog, so it needs no relation lock. A foreign grant such as
         // TRIGGER could otherwise park a conflicting lock ahead of the write lock. This covers
         // the owner, the relation kind and the grants only; triggers, rules, row security and
-        // the structure are checked under the lock. The grant check runs again there.
+        // the structure are checked under the lock. The grant and membership checks run again
+        // there.
         .or_else(|| probe.extra_grants.then(|| EXTRA_GRANTS_REASON.to_owned()))
+        .or_else(|| probe.other_writer.as_deref().map(other_writer_reason))
         .map(|reason| self.untrusted(&reason))
     }
 

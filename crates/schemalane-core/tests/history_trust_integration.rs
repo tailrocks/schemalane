@@ -185,6 +185,129 @@ async fn append_with_grants_only(admin: &Pool, runner: &Pool, dir: &Path) -> Tes
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Docker daemon"]
+fn history_writable_through_role_membership_is_rejected() -> TestResult {
+    for version in ["14", "19"] {
+        let node = postgres(version).start()?;
+        let admin_url = connection_string(&node)?;
+        let admin = create_pool(admin_url.parse()?)?;
+        let mut runner_config: tokio_postgres::Config = admin_url.parse()?;
+        runner_config.user("history_runner").password("runner");
+        let runner = create_pool(runner_config)?;
+        let temp = TempDir::new()?;
+        fs::write(temp.path().join("V1__base.sql"), "SELECT 1;")?;
+        tokio::runtime::Runtime::new()?.block_on(membership_writers(
+            &admin,
+            &runner,
+            temp.path(),
+        ))?;
+    }
+    Ok(())
+}
+
+async fn membership_writers(admin: &Pool, runner: &Pool, dir: &Path) -> TestResult {
+    let client = admin.get().await?;
+    let version: i32 = client
+        .query_one("SHOW server_version_num", &[])
+        .await?
+        .get::<_, String>(0)
+        .parse()?;
+    let inherit_only = if version >= 160_000 {
+        " WITH INHERIT TRUE, SET FALSE"
+    } else {
+        ""
+    };
+    client
+        .batch_execute(
+            "CREATE ROLE history_runner LOGIN PASSWORD 'runner';
+             CREATE ROLE deployer LOGIN;
+             CREATE ROLE intruder LOGIN;
+             CREATE ROLE delegated_owner NOLOGIN;
+             CREATE ROLE owner_group NOLOGIN;
+             GRANT history_runner TO deployer;
+             GRANT delegated_owner TO owner_group;
+             GRANT owner_group TO history_runner;
+             CREATE SCHEMA owned AUTHORIZATION history_runner;
+             CREATE ROLE schema_admin SUPERUSER NOLOGIN;
+             CREATE SCHEMA delegated AUTHORIZATION schema_admin;
+             GRANT USAGE ON SCHEMA delegated TO history_runner",
+        )
+        .await?;
+    let owned = SchemalaneMigrator::new(
+        SchemalaneConfig::new()
+            .with_schema("owned")
+            .with_migrations_dir(dir),
+    );
+    let delegated = migrator(dir, "delegated");
+    owned.up(runner).await?;
+    delegated.up(admin).await?;
+    client
+        .batch_execute(
+            "ALTER TABLE delegated.flyway_schema_history OWNER TO delegated_owner;
+             GRANT SELECT, INSERT ON delegated.flyway_schema_history TO history_runner",
+        )
+        .await?;
+    grant_history_lock(admin.get().await?, "delegated").await?;
+
+    let refused = |schema: &str| {
+        format!(
+            "\"{schema}\".\"flyway_schema_history\" is not a trusted migration history relation: login role \"intruder\" can use the owner or a role with table privileges other than SELECT through membership. Revoke that membership"
+        )
+    };
+    let assert_refused = |result: Result<_, SchemalaneError>, schema: &str| {
+        let expected = refused(schema);
+        assert!(
+            matches!(&result, Err(SchemalaneError::Validation(message)) if *message == expected),
+            "PostgreSQL {version}: expected {expected:?}, got {result:?}"
+        );
+    };
+
+    owned.up(runner).await?;
+    delegated.up(runner).await?;
+
+    client
+        .batch_execute(&format!("GRANT delegated_owner TO intruder{inherit_only}"))
+        .await?;
+    assert_refused(delegated.up(runner).await, "delegated");
+    client
+        .batch_execute("REVOKE delegated_owner FROM intruder; GRANT owner_group TO intruder")
+        .await?;
+    assert_refused(delegated.up(runner).await, "delegated");
+    client
+        .batch_execute("REVOKE owner_group FROM intruder")
+        .await?;
+    delegated.up(runner).await?;
+
+    client
+        .batch_execute("GRANT pg_write_all_data TO intruder")
+        .await?;
+    assert_refused(owned.up(runner).await, "owned");
+    assert_refused(delegated.up(runner).await, "delegated");
+    client
+        .batch_execute("REVOKE pg_write_all_data FROM intruder")
+        .await?;
+    owned.up(runner).await?;
+
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE delegated.flyway_schema_history OWNER TO postgres;
+             GRANT postgres TO intruder{inherit_only}"
+        ))
+        .await?;
+    let superuser_member = delegated.up(runner).await;
+    if version >= 160_000 {
+        assert_refused(superuser_member, "delegated");
+    } else {
+        superuser_member?;
+    }
+    client
+        .batch_execute("REVOKE postgres FROM intruder")
+        .await?;
+    delegated.up(runner).await?;
+    Ok(())
+}
+
 fn run_case_on_both_versions(case: HistoryCase) -> TestResult {
     for version in ["18", "19"] {
         let node = postgres(version).start()?;

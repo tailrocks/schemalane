@@ -188,7 +188,12 @@ For ordinary migrations, opt in to delegated history ownership with
 `schemalane migrate --allow-delegated-history-owner up` or
 `SchemalaneConfig::with_allow_delegated_history_owner(true)`. The delegated owner
 must be a superuser, or a role the runner can `SET ROLE` to (before PostgreSQL
-16, is a member of). Any other owner is refused. For an append-only history, let a
+16, is a member of). Any other owner is refused. In every mode, a login role
+other than the runner and the owner must not reach the owner, or a role with history
+table privileges other than `SELECT` such as `pg_write_all_data`, through role
+membership. Roles that can assume the runner or a superuser are trusted like
+them. A history table owned by a group whose other members can log in is
+refused. For an append-only history, let a
 superuser own the table, in a schema the runner does not own, and give the runner
 only the grants below: it needs no membership in the owner role, so it cannot
 alter or drop the table. Change the owner of the history table outside a
