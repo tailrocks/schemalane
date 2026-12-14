@@ -91,6 +91,19 @@ const OWNER_UNSEEN: u8 = 0;
 const OWNER_IS_RUNNER: u8 = 1;
 const OWNER_IS_OTHER: u8 = 2;
 
+/// What a locked history check asks of the success index.
+#[derive(Clone, Copy)]
+enum IndexCheck {
+    /// The owner may lack the index, which `up` then creates. Anyone else needs it.
+    OwnerMayRepair,
+    /// Required by a read, `repair` or `fresh` before it changes anything. A miss is
+    /// committed state, which `up` by the owner repairs.
+    Committed,
+    /// Required after creating the table or the index, or to record a migration. The run
+    /// itself may have removed the index, so the error gives no advice.
+    DuringRun,
+}
+
 struct RelationProbe {
     role: HistoryOwnerRole,
     ordinary: bool,
@@ -360,7 +373,7 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
         lock_mode: &str,
-        require_success_index: bool,
+        index_check: IndexCheck,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         let sql = format!(
             "SELECT c.oid, c.relnamespace AS namespace,
@@ -446,17 +459,16 @@ impl HistoryRepository {
             false,
         )?;
         let server_version = row.get("server_version");
-        let canonical = transaction
-            .query_one(
-                history_shape_query(server_version).as_ref(),
-                &[&oid, &(require_success_index || !is_owner)],
-            )
-            .await?
-            .get::<_, Option<bool>>(0);
-        if canonical != Some(true) {
-            return Err(
-                self.untrusted("the table does not match the Schemalane history table structure")
-            );
+        let index_required = !is_owner || !matches!(index_check, IndexCheck::OwnerMayRepair);
+        if !history_shape_matches(transaction, server_version, oid, index_required).await? {
+            let repairable = index_required
+                && !matches!(index_check, IndexCheck::DuringRun)
+                && history_shape_matches(transaction, server_version, oid, false).await?;
+            return Err(self.untrusted(if repairable {
+                "the table does not match the Schemalane history table structure: the success index is missing. Run `up` as the table owner to create it"
+            } else {
+                "the table does not match the Schemalane history table structure"
+            }));
         }
         // A migration that transfers ownership before its history write in the same
         // transaction took the owner's lock, which cannot stabilize the new owner's ACL.
@@ -876,7 +888,7 @@ impl HistoryRepository {
         transaction: &Transaction<'_>,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
         let catalog_mode = self.lock(transaction, LockWait::Bounded).await?;
-        self.require_valid_locked_relation(transaction, catalog_mode, true)
+        self.require_valid_locked_relation(transaction, catalog_mode, IndexCheck::Committed)
             .await
     }
 
@@ -884,15 +896,16 @@ impl HistoryRepository {
         &self,
         transaction: &Transaction<'_>,
         lock_mode: &str,
-        require_success_index: bool,
+        index_check: IndexCheck,
     ) -> Result<HistoryRelationIdentity, SchemalaneError> {
-        self.validate_locked(transaction, lock_mode, require_success_index)
+        self.validate_locked(transaction, lock_mode, index_check)
             .await
     }
 
     pub(crate) async fn ensure_table(&self, client: &mut Client) -> Result<(), SchemalaneError> {
         self.require_schema_usage(client).await?;
         let mut transaction = self.transaction(client, None, LockWait::Bounded).await?;
+        let mut created = false;
         if self.probe(&transaction).await?.is_none() {
             let ddl = format!(
                 "\
@@ -908,11 +921,14 @@ CREATE TABLE {table} (\
 \"execution_time\" INTEGER NOT NULL,\
 \"success\" BOOLEAN NOT NULL,\
 CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
-)",
+);\
+CREATE INDEX {success_idx} ON {table} (\"success\")",
                 table = self.qualified,
                 pk = quote_ident(&crate::ident::bounded_name(&self.history_table, "_pk")),
+                success_idx =
+                    quote_ident(&crate::ident::bounded_name(&self.history_table, "_s_idx")),
             );
-            create_in_transaction(
+            created = create_in_transaction(
                 &mut transaction,
                 &ddl,
                 &format!("history table {}", self.qualified),
@@ -923,15 +939,28 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        if let Some(probe) = self.probe(&transaction).await? {
+        let probe = self.probe(&transaction).await?;
+        if created && probe.is_none() {
+            return Err(self.untrusted(
+                "the new table is not at this name after its creation. Check for event triggers that move, rename or drop it",
+            ));
+        }
+        if let Some(probe) = probe {
             if let Some(rejection) = self.probe_rejection(&probe) {
                 return Err(rejection);
             }
-            // The owner takes no lock here: nothing may need repair. A delegated owner keeps
-            // its lock, since it can change the ACL under the check.
-            if !probe.is_owner() {
+            // A new table passes the full check before it commits, so an untrusted one rolls
+            // back before any migration runs. The owner of an existing table takes no lock here:
+            // nothing may need repair. A delegated owner keeps its lock, since it can change the
+            // ACL under the check.
+            if created || !probe.is_owner() {
                 let catalog_mode = self.lock(&transaction, LockWait::Bounded).await?;
-                self.require_valid_locked_relation(&transaction, catalog_mode, false)
+                let index_check = if created {
+                    IndexCheck::DuringRun
+                } else {
+                    IndexCheck::OwnerMayRepair
+                };
+                self.require_valid_locked_relation(&transaction, catalog_mode, index_check)
                     .await?;
             }
         }
@@ -952,7 +981,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         self.acquire_lock(&transaction, mode, LockWait::Bounded)
             .await?;
         let locked = self
-            .require_valid_locked_relation(&transaction, catalog_mode, false)
+            .require_valid_locked_relation(&transaction, catalog_mode, IndexCheck::OwnerMayRepair)
             .await?;
         if !self.success_index_present(&transaction).await? {
             let index = crate::ident::bounded_name(&self.history_table, "_s_idx");
@@ -974,7 +1003,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
             )
             .await?;
         }
-        self.require_valid_locked_relation(&transaction, catalog_mode, true)
+        self.require_valid_locked_relation(&transaction, catalog_mode, IndexCheck::DuringRun)
             .await?;
         transaction.commit().await?;
         Ok(())
@@ -1070,8 +1099,12 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
                 let locked = if probe.is_owner() {
                     self.acquire_lock(&transaction, "ACCESS SHARE", LockWait::Bounded)
                         .await?;
-                    self.require_valid_locked_relation(&transaction, "AccessShareLock", true)
-                        .await?
+                    self.require_valid_locked_relation(
+                        &transaction,
+                        "AccessShareLock",
+                        IndexCheck::Committed,
+                    )
+                    .await?
                 } else {
                     self.lock_and_validate(&transaction).await?
                 };
@@ -1195,7 +1228,7 @@ CONSTRAINT {pk} PRIMARY KEY (\"installed_rank\")\
         transaction.batch_execute(Self::PIN_SEARCH_PATH).await?;
         let catalog_mode = self.lock(transaction, wait).await?;
         let locked = self
-            .require_valid_locked_relation(transaction, catalog_mode, true)
+            .require_valid_locked_relation(transaction, catalog_mode, IndexCheck::DuringRun)
             .await?;
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -1586,6 +1619,21 @@ fn history_shape_query(server_version: i32) -> Cow<'static, str> {
     Cow::Owned(query)
 }
 
+async fn history_shape_matches(
+    transaction: &Transaction<'_>,
+    server_version: i32,
+    oid: u32,
+    require_success_index: bool,
+) -> Result<bool, SchemalaneError> {
+    let row = transaction
+        .query_one(
+            history_shape_query(server_version).as_ref(),
+            &[&oid, &require_success_index],
+        )
+        .await?;
+    Ok(row.get::<_, Option<bool>>(0) == Some(true))
+}
+
 /// Object `create_object` must find after a catalog name conflict.
 ///
 /// A duplicate name is success only when this object is visible and has this
@@ -1637,20 +1685,25 @@ pub(crate) async fn create_object(
     Ok(())
 }
 
+/// `create_object` inside `transaction`. Returns whether this call created the object.
 async fn create_in_transaction(
     transaction: &mut Transaction<'_>,
     sql: &str,
     object: &str,
     intended: CatalogObject<'_>,
-) -> Result<(), SchemalaneError> {
+) -> Result<bool, SchemalaneError> {
     // A failed CREATE aborts its transaction. Roll back only the attempt so
     // the catalog recheck and privilege diagnostics can still run.
     let attempt = transaction.transaction().await?;
     match attempt.batch_execute(sql).await {
-        Ok(()) => Ok(attempt.commit().await?),
+        Ok(()) => {
+            attempt.commit().await?;
+            Ok(true)
+        }
         Err(error) => {
             attempt.rollback().await?;
-            handle_create_error(transaction, error, object, intended).await
+            handle_create_error(transaction, error, object, intended).await?;
+            Ok(false)
         }
     }
 }
