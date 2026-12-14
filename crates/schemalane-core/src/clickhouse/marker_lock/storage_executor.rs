@@ -30,6 +30,50 @@ use crate::clickhouse::{
     transport::{StorageObservation, StoragePrivilege, TransportError},
 };
 
+pub(in crate::clickhouse) fn ensure_static_storage_execution(
+    source: &str,
+    database: &str,
+    history: &str,
+) -> Result<(), StorageWriteError> {
+    let shapes = parse_known_write_shapes(source, database, history)?;
+    let isolated = shapes.len() == 1;
+    for shape in &shapes {
+        if u32::try_from(shape.ordinal).is_err()
+            || !storage_shape_is_planned(&shape.operation, isolated)
+        {
+            return Err(StorageWriteError::Unsupported(shape.ordinal));
+        }
+    }
+    Ok(())
+}
+
+fn storage_shape_is_planned(operation: &OperationShape<'_>, isolated: bool) -> bool {
+    match operation {
+        OperationShape::Object(_) => isolated,
+        OperationShape::Drop(syntax)
+            if isolated
+                && matches!(
+                    syntax.operation,
+                    DropOperation::View | DropOperation::Dictionary
+                ) =>
+        {
+            syntax.targets.len() == 1
+        }
+        OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => true,
+        OperationShape::Drop(syntax)
+            if syntax.operation == DropOperation::TruncateTable && syntax.targets.len() == 1 =>
+        {
+            true
+        }
+        OperationShape::Create(_)
+        | OperationShape::Comment(_)
+        | OperationShape::Alter(_)
+        | OperationShape::Insert(_)
+        | OperationShape::Move(_) => true,
+        OperationShape::Drop(_) => false,
+    }
+}
+
 pub(in crate::clickhouse) struct PendingStorageWrites<'target, 'sql> {
     pending: RecordedPendingHistory<'target>,
     statements: Vec<StorageWrite<'sql>>,
@@ -200,6 +244,9 @@ impl HeldMarker<'_> {
         for shape in shapes {
             let ordinal = u32::try_from(shape.ordinal)
                 .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
+            if !storage_shape_is_planned(&shape.operation, isolated) {
+                return Err(StorageWriteError::Unsupported(shape.ordinal));
+            }
             let statement = match shape.operation {
                 OperationShape::Object(change) if isolated => {
                     self.plan_object(change, history, ordinal).await?
@@ -1254,4 +1301,23 @@ pub(in crate::clickhouse) enum StorageWriteError {
         #[source]
         source: TransportError,
     },
+}
+
+#[cfg(test)]
+mod static_execution_tests {
+    use super::ensure_static_storage_execution;
+
+    #[test]
+    fn multi_object_files_are_rejected_before_a_fresh_reset() {
+        let rejected = ensure_static_storage_execution(
+            "CREATE VIEW v AS SELECT 1; CREATE VIEW w AS SELECT 2",
+            "events",
+            "history",
+        );
+        assert!(rejected.is_err(), "{rejected:?}");
+        assert!(
+            ensure_static_storage_execution("CREATE VIEW v AS SELECT 1", "events", "history")
+                .is_ok()
+        );
+    }
 }

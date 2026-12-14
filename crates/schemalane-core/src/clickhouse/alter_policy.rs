@@ -156,6 +156,10 @@ pub(super) fn check_local_alter<'sql>(
                 "FUNCTION",
                 "ATTACH",
                 "DETACH",
+                "DEFAULT",
+                "MATERIALIZED",
+                "ALIAS",
+                "EPHEMERAL",
             ]
             .iter()
             .any(|word| text.eq_ignore_ascii_case(word))
@@ -229,7 +233,30 @@ fn check_setting_list(
 
 #[cfg(test)]
 mod tests {
-    use super::check_table_comment;
+    use super::{check_local_alter, check_table_comment};
+
+    #[test]
+    fn column_default_expressions_are_refused_before_execution() {
+        assert!(
+            check_local_alter(
+                "ALTER TABLE changes ADD COLUMN x UInt8",
+                "events",
+                "history"
+            )
+            .is_ok()
+        );
+        for sql in [
+            "ALTER TABLE changes ADD COLUMN x UInt64 DEFAULT 0",
+            "ALTER TABLE changes ADD COLUMN x UInt64 MATERIALIZED 0",
+            "ALTER TABLE changes ADD COLUMN x UInt64 ALIAS 0",
+            "ALTER TABLE changes ADD COLUMN x UInt64 EPHEMERAL 0",
+        ] {
+            assert!(
+                check_local_alter(sql, "events", "history").is_err(),
+                "{sql}"
+            );
+        }
+    }
 
     #[test]
     fn only_accepts_one_scoped_literal_comment_change() {

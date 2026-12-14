@@ -13,7 +13,11 @@ All notable changes to Schemalane are documented here.
   bind both sessions to the trusted server UUID, take a catalog marker table as
   the single-writer lock and keep a Flyway-compatible `flyway_schema_history`.
   Unsupported statement shapes are refused before the file is recorded as
-  started. A `-- schemalane: repeat-safe` file can replay its failed rank once
+  started, and `fresh` refuses them before it drops existing objects. An
+  `ALTER TABLE` that would add a column default, alias, materialized, or
+  ephemeral expression is refused before it runs. Plain-engine verification
+  accepts the quoted engine name ClickHouse 26.8 returns, and system
+  row-policy probes use the configured request timeout. A `-- schemalane: repeat-safe` file can replay its failed rank once
   the history table comment proves the original file. `ClickHouseMigrator` and
   `ClickHouseStatus` expose the same operations from the library. See
   `plans/designs/clickhouse.md`.

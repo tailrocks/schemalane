@@ -1,14 +1,12 @@
 use super::{
     HeldMarker, LockedHistoryError, ProtocolUuid, RequestClass, TransportError,
     acquire_releasable_marker, backquoted, confirm_idle_history, send_marker_write,
-    storage_executor::run::apply_under_marker,
+    storage_executor::{ensure_static_storage_execution, run::apply_under_marker},
 };
 use crate::{
     CancelToken, SchemalaneError,
     clickhouse::{
-        ClickHouseMigrator,
-        execution_policy::parse_known_write_shapes,
-        failed,
+        ClickHouseMigrator, failed,
         object_policy::read_view_destination,
         reconciliation::{local_sql_files, select_pending_files},
         scanner::{Scanner, TokenKind},
@@ -368,7 +366,7 @@ pub(in crate::clickhouse) async fn run_fresh(
 ) -> Result<usize, SchemalaneError> {
     let files = local_sql_files(&config.migrations)?;
     for file in &files {
-        parse_known_write_shapes(file.source, config.target.database(), &config.history)
+        ensure_static_storage_execution(file.source, config.target.database(), &config.history)
             .map_err(failed)?;
     }
     let mut marker = acquire_releasable_marker(config.connect().await?, cancel)

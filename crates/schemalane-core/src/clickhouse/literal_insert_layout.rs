@@ -77,13 +77,13 @@ pub(super) fn verify_plain_storage(
         (Symbol, ")"),
         (Word, "ENGINE"),
         (Symbol, "="),
-        (Word, declared_engine),
+        declared_engine,
         storage @ ..,
     ] = tail
     else {
         return None;
     };
-    if *declared_engine != engine {
+    if !identifier_is(*declared_engine, engine) {
         return None;
     }
     let storage = match storage {
@@ -188,6 +188,18 @@ mod tests {
         let log = format!("{prefix} (value Int32) ENGINE = Log");
         assert!(proves_plain_insert_layout(
             &log, "events", "changes", &uuid, "Log", &columns,
+        ));
+        let quoted_null = format!("{prefix} (value Int32) ENGINE = `Null`");
+        assert!(proves_plain_insert_layout(
+            &quoted_null,
+            "events",
+            "changes",
+            &uuid,
+            "Null",
+            &columns,
+        ));
+        assert!(prove(
+            "(`value` Int32) ENGINE = `MergeTree` ORDER BY value SETTINGS index_granularity = 8192"
         ));
         let wrong_uuid = ProtocolUuid::parse("795d1180-e51c-4d1a-8396-eb181f34bf63").unwrap();
         let sql = format!("{prefix} (value Int32) ENGINE = MergeTree ORDER BY tuple()");

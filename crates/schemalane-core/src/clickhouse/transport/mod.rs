@@ -410,9 +410,7 @@ impl<'target> BoundTransport<'target> {
         ordinal: u32,
     ) -> Result<(), TransportError> {
         let control = self.prepare_json_control(ordinal)?;
-        let (response, query_id) = control
-            .send_once("SHOW CREATE ROW POLICIES ON system.*")
-            .await?;
+        let (response, query_id) = control.send("SHOW CREATE ROW POLICIES ON system.*").await?;
         let rows = response.completed().read_rows::<serde_json::Value>(
             &query_id,
             &[("CREATE ROW POLICIES ON system.*", "String")],
