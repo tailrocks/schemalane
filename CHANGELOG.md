@@ -133,7 +133,10 @@ All notable changes to Schemalane are documented here.
   and `CREATE PROCEDURE` in `sql` or `plpgsql` and across `CREATE VIEW` (#49).
   It flushes first only the pending objects such a statement names, and the
   primary and unique keys of tables a view or SQL body reads. `CREATE OR
-  REPLACE` keeps pending work only for trigger functions and procedures.
+  REPLACE` keeps pending work only for trigger functions and procedures. An
+  `ALTER TABLE` that only adds foreign keys is recorded without flushing
+  pending indexes it does not name. A heap table with `text` or `timestamptz`
+  columns keeps unrelated pending keys when its generated names do not change.
 
 ### Fixed
 

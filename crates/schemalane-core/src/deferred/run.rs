@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{
-    Classified, NewEntry, classify, defers_index, defined_columns, defined_key_column_type,
-    function_language, generated_table_key, not_null_columns, plain_create_table,
-    simple_index_syntax, stated_constraint_names,
+    Classified, NewEntry, alter_is_deferred_foreign_key_only, classify, defers_index,
+    defined_columns, defined_key_column_type, function_language, generated_table_key,
+    not_null_columns, plain_create_table, simple_index_syntax, stated_constraint_names,
 };
 use super::comments::{
     Work, attached_comments, classify_comment, finish_work, is_existing_unrelated_constraint,
@@ -518,6 +518,11 @@ impl Deferral<'_> {
             }
             Some(NodeEnum::ConstraintsSetStmt(stmt)) if !stmt.deferred => {
                 // IMMEDIATE can execute queued user triggers.
+                self.pending.iter().collect()
+            }
+            Some(NodeEnum::AlterTableStmt(alter))
+                if !self.policy.foreign_keys && alter_is_deferred_foreign_key_only(alter) =>
+            {
                 self.pending.iter().collect()
             }
             Some(node) => entries_to_flush(node, &self.pending),

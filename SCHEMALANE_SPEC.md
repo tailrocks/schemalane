@@ -185,7 +185,10 @@ or unsupported column types also run in migration order. `IF NOT EXISTS`,
 `NULLS NOT DISTINCT`, and constraint-backed indexes are not deferred. A later
 statement flushes pending indexes and foreign keys when it can execute SQL or
 when Schemalane cannot establish which catalog names it resolves or creates.
-Row writes and `ALTER TABLE` flush pending work before execution. A
+Row writes and `ALTER TABLE` flush pending work before execution. An
+`ALTER TABLE` that only adds foreign keys is stored in the deferred set and
+flushes a pending object only when that statement names it; with foreign keys
+left inline, that `ALTER TABLE` still flushes pending work before it runs. A
 `CREATE FUNCTION` or `CREATE PROCEDURE` in `sql` or `plpgsql`, whose language
 uses the built-in validator, and a `CREATE VIEW` retain pending work. Before
 they run, Schemalane flushes each pending object whose name appears anywhere in

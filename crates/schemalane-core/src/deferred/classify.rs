@@ -830,6 +830,44 @@ fn classify_create_table(
     })
 }
 
+pub(super) fn alter_is_deferred_foreign_key_only(alter: &AlterTableStmt) -> bool {
+    let Some(relation) = alter.relation.as_ref() else {
+        return false;
+    };
+    if alter.objtype != ObjectType::ObjectTable as i32
+        || alter.missing_ok
+        || relation.relpersistence == "t"
+        || alter.cmds.is_empty()
+    {
+        return false;
+    }
+    alter.cmds.iter().all(|cmd_node| {
+        let Some(NodeEnum::AlterTableCmd(cmd)) = cmd_node.node.as_ref() else {
+            return false;
+        };
+        !cmd.missing_ok
+            && cmd.subtype == AlterTableType::AtAddConstraint as i32
+            && cmd
+                .def
+                .as_deref()
+                .is_some_and(|def| foreign_key(def).is_some())
+    })
+}
+
+fn named_object_hits<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&'a DeferredEntry> {
+    let names = idents_in(node);
+    pending
+        .iter()
+        .filter(|entry| {
+            entry.kind == DeferredKind::ForeignKey
+                || match entry.created_name() {
+                    Some(name) => names.iter().any(|candidate| candidate == name),
+                    None => entry.kind.is_index() || entry.kind.is_key_constraint(),
+                }
+        })
+        .collect()
+}
+
 fn is_additive_alter_cmd(subtype: i32) -> bool {
     [
         AlterTableType::AtAddColumn,
@@ -952,6 +990,9 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
             None => Observed::All,
         },
         NodeEnum::ViewStmt(_) => Observed::Only(definition_observations(node, Vec::new(), pending)),
+        NodeEnum::AlterTableStmt(alter) if alter_is_deferred_foreign_key_only(alter) => {
+            Observed::Only(named_object_hits(node, pending))
+        }
         // These shapes do not resolve a pending index or foreign key. See `observes_nothing`.
         node if observes_nothing(node) => Observed::Only(Vec::new()),
         // A comment resolves one named object. PostgreSQL does not read a different pending
@@ -1167,13 +1208,14 @@ fn plain_column(column: &ColumnDef) -> bool {
         return false;
     };
     let names: Vec<_> = ty.names.iter().map(node_text).collect();
-    matches!(
-        names.as_slice(),
-        [
-            Some("pg_catalog"),
-            Some("int2" | "int4" | "int8" | "bool" | "uuid" | "bytea")
-        ]
-    ) && !ty.pct_type
+    let builtin = |name: &str| {
+        matches!(
+            name,
+            "int2" | "int4" | "int8" | "bool" | "uuid" | "bytea" | "text" | "timestamptz"
+        )
+    };
+    matches!(names.as_slice(), [Some("pg_catalog"), Some(name)] | [Some(name)] if builtin(name))
+        && !ty.pct_type
         && ty.typmods.is_empty()
         && ty.array_bounds.is_empty()
         && column.raw_default.is_none()
@@ -2016,6 +2058,72 @@ mod tests {
         assert_eq!(flush("ALTER TABLE t RENAME TO t2"), ["t", "other"]);
         assert_eq!(flush("DROP TABLE unrelated").len(), 2);
         assert_eq!(flush("DO $$ BEGIN PERFORM 1; END $$").len(), 2);
+    }
+
+    #[test]
+    fn add_foreign_key_keeps_indexes_it_does_not_name() {
+        let mut note = pending_entry(DeferredKind::Index, "child", Some("child_note_idx"));
+        note.seq = 2;
+        let pending = vec![
+            pending_entry(DeferredKind::Index, "child", Some("child_parent_idx")),
+            note,
+        ];
+        let names = |sql: &str| {
+            entries_to_flush(&node_of(sql), &pending)
+                .into_iter()
+                .filter_map(|entry| entry.created_name().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id)"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(
+                "ALTER TABLE child ADD CONSTRAINT child_parent_idx FOREIGN KEY (parent_id) REFERENCES parent (id)"
+            ),
+            ["child_parent_idx"]
+        );
+        assert_eq!(names("ALTER TABLE child ADD COLUMN value text").len(), 2);
+        assert_eq!(
+            names("ALTER TABLE IF EXISTS child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id)")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn heap_tables_with_text_and_timestamptz_keep_unrelated_keys() {
+        let pending = vec![pending_entry(
+            DeferredKind::PrimaryKey,
+            "parent",
+            Some("parent_pkey"),
+        )];
+        let child = "CREATE TABLE child (id bigint PRIMARY KEY, parent_id bigint NOT NULL, note bigint, updated_at timestamptz)";
+        let NodeEnum::CreateStmt(create) = node_of(child) else {
+            panic!("create");
+        };
+        assert!(plain_create_table(&create));
+        let NodeEnum::CreateStmt(parent) =
+            node_of("CREATE TABLE parent (id bigint PRIMARY KEY, name text)")
+        else {
+            panic!("create");
+        };
+        assert!(plain_create_table(&parent));
+        assert_eq!(
+            entries_to_flush(&NodeEnum::CreateStmt(create), &pending).len(),
+            0
+        );
+        assert_eq!(
+            entries_to_flush(
+                &node_of("CREATE VIEW parent_names AS SELECT id, name FROM parent GROUP BY id"),
+                &pending
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
