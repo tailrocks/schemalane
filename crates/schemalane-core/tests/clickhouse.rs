@@ -4473,7 +4473,7 @@ const MV_DISTINCT_FROM: [(&str, &str); 4] = [
     (
         "V7__mv.sql",
         "CREATE MATERIALIZED VIEW mv TO dest AS \
-         SELECT toUInt64(id IS NOT DISTINCT FROM dim) AS id FROM src;",
+         SELECT id IS NOT DISTINCT FROM dim AS id FROM src;",
     ),
 ];
 
