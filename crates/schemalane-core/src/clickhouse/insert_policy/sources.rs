@@ -31,7 +31,9 @@ enum WithClause {
 #[derive(Default)]
 struct CteState {
     clause: WithClause,
-    clauses: Vec<WithClause>,
+    /// Whether the current WITH list is `WITH RECURSIVE`: each name is bound inside its own body.
+    recursive: bool,
+    clauses: Vec<(WithClause, bool)>,
     definitions: Vec<(String, usize)>,
     scopes: Vec<HashSet<String>>,
 }
@@ -79,10 +81,12 @@ impl CteState {
                 return Some(false);
             }
             self.clause = WithClause::AwaitingDefinition;
+            self.recursive = false;
             return Some(true);
         }
         if matches!(self.clause, WithClause::AwaitingDefinition) {
             if is_keyword(sql, token, "RECURSIVE") {
+                self.recursive = true;
                 return Some(true);
             }
             let mut lookahead = lexer.clone();
@@ -154,16 +158,21 @@ impl CteState {
             _ => None,
         };
         let depth = self.scopes.len() - 1;
-        self.clauses.push(std::mem::take(&mut self.clause));
+        self.clauses
+            .push((std::mem::take(&mut self.clause), self.recursive));
+        let mut body = HashSet::new();
         if let Some(name) = definition {
+            if self.recursive {
+                body.insert(name.clone());
+            }
             self.definitions.push((name, depth));
         }
-        self.scopes.push(HashSet::new());
+        self.scopes.push(body);
     }
 
     fn close(&mut self) -> Option<()> {
         self.scopes.pop()?;
-        self.clause = self.clauses.pop()?;
+        (self.clause, self.recursive) = self.clauses.pop()?;
         if self
             .definitions
             .last()
@@ -1190,6 +1199,49 @@ mod tests {
             (
                 "WITH c AS (WITH 1 AS n SELECT n AS x) SELECT x FROM c",
                 Vec::new(),
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_cte_names_are_bound_inside_their_own_body() {
+        for (sql, expected) in [
+            (
+                "WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
+                Vec::new(),
+            ),
+            (
+                "INSERT INTO db.dest WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
+                Vec::new(),
+            ),
+            (
+                "WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT n FROM a), b AS (SELECT 1 AS n UNION ALL SELECT n FROM b) SELECT n FROM a",
+                Vec::new(),
+            ),
+            (
+                "WITH RECURSIVE c AS (SELECT id FROM source UNION ALL SELECT id FROM c) SELECT id FROM c",
+                vec!["source".to_owned()],
+            ),
+            // Without RECURSIVE the name is not visible in its own body.
+            (
+                "WITH c AS (SELECT * FROM c) SELECT * FROM c",
+                vec!["c".to_owned()],
+            ),
+            // A nested WITH inside a recursive body is its own list.
+            (
+                "WITH RECURSIVE c AS (WITH d AS (SELECT * FROM d) SELECT * FROM d) SELECT * FROM c",
+                vec!["d".to_owned()],
+            ),
+            // The binding does not leak past the statement it scopes.
+            (
+                "WITH RECURSIVE c AS (SELECT 1 AS n) SELECT n FROM c UNION ALL SELECT n FROM other",
+                vec!["other".to_owned()],
             ),
         ] {
             assert_eq!(
