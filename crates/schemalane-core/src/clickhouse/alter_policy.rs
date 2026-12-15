@@ -5,6 +5,7 @@ use super::{
     create_policy::read_column_type,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     marker_catalog::backquoted,
+    object_policy::{read_dictionary_functions, read_join_functions},
     scanner::{ScanError, Scanner, Token, TokenKind},
     sql_name::{LocalTable, TableTargetError, is_keyword, is_symbol, read_local_table},
 };
@@ -377,6 +378,12 @@ pub(super) fn check_local_alter<'sql>(
         None
     };
     let action = &sql[start..];
+    let has_scalar_reads = !read_dictionary_functions(action)
+        .ok_or(TableCommentError::Unsupported(start))?
+        .is_empty()
+        || !read_join_functions(action)
+            .ok_or(TableCommentError::Unsupported(start))?
+            .is_empty();
     let modify = is_keyword(sql, &first, "MODIFY");
     if modify && is_keyword(sql, &second, "TTL") {
         let expression = &action[second.range.end - start..];
@@ -395,7 +402,7 @@ pub(super) fn check_local_alter<'sql>(
     }
     let mut lexer = Scanner::new(action);
     let mut depth = 0usize;
-    let mut reads_sources = false;
+    let mut reads_sources = has_scalar_reads;
     while let Some(token) = lexer.next_token()? {
         let text = &action[token.range.clone()];
         reads_sources |= is_keyword(action, &token, "SELECT");
@@ -496,6 +503,27 @@ fn check_setting_list(
 #[cfg(test)]
 mod tests {
     use super::{check_local_alter, check_table_comment};
+
+    #[test]
+    fn scalar_dictionary_and_join_reads_are_detected() {
+        for sql in [
+            "ALTER TABLE changes DELETE WHERE id = dictGet('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE id = dictGetOrNull('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE id = joinGet('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE id = joinGetOrNull('lookup', 'id', 1)",
+        ] {
+            let alter = check_local_alter(sql, "events", "history").unwrap();
+            assert!(alter.reads_sources, "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE changes DELETE WHERE id = dictGetCustom('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE id = joinGetCustom('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE id = joinGetUInt64('lookup', 'id', 1)",
+        ] {
+            let alter = check_local_alter(sql, "events", "history").unwrap();
+            assert!(!alter.reads_sources, "{sql}");
+        }
+    }
 
     #[test]
     fn column_default_expressions_are_refused_before_execution() {

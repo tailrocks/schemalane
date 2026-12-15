@@ -526,6 +526,59 @@ fn clickhouse_join_get_reads_resolve_local_tables() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_alter_scalar_reads_validate_sources() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE DICTIONARY bad_dictionary (installed_rank Int32) PRIMARY KEY installed_rank \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'flyway_schema_history')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(
+        "CREATE TABLE dictionary_source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO dictionary_source VALUES (42, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY safe_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'dictionary_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V4__scalar_alter.sql",
+        "ALTER TABLE events DELETE WHERE id = dictGet('bad_dictionary', 'installed_rank', 42);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("ALTER dictGet accepted reserved history");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    fixture.write(
+        "V4__scalar_alter.sql",
+        "ALTER TABLE events DELETE WHERE id + 1 = dictGet('safe_dictionary', 'value', 42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
+    fixture.sql("INSERT INTO events VALUES (42)")?;
+    fixture.write(
+        "V5__scalar_join_alter.sql",
+        "ALTER TABLE events DELETE WHERE id = joinGet('outside.secret_join', 'value', 42);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("ALTER joinGet accepted an outside table");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "4"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_alter_mutation_checks_subquery_sources() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

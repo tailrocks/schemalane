@@ -1,6 +1,10 @@
 use super::{
     Scanner, Token, TokenKind, is_keyword, is_symbol, read_catalog_table, read_local_table,
 };
+use crate::clickhouse::object_policy::{
+    read_catalog_dictionary_functions, read_catalog_join_functions, read_dictionary_functions,
+    read_join_functions,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
@@ -32,6 +36,12 @@ fn read_sources_with(
     history: &str,
     catalog: bool,
 ) -> Option<Vec<String>> {
+    let has_scalar_reads = if catalog {
+        !read_catalog_dictionary_functions(sql)?.is_empty()
+            || !read_catalog_join_functions(sql)?.is_empty()
+    } else {
+        !read_dictionary_functions(sql)?.is_empty() || !read_join_functions(sql)?.is_empty()
+    };
     let mut lexer = Scanner::new(sql);
     let mut sources = Vec::new();
     let mut stack = Vec::new();
@@ -102,7 +112,8 @@ fn read_sources_with(
         }
         current = lexer.next_token().ok()?;
     }
-    (saw_select && stack.is_empty() && position != Position::Source).then_some(sources)
+    ((saw_select || has_scalar_reads) && stack.is_empty() && position != Position::Source)
+        .then_some(sources)
 }
 
 fn ends_tables(sql: &str, token: &Token) -> bool {
@@ -133,6 +144,24 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{read_catalog_sources, read_sources};
+
+    #[test]
+    fn scalar_reads_do_not_require_select_or_from() {
+        for sql in [
+            "ALTER TABLE changes DELETE WHERE id = dictGet('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE id = joinGet('lookup', 'id', 1)",
+        ] {
+            assert_eq!(read_sources(sql, "default", "history"), Some(Vec::new()));
+        }
+        assert_eq!(
+            read_sources(
+                "ALTER TABLE changes DELETE WHERE id = dictGetCustom('lookup', 'id', 1)",
+                "default",
+                "history"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn resolves_implicit_in_table_reads() {
