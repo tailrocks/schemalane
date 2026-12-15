@@ -13,6 +13,10 @@ use super::{
 
 pub(super) struct StatementShape<'sql> {
     pub(super) ordinal: usize,
+    /// The statement text that can invoke functions. Every migration statement is
+    /// checked against the server function registry through this text, whatever its
+    /// shape.
+    pub(super) invocable: &'sql str,
     pub(super) operation: OperationShape<'sql>,
 }
 
@@ -172,7 +176,15 @@ pub(super) fn parse_known_write_shapes<'sql>(
             if reads_query && read_sources(sql, database, history).is_none() {
                 return Err(ShapeError::Unsupported { ordinal, offset });
             }
-            Ok(StatementShape { ordinal, operation })
+            let invocable = match &operation {
+                OperationShape::Insert(insert) => insert.data.invocable(sql),
+                _ => sql,
+            };
+            Ok(StatementShape {
+                ordinal,
+                invocable,
+                operation,
+            })
         })
         .collect()
 }
@@ -198,6 +210,25 @@ mod tests {
         assert!(matches!(&drop.operation, OperationShape::Drop(drop) if drop.targets == ["old"]));
         assert!(
             matches!(&rename.operation, OperationShape::Move(moves) if moves[0].destination == "main")
+        );
+    }
+
+    #[test]
+    fn every_statement_exposes_its_text_for_the_function_registry_check() {
+        let script = "CREATE TABLE new (id UInt64) ENGINE = MergeTree ORDER BY id;\n\
+            INSERT INTO new (id) VALUES (3);\n\
+            INSERT INTO new SELECT 1;\n\
+            DROP TABLE old SYNC";
+        let parsed = parse_known_write_shapes(script, "events", "history").unwrap();
+        let texts: Vec<_> = parsed.iter().map(|shape| shape.invocable).collect();
+        assert_eq!(
+            texts,
+            [
+                "CREATE TABLE new (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "",
+                "INSERT INTO new SELECT 1",
+                "DROP TABLE old SYNC",
+            ]
         );
     }
 

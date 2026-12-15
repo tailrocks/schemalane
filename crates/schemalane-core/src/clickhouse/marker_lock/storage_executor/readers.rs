@@ -96,7 +96,6 @@ impl HeldMarker<'_> {
         history: &str,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        self.check_user_functions(sql, false, 0).await?;
         if let Some(source) = read_dictionary_source(sql, &database, history) {
             if !self.dictionary_source_is_allowed(&source) {
                 return Err(unsupported());
@@ -180,7 +179,6 @@ impl HeldMarker<'_> {
             self.check_dictionary_source(&source, ordinal).await?;
             return Ok(());
         }
-        self.check_user_functions(sql, false, ordinal).await?;
         let sources =
             |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
         let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;

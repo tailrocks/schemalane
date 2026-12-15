@@ -303,6 +303,8 @@ impl HeldMarker<'_> {
                     .map_err(failed)?
             {
                 let ordinal = u32::try_from(shape.ordinal).map_err(failed)?;
+                self.check_user_functions(shape.invocable, false, ordinal)
+                    .await?;
                 match shape.operation {
                     OperationShape::Create(create) => {
                         self.bound

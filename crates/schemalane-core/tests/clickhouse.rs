@@ -2718,6 +2718,93 @@ fn clickhouse_cluster_table_functions_are_rejected_from_registry() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_every_statement_is_checked_against_the_function_registry() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE FUNCTION protected_udf AS (x) -> x + 1")?;
+    // A user-defined function named like a column type is a denied name wherever it
+    // appears, including in a statement that no read-source check ever scanned.
+    fixture.sql("CREATE FUNCTION Nullable AS (x) -> x")?;
+    let accepted_without_the_function = "CREATE TABLE guarded (ts DateTime, \
+         value Nullable(UInt64) CODEC(ZSTD)) ENGINE = MergeTree ORDER BY ts;";
+    for (position, sql) in [
+        (
+            "column type of an extended CREATE TABLE",
+            accepted_without_the_function,
+        ),
+        (
+            "dictionary attribute expression",
+            "CREATE DICTIONARY guarded (id UInt64, value UInt64 DEFAULT 0 \
+             EXPRESSION protected_udf(value)) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
+             LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+        ),
+        (
+            "column TTL",
+            "CREATE TABLE guarded (ts DateTime, \
+             value UInt64 TTL ts + toIntervalDay(protected_udf(1))) \
+             ENGINE = MergeTree ORDER BY ts;",
+        ),
+        (
+            "column DEFAULT",
+            "CREATE TABLE guarded (ts DateTime, value UInt64 DEFAULT protected_udf(1)) \
+             ENGINE = MergeTree ORDER BY ts;",
+        ),
+        (
+            "column MATERIALIZED",
+            "CREATE TABLE guarded (ts DateTime, value UInt64 MATERIALIZED protected_udf(1)) \
+             ENGINE = MergeTree ORDER BY ts;",
+        ),
+        (
+            "sorting key",
+            "CREATE TABLE guarded (ts DateTime, value UInt64) \
+             ENGINE = MergeTree ORDER BY protected_udf(value);",
+        ),
+        (
+            "index",
+            "CREATE TABLE guarded (ts DateTime, value UInt64, \
+             INDEX idx protected_udf(value) TYPE minmax GRANULARITY 1) \
+             ENGINE = MergeTree ORDER BY ts;",
+        ),
+        (
+            "table TTL",
+            "CREATE TABLE guarded (ts DateTime, value UInt64) ENGINE = MergeTree ORDER BY ts \
+             TTL ts + toIntervalDay(protected_udf(1));",
+        ),
+    ] {
+        fixture.write("V4__guarded.sql", sql)?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("up accepted a denied function in a CREATE statement");
+        assert_eq!(fixture.sql("EXISTS TABLE guarded")?, "0", "{position}");
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a denied function in a CREATE statement");
+        // A refused `fresh` leaves the applied history and its tables in place.
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{position}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE events")?, "1", "{position}");
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    fixture.sql("DROP FUNCTION Nullable")?;
+    fixture.write("V4__guarded.sql", accepted_without_the_function)?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("EXISTS TABLE guarded")?, "1");
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        4
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_client_header_reads_never_disclose_credentials() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

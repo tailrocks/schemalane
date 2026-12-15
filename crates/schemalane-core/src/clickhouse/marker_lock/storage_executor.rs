@@ -577,6 +577,16 @@ enum StorageEffect<'sql> {
     LiveMove(HashMap<String, Option<ProtocolUuid>>),
 }
 
+impl StorageWrite<'_> {
+    /// The statement text checked against the server function registry before it is sent.
+    fn invocable(&self) -> &str {
+        match &self.effect {
+            StorageEffect::Insert(source) => source.invocable(&self.sql),
+            _ => &self.sql,
+        }
+    }
+}
+
 impl StorageEffect<'_> {
     fn reads_sources(&self) -> bool {
         matches!(
@@ -998,6 +1008,8 @@ impl HeldMarker<'_> {
             if !storage_shape_is_planned(&shape.operation, isolated) {
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
+            self.check_user_functions(shape.invocable, false, ordinal)
+                .await?;
             let statement = match shape.operation {
                 OperationShape::Object(change) if isolated => {
                     self.plan_object(change, history, ordinal).await?
@@ -2058,6 +2070,9 @@ impl<'target> PendingStorageWrites<'target, '_> {
             marker.require_storage_write_marker(cancel).await?;
             let ordinal = statement.ordinal;
             let privilege = statement.effect.privilege();
+            marker
+                .check_user_functions(statement.invocable(), false, ordinal)
+                .await?;
             if let StorageEffect::Object(change, expected) = &statement.effect
                 && &marker
                     .inspect_object(change, history, ordinal, false)

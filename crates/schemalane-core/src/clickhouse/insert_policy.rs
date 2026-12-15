@@ -21,6 +21,17 @@ pub(super) enum InsertSource {
     Select,
 }
 
+impl InsertSource {
+    /// Literal `VALUES` rows cannot invoke anything, and the `VALUES` keyword would read
+    /// as a call of the `values` table function. Every other statement is scanned whole.
+    pub(super) fn invocable(self, sql: &str) -> &str {
+        match self {
+            Self::Values => "",
+            Self::Select => sql,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct InsertPrefix<'a> {
     pub(super) table: Cow<'a, str>,

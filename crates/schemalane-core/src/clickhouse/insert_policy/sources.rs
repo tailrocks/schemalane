@@ -434,14 +434,45 @@ fn read_bare_function_arguments(sql: &str, lexer: &Scanner, catalog: bool) -> Op
     Some(names)
 }
 
+/// Every name a statement can invoke, over the statement as written. A name that a
+/// declaration introduces (a table, view, dictionary, index, projection or engine)
+/// is not a call even when a parenthesis follows it.
 pub(in crate::clickhouse) fn read_function_calls(
     sql: &str,
     catalog: bool,
 ) -> Option<BTreeSet<String>> {
     let mut lexer = Scanner::new(sql);
     let mut names = BTreeSet::new();
+    let mut declaring = false;
     while let Some(token) = lexer.next_token().ok()? {
-        if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+        let word = matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier);
+        if declaring {
+            // `TABLE` after `INTO`, `IF NOT EXISTS`, a `db.` qualifier and the `=` of `ENGINE =` precede the name.
+            let qualifier = word
+                && lexer
+                    .clone()
+                    .next_token()
+                    .ok()?
+                    .is_some_and(|next| is_symbol(sql, &next, "."));
+            let optional = ["TABLE", "IF", "NOT", "EXISTS"]
+                .iter()
+                .any(|keyword| is_keyword(sql, &token, keyword));
+            if is_symbol(sql, &token, ".") || is_symbol(sql, &token, "=") || qualifier || optional {
+                continue;
+            }
+            declaring = false;
+            if word {
+                continue;
+            }
+        }
+        if !word {
+            continue;
+        }
+        if DECLARATION_KEYWORDS
+            .iter()
+            .any(|keyword| is_keyword(sql, &token, keyword))
+        {
+            declaring = true;
             continue;
         }
         if is_keyword(sql, &token, "APPLY") {
@@ -525,6 +556,17 @@ fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Opti
     };
     Some(name.into_owned())
 }
+
+/// Keywords after which a name is declared, not invoked.
+const DECLARATION_KEYWORDS: &[&str] = &[
+    "TABLE",
+    "VIEW",
+    "DICTIONARY",
+    "INTO",
+    "INDEX",
+    "PROJECTION",
+    "ENGINE",
+];
 
 // ClickHouse FunctionArrayMapped registrations and the map adapter's lambda functions.
 const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
@@ -954,6 +996,50 @@ mod tests {
         ] {
             assert_eq!(read_function_calls(sql, false), None, "{sql}");
             assert_eq!(read_function_calls(sql, true), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn declared_names_are_not_calls_but_everything_else_in_a_declaration_is() {
+        for sql in [
+            "CREATE TABLE values (id UInt64) ENGINE = Null",
+            "CREATE TABLE IF NOT EXISTS events.url (id UInt64) ENGINE = Join(ANY, LEFT, id)",
+            "CREATE TABLE t (id UInt64) ENGINE = Merge(db, 'x')",
+            "CREATE VIEW file (id) AS SELECT 1",
+            "CREATE DICTIONARY numbers (id UInt64) PRIMARY KEY id",
+            "ALTER TABLE t ADD INDEX remote (a) TYPE minmax GRANULARITY 1",
+            "ALTER TABLE t ADD PROJECTION `s3` (SELECT a ORDER BY a)",
+            "INSERT INTO input (a, b) SELECT 1, 2",
+            "INSERT INTO TABLE db.merge (a) SELECT 1",
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            for name in [
+                "values", "url", "Merge", "Join", "Null", "file", "numbers", "remote", "s3",
+                "input", "merge",
+            ] {
+                assert!(!calls.contains(name), "{sql}: {calls:?}");
+            }
+        }
+        for (sql, name) in [
+            (
+                "CREATE TABLE t (a UInt64, b UInt64 TTL ts + toIntervalDay(protected_udf(1))) ENGINE = Null",
+                "protected_udf",
+            ),
+            (
+                "CREATE TABLE t (a Nullable(UInt64)) ENGINE = Null",
+                "Nullable",
+            ),
+            (
+                "CREATE TABLE t (a UInt64) ENGINE = ReplacingMergeTree(protected_udf(a))",
+                "protected_udf",
+            ),
+            ("INSERT INTO FUNCTION s3('x') SELECT 1", "s3"),
+            ("INSERT INTO t SELECT * FROM numbers(3)", "numbers"),
+            ("CREATE TABLE t AS SELECT * FROM file('x')", "file"),
+            ("DROP TABLE t; SELECT url('x')", "url"),
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            assert!(calls.contains(name), "{sql}: {calls:?}");
         }
     }
 
