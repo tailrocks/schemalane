@@ -4455,6 +4455,28 @@ const MV_SOURCE: [(&str, &str); 3] = [
         "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src;",
     ),
 ];
+/// A view whose query compares a column named like a table, `dim`, with `IS NOT DISTINCT
+/// FROM`: that `FROM` does not start a table expression.
+const MV_DISTINCT_FROM: [(&str, &str); 4] = [
+    (
+        "V4__src.sql",
+        "CREATE TABLE src (id UInt64, dim UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V5__dim.sql",
+        "CREATE TABLE dim (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V6__dest.sql",
+        "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V7__mv.sql",
+        "CREATE MATERIALIZED VIEW mv TO dest AS \
+         SELECT toUInt64(id IS NOT DISTINCT FROM dim) AS id FROM src;",
+    ),
+];
+
 /// Tables `src`, `dim` and `dest`, and a materialized view into `dest` with the given query.
 fn view_over(query: &'static str) -> Vec<(&'static str, &'static str)> {
     vec![
@@ -4898,6 +4920,241 @@ fn differential_cases() -> Vec<Differential> {
                 ("V5__i.sql", "INSERT INTO m VALUES (1);"),
             ],
         ),
+        // The server writes the key clauses in its own order and fills in the engine.
+        differential(
+            "generic CREATE with ORDER BY before PARTITION BY",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id PARTITION BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        differential(
+            "generic CREATE with PRIMARY KEY before PARTITION BY and ORDER BY",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree \
+                     PRIMARY KEY id PARTITION BY id ORDER BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        differential(
+            "generic CREATE with SAMPLE BY first and settings last",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree() SAMPLE BY id ORDER BY id \
+                     SETTINGS index_granularity = 4096;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        differential(
+            "generic CREATE with SETTINGS before ORDER BY",
+            false,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree \
+                     SETTINGS index_granularity = 4096 ORDER BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        differential(
+            "generic CREATE with a COMMENT before ORDER BY",
+            false,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree COMMENT 'ids' ORDER BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        // The server reports type aliases by their canonical names.
+        differential(
+            "INSERT into columns declared with type aliases",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (a INT, b TEXT, c BIGINT, d DOUBLE, e DATETIME, f int, \
+                     g Nullable(INT), h VARCHAR(10), i INT UNSIGNED, j BOOLEAN) \
+                     ENGINE = MergeTree ORDER BY a;",
+                ),
+                (
+                    "V5__i.sql",
+                    "INSERT INTO t (a, b, c, f, g, h, i, j) \
+                     VALUES (2147483647, 'x', 2, 3, NULL, 'y', 4294967295, true);",
+                ),
+            ],
+        ),
+        differential(
+            "INSERT overflowing a column declared with a type alias",
+            false,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (a INT) ENGINE = MergeTree ORDER BY a;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (2147483648);"),
+            ],
+        ),
+        differential(
+            "guarded CREATE spelling the types its aliases stand for",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (a INT, d DATETIME, e DEC(5), s VARCHAR(10), \
+                     m Map(TEXT, INT), k ENUM('x', 'y')) ENGINE = MergeTree ORDER BY a;",
+                ),
+                (
+                    "V5__g.sql",
+                    "CREATE TABLE IF NOT EXISTS t (a Int32, d DateTime, e Decimal(5, 0), \
+                     s String, m Map(String, Int32), k Enum8('x' = 1, 'y' = 2)) \
+                     ENGINE = MergeTree ORDER BY a;",
+                ),
+            ],
+        ),
+        differential(
+            "generic CREATE with a Nested column",
+            false,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt64, n Nested(a UInt8)) ENGINE = MergeTree ORDER BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t (id) VALUES (1);"),
+            ],
+        ),
+        // A repeated guarded CREATE leaves the existing object alone.
+        differential(
+            "guarded CREATE VIEW with a different query",
+            true,
+            &[
+                ("V4__v.sql", "CREATE VIEW v AS SELECT 1 AS x;"),
+                ("V5__g.sql", "CREATE VIEW IF NOT EXISTS v AS SELECT 2 AS x;"),
+            ],
+        ),
+        differential(
+            "guarded generic CREATE with different columns",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (a Decimal(5, 2)) ENGINE = MergeTree ORDER BY tuple();",
+                ),
+                (
+                    "V5__g.sql",
+                    "CREATE TABLE IF NOT EXISTS t (b Decimal(9, 2)) ENGINE = MergeTree ORDER BY tuple();",
+                ),
+            ],
+        ),
+        differential(
+            "guarded materialized view CREATE to another destination",
+            false,
+            &[
+                (
+                    "V4__d.sql",
+                    "CREATE TABLE d1 (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__d.sql",
+                    "CREATE TABLE d2 (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V6__mv.sql",
+                    "CREATE MATERIALIZED VIEW mv TO d1 AS SELECT id FROM events;",
+                ),
+                (
+                    "V7__g.sql",
+                    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv TO d2 AS SELECT id FROM events;",
+                ),
+            ],
+        ),
+        // What fires a materialized view is its first table expression.
+        differential(
+            "ALTER of a table a view only compares with IS NOT DISTINCT FROM",
+            true,
+            &MV_DISTINCT_FROM
+                .iter()
+                .copied()
+                .chain([("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")])
+                .collect::<Vec<_>>(),
+        ),
+        differential(
+            "ALTER of the source of a view whose query has IS NOT DISTINCT FROM",
+            false,
+            &MV_DISTINCT_FROM
+                .iter()
+                .copied()
+                .chain([("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")])
+                .collect::<Vec<_>>(),
+        ),
+        differential(
+            "ALTER of the joined table of a view with a WITH clause",
+            true,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS WITH 1 AS one \
+                     SELECT s.id AS id FROM src AS s JOIN dim ON s.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of the first table of a view with a WITH clause",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS WITH 1 AS one \
+                     SELECT s.id AS id FROM src AS s JOIN dim ON s.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of a table only a WITH name joins",
+            true,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS WITH x AS (SELECT id FROM dim) \
+                     SELECT s.id AS id FROM src AS s JOIN x ON s.id = x.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of the table a leading WITH name reads",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS WITH x AS (SELECT id FROM src) \
+                     SELECT x.id AS id FROM x JOIN dim ON x.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of the joined table of a view led by a WITH name",
+            true,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS WITH x AS (SELECT id FROM src) \
+                     SELECT x.id AS id FROM x JOIN dim ON x.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
+            ),
+        ),
         // Grants.
         differential(
             "a materialized view into a table the user may use",
@@ -4939,7 +5196,69 @@ fn differential_cases() -> Vec<Differential> {
             }],
         });
     }
+    // The control for the grant cases: the same user, with a revoke the view does not need.
+    cases.push(Differential {
+        label: "a materialized view for a user who lost an unrelated privilege",
+        valid: true,
+        files: vec![
+            (
+                "V4__dest.sql",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+            ),
+            (
+                "V5__mv.sql",
+                "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM events;",
+            ),
+        ],
+        revoke: vec!["INSERT ON {db}.unrelated"],
+    });
     cases
+}
+
+/// A table with one column per type alias the server knows, then the same table guarded
+/// with the types those aliases stand for. The server's own list says which aliases exist
+/// and what they stand for, so an alias the library does not know, or maps wrongly, makes
+/// `fresh` and `up` disagree on the guarded CREATE. Aliases that need arguments have their
+/// own cases.
+fn alias_case(fixture: &Fixture) -> Result<Differential> {
+    let families = fixture.sql(
+        "SELECT name, alias_to FROM system.data_type_families \
+         WHERE alias_to != '' AND name NOT IN ('BINARY', 'DEC', 'FIXED', 'NUMERIC', 'ENUM', 'GEOMETRY') \
+         ORDER BY name FORMAT TSV",
+    )?;
+    let (mut aliases, mut canonical) = (Vec::new(), Vec::new());
+    for (index, line) in families.lines().enumerate() {
+        let (name, target) = line.split_once('\t').ok_or("malformed family row")?;
+        aliases.push(format!("c{index} {name}"));
+        canonical.push(format!("c{index} {target}"));
+    }
+    assert!(
+        aliases.len() > 50,
+        "the server lists {} aliases",
+        aliases.len()
+    );
+    let leak = |sql: String| -> &'static str { Box::leak(sql.into_boxed_str()) };
+    Ok(Differential {
+        label: "a guarded CREATE spelling the types of every server type alias",
+        valid: true,
+        files: vec![
+            (
+                "V4__aliases.sql",
+                leak(format!(
+                    "CREATE TABLE aliases ({}) ENGINE = MergeTree ORDER BY tuple();",
+                    aliases.join(", ")
+                )),
+            ),
+            (
+                "V5__canonical.sql",
+                leak(format!(
+                    "CREATE TABLE IF NOT EXISTS aliases ({}) ENGINE = MergeTree ORDER BY tuple();",
+                    canonical.join(", ")
+                )),
+            ),
+        ],
+        revoke: Vec::new(),
+    })
 }
 
 fn copy_files(from: &std::path::Path, to: &std::path::Path) -> Result {
@@ -4975,7 +5294,9 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     let mut failures = Vec::new();
-    for (index, case) in differential_cases().iter().enumerate() {
+    let mut cases = differential_cases();
+    cases.push(alias_case(&fixture)?);
+    for (index, case) in cases.iter().enumerate() {
         let user = (!case.revoke.is_empty()).then(|| format!("diff_user_{index}"));
         let user = user.as_deref();
         let up_db = format!("diff_{index}_up");
