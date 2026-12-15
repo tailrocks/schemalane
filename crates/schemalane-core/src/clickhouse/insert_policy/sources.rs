@@ -315,6 +315,39 @@ fn read_sources_with(
         .then_some(sources)
 }
 
+const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
+    "arrayMap",
+    "arrayFilter",
+    "arrayCount",
+    "arrayExists",
+    "arrayAll",
+    "arraySort",
+    "arrayReverseSort",
+    "arrayMin",
+    "arrayMax",
+    "arraySum",
+    "arrayAvg",
+    "arrayFirst",
+    "arrayLast",
+    "arrayFirstIndex",
+    "arrayLastIndex",
+    "arrayCumSum",
+    "arrayCumSumNonNegative",
+    "arrayDifference",
+    "arrayDistinct",
+    "arrayEnumerate",
+    "arrayEnumerateUniq",
+    "arrayEnumerateDense",
+    "arrayZip",
+    "arrayFold",
+    "arrayReduceInRanges",
+    "arrayMapFold",
+    "arrayFilterMap",
+    "arrayGroup",
+    "arrayCompact",
+    "arrayScan",
+];
+
 pub(in crate::clickhouse) fn read_function_calls(
     sql: &str,
     catalog: bool,
@@ -352,8 +385,22 @@ pub(in crate::clickhouse) fn read_function_calls(
             catalog_identifier(sql, &token).ok()?
         } else {
             identifier(sql, &token).ok()?
-        };
-        names.insert(name.into_owned());
+        }
+        .into_owned();
+        if HIGHER_ORDER_FUNCTIONS.contains(&name.as_str()) {
+            let argument = lookahead.next_token().ok()??;
+            if matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                && is_symbol(sql, &lookahead.next_token().ok()??, ",")
+            {
+                let argument = if catalog {
+                    catalog_identifier(sql, &argument).ok()?
+                } else {
+                    identifier(sql, &argument).ok()?
+                };
+                names.insert(argument.into_owned());
+            }
+        }
+        names.insert(name);
     }
     Some(names)
 }
@@ -587,6 +634,17 @@ mod tests {
             let calls = read_function_calls(sql, false).unwrap();
             assert!(calls.contains("get_secret"), "{sql}: {calls:?}");
         }
+        let calls = read_function_calls(
+            "SELECT arrayMap(protected_udf, [1]), arrayFilter(`protected_udf`, [2]), \
+             arrayMap(toUInt64, [3]), arrayMap(x -> x + 1, [4])",
+            false,
+        )
+        .unwrap();
+        assert!(calls.contains("protected_udf"), "{calls:?}");
+        assert!(calls.contains("toUInt64"), "{calls:?}");
+        assert!(calls.contains("arrayMap"), "{calls:?}");
+        assert!(calls.contains("arrayFilter"), "{calls:?}");
+        assert!(!calls.contains("x"), "{calls:?}");
     }
 
     #[test]

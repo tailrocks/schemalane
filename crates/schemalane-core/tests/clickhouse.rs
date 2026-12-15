@@ -1455,6 +1455,53 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql("CREATE FUNCTION protected_udf AS (x) -> dictGet('outside.secret', 'value', x)")?;
+    fixture.write(
+        "V4__higher_order.sql",
+        "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO higher_dest SELECT arrayJoin(arrayMap(protected_udf, [1]));",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("bare higher-order UDF argument bypassed validation");
+    assert_eq!(fixture.sql("EXISTS TABLE higher_dest")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fixture.write(
+        "V4__higher_order.sql",
+        "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO higher_dest SELECT arrayJoin(arrayMap(toUInt64, ['1', '2'])); \
+         INSERT INTO higher_dest SELECT arrayJoin(arrayMap(x -> x + 1, [2, 3]));",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(
+        fixture.sql("SELECT value FROM higher_dest ORDER BY value")?,
+        "1\n2\n3\n4"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_sql_udfs_fail_closed_on_reads() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
