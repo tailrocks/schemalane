@@ -1015,6 +1015,54 @@ fn clickhouse_extract_from_expressions_execute() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_group_by_overflow_is_throw_for_insert_select() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql(
+        "CREATE USER overflow IDENTIFIED WITH plaintext_password BY 'secret' \
+         SETTINGS max_rows_to_group_by = 1, group_by_overflow_mode = 'any'",
+    )?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO overflow")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://overflow:secret@localhost:{}/default",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.write(
+        "V4__overflow.sql",
+        "CREATE TABLE overflow_source (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         CREATE TABLE overflow_dest (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         INSERT INTO overflow_source VALUES (1), (2); \
+         INSERT INTO overflow_dest SELECT x FROM overflow_source GROUP BY x;",
+    )?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://overflow:secret@localhost:{}/default",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    runtime
+        .block_on(migrator.up(&cancel))
+        .expect_err("group_by_overflow_mode=any allowed a partial INSERT SELECT");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history WHERE success")?,
+        "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_group_by_with_modifiers_execute() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
@@ -1588,7 +1636,7 @@ fn clickhouse_materialized_destination_rejects_partition_expression() -> Result 
     assert_materialized_destination_expression_rejected(
         "partitioned_dest",
         "(id UInt64, value UInt64, ts DateTime) ENGINE = MergeTree \
-         PARTITION BY toYYYYMM(ts) ORDER BY id",
+         PARTITION BY id + 1 ORDER BY id",
     )
 }
 
@@ -1960,6 +2008,40 @@ fn clickhouse_array_join_sources_are_validated() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_join_condition_keywords_validate_comma_joins() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE keyed (k UInt64, `WHERE` UInt64) ENGINE = MergeTree ORDER BY k")?;
+    fixture.sql("INSERT INTO keyed VALUES (1, 1)")?;
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO outside.secrets VALUES (43)")?;
+    fixture.write(
+        "V4__keyword_join.sql",
+        "CREATE TABLE join_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO join_dest SELECT o.secret FROM keyed k ON k.WHERE = 1, outside.secrets o;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("keyword-qualified JOIN column hid a comma JOIN source");
+    assert_eq!(fixture.sql("EXISTS TABLE join_dest")?, "0");
+    fixture.sql("CREATE TABLE local_secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO local_secrets VALUES (43)")?;
+    fixture.write(
+        "V4__keyword_join.sql",
+        "CREATE TABLE join_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO join_dest SELECT o.secret FROM keyed k JOIN local_secrets o ON k.WHERE = 1;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT secret FROM join_dest")?, "43");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_join_get_reads_resolve_local_tables() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -2256,6 +2338,42 @@ fn clickhouse_repeat_safe_reuses_the_failed_rank() -> Result {
         "1\n2\n3"
     );
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_repeat_safe_rejects_custom_history_comment_before_writes() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V3__metadata.sql",
+        "-- schemalane: repeat-safe\nALTER TABLE events MODIFY COMMENT 'event ids';",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    let migrator = fixture.migrator()?;
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.sql("ALTER TABLE flyway_schema_history MODIFY COMMENT 'custom'")?;
+    fixture.write(
+        "V4__repeat_safe.sql",
+        "-- schemalane: repeat-safe\nINSERT INTO events VALUES (43);",
+    )?;
+    let migrator = fixture.migrator()?;
+    runtime
+        .block_on(migrator.up(&cancel))
+        .expect_err("repeat-safe accepted a custom history comment");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(
+        fixture.sql(
+            "SELECT comment FROM system.tables WHERE database = currentDatabase() \
+             AND name = 'flyway_schema_history'"
+        )?,
+        "custom"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
 

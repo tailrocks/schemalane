@@ -37,6 +37,21 @@ fn fingerprint(
     Ok(proof)
 }
 
+pub(in crate::clickhouse::marker_lock) fn validate_repeat_safe_comment(
+    snapshot: &HistorySnapshot,
+) -> Result<(), SchemalaneError> {
+    if snapshot
+        .comment()
+        .is_some_and(|comment| !comment.is_empty() && !comment.starts_with(PREFIX))
+    {
+        return Err(SchemalaneError::Validation(
+            "repeat-safe requires the history table comment to be reserved for replay evidence"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SelectedFile<'_> {
     pub(in crate::clickhouse::marker_lock) fn repeat_safe(&self) -> bool {
         self.source
@@ -75,15 +90,7 @@ impl<'target> DurableHistory<'target> {
         if !file.repeat_safe() {
             return Ok(());
         }
-        if snapshot
-            .comment()
-            .is_some_and(|comment| !comment.is_empty() && !comment.starts_with(PREFIX))
-        {
-            return Err(SchemalaneError::Validation(
-                "repeat-safe requires the history table comment to be reserved for replay evidence"
-                    .into(),
-            ));
-        }
+        validate_repeat_safe_comment(snapshot)?;
         let row = snapshot
             .next_pending(&file.history_entry(installed_by, now))
             .map_err(failed)?;

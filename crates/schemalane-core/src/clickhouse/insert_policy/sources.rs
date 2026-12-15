@@ -152,6 +152,7 @@ pub(in crate::clickhouse) fn read_catalog_sources(
     read_sources_with(sql, database, history, true)
 }
 
+#[allow(clippy::too_many_lines)]
 fn read_sources_with(
     sql: &str,
     database: &str,
@@ -171,6 +172,7 @@ fn read_sources_with(
     let mut position = Position::Expression;
     let (mut saw_select, mut group_by) = (false, false);
     let (mut function_context, mut pending_call) = (false, false);
+    let (mut join_condition, mut qualified) = (false, false);
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
@@ -180,6 +182,7 @@ fn read_sources_with(
         }
         let text = &sql[token.range.clone()];
         let open_call = pending_call;
+        let qualified_keyword = std::mem::take(&mut qualified);
         pending_call = false;
         if is_keyword(sql, &token, "ARRAY")
             && lexer
@@ -256,13 +259,13 @@ fn read_sources_with(
         match text {
             "(" | "[" => {
                 cte.open();
-                stack.push((text, position, group_by, function_context));
+                stack.push((text, position, group_by, function_context, join_condition));
                 position = Position::Expression;
                 group_by = false;
                 function_context |= open_call;
             }
             ")" | "]" => {
-                let (open, outer, outer_group_by, outer_function) = stack.pop()?;
+                let (open, outer, outer_group_by, outer_function, outer_join) = stack.pop()?;
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
                 }
@@ -270,22 +273,20 @@ fn read_sources_with(
                 position = outer;
                 group_by = outer_group_by;
                 function_context = outer_function;
+                join_condition = outer_join;
             }
             "," if position == Position::Tables => position = Position::Source,
             "{" | "}" => return None,
+            "." => qualified = true,
+            _ if is_keyword(sql, &token, "ON") || is_keyword(sql, &token, "USING") => {
+                join_condition = true;
+            }
             _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
-                position = if function_context {
-                    Position::Expression
-                } else {
-                    Position::Source
-                };
-                group_by = false;
+                (position, group_by, join_condition) = from_clause(function_context);
             }
             _ if is_keyword(sql, &token, "SELECT") => {
                 saw_select = true;
-                position = Position::Expression;
-                group_by = false;
-                function_context = false;
+                (position, group_by, function_context, join_condition) = select_clause();
             }
             _ if function_form_in(sql, &token, &lexer, catalog)? => {
                 return None;
@@ -297,19 +298,21 @@ fn read_sources_with(
                     position = Position::InSource;
                 }
             }
-            _ if ends_tables(sql, &token) => {
+            _ if !qualified_keyword
+                && !join_keyword_operand(sql, &token, &lexer, join_condition)?
+                && ends_tables(sql, &token) =>
+            {
+                group_by = finish_tables(sql, &token, &mut join_condition);
                 position = Position::Expression;
-                group_by = is_keyword(sql, &token, "GROUP");
             }
             _ => {}
         }
         pending_call = starts_call(sql, &token, &lexer)?;
         current = lexer.next_token().ok()?;
     }
-    ((saw_select || has_scalar_reads)
-        && stack.is_empty()
-        && !matches!(position, Position::Source | Position::InSource))
-    .then_some(sources)
+    let complete = saw_select || has_scalar_reads;
+    (complete && stack.is_empty() && !matches!(position, Position::Source | Position::InSource))
+        .then_some(sources)
 }
 
 pub(in crate::clickhouse) fn read_function_calls(
@@ -428,6 +431,44 @@ fn function_form_in(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) ->
         }
     }
     None
+}
+
+fn finish_tables(sql: &str, token: &Token, join_condition: &mut bool) -> bool {
+    *join_condition = false;
+    is_keyword(sql, token, "GROUP")
+}
+
+fn from_clause(function_context: bool) -> (Position, bool, bool) {
+    (
+        if function_context {
+            Position::Expression
+        } else {
+            Position::Source
+        },
+        false,
+        false,
+    )
+}
+
+fn select_clause() -> (Position, bool, bool, bool) {
+    (Position::Expression, false, false, false)
+}
+
+fn join_keyword_operand(
+    sql: &str,
+    token: &Token,
+    lexer: &Scanner,
+    join_condition: bool,
+) -> Option<bool> {
+    if !join_condition || !ends_tables(sql, token) {
+        return Some(false);
+    }
+    Some(lexer.clone().next_token().ok()?.is_some_and(|next| {
+        matches!(
+            &sql[next.range.clone()],
+            ")" | "]" | "=" | "." | "+" | "-" | "/" | "%"
+        )
+    }))
 }
 
 fn ends_tables(sql: &str, token: &Token) -> bool {
@@ -650,6 +691,34 @@ mod tests {
         assert_eq!(
             read_sources(
                 "WITH c AS (SELECT installed_rank FROM history) SELECT * FROM c",
+                "default",
+                "history"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn join_condition_keywords_do_not_hide_comma_join_sources() {
+        assert_eq!(
+            read_sources(
+                "SELECT o.secret FROM keyed k ON k.WHERE = 1, outside.secrets o",
+                "default",
+                "history"
+            ),
+            None
+        );
+        assert_eq!(
+            read_sources(
+                "SELECT o.secret FROM keyed k ON k.WHERE = 1, local_secrets o",
+                "default",
+                "history"
+            ),
+            Some(vec!["keyed".to_owned(), "local_secrets".to_owned()])
+        );
+        assert_eq!(
+            read_sources(
+                "SELECT o.secret FROM keyed k USING (WHERE), outside.secrets o",
                 "default",
                 "history"
             ),

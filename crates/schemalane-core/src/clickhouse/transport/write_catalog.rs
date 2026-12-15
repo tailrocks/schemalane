@@ -317,6 +317,11 @@ fn apply_storage_write_pins(post: &mut CheckedPost<'_, '_>, privilege: StoragePr
             "&input_format_values_interpret_expressions=0",
             "&input_format_values_deduce_templates_of_expressions=0",
             "&input_format_null_as_default=0",
+            "&group_by_overflow_mode=throw",
+            "&join_overflow_mode=throw",
+            "&sort_overflow_mode=throw",
+            "&distinct_overflow_mode=throw",
+            "&result_overflow_mode=throw",
         ));
     }
 }

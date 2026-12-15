@@ -3,7 +3,7 @@ use std::time::Instant;
 use super::super::{
     AcquireError, CompletedReleaseError, HeldMarker, HistoryInitializationError,
     HistoryWriteIntent, LockedHistoryError, ProtocolUuid, RecordSuccessError, ReleaseError,
-    VerifiedMigration, acquire_releasable_marker,
+    VerifiedMigration, acquire_releasable_marker, replay::validate_repeat_safe_comment,
 };
 use super::{PendingStorageWrites, StorageWrite, StorageWriteError};
 use crate::{
@@ -102,14 +102,20 @@ pub(in crate::clickhouse::marker_lock) async fn apply_under_marker(
         }
     };
 
-    if selected.iter().any(SelectedFile::repeat_safe)
-        && let Err(source) = marker
+    if selected.iter().any(SelectedFile::repeat_safe) {
+        if let Err(source) = marker
             .bound
             .require_storage_write_grant(history, StoragePrivilege::AlterComment, 0)
             .await
-    {
-        let failure = StorageWriteError::Catalog { ordinal: 0, source }.into();
-        return Err(release_after_read_only_failure(marker, failure, cancel).await);
+        {
+            let failure = StorageWriteError::Catalog { ordinal: 0, source }.into();
+            return Err(release_after_read_only_failure(marker, failure, cancel).await);
+        }
+        if let HistoryStart::Existing(snapshot) = &history_start
+            && let Err(failure) = validate_repeat_safe_comment(snapshot)
+        {
+            return Err(release_after_read_only_failure(marker, failure.into(), cancel).await);
+        }
     }
 
     let (snapshot, initialized) = match history_start {

@@ -1,6 +1,8 @@
 use super::{
     HeldMarker, LockedHistoryError, ProtocolUuid, RequestClass, TransportError,
-    acquire_releasable_marker, backquoted, confirm_idle_history, send_marker_write,
+    acquire_releasable_marker, backquoted, confirm_idle_history,
+    replay::validate_repeat_safe_comment,
+    send_marker_write,
     storage_executor::{ensure_static_storage_execution, run::apply_under_marker},
 };
 use crate::{
@@ -395,8 +397,14 @@ impl HeldMarker<'_> {
         config: &ClickHouseMigrator,
         cancel: &CancelToken,
     ) -> Result<Vec<Object>, SchemalaneError> {
+        let repeat_safe = local_sql_files(&config.migrations)?
+            .iter()
+            .any(SelectedFile::repeat_safe);
         let history_uuid = match self.read_history_snapshot(&config.history, cancel).await {
             Ok(snapshot) => {
+                if repeat_safe {
+                    validate_repeat_safe_comment(&snapshot)?;
+                }
                 select_pending_files(
                     local_sql_files(&config.migrations)?,
                     &config.migrations,
@@ -412,10 +420,7 @@ impl HeldMarker<'_> {
             .await?;
         self.require_no_detached_tables().await?;
         self.preflight_migration_grants(config).await?;
-        if local_sql_files(&config.migrations)?
-            .iter()
-            .any(SelectedFile::repeat_safe)
-        {
+        if repeat_safe {
             self.bound
                 .require_storage_write_grant(&config.history, StoragePrivilege::AlterComment, 0)
                 .await

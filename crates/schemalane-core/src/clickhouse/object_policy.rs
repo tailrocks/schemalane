@@ -300,6 +300,22 @@ pub(in crate::clickhouse) fn column_ttls_are_simple(sql: &str, catalog: bool) ->
     Some(())
 }
 
+fn key_tail_is_clause(sql: &str, lexer: &Scanner) -> Option<bool> {
+    Some(lexer.clone().next_token().ok()?.is_none_or(|next| {
+        [
+            "PARTITION",
+            "ORDER",
+            "PRIMARY",
+            "SAMPLE",
+            "SETTINGS",
+            "COMMENT",
+            "TTL",
+        ]
+        .iter()
+        .any(|keyword| is_keyword(sql, &next, keyword))
+    }))
+}
+
 pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool) -> Option<()> {
     let mut lexer = Scanner::new(sql);
     let mut depth = 0usize;
@@ -341,6 +357,9 @@ pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool
             {
                 return None;
             }
+            if !key_tail_is_clause(sql, &lexer)? {
+                return None;
+            }
             continue;
         }
         if catalog {
@@ -348,12 +367,7 @@ pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool
         } else {
             super::sql_name::identifier(sql, &key).ok()?
         };
-        if lexer
-            .clone()
-            .next_token()
-            .ok()?
-            .is_some_and(|next| super::sql_name::is_symbol(sql, &next, "("))
-        {
+        if !key_tail_is_clause(sql, &lexer)? {
             return None;
         }
     }
@@ -568,6 +582,7 @@ mod tests {
         );
         for storage in [
             "PARTITION BY dictGetUInt64('outside.secret', 'value', 1) ORDER BY id",
+            "PARTITION BY id + dictGetUInt64('outside.secret', 'value', 1) ORDER BY id",
             "ORDER BY toDate(ts)",
             "ORDER BY id PRIMARY KEY dictGetUInt64('outside.secret', 'value', 1)",
             "ORDER BY id SAMPLE BY dictGetUInt64('outside.secret', 'value', 1)",
