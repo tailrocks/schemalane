@@ -936,6 +936,52 @@ fn clickhouse_fresh_preflights_repeat_safe_comment_grant() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_preflights_history_read_settings_without_history() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql("CREATE DATABASE freshdb")?;
+    fixture.sql("CREATE TABLE freshdb.existing (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql(
+        "CREATE USER analyzer IDENTIFIED WITH plaintext_password BY 'secret' \
+         SETTINGS allow_experimental_analyzer = 1 CONST",
+    )?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO analyzer")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://analyzer:secret@localhost:{}/freshdb",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let identity = fixture.sql(
+        "SELECT toString(uuid) FROM system.tables WHERE database = 'freshdb' \
+         AND name = 'existing'",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    runtime
+        .block_on(migrator.fresh("yes", &cancel))
+        .expect_err("fresh accepted a profile that rejects analyzer=0");
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.existing")?, "1");
+    assert_eq!(
+        fixture.sql(
+            "SELECT toString(uuid) FROM system.tables WHERE database = 'freshdb' \
+             AND name = 'existing'",
+        )?,
+        identity
+    );
+    assert_eq!(
+        fixture.sql("EXISTS TABLE freshdb.flyway_schema_history")?,
+        "0"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_preflights_migration_create_grants() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1054,6 +1100,52 @@ fn clickhouse_group_by_overflow_is_throw_for_insert_select() -> Result {
     runtime
         .block_on(migrator.up(&cancel))
         .expect_err("group_by_overflow_mode=any allowed a partial INSERT SELECT");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history WHERE success")?,
+        "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_set_overflow_is_throw_for_insert_select() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql(
+        "CREATE USER setbreak IDENTIFIED WITH plaintext_password BY 'secret' \
+         SETTINGS max_rows_in_set = 1, set_overflow_mode = 'break'",
+    )?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO setbreak")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://setbreak:secret@localhost:{}/default",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.write(
+        "V4__set_overflow.sql",
+        "CREATE TABLE set_dest (value UInt8) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO set_dest SELECT 1 IN (1, 2);",
+    )?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://setbreak:secret@localhost:{}/default",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    runtime
+        .block_on(migrator.up(&cancel))
+        .expect_err("set_overflow_mode=break allowed a partial IN set");
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history WHERE success")?,
         "3"
@@ -1915,7 +2007,7 @@ fn clickhouse_function_in_and_keyword_alias_sources_are_validated() -> Result {
     fixture.write(
         "V4__function_in.sql",
         "CREATE TABLE in_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
-         INSERT INTO in_dest WITH `globalIn`(1, outside.secrets) AS x SELECT x;",
+         INSERT INTO in_dest WITH `globalNullInIgnoreSet`(1, outside.secrets) AS x SELECT x;",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
@@ -1924,7 +2016,7 @@ fn clickhouse_function_in_and_keyword_alias_sources_are_validated() -> Result {
     fixture.write(
         "V4__function_in.sql",
         "CREATE TABLE in_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
-         INSERT INTO in_dest WITH globalNotIn(1, outside.secrets) AS x SELECT x;",
+         INSERT INTO in_dest WITH notNullInIgnoreSet(1, outside.secrets) AS x SELECT x;",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))

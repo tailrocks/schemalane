@@ -419,6 +419,10 @@ impl HeldMarker<'_> {
         self.check_grant("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*")
             .await?;
         self.require_no_detached_tables().await?;
+        self.bound
+            .require_history_read_settings(0)
+            .await
+            .map_err(failed)?;
         self.preflight_migration_grants(config).await?;
         if repeat_safe {
             self.bound

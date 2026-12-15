@@ -322,6 +322,8 @@ fn apply_storage_write_pins(post: &mut CheckedPost<'_, '_>, privilege: StoragePr
             "&sort_overflow_mode=throw",
             "&distinct_overflow_mode=throw",
             "&result_overflow_mode=throw",
+            "&set_overflow_mode=throw",
+            "&transfer_overflow_mode=throw",
         ));
     }
 }

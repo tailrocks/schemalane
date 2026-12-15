@@ -418,7 +418,24 @@ fn starts_call(sql: &str, token: &Token, lexer: &Scanner) -> Option<bool> {
     )
 }
 
-const IN_FAMILY: &[&str] = &["IN", "NOTIN", "GLOBALIN", "GLOBALNOTIN"];
+const IN_FAMILY: &[&str] = &[
+    "IN",
+    "NOTIN",
+    "GLOBALIN",
+    "GLOBALNOTIN",
+    "NULLIN",
+    "GLOBALNULLIN",
+    "NOTNULLIN",
+    "GLOBALNOTNULLIN",
+    "INIGNORESET",
+    "GLOBALINIGNORESET",
+    "NOTINIGNORESET",
+    "GLOBALNOTINIGNORESET",
+    "NULLINIGNORESET",
+    "GLOBALNULLINIGNORESET",
+    "NOTNULLINIGNORESET",
+    "GLOBALNOTNULLINIGNORESET",
+];
 
 fn function_form_in(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Option<bool> {
     if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
@@ -545,7 +562,7 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_catalog_sources, read_function_calls, read_sources};
+    use super::{IN_FAMILY, read_catalog_sources, read_function_calls, read_sources};
 
     #[test]
     fn array_join_expressions_do_not_become_tables() {
@@ -886,6 +903,10 @@ mod tests {
 
     #[test]
     fn function_form_in_table_reads_are_rejected() {
+        for name in IN_FAMILY {
+            let sql = format!("SELECT {name}(id, outside.secrets)");
+            assert_eq!(read_sources(&sql, "default", "history"), None, "{name}");
+        }
         for sql in [
             "SELECT in(id, lookup)",
             "SELECT notIn(id, lookup)",
@@ -894,6 +915,10 @@ mod tests {
             "SELECT in(1, lookup) AS x",
             "SELECT globalIn(id, outside.secrets)",
             "SELECT globalNotIn(id, lookup)",
+            "SELECT nullIn(id, outside.secrets)",
+            "SELECT globalNullIn(id, outside.secrets)",
+            "SELECT notNullInIgnoreSet(id, outside.secrets)",
+            "SELECT globalNotNullInIgnoreSet(id, outside.secrets)",
             "SELECT `in`(id, outside.secrets)",
             "SELECT `globalIn`(id, outside.secrets)",
             "SELECT `globalNotIn`(id, lookup)",
