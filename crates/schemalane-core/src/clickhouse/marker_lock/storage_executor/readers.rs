@@ -79,7 +79,6 @@ impl HeldMarker<'_> {
     }
 
     async fn preflight_dict_get_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
-        self.preflight_named_grant(name).await?;
         let database = self.bound.database().to_owned();
         let table = name.split_once('.').map_or(name, |(_, table)| table);
         self.check_grant(&format!(

@@ -1122,6 +1122,59 @@ fn clickhouse_fresh_requires_rebuilt_targets_and_sources_before_cleanup() -> Res
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_requires_projected_object_dependencies_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("CREATE TABLE b (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    let identity = |table: &str| {
+        fixture.sql(&format!(
+            "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() \
+             AND name = '{table}'"
+        ))
+    };
+    let dest_identity = identity("dest")?;
+    let b_identity = identity("b")?;
+    let history_identity = identity("flyway_schema_history")?;
+    for files in [
+        vec![
+            "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id;",
+            "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src;",
+        ],
+        vec![
+            "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id;",
+            "EXCHANGE TABLES a AND b;",
+        ],
+        vec![
+            "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id;",
+            "CREATE VIEW v AS SELECT id FROM src;",
+            "DROP TABLE src;",
+            "CREATE TABLE projected_dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+            "INSERT INTO projected_dest SELECT id FROM v;",
+        ],
+    ] {
+        for (index, sql) in files.iter().enumerate() {
+            fixture.write(&format!("V{}__dependency.sql", index + 4), sql)?;
+        }
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted an object outside its rebuilt dependencies");
+        assert_eq!(identity("dest")?, dest_identity);
+        assert_eq!(identity("b")?, b_identity);
+        assert_eq!(identity("flyway_schema_history")?, history_identity);
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_rejects_writes_to_projected_objects_before_cleanup() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1265,6 +1318,55 @@ fn clickhouse_guarded_objects_follow_rename_and_exchange() -> Result {
     );
     assert_eq!(fixture.sql("SELECT * FROM moved")?, "2");
     assert_eq!(fixture.sql("SELECT * FROM other")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_guarded_generic_tables_follow_moves() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__move_storage.sql",
+        "CREATE TABLE reused (id UInt64) ENGINE = Memory;",
+    )?;
+    fixture.write("V5__move_storage.sql", "RENAME TABLE reused TO moved;")?;
+    fixture.write(
+        "V6__move_storage.sql",
+        "CREATE TABLE IF NOT EXISTS moved (id UInt64) ENGINE = Memory;",
+    )?;
+    fixture.write(
+        "V7__move_storage.sql",
+        "CREATE TABLE other (id UInt64) ENGINE = Null;",
+    )?;
+    fixture.write("V8__move_storage.sql", "EXCHANGE TABLES moved AND other;")?;
+    fixture.write(
+        "V9__move_storage.sql",
+        "CREATE TABLE IF NOT EXISTS moved (id UInt64) ENGINE = Null;",
+    )?;
+    fixture.write(
+        "V10__move_storage.sql",
+        "CREATE TABLE IF NOT EXISTS other (id UInt64) ENGINE = Memory;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 10);
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        10
+    );
+    assert_eq!(
+        fixture.sql(
+            "SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = 'moved'"
+        )?,
+        "Null"
+    );
+    assert_eq!(
+        fixture.sql(
+            "SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = 'other'"
+        )?,
+        "Memory"
+    );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -1611,6 +1713,48 @@ fn clickhouse_fresh_preflights_direct_and_transitive_read_grants() -> Result {
         .block_on(migrator.fresh("yes", &cancel))
         .expect_err("fresh accepted dictionary reads without dictGet privilege");
     assert_preserved()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_dict_get_does_not_require_dictionary_select() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql("CREATE DATABASE freshdb")?;
+    fixture.sql("CREATE USER limited IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO limited")?;
+    fixture.write(
+        "V4__dictionary.sql",
+        "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    )?;
+    fixture.write(
+        "V5__dictionary.sql",
+        "CREATE DICTIONARY lookup (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'freshdb' TABLE 'src' USER 'limited' PASSWORD 'secret')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    )?;
+    fixture.write(
+        "V6__dictionary.sql",
+        "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO dest SELECT toUInt64(dictHas('lookup', 1));",
+    )?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://limited:secret@localhost:{}/freshdb",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 6);
+    fixture.sql("REVOKE SELECT ON freshdb.lookup FROM limited")?;
+    fixture.sql("GRANT dictGet ON freshdb.lookup TO limited")?;
+    assert_eq!(runtime.block_on(migrator.fresh("yes", &cancel))?, 6);
+    assert_eq!(fixture.sql("SELECT id FROM freshdb.dest")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
     Ok(())
 }
 

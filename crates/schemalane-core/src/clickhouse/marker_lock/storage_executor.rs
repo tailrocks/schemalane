@@ -302,9 +302,9 @@ fn static_live_move_is_planned(movement: &TableMove<'_>, projected: &Projection<
         return movement.operation == MoveOperation::RenameIfExists;
     }
     if movement.operation == MoveOperation::Exchange
-        && matches!(
+        && !matches!(
             projected.get(movement.destination.as_ref()),
-            Some(ProjectedName::Vacant)
+            Some(ProjectedName::Created { .. })
         )
     {
         return false;
@@ -316,19 +316,67 @@ fn static_live_move_is_planned(movement: &TableMove<'_>, projected: &Projection<
         )
 }
 
-fn static_reads_are_planned(
+fn static_read_name_is_planned(
+    name: &str,
+    database: &str,
+    history: &str,
+    projected: &Projection<'_>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    if !visited.insert(name.to_owned()) {
+        return true;
+    }
+    let Some(ProjectedName::Created { kind, .. }) = projected.get(name) else {
+        return false;
+    };
+    match kind {
+        ObjectKind::Table(_) => true,
+        ObjectKind::Dictionary => projected
+            .definitions
+            .get(name)
+            .and_then(|definition| read_dictionary_source(definition, database, history))
+            .is_some_and(|source| {
+                matches!(
+                    projected.get(source.table.as_str()),
+                    Some(ProjectedName::Created {
+                        kind: ObjectKind::Table(_),
+                        ..
+                    })
+                )
+            }),
+        ObjectKind::View | ObjectKind::MaterializedView => {
+            let Some(definition) = projected.definitions.get(name) else {
+                return false;
+            };
+            if *kind == ObjectKind::MaterializedView
+                && !projected.destinations.get(name).is_some_and(|name| {
+                    matches!(
+                        projected.get(name.as_str()),
+                        Some(ProjectedName::Created {
+                            kind: ObjectKind::Table(engine),
+                            ..
+                        }) if *engine != "Memory"
+                    )
+                })
+            {
+                return false;
+            }
+            static_reads_are_planned_with_visited(definition, database, history, projected, visited)
+        }
+    }
+}
+
+fn static_reads_are_planned_with_visited(
     sql: &str,
     database: &str,
     history: &str,
     projected: &Projection<'_>,
+    visited: &mut BTreeSet<String>,
 ) -> bool {
     let tables = read_sources(sql, database, history).is_some_and(|sources| {
-        sources.iter().all(|name| {
-            matches!(
-                projected.get(name.as_str()),
-                Some(ProjectedName::Created { .. })
-            )
-        })
+        sources
+            .iter()
+            .all(|name| static_read_name_is_planned(name, database, history, projected, visited))
     });
     let dictionaries = read_dictionary_functions(sql).is_some_and(|sources| {
         sources.iter().all(|name| {
@@ -341,7 +389,7 @@ fn static_reads_are_planned(
                     kind: ObjectKind::Dictionary,
                     ..
                 })
-            )
+            ) && static_read_name_is_planned(name, database, history, projected, visited)
         })
     });
     let joins = read_join_functions(sql).is_some_and(|sources| {
@@ -355,10 +403,19 @@ fn static_reads_are_planned(
                     kind: ObjectKind::Table(_),
                     ..
                 })
-            )
+            ) && static_read_name_is_planned(name, database, history, projected, visited)
         })
     });
     tables && dictionaries && joins
+}
+
+fn static_reads_are_planned(
+    sql: &str,
+    database: &str,
+    history: &str,
+    projected: &Projection<'_>,
+) -> bool {
+    static_reads_are_planned_with_visited(sql, database, history, projected, &mut BTreeSet::new())
 }
 
 fn static_object_reads_are_planned(
@@ -369,6 +426,17 @@ fn static_object_reads_are_planned(
 ) -> bool {
     if !change.create {
         return true;
+    }
+    if change.destination.as_ref().is_some_and(|name| {
+        !matches!(
+            projected.get(name.as_str()),
+            Some(ProjectedName::Created {
+                kind: ObjectKind::Table(engine),
+                ..
+            }) if *engine != "Memory"
+        )
+    }) {
+        return false;
     }
     if let Some(source) = read_dictionary_source(&change.sql, database, history) {
         return matches!(
@@ -537,6 +605,7 @@ struct Projection<'sql> {
     columns: HashMap<Cow<'sql, str>, Vec<LiveHistoryColumn>>,
     orders: HashMap<Cow<'sql, str>, PlainStorageOrder>,
     definitions: HashMap<Cow<'sql, str>, String>,
+    destinations: HashMap<Cow<'sql, str>, String>,
     changed: HashSet<String>,
 }
 
@@ -566,6 +635,10 @@ impl<'sql> Projection<'sql> {
     fn create_object(&mut self, change: &ObjectChange, file: usize, ordinal: u32) {
         self.definitions
             .insert(Cow::Owned(change.name.clone()), change.definition.clone());
+        if let Some(destination) = &change.destination {
+            self.destinations
+                .insert(Cow::Owned(change.name.clone()), destination.clone());
+        }
         self.insert(
             Cow::Owned(change.name.clone()),
             ProjectedName::Created {
@@ -615,6 +688,7 @@ impl<'sql> Projection<'sql> {
         self.columns.remove(&name);
         self.orders.remove(&name);
         self.definitions.remove(&name);
+        self.destinations.remove(&name);
         self.changed.remove(name.as_ref());
         self.insert(name, ProjectedName::Vacant);
     }
@@ -635,6 +709,10 @@ impl<'sql> Projection<'sql> {
         }
         if let Some(definition) = self.definitions.remove(source) {
             self.definitions.insert(destination.clone(), definition);
+        }
+        if let Some(destination_name) = self.destinations.remove(source) {
+            self.destinations
+                .insert(destination.clone(), destination_name);
         }
         if self.changed.remove(source) {
             self.changed.insert(destination.into_owned());
@@ -678,6 +756,15 @@ impl<'sql> Projection<'sql> {
         }
         if let Some(definition) = destination_definition {
             self.definitions.insert(source.clone(), definition);
+        }
+        let source_destination = self.destinations.remove(&source);
+        let destination_destination = self.destinations.remove(destination);
+        if let Some(destination_name) = source_destination {
+            self.destinations
+                .insert(Cow::Owned(destination.to_owned()), destination_name);
+        }
+        if let Some(destination_name) = destination_destination {
+            self.destinations.insert(source.clone(), destination_name);
         }
         let source_changed = self.changed.remove(source.as_ref());
         let destination_changed = self.changed.remove(destination);
@@ -2470,6 +2557,7 @@ mod static_execution_tests {
     #[test]
     fn projected_objects_retain_name_ownership_across_files() {
         let source = "CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id";
+        let destination = "CREATE TABLE destination (id UInt64) ENGINE = MergeTree ORDER BY id";
         let table = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x";
         let guarded_table = "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x";
         let view = "CREATE VIEW t AS SELECT 1";
@@ -2501,7 +2589,7 @@ mod static_execution_tests {
         for files in [
             vec![view, guarded_view],
             vec![source, dictionary, guarded_dictionary],
-            vec![materialized, guarded_materialized],
+            vec![destination, materialized, guarded_materialized],
             vec![
                 view,
                 "RENAME TABLE t TO moved",
@@ -2518,10 +2606,50 @@ mod static_execution_tests {
             vec![view, "DROP TABLE t", table],
             vec![source, dictionary, "DROP DICTIONARY t", table],
             vec![view, "DROP VIEW IF EXISTS t", table],
+            vec![
+                "CREATE TABLE reused (id UInt64) ENGINE = Memory",
+                "RENAME TABLE reused TO moved",
+                "CREATE TABLE IF NOT EXISTS moved (id UInt64) ENGINE = Memory",
+            ],
         ] {
             let accepted = ensure_static_files(files, "events", "history");
             assert!(accepted.is_ok(), "{accepted:?}");
         }
+    }
+
+    #[test]
+    fn projected_object_dependencies_are_checked_transitively() {
+        for files in [
+            vec![
+                "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src",
+            ],
+            vec![
+                "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "EXCHANGE TABLES a AND b",
+            ],
+            vec![
+                "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE VIEW v AS SELECT id FROM src",
+                "DROP TABLE src",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO dest SELECT id FROM v",
+            ],
+        ] {
+            let rejected = ensure_static_files(files.clone(), "events", "history");
+            assert!(rejected.is_err(), "{files:?}: {rejected:?}");
+        }
+        let accepted = ensure_static_files(
+            [
+                "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src",
+                "INSERT INTO dest SELECT id FROM mv",
+            ],
+            "events",
+            "history",
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
     }
 
     #[test]

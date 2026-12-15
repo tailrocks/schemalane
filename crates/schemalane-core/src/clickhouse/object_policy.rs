@@ -539,12 +539,13 @@ impl ObjectChange {
         {
             return None;
         }
+        let declaration = &sql[opening.range.start..];
         let guard = if guarded { "IF NOT EXISTS " } else { "" };
         let sql = format!(
             "CREATE TABLE {guard}{}.{} {}",
             backquoted(database),
             backquoted(&object.name),
-            &sql[opening.range.start..]
+            declaration
         );
         column_ttls_are_simple(&sql, false)?;
         merge_tree_keys_are_simple(&sql, false)?;
@@ -553,7 +554,7 @@ impl ObjectChange {
             name: object.name.into_owned(),
             create: true,
             guarded,
-            definition: format!("CREATE TABLE {}", &sql[opening.range.start..]),
+            definition: format!("CREATE TABLE {declaration}"),
             sql,
             destination: None,
             source: None,
