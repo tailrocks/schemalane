@@ -25,6 +25,10 @@ fn unsupported() -> SchemalaneError {
     )
 }
 
+fn has_stored_expression(default_type: &str, default_expression: &str) -> bool {
+    !default_type.is_empty() || !default_expression.is_empty()
+}
+
 impl HeldMarker<'_> {
     pub(super) async fn check_read_sources(
         &mut self,
@@ -191,12 +195,15 @@ impl HeldMarker<'_> {
         #[derive(Deserialize)]
         struct Column {
             name: String,
+            #[serde(rename = "default_kind")]
+            default_type: String,
+            default_expression: String,
         }
 
         let literal = name.replace('\\', "\\\\").replace('\'', "\\'");
         let sql = format!(
-            "SELECT name FROM system.columns WHERE database = currentDatabase() \
-             AND table = '{literal}' FORMAT JSON"
+            "SELECT name, default_kind, default_expression FROM system.columns \
+             WHERE database = currentDatabase() AND table = '{literal}' FORMAT JSON"
         );
         let (response, id) = self
             .bound
@@ -207,11 +214,21 @@ impl HeldMarker<'_> {
             .map_err(failed)?;
         let columns = response
             .completed()
-            .read_rows::<Column>(&id, &[("name", "String")])
+            .read_rows::<Column>(
+                &id,
+                &[
+                    ("name", "String"),
+                    ("default_kind", "String"),
+                    ("default_expression", "String"),
+                ],
+            )
             .map_err(failed)?;
         let mut names = BTreeSet::new();
         for column in columns {
-            if column.name.is_empty() || !names.insert(column.name) {
+            if column.name.is_empty()
+                || has_stored_expression(&column.default_type, &column.default_expression)
+                || !names.insert(column.name)
+            {
                 return Err(unsupported());
             }
         }
@@ -223,5 +240,23 @@ impl HeldMarker<'_> {
             return Err(unsupported());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_stored_expression;
+
+    #[test]
+    fn stored_expressions_are_detected() {
+        assert!(!has_stored_expression("", ""));
+        for (kind, expression) in [
+            ("ALIAS", "dictGet('d', 'v', 1)"),
+            ("DEFAULT", "1"),
+            ("MATERIALIZED", "now()"),
+            ("", "joinGet('j', 'v', 1)"),
+        ] {
+            assert!(has_stored_expression(kind, expression));
+        }
     }
 }

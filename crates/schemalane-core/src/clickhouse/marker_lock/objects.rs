@@ -301,6 +301,7 @@ impl HeldMarker<'_> {
             {
                 return Err(unsupported());
             }
+            self.check_read_columns(&name, ordinal).await?;
             result.insert(name, item.identity.clone());
             for (db, view_name) in item
                 .dependencies_database

@@ -536,6 +536,89 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_stored_column_expressions_are_rejected() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE TABLE invalid_source (installed_rank Int32, value UInt64, version Nullable(String), \
+         description String, type String, script String, checksum Nullable(Int32), \
+         installed_by String, installed_on DateTime64(3), execution_time Int32, success Bool) \
+         ENGINE = MergeTree ORDER BY installed_rank",
+    )?;
+    fixture
+        .sql("INSERT INTO invalid_source VALUES (1, 43, NULL, '', '', '', '', '', 0, 0, true)")?;
+    fixture.sql(
+        "CREATE DICTIONARY bad_dictionary (installed_rank Int32, value UInt64) PRIMARY KEY installed_rank \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (42, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(
+        "CREATE TABLE alias_source (id UInt64, copied UInt64 ALIAS dictGet('outside.secret', 'value', 1)) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.write(
+        "V4__alias_read.sql",
+        "CREATE TABLE alias_dest (copied UInt64) ENGINE = MergeTree ORDER BY copied; \
+         INSERT INTO alias_dest SELECT copied FROM alias_source;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("ALIAS source expression bypassed validation");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fixture.sql("CREATE TABLE plain_source (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO plain_source VALUES (42)")?;
+    fixture.write(
+        "V4__alias_read.sql",
+        "CREATE TABLE alias_dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO alias_dest SELECT id FROM plain_source;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.sql(
+        "CREATE TABLE default_dest (id UInt64, copied UInt64 DEFAULT dictGet('bad_dictionary', 'value', 1)) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.write(
+        "V5__default_destination.sql",
+        "CREATE MATERIALIZED VIEW default_mv TO default_dest AS SELECT id FROM events;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("materialized-view destination accepted a reserved DEFAULT");
+    assert_eq!(fixture.sql("EXISTS TABLE default_mv")?, "0");
+    fixture.write(
+        "V5__default_destination.sql",
+        "INSERT INTO default_dest VALUES (1, 2);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("direct INSERT accepted a reserved DEFAULT destination");
+    assert_eq!(fixture.sql("SELECT count() FROM default_dest")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "4"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_join_get_reads_resolve_local_tables() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
