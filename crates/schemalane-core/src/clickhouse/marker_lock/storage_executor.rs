@@ -76,12 +76,16 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                 OperationShape::Object(change) => {
                     ensure_dictionary_names_qualified(&change.sql, database)?;
                     if !static_object_reads_are_planned(&change, database, history, &projected)
-                        || !static_object_is_planned(&change, &projected, file_index)
+                        || !static_object_is_planned(
+                            &change, database, history, &projected, file_index,
+                        )
                     {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
                     if change.create {
-                        if !static_guarded_object_matches(&change, &projected, file_index) {
+                        if !static_guarded_object_matches(
+                            &change, database, history, &projected, file_index,
+                        ) {
                             let sources = if change.kind == ObjectKind::MaterializedView {
                                 read_view_triggers(&change.sql, database, history)
                                     .ok_or(StorageWriteError::Unsupported(shape.ordinal))?
@@ -160,7 +164,8 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                 {
                     let change = ObjectChange::drop_object(&syntax, database)
                         .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
-                    if !static_object_is_planned(&change, &projected, file_index) {
+                    if !static_object_is_planned(&change, database, history, &projected, file_index)
+                    {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
                     projected.drop_table(Cow::Owned(change.name));
@@ -186,8 +191,14 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
     Ok(())
 }
 
+/// Whether a guarded CREATE repeats an object an earlier file created, as live planning
+/// judges it: the same kind of object, with the same destination for a materialized view and
+/// the same source for a dictionary. The server keeps the existing object whatever else the
+/// repeated statement declares.
 fn static_guarded_object_matches(
     change: &ObjectChange,
+    database: &str,
+    history: &str,
     projected: &Projection<'_>,
     file_index: usize,
 ) -> bool {
@@ -197,16 +208,31 @@ fn static_guarded_object_matches(
             Some(ProjectedName::Created { file, kind, .. })
                 if *file != file_index && change.matches_engine(kind.engine())
         )
-        && projected.definitions.get(change.name.as_str()) == Some(&change.definition)
+        && change.destination.as_ref().is_none_or(|expected| {
+            projected
+                .wiring
+                .get(change.name.as_str())
+                .is_some_and(|wiring| &wiring.destination == expected)
+        })
+        && change.source.as_ref().is_none_or(|expected| {
+            projected
+                .definitions
+                .get(change.name.as_str())
+                .and_then(|definition| read_dictionary_source(definition, database, history))
+                .as_ref()
+                == Some(expected)
+        })
 }
 
 fn static_object_is_planned(
     change: &ObjectChange,
+    database: &str,
+    history: &str,
     projected: &Projection<'_>,
     file_index: usize,
 ) -> bool {
     if change.create {
-        return static_guarded_object_matches(change, projected, file_index)
+        return static_guarded_object_matches(change, database, history, projected, file_index)
             || (!matches!(
                 projected.get(change.name.as_str()),
                 Some(ProjectedName::Created { .. })
@@ -2616,8 +2642,13 @@ mod static_execution_tests {
             vec![view, guarded_table],
             vec![table, view],
             vec![table, guarded_view],
-            vec![view, "CREATE VIEW IF NOT EXISTS t AS SELECT 2"],
             vec!["CREATE VIEW t AS SELECT 1; CREATE VIEW IF NOT EXISTS t AS SELECT 1"],
+            vec![
+                destination,
+                "CREATE TABLE other (id UInt64) ENGINE = MergeTree ORDER BY id",
+                materialized,
+                "CREATE MATERIALIZED VIEW IF NOT EXISTS t TO other AS SELECT 1",
+            ],
             vec![dictionary, table],
             vec![dictionary, "DROP TABLE t"],
             vec![view, "DROP DICTIONARY t"],
@@ -2628,6 +2659,8 @@ mod static_execution_tests {
         }
         for files in [
             vec![view, guarded_view],
+            // The server keeps the existing view, so live planning does not compare queries.
+            vec![view, "CREATE VIEW IF NOT EXISTS t AS SELECT 2"],
             vec![source, dictionary, guarded_dictionary],
             vec![destination, materialized, guarded_materialized],
             vec![
@@ -3106,6 +3139,39 @@ mod static_execution_tests {
                 true,
             ),
             (vec![generic, "ALTER TABLE t MODIFY COMMENT 'x'"], true),
+            // Columns are recorded as the server reports them, not as written.
+            (
+                vec![
+                    "CREATE TABLE t (a INT, d DATETIME, e DEC(5), s VARCHAR(10)) \
+                     ENGINE = MergeTree ORDER BY a",
+                    "CREATE TABLE IF NOT EXISTS t (a Int32, d DateTime, e Decimal(5, 0), \
+                     s String) ENGINE = MergeTree ORDER BY a",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "CREATE TABLE t (m Map(TEXT, INT), k ENUM('x', 'y')) \
+                     ENGINE = MergeTree ORDER BY tuple()",
+                    "CREATE TABLE IF NOT EXISTS t (m Map(String, Int32), \
+                     k Enum8('x' = 1, 'y' = 2)) ENGINE = MergeTree ORDER BY tuple()",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "CREATE TABLE t (a INT) ENGINE = MergeTree ORDER BY a",
+                    "INSERT INTO t VALUES (2147483647)",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "CREATE TABLE t (a INT) ENGINE = MergeTree ORDER BY a",
+                    "INSERT INTO t VALUES (2147483648)",
+                ],
+                false,
+            ),
         ] {
             let result = ensure_static_files(files.clone(), "events", "history");
             assert_eq!(result.is_ok(), accepted, "{files:?}: {result:?}");
