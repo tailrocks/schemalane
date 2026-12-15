@@ -4,7 +4,12 @@ use super::{
     alter_policy::{check_column_clauses, simple_ttl_column},
     bootstrap::ProtocolUuid,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
-    scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
+    marker_catalog::backquoted,
+    scanner::{
+        Scanner, TokenKind,
+        TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
+    },
+    sql_name::identifier,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -58,6 +63,24 @@ pub(super) fn verify_plain_storage(
     {
         return None;
     }
+    verify_declaration(rest, engine, columns)
+}
+
+/// Whether `lexeme` is the keyword `word`, whatever its case. Keywords reach the
+/// verifier canonical from the server and as written from a migration file.
+fn is_word((kind, text): Lexeme<'_>, word: &str) -> bool {
+    kind == Word && text.eq_ignore_ascii_case(word)
+}
+
+/// Verify a table declaration that follows its opening parenthesis: the live columns in
+/// order with closed column clauses, then the engine and a closed storage layout. The
+/// post-write verifier applies it to the persisted `SHOW CREATE` text, and fresh preflight
+/// applies it to the declaration a migration writes.
+pub(super) fn verify_declaration(
+    rest: &[Lexeme<'_>],
+    engine: &str,
+    columns: &[LiveHistoryColumn],
+) -> Option<PlainStorageOrder> {
     let mut tail = rest;
     let mut declared = columns.iter().peekable();
     while let Some(column) = declared.next() {
@@ -82,7 +105,7 @@ pub(super) fn verify_plain_storage(
     let tail = check_table_declarations(tail)?;
     let [
         (Symbol, ")"),
-        (Word, "ENGINE"),
+        engine_keyword,
         (Symbol, "="),
         declared_engine,
         storage @ ..,
@@ -90,11 +113,11 @@ pub(super) fn verify_plain_storage(
     else {
         return None;
     };
-    if !identifier_is(*declared_engine, engine) {
+    if !is_word(*engine_keyword, "ENGINE") || !identifier_is(*declared_engine, engine) {
         return None;
     }
     let storage = match storage {
-        [rest @ .., (Word, "COMMENT"), (StringLiteral, _)] => rest,
+        [rest @ .., comment, (StringLiteral, _)] if is_word(*comment, "COMMENT") => rest,
         _ => storage,
     };
     let storage = storage
@@ -107,9 +130,12 @@ pub(super) fn verify_plain_storage(
         engine if engine.ends_with("MergeTree") => {
             let storage = take_optional_simple_key(storage, "PARTITION", "BY", columns)?;
             let storage = take_optional_simple_key(storage, "PRIMARY", "KEY", columns)?;
-            let [(Word, "ORDER"), (Word, "BY"), order @ ..] = storage else {
+            let [order_keyword, by_keyword, order @ ..] = storage else {
                 return None;
             };
+            if !is_word(*order_keyword, "ORDER") || !is_word(*by_keyword, "BY") {
+                return None;
+            }
             let (key, remaining) = match order {
                 [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..] => {
                     (PlainStorageOrder::Empty, rest)
@@ -132,16 +158,197 @@ pub(super) fn verify_plain_storage(
     }
 }
 
+/// The columns and sorting layout a migration's own table declaration will persist.
+pub(super) struct DeclaredLayout {
+    pub(super) columns: Vec<LiveHistoryColumn>,
+    pub(super) order: PlainStorageOrder,
+}
+
+/// Judge a table declaration as a migration writes it, `(columns) ENGINE ...`, by the grammar
+/// that verifies the declaration the server persists. Identifiers are back-quoted and the
+/// parts the server fills in are supplied first: the `=` after `ENGINE`, and for a
+/// declaration without an engine the pinned default `MergeTree ORDER BY tuple()`. `engine`
+/// is the engine the declaration names, or that default. `None` means the post-write
+/// verifier would reject the table.
+pub(super) fn declared_layout(declaration: &str, engine: &str) -> Option<DeclaredLayout> {
+    let mut scanner = Scanner::new(declaration);
+    let mut tokens: Vec<(TokenKind, String)> = Vec::new();
+    let mut names: Vec<Option<String>> = Vec::new();
+    let (mut depth, mut engine_pending, mut named_engine) = (0usize, false, false);
+    let mut columns_end = None;
+    while let Some(token) = scanner.next_token().ok()? {
+        let text = &declaration[token.range.clone()];
+        if std::mem::take(&mut engine_pending) && !(token.kind == Symbol && text == "=") {
+            tokens.push((Symbol, "=".to_owned()));
+            names.push(None);
+        }
+        match token.kind {
+            Symbol if matches!(text, "(" | "[") => depth += 1,
+            Symbol if matches!(text, ")" | "]") => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && columns_end.is_none() {
+                    columns_end = Some(tokens.len());
+                }
+            }
+            Word if depth == 0 && text.eq_ignore_ascii_case("ENGINE") => {
+                engine_pending = true;
+                named_engine = true;
+            }
+            _ => {}
+        }
+        if token.kind == QuotedIdentifier {
+            let name = identifier(declaration, &token).ok()?.into_owned();
+            tokens.push((QuotedIdentifier, backquoted(&name)));
+            names.push(Some(name));
+        } else {
+            tokens.push((token.kind, text.to_owned()));
+            names.push(None);
+        }
+    }
+    supply_defaults(&mut tokens, columns_end?, named_engine, engine)?;
+    let tokens: Vec<Lexeme<'_>> = tokens
+        .iter()
+        .map(|(kind, text)| (*kind, text.as_str()))
+        .collect();
+    if tokens.first() != Some(&(Symbol, "(")) {
+        return None;
+    }
+    let mut columns = Vec::new();
+    let mut index = 1;
+    loop {
+        let (name_kind, name_text) = *tokens.get(index)?;
+        if !matches!(name_kind, Word | QuotedIdentifier) {
+            return None;
+        }
+        let name = names[index].clone().unwrap_or_else(|| name_text.to_owned());
+        let (mut end, mut level, mut type_end) = (index + 1, 0usize, None);
+        loop {
+            let (kind, text) = *tokens.get(end)?;
+            match (kind, text) {
+                (Symbol, "(" | "[") => level += 1,
+                (Symbol, ")" | "]") if level > 0 => level -= 1,
+                (Symbol, "," | ")") if level == 0 => break,
+                (Word, clause)
+                    if level == 0
+                        && type_end.is_none()
+                        && ["CODEC", "COMMENT", "TTL"]
+                            .iter()
+                            .any(|word| clause.eq_ignore_ascii_case(word)) =>
+                {
+                    type_end = Some(end);
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let type_tokens = &tokens[index + 1..type_end.unwrap_or(end)];
+        if type_tokens.is_empty() {
+            return None;
+        }
+        columns.push(LiveHistoryColumn::new(name, render_type(type_tokens)));
+        if tokens[end] == (Symbol, ")") {
+            break;
+        }
+        index = end + 1;
+    }
+    let order = verify_declaration(&tokens[1..], engine, &columns)?;
+    Some(DeclaredLayout { columns, order })
+}
+
+/// Write the parts of a declaration the server fills in the way it persists them: an
+/// omitted engine becomes `ENGINE = MergeTree`, and a `MergeTree` table without `ORDER BY`
+/// gets its primary key, or an empty `tuple()` when it has none, after any `PARTITION BY`.
+fn supply_defaults(
+    tokens: &mut Vec<(TokenKind, String)>,
+    columns_end: usize,
+    named_engine: bool,
+    engine: &str,
+) -> Option<()> {
+    let word = |text: &str| (Word, text.to_owned());
+    let symbol = |text: &str| (Symbol, text.to_owned());
+    let is_word = |token: Option<&(TokenKind, String)>, expected: &str| {
+        token.is_some_and(|(kind, text)| *kind == Word && text.eq_ignore_ascii_case(expected))
+    };
+    let engine_at = columns_end + 1;
+    if !named_engine {
+        tokens.splice(
+            engine_at..engine_at,
+            [word("ENGINE"), symbol("="), word("MergeTree")],
+        );
+    }
+    if !engine.ends_with("MergeTree") {
+        return Some(());
+    }
+    let mut tail = engine_at + 3;
+    if tokens.get(tail).map(|(_, text)| text.as_str()) == Some("(")
+        && tokens.get(tail + 1).map(|(_, text)| text.as_str()) == Some(")")
+    {
+        tail += 2;
+    }
+    let find = |keyword: &str| {
+        tokens[tail.min(tokens.len())..]
+            .iter()
+            .position(|(kind, text)| *kind == Word && text.eq_ignore_ascii_case(keyword))
+            .map(|offset| tail + offset)
+    };
+    if find("ORDER").is_some() {
+        return Some(());
+    }
+    if let Some(primary) = find("PRIMARY") {
+        let key = tokens.get(primary + 2)?.clone();
+        tokens.splice(primary + 3..primary + 3, [word("ORDER"), word("BY"), key]);
+    } else {
+        let order_at = tail
+            + if is_word(tokens.get(tail), "PARTITION") {
+                3
+            } else {
+                0
+            };
+        let at = order_at.min(tokens.len());
+        tokens.splice(
+            at..at,
+            [
+                word("ORDER"),
+                word("BY"),
+                word("tuple"),
+                symbol("("),
+                symbol(")"),
+            ],
+        );
+    }
+    Some(())
+}
+
+/// Write a type the way the server prints it: no space before `(`, `)` or `,`,
+/// none after `(`, one everywhere else.
+fn render_type(tokens: &[Lexeme<'_>]) -> String {
+    let mut rendered = String::new();
+    let mut previous = None;
+    for &(kind, text) in tokens {
+        let tight =
+            kind == Symbol && matches!(text, "(" | ")" | ",") || previous == Some((Symbol, "("));
+        if previous.is_some() && !tight {
+            rendered.push(' ');
+        }
+        rendered.push_str(text);
+        previous = Some((kind, text));
+    }
+    rendered
+}
+
 fn take_optional_simple_key<'a, 'sql>(
     tokens: &'a [Lexeme<'sql>],
     clause: &str,
     separator: &str,
     columns: &[LiveHistoryColumn],
 ) -> Option<&'a [Lexeme<'sql>]> {
-    if tokens.first() != Some(&(Word, clause)) {
+    if !tokens.first().is_some_and(|token| is_word(*token, clause)) {
         return Some(tokens);
     }
-    if tokens.get(1) != Some(&(Word, separator)) {
+    if !tokens
+        .get(1)
+        .is_some_and(|token| is_word(*token, separator))
+    {
         return None;
     }
     let key = tokens.get(2)?;
@@ -306,28 +513,37 @@ fn check_storage_ttl<'a, 'sql>(
     tokens: &'a [Lexeme<'sql>],
     columns: &[LiveHistoryColumn],
 ) -> Option<&'a [Lexeme<'sql>]> {
-    let Some(tokens) = tokens.strip_prefix(&[(Word, "TTL")]) else {
+    let Some((ttl, after)) = tokens.split_first() else {
         return Some(tokens);
     };
-    let end = tokens
+    if !is_word(*ttl, "TTL") {
+        return Some(tokens);
+    }
+    let end = after
         .iter()
-        .position(|(kind, text)| *kind == Word && *text == "SETTINGS")
-        .unwrap_or(tokens.len());
-    let column = simple_ttl_column(&tokens[..end])?;
+        .position(|token| is_word(*token, "SETTINGS"))
+        .unwrap_or(after.len());
+    let column = simple_ttl_column(&after[..end])?;
     if !columns
         .iter()
         .any(|candidate| identifier_is(column, candidate.name()))
     {
         return None;
     }
-    Some(&tokens[end..])
+    Some(&after[end..])
 }
 
 fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
     if tokens.is_empty() {
         return Some(());
     }
-    tokens = tokens.strip_prefix(&[(Word, "SETTINGS")])?;
+    let [settings, rest @ ..] = tokens else {
+        return None;
+    };
+    if !is_word(*settings, "SETTINGS") {
+        return None;
+    }
+    tokens = rest;
     let mut seen = HashSet::new();
     loop {
         let [(Word, name), (Symbol, "="), (Number, value), rest @ ..] = tokens else {

@@ -22,6 +22,7 @@ mod scanner;
 mod sql_name;
 mod target;
 mod transport;
+mod write_policy;
 
 pub use target::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
 

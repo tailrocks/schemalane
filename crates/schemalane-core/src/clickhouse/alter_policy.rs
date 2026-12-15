@@ -166,10 +166,16 @@ pub(super) fn check_column_clauses(
         {
             tokens = &tokens[2..];
             has_comment = true;
-        } else if !has_ttl && matches!(tokens.first(), Some((Word, "TTL"))) {
+        } else if !has_ttl
+            && matches!(tokens.first(), Some((Word, text)) if text.eq_ignore_ascii_case("TTL"))
+        {
             let end = tokens
                 .iter()
-                .position(|(kind, text)| *kind == Word && matches!(*text, "CODEC" | "COMMENT"))
+                .position(|(kind, text)| {
+                    *kind == Word
+                        && (text.eq_ignore_ascii_case("CODEC")
+                            || text.eq_ignore_ascii_case("COMMENT"))
+                })
                 .unwrap_or(tokens.len());
             let Some(ttl_column) = simple_ttl_column(&tokens[1..end]) else {
                 return false;
@@ -194,7 +200,8 @@ pub(super) fn consume_codec<'a, 'sql>(tokens: &'a [Lexeme<'sql>]) -> Option<&'a 
     let [(Word, keyword), (Symbol, "("), (Word, algorithm), rest @ ..] = tokens else {
         return None;
     };
-    if !keyword.eq_ignore_ascii_case("CODEC") || !algorithm.eq_ignore_ascii_case("ZSTD") {
+    // The server reads CODEC without case but resolves codec names exactly.
+    if !keyword.eq_ignore_ascii_case("CODEC") || *algorithm != "ZSTD" {
         return None;
     }
     match rest {

@@ -20,6 +20,7 @@ use crate::{
             read_join_functions, read_view_destination,
         },
         transport::is_local_storage_engine,
+        write_policy::{ReadRole, read_role_accepts_engine},
     },
 };
 
@@ -167,7 +168,7 @@ impl HeldMarker<'_> {
             let Some(object) = catalog.get(table) else {
                 continue;
             };
-            if object.engine != "Dictionary" {
+            if !read_role_accepts_engine(ReadRole::DictionaryFunction, &object.engine) {
                 return Err(unsupported());
             }
             let source = read_catalog_dictionary_source(&object.definition, &database, history)
@@ -222,6 +223,9 @@ impl HeldMarker<'_> {
             }
             let object = catalog.get(&name).ok_or_else(unsupported)?;
             ProtocolUuid::parse(&object.identity).map_err(failed)?;
+            if !read_role_accepts_engine(ReadRole::Source, &object.engine) {
+                return Err(unsupported());
+            }
             match object.engine.as_str() {
                 "View" => {
                     work.extend(sources(&object.definition)?);
@@ -250,8 +254,7 @@ impl HeldMarker<'_> {
                     self.check_user_functions(&object.definition, true, ordinal)
                         .await?;
                 }
-                engine if is_local_storage_engine(engine) => {}
-                _ => return Err(unsupported()),
+                _ => {}
             }
             self.check_read_columns(&name, ordinal).await?;
         }
@@ -327,7 +330,7 @@ impl HeldMarker<'_> {
     ) -> Result<(), SchemalaneError> {
         let table = qualified_dictionary_name(name, self.bound.database())?;
         let object = self.catalog_object(table).await?.ok_or_else(unsupported)?;
-        if object.engine != "Dictionary" {
+        if !read_role_accepts_engine(ReadRole::DictionaryFunction, &object.engine) {
             return Err(unsupported());
         }
         ProtocolUuid::parse(&object.identity).map_err(failed)?;
@@ -344,7 +347,7 @@ impl HeldMarker<'_> {
     ) -> Result<(), SchemalaneError> {
         let table = local_table_name(name, self.bound.database()).ok_or_else(unsupported)?;
         let object = self.catalog_object(table).await?.ok_or_else(unsupported)?;
-        if object.engine != "Join" {
+        if !read_role_accepts_engine(ReadRole::JoinFunction, &object.engine) {
             return Err(unsupported());
         }
         ProtocolUuid::parse(&object.identity).map_err(failed)?;
@@ -369,7 +372,7 @@ impl HeldMarker<'_> {
             .catalog_object(&source.table)
             .await?
             .ok_or_else(unsupported)?;
-        if !is_local_storage_engine(&object.engine) {
+        if !read_role_accepts_engine(ReadRole::DictionarySource, &object.engine) {
             return Err(unsupported());
         }
         ProtocolUuid::parse(&object.identity).map_err(failed)?;

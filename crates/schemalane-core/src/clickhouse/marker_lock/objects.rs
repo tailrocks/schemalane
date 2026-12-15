@@ -11,9 +11,8 @@ use crate::{
             read_catalog_join_functions, read_view_destination,
         },
         scanner::TokenKind,
-        transport::{
-            StorageObservation, StoragePrivilege, is_local_storage_engine, is_merge_tree_engine,
-        },
+        transport::{StorageObservation, StoragePrivilege, is_merge_tree_engine},
+        write_policy::{ReadRole, read_role_accepts_engine},
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -227,6 +226,9 @@ impl HeldMarker<'_> {
             graph
                 .result
                 .insert(name.clone(), identity.as_str().to_owned());
+            if !read_role_accepts_engine(ReadRole::Source, &object.engine) {
+                return Err(unsupported());
+            }
             match object.engine.as_str() {
                 "View" => {
                     work.extend(sources(&object.definition)?);
@@ -255,8 +257,7 @@ impl HeldMarker<'_> {
                     self.check_user_functions(&object.definition, true, ordinal)
                         .await?;
                 }
-                engine if is_local_storage_engine(engine) => {}
-                _ => return Err(unsupported()),
+                _ => {}
             }
             self.check_read_columns(&name, ordinal).await?;
         }

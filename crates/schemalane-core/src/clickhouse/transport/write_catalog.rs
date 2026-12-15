@@ -11,12 +11,15 @@ use crate::clickhouse::{
     history_definition::history_column_names,
     literal_insert_layout::{PlainStorageOrder, verify_plain_storage},
     marker_catalog::backquoted,
+    write_policy::{engine_admits, is_object_engine, layout_is_observed},
 };
 
-pub(in crate::clickhouse) enum StorageObservation {
+/// What a name addresses. `Id` is the object's identity: the server reports a UUID, and
+/// a projection of migration files that were never run has none to report.
+pub(in crate::clickhouse) enum StorageObservation<Id = ProtocolUuid> {
     Vacant,
     Local {
-        uuid: ProtocolUuid,
+        uuid: Id,
         engine: String,
         has_triggered_views: bool,
         has_column_expressions: bool,
@@ -25,7 +28,7 @@ pub(in crate::clickhouse) enum StorageObservation {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::clickhouse) enum StoragePrivilege {
     Object,
     Insert,
@@ -140,17 +143,11 @@ impl<'target> BoundTransport<'target> {
         privilege: StoragePrivilege,
         ordinal: u32,
     ) -> Result<StorageObservation, TransportError> {
-        let local_storage = is_local_storage_engine(&row.engine);
         let object_move = matches!(
             privilege,
             StoragePrivilege::RenameSource | StoragePrivilege::RenameDestination
-        ) && matches!(
-            row.engine.as_str(),
-            "View" | "MaterializedView" | "Dictionary"
-        );
-        let object_drop = matches!(privilege, StoragePrivilege::DropTable)
-            && matches!(row.engine.as_str(), "View" | "MaterializedView");
-        if (!local_storage && !object_move && !object_drop)
+        ) && is_object_engine(&row.engine);
+        if !engine_admits(&row.engine, privilege)
             || row.dependencies_database.len() != row.dependencies_table.len()
             || row
                 .dependencies_database
@@ -189,18 +186,12 @@ impl<'target> BoundTransport<'target> {
         }
         let has_triggered_views = !row.dependencies_table.is_empty();
         let has_column_expressions = columns.iter().any(LiveHistoryColumn::has_expression);
-        let order = if local_storage
-            && matches!(
-                privilege,
-                StoragePrivilege::Insert
-                    | StoragePrivilege::CreateTable
-                    | StoragePrivilege::Alter
-                    | StoragePrivilege::AlterComment
-                    | StoragePrivilege::RenameSource
-            )
-            && !has_triggered_views
-            && !has_column_expressions
-        {
+        let order = if layout_is_observed(
+            &row.engine,
+            privilege,
+            has_triggered_views,
+            has_column_expressions,
+        ) {
             let sql = format!("SHOW CREATE TABLE {qualified} FORMAT JSON");
             let (response, id) = self.prepare_show_create(ordinal)?.send_once(&sql).await?;
             let definitions = response

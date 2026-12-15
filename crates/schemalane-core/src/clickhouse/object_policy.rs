@@ -9,17 +9,20 @@ pub(in crate::clickhouse) use dictionaries::{
 };
 pub(in crate::clickhouse) use joins::{read_catalog_join_functions, read_join_functions};
 pub(super) use views::read_view_destination;
+pub(in crate::clickhouse) use views::read_view_triggers;
 
 use crate::SchemalaneError;
 
 use super::{
     alter_policy::simple_ttl_column,
-    drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
+    drop_policy::{DropOperation, DropSyntax},
     history_definition::{identifier_is, lexemes},
+    literal_insert_layout::{DeclaredLayout, declared_layout},
     marker_catalog::backquoted,
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
     sql_name::{LocalTable, is_keyword, is_symbol, read_catalog_table, read_local_table},
+    write_policy::drop_kind,
 };
 
 /// Resolve a Join name from a function argument against the migration database.
@@ -90,6 +93,8 @@ pub(super) struct ObjectChange {
     pub(super) guarded: bool,
     pub(super) definition: String,
     pub(super) sql: String,
+    /// The columns and sorting layout of a created table.
+    pub(super) layout: Option<Box<DeclaredLayout>>,
 }
 
 fn read_create_header<'a>(
@@ -209,6 +214,7 @@ impl ObjectChange {
             guarded,
             definition: format!("{prefix} {suffix}"),
             sql,
+            layout: None,
         })
     }
 
@@ -237,6 +243,7 @@ impl ObjectChange {
             guarded: syntax.if_exists,
             definition: String::new(),
             sql,
+            layout: None,
         })
     }
 
@@ -270,12 +277,7 @@ impl ObjectChange {
         if self.create {
             return self.kind.engine() == engine;
         }
-        let kind = match engine {
-            "View" => CatalogDropKind::PlainView,
-            "MaterializedView" => CatalogDropKind::IncrementalMaterializedView,
-            "Dictionary" => CatalogDropKind::Dictionary,
-            _ => CatalogDropKind::LocalStorage,
-        };
+        let kind = drop_kind(engine);
         let operation = if self.kind == ObjectKind::Dictionary {
             DropOperation::Dictionary
         } else {
@@ -469,6 +471,39 @@ const GENERIC_STORAGE_FORBIDDEN: &[&str] = &[
     "INDEX",
 ];
 
+/// Consume a closed `SETTINGS name = <number>, ...` list that runs to the end of the statement.
+fn read_storage_settings(sql: &str, lexer: &mut Scanner<'_>) -> Option<()> {
+    loop {
+        let setting = lexer.next_token().ok()??;
+        if ![
+            "index_granularity",
+            "number_of_free_entries_in_pool_to_execute_mutation",
+            "non_replicated_deduplication_window",
+            "fsync_after_insert",
+            "fsync_part_directory",
+            "min_rows_to_fsync_after_merge",
+        ]
+        .iter()
+        .any(|word| is_keyword(sql, &setting, word))
+        {
+            return None;
+        }
+        if !is_symbol(sql, &lexer.next_token().ok()??, "=") {
+            return None;
+        }
+        let value = lexer.next_token().ok()??;
+        if value.kind != TokenKind::Number || sql[value.range].parse::<u64>().is_err() {
+            return None;
+        }
+        let Some(separator) = lexer.next_token().ok()? else {
+            return Some(());
+        };
+        if !is_symbol(sql, &separator, ",") {
+            return None;
+        }
+    }
+}
+
 impl ObjectChange {
     pub(super) fn storage(sql: &str, database: &str, history: &str) -> Option<Self> {
         use super::{
@@ -553,35 +588,7 @@ impl ObjectChange {
                 if depth != 0 || !engine?.ends_with("MergeTree") {
                     return None;
                 }
-                loop {
-                    let setting = lexer.next_token().ok()??;
-                    if ![
-                        "index_granularity",
-                        "number_of_free_entries_in_pool_to_execute_mutation",
-                        "non_replicated_deduplication_window",
-                        "fsync_after_insert",
-                        "fsync_part_directory",
-                        "min_rows_to_fsync_after_merge",
-                    ]
-                    .iter()
-                    .any(|word| is_keyword(sql, &setting, word))
-                    {
-                        return None;
-                    }
-                    if !is_symbol(sql, &lexer.next_token().ok()??, "=") {
-                        return None;
-                    }
-                    let value = lexer.next_token().ok()??;
-                    if value.kind != TokenKind::Number || sql[value.range].parse::<u64>().is_err() {
-                        return None;
-                    }
-                    let Some(separator) = lexer.next_token().ok()? else {
-                        break;
-                    };
-                    if !is_symbol(sql, &separator, ",") {
-                        return None;
-                    }
-                }
+                read_storage_settings(sql, &mut lexer)?;
                 break;
             } else if depth == 0
                 && ["AS", "SELECT", "EMPTY", "UUID"]
@@ -609,8 +616,10 @@ impl ObjectChange {
         );
         column_ttls_are_simple(&sql, false)?;
         merge_tree_keys_are_simple(&sql, false)?;
+        let engine = engine.unwrap_or("MergeTree");
+        let layout = declared_layout(declaration, engine)?;
         Some(Self {
-            kind: ObjectKind::Table(engine.unwrap_or("MergeTree")),
+            kind: ObjectKind::Table(engine),
             name: object.name.into_owned(),
             create: true,
             guarded,
@@ -618,6 +627,7 @@ impl ObjectChange {
             sql,
             destination: None,
             source: None,
+            layout: Some(Box::new(layout)),
         })
     }
 }
