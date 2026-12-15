@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{Scanner, TokenKind, is_keyword, read_catalog_create_header, read_local_table};
 use crate::clickhouse::{
@@ -9,10 +9,10 @@ use crate::clickhouse::{
 };
 
 /// The tables whose inserts fire a materialized view. The server registers the view on the
-/// first table expression of its query, descending into a leading subquery or the first
-/// branch of a union: a table that is only joined, unioned later or read in a subquery
-/// elsewhere does not fire it. A query whose first expression is not a plain table, such as
-/// one with a `WITH` clause, falls back to every table it reads.
+/// first table expression of its query, through a leading subquery, a leading `WITH` name
+/// or the first branch of a union: a table that is only joined, unioned later or read in a
+/// subquery elsewhere does not fire it. A query whose first expression is not a plain
+/// table, such as a table function, fires on every table it reads.
 pub(in crate::clickhouse) fn read_view_triggers(
     sql: &str,
     database: &str,
@@ -24,66 +24,116 @@ pub(in crate::clickhouse) fn read_view_triggers(
     while let Some(token) = lexer.next_token().ok()? {
         tokens.push(token);
     }
-    let mut depth = 0usize;
-    let query = tokens.iter().position(|token| {
-        if is_symbol(sql, token, "(") {
-            depth += 1;
-        } else if is_symbol(sql, token, ")") {
-            depth = depth.saturating_sub(1);
-        }
-        depth == 0 && is_keyword(sql, token, "AS")
+    let levels = paren_levels(sql, &tokens);
+    let query = (0..tokens.len())
+        .find(|&index| levels[index] == 0 && is_keyword(sql, &tokens[index], "AS"));
+    let first = query.and_then(|index| {
+        Query { sql, database }.first_table(&tokens[index + 1..], &HashMap::new())
     });
-    let first = query.and_then(|index| first_table_expression(sql, &tokens[index + 1..], database));
     Some(first.map_or_else(
         || reads.into_iter().collect(),
         |table| BTreeSet::from([table]),
     ))
 }
 
-/// The table of the first `FROM` at the top level of the query in `tokens`.
-fn first_table_expression(sql: &str, tokens: &[Token], database: &str) -> Option<String> {
-    if !is_keyword(sql, tokens.first()?, "SELECT") {
-        return None;
-    }
+/// The parenthesis depth each token stands at; a closing parenthesis stands at the depth
+/// of its opening one.
+fn paren_levels(sql: &str, tokens: &[Token]) -> Vec<usize> {
     let mut depth = 0usize;
-    let from = tokens.iter().position(|token| {
-        if is_symbol(sql, token, "(") {
-            depth += 1;
-        } else if is_symbol(sql, token, ")") {
-            depth = depth.saturating_sub(1);
-        }
-        depth == 0 && is_keyword(sql, token, "FROM")
-    })?;
-    let expression = &tokens[from + 1..];
-    let first = expression.first()?;
-    if is_symbol(sql, first, "(") {
-        let mut depth = 0usize;
-        let end = expression.iter().position(|token| {
+    tokens
+        .iter()
+        .map(|token| {
+            if is_symbol(sql, token, ")") {
+                depth = depth.saturating_sub(1);
+            }
+            let level = depth;
             if is_symbol(sql, token, "(") {
                 depth += 1;
-            } else if is_symbol(sql, token, ")") {
-                depth -= 1;
             }
-            depth == 0
-        })?;
-        return first_table_expression(sql, &expression[1..end], database);
-    }
-    let name = |token: &Token| {
-        matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
-            .then(|| identifier(sql, token).ok())
-            .flatten()
-    };
-    let table = match expression.get(1) {
-        Some(dot) if is_symbol(sql, dot, ".") => {
-            if name(first)? != database {
-                return None;
+            level
+        })
+        .collect()
+}
+
+/// What each `WITH` name resolves to: its first table, or `None` when that is not provable.
+type CommonTables = HashMap<String, Option<String>>;
+
+struct Query<'a> {
+    sql: &'a str,
+    database: &'a str,
+}
+
+impl Query<'_> {
+    /// The table the query in `tokens` is registered on.
+    fn first_table(&self, tokens: &[Token], names: &CommonTables) -> Option<String> {
+        let sql = self.sql;
+        let levels = paren_levels(sql, tokens);
+        let at_top = |index: usize, keyword: &str| {
+            levels[index] == 0 && is_keyword(sql, &tokens[index], keyword)
+        };
+        if is_keyword(sql, tokens.first()?, "WITH") {
+            let select = (1..tokens.len()).find(|&index| at_top(index, "SELECT"))?;
+            let mut names = names.clone();
+            let mut start = 1;
+            for end in 1..=select {
+                if end != select && !(levels[end] == 0 && is_symbol(sql, &tokens[end], ",")) {
+                    continue;
+                }
+                if let [name, keyword, open, body @ .., close] = &tokens[start..end]
+                    && is_keyword(sql, keyword, "AS")
+                    && is_symbol(sql, open, "(")
+                    && is_symbol(sql, close, ")")
+                {
+                    let resolved = self.first_table(body, &names);
+                    names.insert(identifier(sql, name).ok()?.into_owned(), resolved);
+                }
+                start = end + 1;
             }
-            name(expression.get(2)?)?
+            return self.first_table(&tokens[select..], &names);
         }
-        Some(call) if is_symbol(sql, call, "(") => return None,
-        _ => name(first)?,
-    };
-    Some(table.into_owned())
+        if !is_keyword(sql, tokens.first()?, "SELECT") {
+            return None;
+        }
+        let from = (1..tokens.len())
+            .take_while(|&index| {
+                !["UNION", "INTERSECT", "EXCEPT"]
+                    .iter()
+                    .any(|keyword| at_top(index, keyword))
+            })
+            .find(|&index| at_top(index, "FROM") && !self.is_distinct_from(tokens, index))?;
+        let expression = &tokens[from + 1..];
+        let first = expression.first()?;
+        if is_symbol(sql, first, "(") {
+            let levels = paren_levels(sql, expression);
+            let close = (1..expression.len()).find(|&index| levels[index] == 0)?;
+            return self.first_table(&expression[1..close], names);
+        }
+        let name = |token: &Token| {
+            matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                .then(|| identifier(sql, token).ok())
+                .flatten()
+        };
+        match expression.get(1) {
+            Some(dot) if is_symbol(sql, dot, ".") => {
+                (name(first)? == self.database).then_some(())?;
+                Some(name(expression.get(2)?)?.into_owned())
+            }
+            Some(call) if is_symbol(sql, call, "(") => None,
+            _ => {
+                let table = name(first)?.into_owned();
+                names.get(&table).cloned().unwrap_or(Some(table))
+            }
+        }
+    }
+
+    /// `IS [NOT] DISTINCT FROM` compares values; it does not start a table expression.
+    fn is_distinct_from(&self, tokens: &[Token], index: usize) -> bool {
+        index >= 2
+            && is_keyword(self.sql, &tokens[index - 1], "DISTINCT")
+            && ["IS", "NOT"]
+                .iter()
+                .any(|keyword| is_keyword(self.sql, &tokens[index - 2], keyword))
+    }
 }
 
 pub(in crate::clickhouse) fn read_view_destination(
@@ -207,12 +257,35 @@ mod tests {
             ),
             ("SELECT id FROM a WHERE id IN (SELECT id FROM b)", vec!["a"]),
             ("SELECT extract(YEAR FROM ts) AS y FROM a", vec!["a"]),
-            // Anything else fires on every table the query reads.
+            (
+                "SELECT id IS NOT DISTINCT FROM dim AS e FROM src",
+                vec!["src"],
+            ),
+            ("SELECT id IS DISTINCT FROM dim AS e FROM src", vec!["src"]),
+            ("SELECT DISTINCT id FROM a JOIN b ON a.id = b.id", vec!["a"]),
             ("WITH x AS (SELECT id FROM a) SELECT id FROM x", vec!["a"]),
             (
                 "WITH 1 AS one SELECT id FROM a JOIN b ON a.id = b.id",
-                vec!["a", "b"],
+                vec!["a"],
             ),
+            (
+                "WITH x AS (SELECT id FROM c) SELECT id FROM b JOIN x ON b.id = x.id",
+                vec!["b"],
+            ),
+            (
+                "WITH x AS (SELECT id FROM a) SELECT id FROM x JOIN b ON b.id = x.id",
+                vec!["a"],
+            ),
+            (
+                "WITH x AS (SELECT id FROM a), y AS (SELECT id FROM x) SELECT id FROM y",
+                vec!["a"],
+            ),
+            (
+                "WITH x AS (SELECT id FROM a) SELECT id FROM (SELECT id FROM x)",
+                vec!["a"],
+            ),
+            // A query whose first expression is not a table fires on every table it reads.
+            ("SELECT 1 AS id UNION ALL SELECT id FROM b", vec!["b"]),
         ] {
             assert_eq!(triggers(query), expected, "{query}");
         }
