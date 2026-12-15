@@ -3,7 +3,11 @@ pub(super) mod run;
 
 pub(in crate::clickhouse) use run::{StorageUpError, run_storage_up};
 
-use std::{borrow::Cow, collections::HashMap, pin::pin};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    pin::pin,
+};
 
 use futures_util::future::{Either, select};
 
@@ -20,10 +24,12 @@ use crate::clickhouse::{
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
     history_definition::LiveHistoryColumn,
-    insert_policy::{InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError},
+    insert_policy::{
+        InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError, read_sources,
+    },
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
-    object_policy::{ObjectChange, ObjectKind},
+    object_policy::{ObjectChange, ObjectKind, read_dictionary_source},
     rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
     response::ResponseError,
@@ -37,6 +43,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
 ) -> Result<(), StorageWriteError> {
     let shapes = parse_known_write_shapes(source, database, history)?;
     let isolated = shapes.len() == 1;
+    let mut projected = HashMap::new();
     for shape in shapes {
         let ordinal = u32::try_from(shape.ordinal)
             .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
@@ -50,14 +57,82 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                     .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
             }
             OperationShape::Insert(insert) => {
-                insert
+                let sql = insert
                     .select_sql(database)
                     .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+                if !static_reads_are_planned(&sql, database, history, &projected) {
+                    return Err(StorageWriteError::Unsupported(shape.ordinal));
+                }
+            }
+            OperationShape::Alter(alter) if alter.reads_sources => {
+                let sql = format!(
+                    "ALTER TABLE {}.{} {}",
+                    backquoted(database),
+                    backquoted(&alter.table),
+                    alter.action
+                );
+                if !static_reads_are_planned(&sql, database, history, &projected) {
+                    return Err(StorageWriteError::Unsupported(shape.ordinal));
+                }
+            }
+            OperationShape::Create(create) => {
+                projected.insert(create.table.into_owned(), true);
+            }
+            OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
+                for name in syntax.targets {
+                    projected.insert(name.into_owned(), false);
+                }
+            }
+            OperationShape::Move(moves) => {
+                for movement in moves {
+                    projected.insert(movement.source.into_owned(), false);
+                    projected.insert(movement.destination.into_owned(), true);
+                }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+fn static_reads_are_planned(
+    sql: &str,
+    database: &str,
+    history: &str,
+    projected: &HashMap<String, bool>,
+) -> bool {
+    read_sources(sql, database, history).is_some_and(|sources| {
+        sources
+            .iter()
+            .all(|name| projected.get(name) != Some(&false))
+    })
+}
+
+fn planned_read_sources(
+    sql: &str,
+    database: &str,
+    history: &str,
+    projected: &HashMap<Cow<'_, str>, ProjectedName>,
+    ordinal: u32,
+) -> Result<BTreeSet<String>, StorageWriteError> {
+    if read_dictionary_source(sql, database, history).is_some() {
+        return Ok(BTreeSet::new());
+    }
+    let sources = read_sources(sql, database, history)
+        .ok_or(StorageWriteError::Unsupported(ordinal as usize))?;
+    let mut created = BTreeSet::new();
+    for name in sources {
+        match projected.get(name.as_str()) {
+            Some(ProjectedName::Created { .. }) => {
+                created.insert(name);
+            }
+            Some(ProjectedName::Vacant) => {
+                return Err(StorageWriteError::TargetChanged { ordinal, name });
+            }
+            None => {}
+        }
+    }
+    Ok(created)
 }
 
 fn storage_shape_is_planned(operation: &OperationShape<'_>, isolated: bool) -> bool {
@@ -141,7 +216,9 @@ impl StorageEffect<'_> {
                 | Self::Object(
                     ObjectChange {
                         create: true,
-                        kind: ObjectKind::View | ObjectKind::MaterializedView,
+                        kind: ObjectKind::View
+                            | ObjectKind::MaterializedView
+                            | ObjectKind::Dictionary,
                         ..
                     },
                     _
@@ -394,7 +471,14 @@ impl HeldMarker<'_> {
                 _ => return Err(StorageWriteError::Unsupported(shape.ordinal)),
             };
             if statement.effect.reads_sources() {
-                self.check_read_sources(&statement.sql, history, ordinal)
+                let created = planned_read_sources(
+                    &statement.sql,
+                    self.bound.database(),
+                    history,
+                    &projected,
+                    ordinal,
+                )?;
+                self.check_read_sources(&statement.sql, history, ordinal, &created)
                     .await?;
             }
             statements.push(statement);
@@ -1264,7 +1348,7 @@ impl<'target> PendingStorageWrites<'target, '_> {
             }
             if statement.effect.reads_sources() {
                 marker
-                    .check_read_sources(&statement.sql, history, ordinal)
+                    .check_read_sources(&statement.sql, history, ordinal, &BTreeSet::new())
                     .await?;
             }
             let post = marker
@@ -1436,6 +1520,20 @@ mod static_execution_tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn projected_reads_accept_declarations_and_reject_vacant_names() {
+        let create = "CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                      CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                      INSERT INTO source VALUES (7); \
+                      INSERT INTO dest SELECT id FROM source";
+        assert!(ensure_static_storage_execution(create, "events", "history").is_ok());
+        let removed = "CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                       DROP TABLE source; \
+                       CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                       INSERT INTO dest SELECT id FROM source";
+        assert!(ensure_static_storage_execution(removed, "events", "history").is_err());
     }
 
     #[test]

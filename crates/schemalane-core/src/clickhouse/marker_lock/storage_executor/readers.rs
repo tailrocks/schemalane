@@ -10,7 +10,7 @@ use crate::{
         failed,
         history_definition::history_column_names,
         insert_policy::{read_catalog_sources, read_sources},
-        object_policy::read_view_destination,
+        object_policy::{DictionarySource, read_dictionary_source, read_view_destination},
         transport::is_local_storage_engine,
     },
 };
@@ -27,11 +27,17 @@ impl HeldMarker<'_> {
         sql: &str,
         history: &str,
         ordinal: u32,
+        created: &BTreeSet<String>,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
+        if let Some(source) = read_dictionary_source(sql, &database, history) {
+            self.check_dictionary_source(&source, ordinal).await?;
+            return Ok(());
+        }
         let sources =
             |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
         let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
+        work.retain(|name| !created.contains(name));
         if work.is_empty() {
             return Ok(());
         }
@@ -68,6 +74,31 @@ impl HeldMarker<'_> {
             self.check_read_columns(&name, ordinal).await?;
         }
         Ok(())
+    }
+
+    pub(in crate::clickhouse::marker_lock) async fn check_dictionary_source(
+        &mut self,
+        source: &DictionarySource,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
+        let database = self.bound.database().to_owned();
+        if source.database != database {
+            return Err(unsupported());
+        }
+        self.check_grant(&format!(
+            "CHECK GRANT SHOW TABLES, SHOW COLUMNS ON {}.*",
+            backquoted(&database)
+        ))
+        .await?;
+        let object = self
+            .catalog_object(&source.table)
+            .await?
+            .ok_or_else(unsupported)?;
+        if !is_local_storage_engine(&object.engine) {
+            return Err(unsupported());
+        }
+        ProtocolUuid::parse(&object.identity).map_err(failed)?;
+        self.check_read_columns(&source.table, ordinal).await
     }
 
     pub(in crate::clickhouse::marker_lock) async fn check_read_columns(

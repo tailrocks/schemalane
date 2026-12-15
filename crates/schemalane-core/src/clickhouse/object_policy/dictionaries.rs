@@ -1,0 +1,133 @@
+use crate::clickhouse::{
+    scanner::{Scanner, Token, TokenKind},
+    sql_name::{catalog_identifier, identifier, is_keyword, is_symbol},
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::clickhouse) struct DictionarySource {
+    pub(in crate::clickhouse) database: String,
+    pub(in crate::clickhouse) table: String,
+}
+
+pub(in crate::clickhouse) fn read_dictionary_source(
+    sql: &str,
+    database: &str,
+    history: &str,
+) -> Option<DictionarySource> {
+    read_dictionary_source_with(sql, database, history, false)
+}
+
+pub(in crate::clickhouse) fn read_catalog_dictionary_source(
+    sql: &str,
+    database: &str,
+    history: &str,
+) -> Option<DictionarySource> {
+    read_dictionary_source_with(sql, database, history, true)
+}
+
+fn read_dictionary_source_with(
+    sql: &str,
+    database: &str,
+    history: &str,
+    catalog: bool,
+) -> Option<DictionarySource> {
+    let mut lexer = Scanner::new(sql);
+    let mut source = None;
+    while let Some(token) = lexer.next_token().ok()? {
+        if is_keyword(sql, &token, "SOURCE") {
+            if source.is_some() {
+                return None;
+            }
+            source = Some(read_clickhouse_source(
+                sql, &mut lexer, database, history, catalog,
+            )?);
+        }
+    }
+    source
+}
+
+fn read_clickhouse_source(
+    sql: &str,
+    lexer: &mut Scanner<'_>,
+    database: &str,
+    history: &str,
+    catalog: bool,
+) -> Option<DictionarySource> {
+    let opening = next(lexer)?;
+    if !is_symbol(sql, &opening, "(")
+        || !is_keyword(sql, &next(lexer)?, "CLICKHOUSE")
+        || !is_symbol(sql, &next(lexer)?, "(")
+    {
+        return None;
+    }
+    let mut source_database = None;
+    let mut table = None;
+    loop {
+        let argument = next(lexer)?;
+        if is_symbol(sql, &argument, ")") {
+            break;
+        }
+        let database_argument = is_keyword(sql, &argument, "DB");
+        if !database_argument && !is_keyword(sql, &argument, "TABLE") {
+            return None;
+        }
+        let value = read_argument(sql, &next(lexer)?, catalog)?;
+        if database_argument {
+            if value != database || source_database.replace(value).is_some() {
+                return None;
+            }
+        } else if ["__schemalane_lock", history, "flyway_schema_history"].contains(&value.as_str())
+            || table.replace(value).is_some()
+        {
+            return None;
+        }
+    }
+    Some(DictionarySource {
+        database: source_database?,
+        table: table?,
+    })
+}
+
+fn read_argument(sql: &str, token: &Token, catalog: bool) -> Option<String> {
+    match token.kind {
+        TokenKind::Word | TokenKind::QuotedIdentifier => {
+            let decoded = if catalog {
+                catalog_identifier(sql, token).ok()?
+            } else {
+                identifier(sql, token).ok()?
+            };
+            Some(decoded.into_owned())
+        }
+        TokenKind::StringLiteral => {
+            let raw = &sql[token.range.clone()];
+            let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+            if inner.is_empty()
+                || inner.chars().any(char::is_control)
+                || (!catalog && inner.contains('\\'))
+            {
+                return None;
+            }
+            let mut decoded = String::with_capacity(inner.len());
+            let mut chars = inner.chars().peekable();
+            while let Some(character) = chars.next() {
+                if character == '\'' && chars.peek() == Some(&'\'') {
+                    chars.next();
+                    decoded.push('\'');
+                } else if character == '\\' {
+                    match chars.next() {
+                        Some(escaped @ ('\\' | '\'')) => decoded.push(escaped),
+                        _ => return None,
+                    }
+                } else {
+                    decoded.push(character);
+                }
+            }
+            (!decoded.is_empty()).then_some(decoded)
+        }
+        _ => None,
+    }
+}
+
+fn next(lexer: &mut Scanner<'_>) -> Option<Token> {
+    lexer.next_token().ok()?
+}

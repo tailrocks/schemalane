@@ -261,6 +261,82 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    fixture.write(
+        "V4__dynamic.sql",
+        "CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         DROP TABLE source; \
+         CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO dest SELECT id FROM source;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted a read from a projected vacant table");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_projected_insert_select_uses_earlier_declarations() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__projected.sql",
+        "CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO source VALUES (7); \
+         INSERT INTO dest SELECT id FROM source;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(fixture.sql("SELECT id FROM dest")?, "7");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_dictionary_sources_are_validated_before_creation() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    let write_dictionary = |table: &str| {
+        fixture.write(
+            "V4__dictionary.sql",
+            &format!(
+                "CREATE DICTIONARY event_dictionary (id UInt64) PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(DB 'default' TABLE '{table}')) \
+                 LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());"
+            ),
+        )
+    };
+    write_dictionary("flyway_schema_history")?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("dictionary accepted reserved history as its source");
+    assert_eq!(fixture.sql("EXISTS DICTIONARY event_dictionary")?, "0");
+    fixture.sql(
+        "CREATE TABLE invalid_source (installed_rank Int32, version Nullable(String), \
+         description String, type String, script String, checksum Nullable(Int32), \
+         installed_by String, installed_on DateTime64(3), execution_time Int32, success Bool) \
+         ENGINE = MergeTree ORDER BY installed_rank",
+    )?;
+    write_dictionary("invalid_source")?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("dictionary accepted a history-shaped source");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    write_dictionary("events")?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("EXISTS DICTIONARY event_dictionary")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
 

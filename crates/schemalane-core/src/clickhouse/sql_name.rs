@@ -128,7 +128,10 @@ pub(super) fn identifier<'a>(
     }
 }
 
-fn catalog_identifier<'a>(sql: &'a str, token: &Token) -> Result<Cow<'a, str>, TableTargetError> {
+pub(super) fn catalog_identifier<'a>(
+    sql: &'a str,
+    token: &Token,
+) -> Result<Cow<'a, str>, TableTargetError> {
     let raw = &sql[token.range.clone()];
     let invalid = || TableTargetError::Unsupported(token.range.start);
     match token.kind {

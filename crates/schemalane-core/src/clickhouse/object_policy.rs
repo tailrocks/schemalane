@@ -1,5 +1,8 @@
+mod dictionaries;
 mod views;
 
+pub(in crate::clickhouse) use dictionaries::read_catalog_dictionary_source;
+pub(super) use dictionaries::{DictionarySource, read_dictionary_source};
 pub(super) use views::read_view_destination;
 
 use super::{
@@ -41,6 +44,7 @@ pub(super) struct ObjectChange {
     pub(super) kind: ObjectKind,
     pub(super) name: String,
     pub(super) destination: Option<String>,
+    pub(super) source: Option<DictionarySource>,
     pub(super) create: bool,
     pub(super) guarded: bool,
     pub(super) sql: String,
@@ -117,7 +121,6 @@ impl ObjectChange {
         let tail = object.tail?;
         let suffix = &sql[tail.range.start..];
         let mut body = Scanner::new(suffix);
-        let mut has_source = false;
         while let Some(token) = body.next_token().ok()? {
             if token.kind == TokenKind::Separator
                 || [
@@ -127,14 +130,6 @@ impl ObjectChange {
                 .any(|word| is_keyword(suffix, &token, word))
             {
                 return None;
-            }
-            if kind == ObjectKind::Dictionary && is_keyword(suffix, &token, "SOURCE") {
-                if &suffix[body.next_token().ok()??.range] != "("
-                    || !is_keyword(suffix, &body.next_token().ok()??, "CLICKHOUSE")
-                {
-                    return None;
-                }
-                has_source = true;
             }
             if kind == ObjectKind::Dictionary
                 && [
@@ -146,12 +141,17 @@ impl ObjectChange {
                 return None;
             }
         }
+        let source = if kind == ObjectKind::Dictionary {
+            Some(read_dictionary_source(sql, database, history)?)
+        } else {
+            None
+        };
         let destination = match kind {
             ObjectKind::MaterializedView if is_keyword(sql, &tail, "TO") => {
                 Some(views::read_after_to(sql, lexer, database, history)?)
             }
             ObjectKind::View if is_keyword(sql, &tail, "AS") => None,
-            ObjectKind::Dictionary if has_source => None,
+            ObjectKind::Dictionary => None,
             _ => return None,
         };
         let guard = if guarded { "IF NOT EXISTS " } else { "" };
@@ -164,6 +164,7 @@ impl ObjectChange {
             kind,
             name: object.name.into_owned(),
             destination,
+            source,
             create: true,
             guarded,
             sql,
@@ -190,6 +191,7 @@ impl ObjectChange {
             kind,
             name: name.to_string(),
             destination: None,
+            source: None,
             create: false,
             guarded: syntax.if_exists,
             sql,
@@ -355,6 +357,44 @@ impl ObjectChange {
             guarded,
             sql,
             destination: None,
+            source: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ObjectChange, StatementFamily};
+
+    #[test]
+    fn dictionary_sources_are_local_complete_and_unreserved() {
+        let dictionary = |source: &str| {
+            let sql = format!(
+                "CREATE DICTIONARY events_dict (id UInt64) PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE({source})) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())"
+            );
+            ObjectChange::parse(
+                &sql,
+                StatementFamily::CreateDictionary,
+                "default",
+                "history",
+            )
+        };
+        let change = dictionary("DB 'default' TABLE 'events'").unwrap();
+        let source = change.source.unwrap();
+        assert_eq!(source.database, "default");
+        assert_eq!(source.table, "events");
+        assert!(dictionary("TABLE events DB default").is_some());
+        for source in [
+            "DB 'default' TABLE 'history'",
+            "DB 'default' TABLE 'flyway_schema_history'",
+            "DB 'outside' TABLE 'events'",
+            "DB 'default'",
+            "TABLE 'events'",
+            "DB 'default' DB 'default' TABLE 'events'",
+            "DB 'default' TABLE 'events' TABLE 'other'",
+        ] {
+            assert!(dictionary(source).is_none(), "{source}");
+        }
     }
 }

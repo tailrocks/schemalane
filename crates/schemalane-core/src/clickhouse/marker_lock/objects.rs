@@ -4,7 +4,7 @@ use crate::{
     clickhouse::{
         failed,
         insert_policy::read_catalog_sources,
-        object_policy::{ObjectChange, read_view_destination},
+        object_policy::{ObjectChange, read_catalog_dictionary_source, read_view_destination},
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
 };
@@ -30,7 +30,10 @@ struct TriggeredReadGraph<'a> {
 }
 
 impl HeldMarker<'_> {
-    async fn catalog_object(&mut self, name: &str) -> Result<Option<Object>, SchemalaneError> {
+    pub(in crate::clickhouse::marker_lock) async fn catalog_object(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<Object>, SchemalaneError> {
         let catalog = self.fresh_catalog().await?;
         let database = self.bound.database();
         let mut matches = catalog
@@ -111,6 +114,18 @@ impl HeldMarker<'_> {
                 self.check_destinations(&destination, history, ordinal)
                     .await?;
             }
+            if object.engine == "Dictionary" {
+                let source = read_catalog_dictionary_source(&object.definition, &database, history)
+                    .ok_or_else(unsupported)?;
+                if change
+                    .source
+                    .as_ref()
+                    .is_some_and(|expected| expected != &source)
+                {
+                    return Err(unsupported());
+                }
+                self.check_dictionary_source(&source, ordinal).await?;
+            }
             Some(ProtocolUuid::parse(&object.identity).map_err(failed)?)
         } else {
             if (after && change.create) || (!after && !change.create && !change.guarded) {
@@ -154,7 +169,12 @@ impl HeldMarker<'_> {
         }
         ProtocolUuid::parse(&object.identity).map_err(failed)?;
         match object.engine.as_str() {
-            "View" | "Dictionary" => {}
+            "View" => {}
+            "Dictionary" => {
+                let source = read_catalog_dictionary_source(&object.definition, &database, history)
+                    .ok_or_else(unsupported)?;
+                self.check_dictionary_source(&source, ordinal).await?;
+            }
             "MaterializedView" => {
                 let destination = read_view_destination(&object.definition, &database, history)
                     .ok_or_else(unsupported)?;
