@@ -192,23 +192,27 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
         "ALTER TABLE events ADD PROJECTION event_ids (SELECT id ORDER BY id);",
     )?;
     fixture.write(
-        "V8__ttl.sql",
+        "V8__codec.sql",
+        "ALTER TABLE events MODIFY COLUMN id UInt64 CODEC(ZSTD);",
+    )?;
+    fixture.write(
+        "V9__ttl.sql",
         "ALTER TABLE events MODIFY TTL toDateTime(id) + INTERVAL 100 YEAR;",
     )?;
-    fixture.write("V9__more.sql", "INSERT INTO events VALUES (43);")?;
+    fixture.write("V10__more.sql", "INSERT INTO events VALUES (43);")?;
     fixture.write(
-        "V10__view.sql",
+        "V11__view.sql",
         "CREATE VIEW event_view AS SELECT id FROM events;",
     )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     let migrator = fixture.migrator()?;
-    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 10);
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 11);
     let identity = fixture.sql(
         "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 'event_view'",
     )?;
     fixture.write(
-        "V11__rename.sql",
+        "V12__rename.sql",
         "RENAME TABLE event_view TO renamed_events;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
@@ -219,7 +223,7 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
         identity
     );
     assert_eq!(fixture.sql("SELECT count() FROM renamed_events")?, "2");
-    fixture.write("V12__drop_view.sql", "DROP TABLE renamed_events;")?;
+    fixture.write("V13__drop_view.sql", "DROP TABLE renamed_events;")?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("EXISTS TABLE renamed_events")?, "0");
     Ok(())

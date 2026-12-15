@@ -93,6 +93,26 @@ pub(super) struct LocalAlter<'sql> {
     pub(super) reads_sources: bool,
 }
 
+pub(super) fn consume_codec<'a, 'sql>(tokens: &'a [Lexeme<'sql>]) -> Option<&'a [Lexeme<'sql>]> {
+    let [(Word, keyword), (Symbol, "("), (Word, algorithm), rest @ ..] = tokens else {
+        return None;
+    };
+    if !keyword.eq_ignore_ascii_case("CODEC") || !algorithm.eq_ignore_ascii_case("ZSTD") {
+        return None;
+    }
+    match rest {
+        [(Symbol, ")"), tail @ ..] => Some(tail),
+        [
+            (Symbol, "("),
+            (Number, level),
+            (Symbol, ")"),
+            (Symbol, ")"),
+            tail @ ..,
+        ] if level.parse::<u64>().is_ok() => Some(tail),
+        _ => None,
+    }
+}
+
 pub(super) fn simple_ttl_column<'sql>(tokens: &[Lexeme<'sql>]) -> Option<Lexeme<'sql>> {
     let (column, tail) = match tokens {
         [
@@ -196,6 +216,18 @@ pub(super) fn check_local_alter<'sql>(
         return Err(TableCommentError::Unsupported(start));
     }
     let action = &sql[start..];
+    let tokens = lexemes(action)?;
+    if let Some(index) = tokens
+        .iter()
+        .position(|(kind, text)| *kind == TokenKind::Word && text.eq_ignore_ascii_case("CODEC"))
+    {
+        let rest = consume_codec(&tokens[index..]).ok_or(TableCommentError::Unsupported(start))?;
+        if !rest.is_empty()
+            && !matches!(rest, [(Word, comment), (TokenKind::StringLiteral, _)] if comment.eq_ignore_ascii_case("COMMENT"))
+        {
+            return Err(TableCommentError::Unsupported(start));
+        }
+    }
     let modify = is_keyword(sql, &first, "MODIFY");
     if modify && is_keyword(sql, &second, "TTL") {
         let expression = &action[second.range.end - start..];
@@ -323,6 +355,30 @@ mod tests {
             "ALTER TABLE changes ADD COLUMN x UInt64 MATERIALIZED 0",
             "ALTER TABLE changes ADD COLUMN x UInt64 ALIAS 0",
             "ALTER TABLE changes ADD COLUMN x UInt64 EPHEMERAL 0",
+        ] {
+            assert!(
+                check_local_alter(sql, "events", "history").is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn codecs_use_the_persisted_closed_grammar() {
+        for sql in [
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(ZSTD)",
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(ZSTD(3))",
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(ZSTD) COMMENT 'compressed'",
+            "ALTER TABLE changes ADD COLUMN value UInt64 CODEC(ZSTD)",
+        ] {
+            assert!(check_local_alter(sql, "events", "history").is_ok(), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(LZ4)",
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(ZSTD(level))",
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(ZSTD) CODEC(ZSTD)",
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC ZSTD",
+            "ALTER TABLE changes MODIFY COLUMN value UInt64 CODEC(ZSTD) COMMENT 'x' trailing",
         ] {
             assert!(
                 check_local_alter(sql, "events", "history").is_err(),
