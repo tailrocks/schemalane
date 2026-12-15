@@ -303,10 +303,6 @@ impl HeldMarker<'_> {
                     .map_err(failed)?
             {
                 let ordinal = u32::try_from(shape.ordinal).map_err(failed)?;
-                self.bound
-                    .keep_work_session_alive(ordinal)
-                    .await
-                    .map_err(failed)?;
                 match shape.operation {
                     OperationShape::Create(create) => {
                         self.bound
@@ -435,13 +431,6 @@ impl HeldMarker<'_> {
                 }
             }
         }
-        // The last statement's grant checks ran after its keepalive, and the
-        // destination checks follow: touch again so the work session never idles
-        // across them.
-        self.bound
-            .keep_work_session_alive(0)
-            .await
-            .map_err(failed)?;
         Ok(())
     }
 
@@ -521,10 +510,6 @@ impl HeldMarker<'_> {
             .await
             .map_err(failed)?;
         for item in &plan {
-            self.bound
-                .keep_work_session_alive(0)
-                .await
-                .map_err(failed)?;
             self.check_grant(&format!(
                 "CHECK GRANT DROP {} ON {}.{}",
                 item.kind(),
@@ -533,11 +518,6 @@ impl HeldMarker<'_> {
             ))
             .await?;
         }
-        // The first drop is the first work write after this planning.
-        self.bound
-            .keep_work_session_alive(0)
-            .await
-            .map_err(failed)?;
         Ok(plan)
     }
     async fn remove_object(

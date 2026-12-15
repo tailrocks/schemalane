@@ -44,7 +44,7 @@ pub(super) async fn read_request(socket: &mut (impl AsyncRead + Unpin)) -> (Stri
 }
 
 async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpResponse, TransportError> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let input = format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -83,7 +83,7 @@ async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpRespons
 #[test]
 fn plaintext_loopback_credentials_never_reach_a_rogue_listener() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let input = format!(
             "clickhouse+http://user:password@localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -92,7 +92,7 @@ fn plaintext_loopback_credentials_never_reach_a_rogue_listener() {
         assert_eq!(error, ClickHouseTargetError::InvalidScheme);
         assert!(!error.to_string().contains("password"));
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                 .await
                 .is_err(),
             "credential rejection opened a bootstrap connection"
@@ -180,8 +180,10 @@ async fn serve_bootstrap_in_database(
     database: &str,
 ) -> [String; 2] {
     let database_json = serde_json::to_string(database).unwrap();
+    // Bootstrap posts the control session first, so the work session starts freshest.
     let mut observed_ids = [String::new(), String::new()];
-    for (index, id) in observed_ids.iter_mut().enumerate() {
+    for (slot, sequence) in [(1, 2), (0, 1)] {
+        let id = &mut observed_ids[slot];
         let (mut socket, _) = listener.accept().await.unwrap();
         let (headers, request_body) = read_request(&mut socket).await;
         assert!(request_body.starts_with(b"SELECT "));
@@ -202,7 +204,7 @@ async fn serve_bootstrap_in_database(
         assert!(ProtocolUuid::parse(session_id).is_ok());
         session_id.clone_into(id);
         let query_id = parameters["query_id"].as_ref();
-        assert!(query_id.ends_with(&format!("-c{}", index + 1)));
+        assert!(query_id.ends_with(&format!("-c{sequence}")));
         let body = format!(
             r#"{{"meta":[{{"name":"server_version","type":"String"}},{{"name":"server_uuid","type":"String"}},{{"name":"database_name","type":"String"}},{{"name":"filter_value","type":"String"}},{{"name":"filter_readonly","type":"UInt8"}}],"rows":1,"data":[{{"server_version":"26.8.3.1","server_uuid":"{EXPECTED_UUID}","database_name":{database_json},"filter_value":"","filter_readonly":1}}]}}"#
         );
@@ -228,7 +230,7 @@ async fn serve_bootstrap_in_database(
 #[test]
 fn bootstraps_two_distinct_server_sessions_through_direct_http() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -243,7 +245,7 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
         .unwrap();
         let server = tokio::spawn(async move {
             let [work, _] = serve_bootstrap(&listener, 5).await;
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = accept(&listener).await;
             let (headers, body) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
             let query_id = &parameters["query_id"];
@@ -280,7 +282,7 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
 #[test]
 fn a_lost_session_stops_work_and_control_without_reconnecting() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -295,7 +297,7 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
         .unwrap();
         let server = tokio::spawn(async move {
             let [_, control] = serve_bootstrap(&listener, 5).await;
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = accept(&listener).await;
             let (headers, body) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
             assert_eq!(body, b"SELECT 1");
@@ -308,7 +310,7 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
                 .unwrap();
             socket.shutdown().await.unwrap();
             assert!(
-                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                tokio::time::timeout(Duration::from_millis(250), accept(&listener))
                     .await
                     .is_err()
             );
@@ -335,10 +337,28 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
     });
 }
 
+/// Read one raw request, check its session, class and SQL, and return its query ID.
+async fn expect_request(
+    listener: &TcpListener,
+    session: &str,
+    class_suffix: &str,
+    sql: &[u8],
+) -> (tokio::net::TcpStream, String) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert_eq!(parameters["session_id"], session);
+    assert_eq!(parameters["session_check"], "1");
+    let query_id = parameters["query_id"].to_string();
+    assert!(query_id.ends_with(class_suffix), "{query_id}");
+    assert_eq!(body, sql);
+    (socket, query_id)
+}
+
 #[test]
-fn work_keepalive_touches_the_work_session_and_surfaces_its_expiry() {
+fn a_completed_control_request_touches_an_idle_work_session_and_surfaces_its_expiry() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -352,13 +372,18 @@ fn work_keepalive_touches_the_work_session_and_surfaces_its_expiry() {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            let [work, _] = serve_bootstrap(&listener, 5).await;
-            serve_work_keepalive(&listener, &work, 1).await;
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let (headers, _) = read_request(&mut socket).await;
-            let parameters = request_parameters(&headers);
-            assert_eq!(&parameters["session_id"], &work);
-            assert!(parameters["query_id"].ends_with("-k2"));
+            let [work, control] = serve_bootstrap(&listener, 5).await;
+            let (mut socket, id) = expect_request(&listener, &work, "-w1", b"SELECT 1").await;
+            send_ok(&mut socket, &id, "").await;
+            // The work request touches the session itself, so a control request
+            // right after it is followed by exactly one keepalive.
+            let (mut socket, id) = expect_request(&listener, &control, "-c3", b"SELECT 1").await;
+            send_ok(&mut socket, &id, "").await;
+            let (mut socket, id) = expect_request(&listener, &work, "-k1", KEEPALIVE_SQL).await;
+            send_ok(&mut socket, &id, &grant_response(1)).await;
+            let (mut socket, id) = expect_request(&listener, &control, "-c4", b"SELECT 1").await;
+            send_ok(&mut socket, &id, "").await;
+            let (mut socket, _) = expect_request(&listener, &work, "-k2", KEEPALIVE_SQL).await;
             socket
                 .write_all(b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Exception-Code: 372\r\n\r\nA\r\nnot found!\r\n0\r\n\r\n")
                 .await
@@ -369,15 +394,70 @@ fn work_keepalive_touches_the_work_session_and_surfaces_its_expiry() {
             .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
             .await
             .unwrap();
-        bound.keep_work_session_alive(1).await.unwrap();
-        assert!(matches!(
-            bound.keep_work_session_alive(2).await,
-            Err(TransportError::SessionLost)
-        ));
-        assert!(matches!(
-            bound.prepare_checked(RequestClass::Work, 3),
-            Err(TransportError::SessionLost)
-        ));
+        let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+        work.send("SELECT 1").await.unwrap();
+        for (ordinal, expired) in [(2, false), (3, true)] {
+            let control = bound
+                .prepare_checked(RequestClass::Control, ordinal)
+                .unwrap();
+            let sent = control.send("SELECT 1").await;
+            if expired {
+                assert!(matches!(sent, Err(TransportError::SessionLost)));
+            } else {
+                sent.unwrap();
+            }
+        }
+        for class in [RequestClass::Work, RequestClass::Control] {
+            assert!(matches!(
+                bound.prepare_checked(class, 4),
+                Err(TransportError::SessionLost)
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn control_requests_leave_a_busy_work_session_alone() {
+    run(async {
+        let listener = Listener::bind().await;
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let [work, control] = serve_bootstrap(&listener, 5).await;
+            // The work request is cut off, so its query may still hold the session.
+            let (socket, _) = expect_request(&listener, &work, "-w1", b"SELECT 1").await;
+            drop(socket);
+            let (mut socket, id) = expect_request(&listener, &control, "-c3", b"SELECT 1").await;
+            send_ok(&mut socket, &id, "").await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err(),
+                "a keepalive collided with a possibly running work query"
+            );
+        });
+        let mut bound = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+        assert!(work.send("SELECT 1").await.is_err());
+        let control = bound.prepare_checked(RequestClass::Control, 2).unwrap();
+        control.send("SELECT 1").await.unwrap();
         tokio::time::timeout(Duration::from_secs(4), server)
             .await
             .unwrap()
@@ -388,7 +468,7 @@ fn work_keepalive_touches_the_work_session_and_surfaces_its_expiry() {
 #[test]
 fn https_handshake_failure_never_sends_plaintext_or_retries() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://user:password@127.0.0.1:{}/events",
             listener.local_addr().unwrap().port()
@@ -409,7 +489,7 @@ fn https_handshake_failure_never_sends_plaintext_or_retries() {
             assert_eq!(socket.read_u8().await.unwrap(), 0x16);
             socket.shutdown().await.unwrap();
             assert!(
-                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                tokio::time::timeout(Duration::from_millis(250), accept(&listener))
                     .await
                     .is_err()
             );
@@ -433,7 +513,7 @@ fn https_handshake_failure_never_sends_plaintext_or_retries() {
 #[test]
 fn a_stalled_response_times_out_and_closes_its_only_connection() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -447,7 +527,7 @@ fn a_stalled_response_times_out_and_closes_its_only_connection() {
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = accept(&listener).await;
             let (_, body) = read_request(&mut socket).await;
             assert_eq!(body, b"SELECT 1");
             socket
@@ -466,7 +546,7 @@ fn a_stalled_response_times_out_and_closes_its_only_connection() {
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
             );
             assert!(
-                tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                tokio::time::timeout(Duration::from_millis(250), accept(&listener))
                     .await
                     .is_err()
             );
@@ -493,7 +573,7 @@ enum WorkEnd {
 }
 
 async fn control_recovers_work(end: WorkEnd) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -509,7 +589,7 @@ async fn control_recovers_work(end: WorkEnd) {
     let (started, on_started) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let [work_session, control_session] = serve_bootstrap(&listener, 3).await;
-        let (mut work_socket, _) = listener.accept().await.unwrap();
+        let (mut work_socket, _) = accept(&listener).await;
         let (headers, body) = read_request(&mut work_socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(body, b"SELECT 1");
@@ -536,7 +616,7 @@ async fn control_recovers_work(end: WorkEnd) {
                 || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
         );
 
-        let (mut control_socket, _) = listener.accept().await.unwrap();
+        let (mut control_socket, _) = accept(&listener).await;
         let (headers, body) = read_request(&mut control_socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(&parameters["session_id"], &control_session);
@@ -563,7 +643,7 @@ async fn control_recovers_work(end: WorkEnd) {
         serve_system_policy_probe(&listener, &control_session, 4, PolicyProbe::Empty).await;
         let prefix = work_id.strip_suffix('1').unwrap();
         for (sequence, count) in [(5, 1), (6, 0)] {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = accept(&listener).await;
             let (headers, query) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
             let query_id = &parameters["query_id"];
@@ -601,7 +681,7 @@ async fn control_recovers_work(end: WorkEnd) {
             socket.shutdown().await.unwrap();
         }
         assert!(
-            tokio::time::timeout(Duration::from_millis(250), listener.accept())
+            tokio::time::timeout(Duration::from_millis(250), accept(&listener))
                 .await
                 .is_err()
         );
@@ -702,6 +782,88 @@ async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str)
     socket.shutdown().await.unwrap();
 }
 
+/// A scripted server socket. Its script ends with the last request it describes, but
+/// the client still sends a keepalive after a final control request. Dropping the
+/// listener hands it to a task that answers such stragglers until it stays quiet.
+struct Listener(Option<TcpListener>);
+
+impl Listener {
+    async fn bind() -> Self {
+        Self(Some(TcpListener::bind("127.0.0.1:0").await.unwrap()))
+    }
+}
+
+impl std::ops::Deref for Listener {
+    type Target = TcpListener;
+
+    fn deref(&self) -> &TcpListener {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let (Some(listener), Ok(runtime)) =
+            (self.0.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move {
+                while tokio::time::timeout(Duration::from_millis(500), accept(&listener))
+                    .await
+                    .is_ok()
+                {}
+            });
+        }
+    }
+}
+
+/// Accept the next scripted request. Every completed control request is followed by
+/// a work-session keepalive, so scripts answer those here and describe only the
+/// requests that carry the migration. Tests of the keepalive itself accept raw.
+async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+    loop {
+        let (socket, peer) = listener.accept().await.unwrap();
+        // A script's idle-check deadline may cancel this future. Answer in a task
+        // of its own so that a keepalive never loses its reply to that cancellation.
+        if let Some(socket) = tokio::spawn(answer_keepalive(socket)).await.unwrap() {
+            return (socket, peer);
+        }
+    }
+}
+
+/// Answer a keepalive and return `None`, or give back any other connection untouched.
+async fn answer_keepalive(mut socket: tokio::net::TcpStream) -> Option<tokio::net::TcpStream> {
+    let mut head = [0; 2_048];
+    let query_id = loop {
+        let read = socket.peek(&mut head).await.unwrap();
+        let text = String::from_utf8_lossy(&head[..read]);
+        if let Some((id, _)) = text
+            .split_once("query_id=")
+            .and_then(|(_, rest)| rest.split_once(['&', ' ']))
+        {
+            break id.to_owned();
+        }
+        if read == 0 || text.contains("\r\n") {
+            return Some(socket);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    if !is_keepalive_id(&query_id) {
+        return Some(socket);
+    }
+    let (_, sql) = read_request(&mut socket).await;
+    assert_eq!(sql, KEEPALIVE_SQL);
+    send_ok(&mut socket, &query_id, &grant_response(1)).await;
+    None
+}
+
+const KEEPALIVE_SQL: &[u8] = b"SELECT toUInt8(1) AS result FORMAT JSON";
+
+fn is_keepalive_id(query_id: &str) -> bool {
+    query_id
+        .rsplit_once("-k")
+        .is_some_and(|(_, sequence)| sequence.parse::<u64>().is_ok())
+}
+
 #[derive(Clone, Copy)]
 enum PolicyProbe {
     Empty,
@@ -718,7 +880,7 @@ async fn serve_system_policy_probe(
     sequence: u32,
     probe: PolicyProbe,
 ) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -767,7 +929,7 @@ async fn serve_system_policy_probe(
 async fn control_with_budget(scenario: ControlScenario) {
     use tokio::time::{Instant, sleep};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -791,7 +953,7 @@ async fn control_with_budget(scenario: ControlScenario) {
 
     let server = tokio::spawn(async move {
         let [_, control_session] = serve_bootstrap(&listener, idle_seconds).await;
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = accept(&listener).await;
         let (headers, body) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_check"], "1");
@@ -801,7 +963,7 @@ async fn control_with_budget(scenario: ControlScenario) {
             sleep(Duration::from_millis(650)).await;
             send_ok(&mut socket, &parameters["query_id"], "").await;
             serve_system_policy_probe(&listener, &control_session, 4, PolicyProbe::Empty).await;
-            (socket, _) = listener.accept().await.unwrap();
+            (socket, _) = accept(&listener).await;
             let (headers, body) = read_request(&mut socket).await;
             let parameters = request_parameters(&headers);
             assert_eq!(parameters["session_check"], "1");
@@ -826,7 +988,7 @@ async fn control_with_budget(scenario: ControlScenario) {
                 || closed.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
         );
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                 .await
                 .is_err()
         );
@@ -841,6 +1003,8 @@ async fn control_with_budget(scenario: ControlScenario) {
         .unwrap()
         .query_id()
         .to_owned();
+    // The work request is out and unanswered, so the work session is busy.
+    bound.work_in_flight = true;
     let start = Instant::now();
     let result = bound.cancel_and_observe_empty_work(&work_id, 1).await;
     if matches!(scenario, ControlScenario::SlowKill) {
@@ -894,7 +1058,7 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
         marker_catalog::{CatalogMarker, CatalogMarkerError, inspect_marker},
         response::ResponseError,
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let (database, database_path, quoted_database) = match scenario {
         MarkerScenario::QuotedDatabase | MarkerScenario::FormattingPinForbidden => {
             ("tick` db", "tick%60%20db", r"`tick\` db`")
@@ -915,25 +1079,29 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
     .unwrap();
 
     let server = tokio::spawn(async move {
-        let [_, control] = serve_bootstrap_in_database(&listener, 5, database).await;
-        serve_marker_grant(&listener, &control, granted, 3).await;
+        let script = async {
+            let [_, control] = serve_bootstrap_in_database(&listener, 5, database).await;
+            serve_marker_grant(&listener, &control, granted, 3).await;
 
-        if granted != 1 {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err()
-            );
-            return;
-        }
+            if granted != 1 {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), accept(&listener))
+                        .await
+                        .is_err()
+                );
+                return;
+            }
 
-        let comment = serve_marker_catalog(&listener, &control, database, scenario, 4).await;
+            let comment = serve_marker_catalog(&listener, &control, database, scenario, 4).await;
 
-        if matches!(scenario, MarkerScenario::ReportedDetached) {
-            return;
-        }
+            if matches!(scenario, MarkerScenario::ReportedDetached) {
+                return;
+            }
 
-        serve_marker_definition(&listener, &control, quoted_database, &comment, scenario, 5).await;
+            serve_marker_definition(&listener, &control, quoted_database, &comment, scenario, 5)
+                .await;
+        };
+        script.await;
     });
 
     let mut bound = transport
@@ -986,7 +1154,7 @@ async fn serve_marker_catalog(
 ) -> String {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_check"], "1");
@@ -1060,7 +1228,7 @@ async fn serve_marker_catalog(
 async fn serve_marker_grant(listener: &TcpListener, control: &str, granted: u8, sequence: u32) {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_check"], "1");
@@ -1090,7 +1258,7 @@ async fn serve_marker_definition(
 ) {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_check"], "1");
@@ -1194,7 +1362,7 @@ async fn send_marker_absence(
     ) {
         return;
     }
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_check"], "1");
@@ -1309,7 +1477,7 @@ async fn serve_marker_create(
     scenario: AcquisitionScenario,
     cancel: &CancelToken,
 ) -> String {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -1380,7 +1548,7 @@ async fn serve_marker_settlement(
     cancel: &CancelToken,
     first_sequence: u32,
 ) -> u32 {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -1413,7 +1581,7 @@ async fn serve_marker_settlement(
         &[0]
     };
     for active in counts {
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = accept(listener).await;
         let (headers, body) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_id"], control);
@@ -1442,7 +1610,7 @@ async fn stall_marker_inspection(
     expected_sql: &str,
     cancel: &CancelToken,
 ) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -1459,7 +1627,7 @@ async fn stall_marker_inspection(
 }
 
 async fn serve_marker_acquisition(
-    listener: TcpListener,
+    listener: Listener,
     idle_seconds: u32,
     scenario: AcquisitionScenario,
     cancel: CancelToken,
@@ -1519,7 +1687,7 @@ async fn serve_marker_acquisition(
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -1528,7 +1696,7 @@ async fn serve_marker_acquisition(
 async fn marker_acquisition(scenario: AcquisitionScenario) {
     use crate::clickhouse::marker_lock::{AcquireError, acquire_marker};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -1650,7 +1818,7 @@ fn marker_acquisition_settles_the_exact_query_after_timeout_or_cancellation() {
 #[test]
 fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
     run(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = Listener::bind().await;
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -1666,7 +1834,7 @@ fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
 
         let serve = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
+                let (mut socket, _) = accept(&listener).await;
                 let (headers, body) = read_request(&mut socket).await;
                 let parameters = request_parameters(&headers);
                 assert!(body.starts_with(b"SELECT "));
@@ -1680,7 +1848,7 @@ fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
                 socket.shutdown().await.unwrap();
             }
             assert!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                     .await
                     .is_err()
             );
@@ -1723,7 +1891,7 @@ async fn serve_marker_drop(
     scenario: MarkerReleaseScenario,
     sequence: u32,
 ) -> String {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -1740,7 +1908,7 @@ async fn serve_marker_drop(
     id.to_string()
 }
 
-async fn serve_marker_release(listener: TcpListener, scenario: MarkerReleaseScenario) {
+async fn serve_marker_release(listener: Listener, scenario: MarkerReleaseScenario) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -1782,7 +1950,7 @@ async fn serve_marker_release(listener: TcpListener, scenario: MarkerReleaseScen
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -1791,7 +1959,7 @@ async fn serve_marker_release(listener: TcpListener, scenario: MarkerReleaseScen
 async fn marker_release(scenario: MarkerReleaseScenario) {
     use crate::clickhouse::marker_lock::{ReleaseError, acquire_marker};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -1850,7 +2018,7 @@ fn release_refuses_changed_ownership_and_never_retries_an_ambiguous_drop() {
 }
 
 async fn prove_unsafe_system_policy_stops_work_settlement(probe: PolicyProbe) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -1865,7 +2033,7 @@ async fn prove_unsafe_system_policy_stops_work_settlement(probe: PolicyProbe) {
     .unwrap();
     let serve = tokio::spawn(async move {
         let [_, control] = serve_bootstrap(&listener, 5).await;
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = accept(&listener).await;
         let (headers, body) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_id"], control);
@@ -1873,7 +2041,7 @@ async fn prove_unsafe_system_policy_stops_work_settlement(probe: PolicyProbe) {
         send_ok(&mut socket, &parameters["query_id"], "").await;
         serve_system_policy_probe(&listener, &control, 4, probe).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                 .await
                 .is_err()
         );
@@ -1938,7 +2106,7 @@ enum MutationProbe {
     MalformedCount,
 }
 
-async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
+async fn serve_mutation_probe(listener: Listener, probe: MutationProbe) {
     use serde_json::json;
 
     let [_, control] = serve_bootstrap(&listener, 5).await;
@@ -1952,13 +2120,13 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
             MutationProbe::DeferredDatabase | MutationProbe::WrongDatabase
         ) {
             assert!(
-                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                     .await
                     .is_err()
             );
             return;
         }
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = accept(&listener).await;
         let (headers, body) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_id"], control);
@@ -1986,7 +2154,7 @@ async fn serve_mutation_probe(listener: TcpListener, probe: MutationProbe) {
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -2000,7 +2168,7 @@ async fn serve_mutation_database_definition(
 ) {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2045,7 +2213,7 @@ async fn serve_live_mutation_inventory(
 ) -> bool {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, query) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2115,7 +2283,7 @@ async fn serve_pending_mutation_rows(
 ) {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2161,7 +2329,7 @@ async fn serve_pending_mutation_rows(
 }
 
 async fn pending_mutation_observation(probe: MutationProbe) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -2270,7 +2438,7 @@ enum HistoryVisibilityProbe {
     LiveLayoutSystemPolicy,
 }
 
-async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVisibilityProbe) {
+async fn serve_history_visibility_probe(listener: Listener, probe: HistoryVisibilityProbe) {
     use serde_json::json;
 
     let (database, quoted_database) = if matches!(probe, HistoryVisibilityProbe::KeywordDatabase) {
@@ -2279,7 +2447,7 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
         ("tick` db", r"`tick\` db`")
     };
     let [_, control] = serve_bootstrap_in_database(&listener, 5, database).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2332,7 +2500,7 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
             | HistoryVisibilityProbe::LiveLayoutExtraColumn
             | HistoryVisibilityProbe::LiveLayoutSystemPolicy
     ) {
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = accept(&listener).await;
         let (headers, sql) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_id"], control);
@@ -2376,7 +2544,7 @@ async fn serve_history_visibility_probe(listener: TcpListener, probe: HistoryVis
         serve_live_history_layout(&listener, &control, probe).await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -2389,7 +2557,7 @@ async fn serve_persisted_history_definition(
 ) {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2447,7 +2615,7 @@ async fn serve_live_history_layout(
         return;
     }
     serve_system_policy_probe(listener, control, 6, PolicyProbe::Empty).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2511,7 +2679,7 @@ async fn serve_live_history_columns(
     control: &str,
     probe: HistoryVisibilityProbe,
 ) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2594,7 +2762,7 @@ fn live_history_column_response(probe: HistoryVisibilityProbe) -> String {
 }
 
 async fn history_visibility(probe: HistoryVisibilityProbe) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let path = if matches!(probe, HistoryVisibilityProbe::KeywordDatabase) {
         "SELECT"
     } else {
@@ -2757,7 +2925,7 @@ async fn serve_history_durability_read(
     expected_sql: &str,
     body: &str,
 ) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2841,7 +3009,7 @@ async fn serve_history_settings_alter(
     work: &str,
     probe: HistoryDurabilityProbe,
 ) -> String {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -2884,7 +3052,7 @@ async fn serve_history_migration_grants(
 ) {
     use serde_json::json;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -2904,7 +3072,7 @@ async fn serve_history_migration_grants(
     send_ok(&mut socket, &parameters["query_id"], &result.to_string()).await;
 }
 
-async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilityProbe) {
+async fn serve_history_durability(listener: Listener, probe: HistoryDurabilityProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -2953,7 +3121,7 @@ async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilit
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -2962,7 +3130,7 @@ async fn serve_history_durability(listener: TcpListener, probe: HistoryDurabilit
 async fn history_durability(probe: HistoryDurabilityProbe) {
     use crate::clickhouse::marker_lock::{HistoryDurabilityError, acquire_marker};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -3148,7 +3316,7 @@ async fn read_history_uuid_request(
     control: &str,
     sequence: u32,
 ) -> (TcpStream, String, String) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -3168,7 +3336,7 @@ async fn read_history_uuid_request(
     (socket, parameters["query_id"].to_string(), uuid.to_string())
 }
 
-async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsProbe) {
+async fn serve_history_contents(listener: Listener, probe: HistoryContentsProbe) {
     use serde_json::json;
 
     let [work, control] = serve_bootstrap(&listener, 5).await;
@@ -3272,7 +3440,7 @@ async fn serve_history_contents(listener: TcpListener, probe: HistoryContentsPro
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -3284,7 +3452,7 @@ async fn history_contents(probe: HistoryContentsProbe) {
         marker_lock::{LockedHistoryError, acquire_marker},
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -3593,7 +3761,7 @@ async fn serve_pending_history_mutations(
 ) {
     serve_system_policy_probe(listener, control, start, PolicyProbe::Empty).await;
     serve_mutation_database_definition(listener, control, MutationProbe::Empty, start + 1).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, body) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -3663,7 +3831,7 @@ fn pending_insert_source_count(parameters: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     }
 }
 
-async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInsertProbe) {
+async fn serve_pending_history_insert(listener: Listener, probe: PendingInsertProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -3682,7 +3850,7 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
     serve_pending_history_snapshot(&listener, &control, 26, probe, HistoryFixtureRow::Absent).await;
     serve_pending_history_preflight(&listener, &control, 38, probe).await;
     if !matches!(probe, PendingInsertProbe::TriggeredView) {
-        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut socket, _) = accept(&listener).await;
         let (headers, sql) = read_request(&mut socket).await;
         let parameters = request_parameters(&headers);
         assert_eq!(parameters["session_id"], work);
@@ -3732,7 +3900,7 @@ async fn serve_pending_history_insert(listener: TcpListener, probe: PendingInser
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -3772,7 +3940,7 @@ async fn serve_history_success(
     serve_pending_history_snapshot(listener, control, start, probe, HistoryFixtureRow::Pending)
         .await;
     serve_history_settlement(listener, control, pending_id, start + 12, changes_present).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -3844,7 +4012,7 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
         marker_lock::{RecordPendingError, RecordSuccessError, acquire_marker},
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -4119,7 +4287,7 @@ async fn serve_named_storage_target(
 async fn storage_target_observation(probe: WriteTargetProbe) {
     use super::{StorageObservation, StoragePrivilege};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -4136,7 +4304,7 @@ async fn storage_target_observation(probe: WriteTargetProbe) {
         let [_, control] = serve_bootstrap(&listener, 5).await;
         serve_storage_target(&listener, &control, 3, probe).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                 .await
                 .is_err()
         );
@@ -4218,7 +4386,7 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
             | WriteTargetProbe::UnsignedOverflow
             | WriteTargetProbe::NonnullableNull
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -4243,7 +4411,6 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
         .await;
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
-        serve_work_keepalive(&listener, &work, 1).await;
         if insert {
             serve_literal_insert_grant(&listener, &control, 13).await;
         } else {
@@ -4268,7 +4435,7 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
             serve_literal_insert_definition(&listener, &control, 22, definition).await;
         }
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                 .await
                 .is_err()
         );
@@ -4413,7 +4580,7 @@ impl StorageScriptFixture {
 }
 
 async fn serve_storage_drop_lifecycle(
-    listener: TcpListener,
+    listener: Listener,
     release: MarkerReleaseScenario,
     fixture: StorageScriptFixture,
 ) {
@@ -4429,13 +4596,11 @@ async fn serve_storage_drop_lifecycle(
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
     let mixed = matches!(fixture, StorageScriptFixture::InsertAndDrop);
-    serve_work_keepalive(&listener, &work, 1).await;
     let offset = if mixed {
         serve_literal_insert_grant(&listener, &control, 13).await;
         serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
         serve_literal_insert_definition(&listener, &control, 22, InsertDefinitionProbe::Plain)
             .await;
-        serve_work_keepalive(&listener, &work, 2).await;
         10
     } else {
         0
@@ -4449,7 +4614,6 @@ async fn serve_storage_drop_lifecycle(
     )
     .await;
     serve_storage_target(&listener, &control, 14 + offset, WriteTargetProbe::Local).await;
-    serve_work_keepalive(&listener, &work, if mixed { 3 } else { 2 }).await;
     serve_write_history_observation(&listener, &control, 22 + offset, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 28 + offset).await;
     serve_history_migration_grants(&listener, &control, 31 + offset, true).await;
@@ -4466,7 +4630,7 @@ async fn serve_storage_drop_lifecycle(
     .await;
     serve_pending_history_preflight(&listener, &control, 50 + offset, probe).await;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -4503,7 +4667,7 @@ async fn serve_storage_drop_lifecycle(
     };
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 69 + offset).await;
     serve_storage_target(&listener, &control, 72 + offset, WriteTargetProbe::Local).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -4538,7 +4702,7 @@ async fn serve_storage_drop_lifecycle(
     };
     serve_marker_observation(&listener, &control, marker, 134 + offset).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -4553,7 +4717,7 @@ async fn checked_local_storage_drop_lifecycle(
         marker_lock::{CompletedReleaseError, ReleaseError, acquire_marker},
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -4627,7 +4791,7 @@ fn checked_local_storage_drop_verifies_success_and_completed_marker_release() {
 }
 
 async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, sequence: u32) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -4710,20 +4874,8 @@ async fn serve_named_insert_definition(
     .await;
 }
 
-async fn serve_work_keepalive(listener: &TcpListener, work: &str, sequence: u32) {
-    let (mut socket, _) = listener.accept().await.unwrap();
-    let (headers, sql) = read_request(&mut socket).await;
-    let parameters = request_parameters(&headers);
-    let query_id = &parameters["query_id"];
-    assert_eq!(parameters["session_id"], work);
-    assert_eq!(parameters["session_check"], "1");
-    assert!(query_id.ends_with(&format!("-k{sequence}")));
-    assert_eq!(sql, b"SELECT toUInt8(1) AS result FORMAT JSON");
-    send_ok(&mut socket, query_id, &grant_response(1)).await;
-}
-
 async fn serve_literal_insert(listener: &TcpListener, work: &str, sequence: u32) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -4780,7 +4932,7 @@ impl PlainCreateProbe {
     }
 }
 
-async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateProbe) {
+async fn serve_plain_create_lifecycle(listener: Listener, probe: PlainCreateProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -4791,7 +4943,7 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
     )
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
-    let Some(offset) = serve_plain_create_preflight(&listener, &work, &control, probe).await else {
+    let Some(offset) = serve_plain_create_preflight(&listener, &control, probe).await else {
         return;
     };
     serve_write_history_observation(&listener, &control, 20 + offset, OTHER_MARKER_RUN, true).await;
@@ -4809,7 +4961,7 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
     )
     .await;
     serve_pending_history_preflight(&listener, &control, 48 + offset, history_probe).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -4827,7 +4979,7 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
 
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 67 + offset).await;
     serve_storage_target(&listener, &control, 70 + offset, WriteTargetProbe::Vacant).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -4869,7 +5021,7 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
         serve_projected_insert_and_drop(&listener, &work, &control, probe, history_probe).await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -4877,12 +5029,10 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
 
 async fn serve_plain_create_preflight(
     listener: &TcpListener,
-    work: &str,
     control: &str,
     probe: PlainCreateProbe,
 ) -> Option<u32> {
     serve_marker_observation(listener, control, MarkerScenario::Owned, 10).await;
-    serve_work_keepalive(listener, work, 1).await;
     let grant = if matches!(probe, PlainCreateProbe::EngineDenied) {
         r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":0}]}"#
     } else {
@@ -4898,7 +5048,7 @@ async fn serve_plain_create_preflight(
     .await;
     if matches!(probe, PlainCreateProbe::EngineDenied) {
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(listener))
                 .await
                 .is_err()
         );
@@ -4909,13 +5059,10 @@ async fn serve_plain_create_preflight(
         probe,
         PlainCreateProbe::RenameRoundTrip | PlainCreateProbe::RenameWrongUuid
     ) {
-        serve_work_keepalive(listener, work, 2).await;
         serve_rename_grants(listener, control, 20, "changes", "renamed").await;
         serve_named_storage_target(listener, control, 22, WriteTargetProbe::Vacant, "renamed")
             .await;
-        serve_work_keepalive(listener, work, 3).await;
         serve_rename_grants(listener, control, 28, "renamed", "changes").await;
-        serve_work_keepalive(listener, work, 4).await;
         return Some(10);
     }
     let projected = matches!(
@@ -4923,9 +5070,7 @@ async fn serve_plain_create_preflight(
         PlainCreateProbe::FileCatalog | PlainCreateProbe::ReplacedBeforeInsert
     );
     if projected {
-        serve_work_keepalive(listener, work, 2).await;
         serve_literal_insert_grant(listener, control, 20).await;
-        serve_work_keepalive(listener, work, 3).await;
         serve_history_durability_read(
             listener,
             control,
@@ -4934,10 +5079,8 @@ async fn serve_plain_create_preflight(
             r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
         )
         .await;
-        serve_work_keepalive(listener, work, 4).await;
         Some(2)
     } else {
-        serve_work_keepalive(listener, work, 2).await;
         Some(0)
     }
 }
@@ -4966,7 +5109,7 @@ async fn serve_projected_insert_and_drop(
     serve_literal_insert(listener, work, 5).await;
     serve_marker_observation(listener, control, MarkerScenario::Owned, 99).await;
     serve_storage_target(listener, control, 102, WriteTargetProbe::Local).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -5079,7 +5222,7 @@ async fn serve_rename_step(
         destination,
     )
     .await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -5120,7 +5263,6 @@ async fn serve_second_storage_file(
 ) {
     let probe = PendingInsertProbe::SecondStorageFile { changed_previous };
     serve_marker_observation(listener, control, MarkerScenario::Owned, 123).await;
-    serve_work_keepalive(listener, work, 3).await;
     serve_history_durability_read(
         listener,
         control,
@@ -5130,14 +5272,13 @@ async fn serve_second_storage_file(
     )
     .await;
     serve_storage_target(listener, control, 127, WriteTargetProbe::Local).await;
-    serve_work_keepalive(listener, work, 4).await;
     serve_pending_history_snapshot(listener, control, 135, probe, HistoryFixtureRow::Absent).await;
     if changed_previous {
         return;
     }
 
     serve_pending_history_preflight(listener, control, 147, probe).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -5152,7 +5293,7 @@ async fn serve_second_storage_file(
     serve_pending_history_snapshot(listener, control, 154, probe, HistoryFixtureRow::Pending).await;
     serve_marker_observation(listener, control, MarkerScenario::Owned, 166).await;
     serve_storage_target(listener, control, 169, WriteTargetProbe::Local).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let work_id = &parameters["query_id"];
@@ -5174,7 +5315,7 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
         marker_lock::{StorageWriteError, acquire_marker},
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -5351,7 +5492,7 @@ fn same_file_catalog_binds_verified_creation_to_later_inserts_and_drops() {
     });
 }
 
-async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
+async fn serve_alter_comment_lifecycle(listener: Listener, matches: bool) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_marker_create(
@@ -5363,7 +5504,6 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
-    serve_work_keepalive(&listener, &work, 1).await;
     serve_history_durability_read(
         &listener,
         &control,
@@ -5374,7 +5514,6 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
     .await;
     serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
     serve_literal_insert_definition(&listener, &control, 22, InsertDefinitionProbe::Plain).await;
-    serve_work_keepalive(&listener, &work, 2).await;
     serve_write_history_observation(&listener, &control, 23, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 29).await;
     serve_history_migration_grants(&listener, &control, 32, true).await;
@@ -5383,7 +5522,7 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
     let probe = PendingInsertProbe::StorageWriteLifecycle(StorageScriptFixture::AlterComment);
     serve_pending_history_snapshot(&listener, &control, 39, probe, HistoryFixtureRow::Absent).await;
     serve_pending_history_preflight(&listener, &control, 51, probe).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -5396,7 +5535,7 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
     serve_storage_target(&listener, &control, 73, WriteTargetProbe::Local).await;
     serve_literal_insert_definition(&listener, &control, 81, InsertDefinitionProbe::Plain).await;
 
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(&listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -5424,7 +5563,7 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
         serve_marker_observation(&listener, &control, MarkerScenario::Absent, 138).await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -5450,7 +5589,7 @@ async fn checked_alter_comment_lifecycle(expected_match: bool) {
         marker_lock::{StorageWriteError, acquire_marker},
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -5547,7 +5686,7 @@ impl StorageUpProbe {
 }
 
 async fn serve_storage_up_selection(
-    listener: TcpListener,
+    listener: Listener,
     probe: StorageUpProbe,
     cancel: CancelToken,
 ) {
@@ -5566,7 +5705,7 @@ async fn serve_storage_up_selection(
     .await;
     if matches!(probe, StorageUpProbe::MarkerReleaseDenied) {
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(Duration::from_millis(100), accept(&listener))
                 .await
                 .is_err()
         );
@@ -5628,7 +5767,7 @@ async fn serve_storage_up_selection(
     )
     .await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -5641,7 +5780,7 @@ async fn cancel_storage_up_read(
     expected_sql: &str,
     cancel: &CancelToken,
 ) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -5650,7 +5789,7 @@ async fn cancel_storage_up_read(
     cancel.cancel();
     expect_marker_socket_closed(&mut socket).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(listener))
             .await
             .is_err()
     );
@@ -5664,7 +5803,6 @@ async fn serve_storage_up_first_file_preflight(
     cancel: &CancelToken,
 ) -> Option<u32> {
     serve_marker_observation(listener, control, MarkerScenario::Owned, 23).await;
-    serve_work_keepalive(listener, work, 1).await;
     let create_grant =
         "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree";
     if matches!(probe, StorageUpProbe::CancelDuringPreflight) {
@@ -5684,7 +5822,6 @@ async fn serve_storage_up_first_file_preflight(
         return Some(27);
     }
     serve_storage_target(listener, control, 27, WriteTargetProbe::Vacant).await;
-    serve_work_keepalive(listener, work, 2).await;
     serve_write_history_observation(listener, control, 33, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(listener, control, MarkerScenario::Owned, 39).await;
     let granted = matches!(probe, StorageUpProbe::CancelAfterSuccess);
@@ -5708,7 +5845,7 @@ async fn serve_storage_up_create_until_cancelled(
     serve_write_history_observation(listener, control, 43, OTHER_MARKER_RUN, true).await;
     serve_pending_history_snapshot(listener, control, 49, probe, HistoryFixtureRow::Absent).await;
     serve_pending_history_preflight(listener, control, 61, probe).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -5719,7 +5856,7 @@ async fn serve_storage_up_create_until_cancelled(
 
     serve_marker_observation(listener, control, MarkerScenario::Owned, 80).await;
     serve_storage_target(listener, control, 83, WriteTargetProbe::Vacant).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     let query_id = &parameters["query_id"];
@@ -5753,7 +5890,7 @@ async fn storage_up_selection(probe: StorageUpProbe) {
         filename::ParsedVersion,
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -5924,7 +6061,7 @@ async fn serve_history_definition_vacancy(
         &grant_response(1),
     )
     .await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -6011,7 +6148,7 @@ async fn serve_initialize_history(
         return Some((29, 2));
     }
     serve_marker_observation(listener, control, MarkerScenario::Owned, 29).await;
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], work);
@@ -6076,7 +6213,7 @@ async fn serve_history_read_settings_probe(
     control: &str,
     probe: HistoryInitProbe,
 ) -> bool {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -6210,7 +6347,7 @@ async fn serve_history_initialization_read_denial(
     sequence: u32,
     expected_sql: &str,
 ) {
-    let (mut socket, _) = listener.accept().await.unwrap();
+    let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
     assert_eq!(parameters["session_id"], control);
@@ -6223,7 +6360,7 @@ async fn serve_history_initialization_read_denial(
     socket.shutdown().await.unwrap();
 }
 
-async fn serve_storage_up_history_initialization(listener: TcpListener, probe: HistoryInitProbe) {
+async fn serve_storage_up_history_initialization(listener: Listener, probe: HistoryInitProbe) {
     let [work, control] = serve_bootstrap(&listener, 5).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Absent, 3).await;
     serve_history_durability_read(
@@ -6264,7 +6401,7 @@ async fn serve_storage_up_history_initialization(listener: TcpListener, probe: H
         serve_marker_observation(&listener, &control, MarkerScenario::Absent, sequence + 3).await;
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -6275,7 +6412,7 @@ async fn storage_up_history_initialization(probe: HistoryInitProbe) {
         HistoryInitializationError, LockedHistoryError, RecordSuccessError, StorageUpError,
         run_storage_up,
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -6390,7 +6527,7 @@ enum StorageReadOnlyProbe {
     UnmarkedHistoryChanged,
 }
 
-async fn serve_storage_read_only(listener: TcpListener, probe: StorageReadOnlyProbe) {
+async fn serve_storage_read_only(listener: Listener, probe: StorageReadOnlyProbe) {
     let [_, control] = serve_bootstrap(&listener, 5).await;
     let busy = matches!(
         probe,
@@ -6470,7 +6607,7 @@ async fn serve_storage_read_only(listener: TcpListener, probe: StorageReadOnlyPr
         }
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        tokio::time::timeout(Duration::from_millis(100), accept(&listener))
             .await
             .is_err()
     );
@@ -6482,7 +6619,7 @@ async fn storage_read_only(probe: StorageReadOnlyProbe) {
         discovery::{DiscoveredMigration, MigrationSource, MigrationType},
         filename::ParsedVersion,
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = Listener::bind().await;
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),

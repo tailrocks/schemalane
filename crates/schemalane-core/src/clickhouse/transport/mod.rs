@@ -176,6 +176,9 @@ pub(super) struct HttpTransport<'a> {
 pub(super) struct BoundTransport<'a> {
     transport: HttpTransport<'a>,
     sessions: Option<VerifiedSessions<'a>>,
+    /// A work request has been sent and the server has not been seen to finish it.
+    /// The work session is busy, so a touch would only collide with that query.
+    work_in_flight: bool,
 }
 
 pub(super) struct HttpResponse {
@@ -316,13 +319,15 @@ impl<'a> HttpTransport<'a> {
             self.session_timeout,
         )?
         .start();
-        let work_response = self.post(&work.request, work.sql).await?;
+        // The work session goes last, so it starts the run freshly touched.
         let control_response = self.post(&control.request, control.sql).await?;
+        let work_response = self.post(&work.request, work.sql).await?;
         let sessions =
             pending.confirm([work_response.completed(), control_response.completed()])?;
         Ok(BoundTransport {
             transport: self,
             sessions: Some(sessions),
+            work_in_flight: false,
         })
     }
 
@@ -1052,7 +1057,9 @@ impl<'target> BoundTransport<'target> {
             "SELECT toString(count()) AS active_work FROM system.processes \
              WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
         );
-        self.read_empty_process_count(&sql, ordinal).await
+        let empty = self.read_empty_process_count(&sql, ordinal).await?;
+        self.work_in_flight &= !empty;
+        Ok(empty)
     }
 
     pub(super) async fn observe_database_migration_work_idle(
@@ -1089,23 +1096,27 @@ impl<'target> BoundTransport<'target> {
         Ok(parse_process_count(&row.active_work)? == 0)
     }
 
-    /// Touch the work session. Planning sends only control requests, so the work
-    /// session would otherwise idle past its server-side timeout before the first
-    /// work write and fail that write's session check. Call once per planned
-    /// statement and once more when planning ends, so that no planning stretch
-    /// outlasts a single statement's. Keepalives carry their own query IDs, outside the audited work
-    /// sequence, so they cannot disturb history or ALTER settlement.
-    pub(super) async fn keep_work_session_alive(
-        &mut self,
-        ordinal: u32,
-    ) -> Result<(), TransportError> {
-        let (response, id) = self
-            .prepare_checked(RequestClass::Keepalive, ordinal)?
-            .send("SELECT toUInt8(1) AS result FORMAT JSON")
+    /// Touch the work session after a control request, so that it never idles for
+    /// longer than one control request between its own requests. The server closes a
+    /// named session after `session_timeout` seconds without use, and a control-only
+    /// stretch (planning, preflight, the checks between statements) sends nothing to
+    /// the work session. A touch cannot revive an expired session, so it follows the
+    /// request instead of preceding the next work write. Keepalives carry their own
+    /// query IDs, outside the audited work sequence, so they cannot disturb history
+    /// or ALTER settlement. While a work request may still run, the session is busy
+    /// and settlement owns the timing: the session timeout already covers one
+    /// control request and one cancellation budget after the query releases it.
+    async fn keep_idle_work_session_alive(&mut self, ordinal: u32) -> Result<(), TransportError> {
+        if self.work_in_flight {
+            return Ok(());
+        }
+        let mut touch = self.prepare_checked(RequestClass::Keepalive, ordinal)?;
+        let response = touch
+            .exchange("SELECT toUInt8(1) AS result FORMAT JSON")
             .await?;
         match response
             .completed()
-            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?
+            .read_rows::<CatalogGrant>(touch.query_id(), &[("result", "UInt8")])?
             .as_slice()
         {
             [CatalogGrant { result: 1 }] => Ok(()),
@@ -1123,6 +1134,8 @@ impl<'target> BoundTransport<'target> {
         Ok(CheckedPost {
             bound: self,
             request,
+            class,
+            ordinal,
         })
     }
 }
@@ -1212,6 +1225,8 @@ fn parse_process_count(value: &str) -> Result<u64, TransportError> {
 pub(super) struct CheckedPost<'bound, 'target> {
     bound: &'bound mut BoundTransport<'target>,
     request: PreparedRequest,
+    class: RequestClass,
+    ordinal: u32,
 }
 
 impl CheckedPost<'_, '_> {
@@ -1225,7 +1240,24 @@ impl CheckedPost<'_, '_> {
             .map_err(|_| TransportError::Timeout)?
     }
 
-    async fn send_once(self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
+    /// Send once. A work request marks the work session busy until its response
+    /// completes, and every completed control request leaves the work session touched.
+    async fn send_once(mut self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
+        self.bound.work_in_flight |= matches!(self.class, RequestClass::Work);
+        let response = self.exchange(sql).await?;
+        match self.class {
+            RequestClass::Work => self.bound.work_in_flight = false,
+            RequestClass::Control => {
+                self.bound
+                    .keep_idle_work_session_alive(self.ordinal)
+                    .await?;
+            }
+            RequestClass::Keepalive => {}
+        }
+        Ok((response, self.request.query_id))
+    }
+
+    async fn exchange(&mut self, sql: &str) -> Result<HttpResponse, TransportError> {
         let response = self.bound.transport.round_trip(&self.request, sql).await?;
 
         // ClickHouse checks the named session before assigning the query ID.
@@ -1234,7 +1266,7 @@ impl CheckedPost<'_, '_> {
             self.bound.sessions = None;
             return Err(TransportError::SessionLost);
         }
-        Ok((response, self.request.query_id))
+        Ok(response)
     }
 }
 

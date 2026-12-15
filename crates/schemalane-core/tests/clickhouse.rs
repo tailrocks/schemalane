@@ -3701,6 +3701,60 @@ fn clickhouse_fresh_touches_the_work_session_after_its_last_planning_request() -
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_up_touches_the_work_session_between_every_pair_of_control_requests() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.write(
+        "V4__more.sql",
+        "CREATE TABLE more (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO more VALUES (1);",
+    )?;
+    let since = fixture.sql("SELECT toString(now64(6))")?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.sql("SYSTEM FLUSH LOGS")?;
+    let log = fixture.sql(&format!(
+        "SELECT extract(query_id, '-([ckw])[0-9]+$') AS class, \
+                toUInt64(extract(query_id, '-[ckw]([0-9]+)$')) AS sequence, query \
+         FROM system.query_log \
+         WHERE type = 'QueryFinish' AND query_id LIKE 'schemalane-%' \
+         AND event_time_microseconds > toDateTime64('{since}', 6) \
+         ORDER BY event_time_microseconds, query_start_time_microseconds FORMAT TSV"
+    ))?;
+    // Bootstrap sends the first two control-class IDs, one per session, before
+    // anything else, and the work session goes last.
+    let requests: Vec<(&str, &str)> = log
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let class = fields.next()?;
+            let sequence: u64 = fields.next()?.parse().ok()?;
+            (class != "c" || sequence > 2).then_some((class, fields.next()?))
+        })
+        .collect();
+    let classes: String = requests.iter().map(|(class, _)| *class).collect();
+    // The durable-history preflight is the control-only stretch before the pending
+    // history row, the first work write after planning.
+    let pending = requests
+        .iter()
+        .position(|(class, query)| {
+            *class == "w" && query.starts_with("INSERT INTO `default`.`flyway_schema_history`")
+        })
+        .ok_or("up wrote no pending history row")?;
+    assert!(
+        classes[..pending].matches('c').count() >= 8,
+        "the preflight shrank: {classes}"
+    );
+    assert!(
+        !classes.contains("cc"),
+        "two control requests ran back to back, so the work session idled across both: {classes}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_array_join_sources_are_validated() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

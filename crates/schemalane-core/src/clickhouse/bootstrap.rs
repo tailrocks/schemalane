@@ -191,7 +191,8 @@ impl<'a> Bootstrap<'a> {
         })
     }
 
-    /// Prepare each read-only bootstrap request once, in work-session then control-session order.
+    /// Prepare each read-only bootstrap request once, as work-session then control-session requests.
+    /// The transport posts the control request first, so the work session is the freshest.
     pub(super) fn start(self) -> ([BootstrapRequest; 2], PendingBootstrap<'a>) {
         let requests =
             [(&self.sessions.work, 1), (&self.sessions.control, 2)].map(|(session, sequence)| {
