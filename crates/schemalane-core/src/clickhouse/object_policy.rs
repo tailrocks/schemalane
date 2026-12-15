@@ -7,7 +7,7 @@ use super::{
     marker_catalog::backquoted,
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
-    sql_name::{LocalTable, is_keyword, read_local_table},
+    sql_name::{LocalTable, is_keyword, read_catalog_table, read_local_table},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +53,27 @@ fn read_create_header<'a>(
     database: &str,
     history: &str,
 ) -> Option<(LocalTable<'a>, bool)> {
+    read_create_header_with(sql, lexer, prefix, database, history, false)
+}
+
+fn read_catalog_create_header<'a>(
+    sql: &'a str,
+    lexer: &mut Scanner<'_>,
+    prefix: &str,
+    database: &str,
+    history: &str,
+) -> Option<(LocalTable<'a>, bool)> {
+    read_create_header_with(sql, lexer, prefix, database, history, true)
+}
+
+fn read_create_header_with<'a>(
+    sql: &'a str,
+    lexer: &mut Scanner<'_>,
+    prefix: &str,
+    database: &str,
+    history: &str,
+    catalog: bool,
+) -> Option<(LocalTable<'a>, bool)> {
     for word in prefix.split_whitespace() {
         if !is_keyword(sql, &lexer.next_token().ok()??, word) {
             return None;
@@ -68,7 +89,11 @@ fn read_create_header<'a>(
         }
         target = lexer.next_token().ok()??;
     }
-    let object = read_local_table(sql, lexer, target, database, history).ok()?;
+    let object = if catalog {
+        read_catalog_table(sql, lexer, target, database, history).ok()?
+    } else {
+        read_local_table(sql, lexer, target, database, history).ok()?
+    };
     Some((object, guarded))
 }
 

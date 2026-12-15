@@ -66,7 +66,7 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
-    async fn check_read_columns(
+    pub(in crate::clickhouse::marker_lock) async fn check_read_columns(
         &mut self,
         name: &str,
         ordinal: u32,

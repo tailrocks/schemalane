@@ -3889,7 +3889,7 @@ enum WriteTargetProbe {
     MissingGrant,
     HistoryLayout,
     ColumnExpression,
-    StoredProjection,
+    StoredConstraint,
     MemoryRetention,
     UnsignedOverflow,
     NonnullableNull,
@@ -3934,7 +3934,7 @@ async fn serve_named_storage_target(
         WriteTargetProbe::Local
             | WriteTargetProbe::HistoryLayout
             | WriteTargetProbe::ColumnExpression
-            | WriteTargetProbe::StoredProjection
+            | WriteTargetProbe::StoredConstraint
             | WriteTargetProbe::MemoryRetention
             | WriteTargetProbe::UnsignedOverflow
             | WriteTargetProbe::NonnullableNull
@@ -4138,7 +4138,7 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
     let insert = matches!(
         probe,
         WriteTargetProbe::ColumnExpression
-            | WriteTargetProbe::StoredProjection
+            | WriteTargetProbe::StoredConstraint
             | WriteTargetProbe::MemoryRetention
             | WriteTargetProbe::UnsignedOverflow
             | WriteTargetProbe::NonnullableNull
@@ -4182,7 +4182,7 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
         }
         serve_storage_target(&listener, &control, 14, probe).await;
         let definition = match probe {
-            WriteTargetProbe::StoredProjection => Some(InsertDefinitionProbe::Projection),
+            WriteTargetProbe::StoredConstraint => Some(InsertDefinitionProbe::Constraint),
             WriteTargetProbe::MemoryRetention => Some(InsertDefinitionProbe::Memory),
             WriteTargetProbe::UnsignedOverflow => Some(InsertDefinitionProbe::Unsigned8),
             WriteTargetProbe::NonnullableNull => Some(InsertDefinitionProbe::Plain),
@@ -4282,7 +4282,7 @@ fn unsafe_local_storage_targets_refuse_before_pending_history() {
         for probe in [
             WriteTargetProbe::HistoryLayout,
             WriteTargetProbe::ColumnExpression,
-            WriteTargetProbe::StoredProjection,
+            WriteTargetProbe::StoredConstraint,
             WriteTargetProbe::MemoryRetention,
             WriteTargetProbe::UnsignedOverflow,
             WriteTargetProbe::NonnullableNull,
@@ -4574,7 +4574,7 @@ enum InsertDefinitionProbe {
     ReplacementUuid,
     DifferentOrder,
     Unsigned8,
-    Projection,
+    Constraint,
     Memory,
 }
 
@@ -4600,8 +4600,8 @@ async fn serve_named_insert_definition(
         InsertDefinitionProbe::Plain | InsertDefinitionProbe::ReplacementUuid => {
             "(`value` Int32) ENGINE = MergeTree ORDER BY value SETTINGS non_replicated_deduplication_window = 100"
         }
-        InsertDefinitionProbe::Projection => {
-            "(`value` Int32, PROJECTION copied (SELECT value)) ENGINE = MergeTree ORDER BY value"
+        InsertDefinitionProbe::Constraint => {
+            "(`value` Int32, CONSTRAINT positive CHECK value > 0) ENGINE = MergeTree ORDER BY value"
         }
         InsertDefinitionProbe::Memory => "(`value` Int32) ENGINE = Memory",
         InsertDefinitionProbe::DifferentOrder => {

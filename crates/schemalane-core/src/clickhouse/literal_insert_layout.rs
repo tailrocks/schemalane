@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use super::{
     bootstrap::ProtocolUuid,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
-    scanner::TokenKind::{Number, StringLiteral, Symbol, Word},
+    scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
 };
 
 #[derive(PartialEq, Eq)]
@@ -76,6 +76,7 @@ pub(super) fn verify_plain_storage(
         }
     }
 
+    let tail = check_table_declarations(tail)?;
     let [
         (Symbol, ")"),
         (Word, "ENGINE"),
@@ -121,6 +122,102 @@ pub(super) fn verify_plain_storage(
         }
         _ => None,
     }
+}
+
+fn check_table_declarations<'a, 'sql>(
+    mut tokens: &'a [Lexeme<'sql>],
+) -> Option<&'a [Lexeme<'sql>]> {
+    while tokens.first() == Some(&(Symbol, ",")) {
+        let (declaration, rest) = take_table_declaration(&tokens[1..])?;
+        match declaration.first() {
+            Some((Word, "INDEX")) => check_index_declaration(declaration)?,
+            Some((Word, "PROJECTION")) => check_projection_declaration(declaration)?,
+            _ => return None,
+        }
+        tokens = rest;
+    }
+    Some(tokens)
+}
+
+fn take_table_declaration<'a, 'sql>(
+    tokens: &'a [Lexeme<'sql>],
+) -> Option<(&'a [Lexeme<'sql>], &'a [Lexeme<'sql>])> {
+    let mut depth = 0usize;
+    for (index, (kind, text)) in tokens.iter().enumerate() {
+        if *kind != Symbol {
+            continue;
+        }
+        match *text {
+            "(" | "[" => depth += 1,
+            ")" | "]" if depth > 0 => depth -= 1,
+            ")" => return Some((&tokens[..index], &tokens[index..])),
+            "," if depth == 0 => return Some((&tokens[..index], &tokens[index..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn check_index_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
+    if !matches!(declaration.get(1), Some((Word | QuotedIdentifier, _))) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut kind = None;
+    let mut granularity = None;
+    for (index, (token, text)) in declaration.iter().enumerate().skip(2) {
+        match (*token, *text) {
+            (Symbol, "(" | "[") => depth += 1,
+            (Symbol, ")" | "]") => depth = depth.checked_sub(1)?,
+            (Word, "TYPE") if depth == 0 && granularity.is_none() => kind = Some(index),
+            (Word, "GRANULARITY") if depth == 0 && kind.is_some() && granularity.is_none() => {
+                granularity = Some(index);
+            }
+            _ => {}
+        }
+    }
+    let kind = kind.filter(|index| *index > 2)?;
+    let granularity = granularity.filter(|index| *index > kind + 1)?;
+    if depth != 0
+        || granularity + 2 != declaration.len()
+        || !matches!(
+            declaration.get(kind + 1),
+            Some((Word | QuotedIdentifier, _))
+        )
+        || !matches!(declaration.last(), Some((Number, value)) if value.parse::<u64>().is_ok())
+    {
+        return None;
+    }
+    let mut arguments = 0usize;
+    for (token, text) in &declaration[kind + 2..granularity] {
+        match (*token, *text) {
+            (Symbol, "(") => arguments += 1,
+            (Symbol, ")") => arguments = arguments.checked_sub(1)?,
+            _ if arguments > 0 => {}
+            _ => return None,
+        }
+    }
+    (arguments == 0).then_some(())
+}
+
+fn check_projection_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
+    if declaration.len() < 6
+        || !matches!(declaration.get(1), Some((Word | QuotedIdentifier, _)))
+        || declaration.get(2) != Some(&(Symbol, "("))
+        || declaration.get(3) != Some(&(Word, "SELECT"))
+        || declaration.last() != Some(&(Symbol, ")"))
+    {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (token, text) in &declaration[2..] {
+        match (*token, *text) {
+            (Symbol, "(") => depth += 1,
+            (Symbol, ")") => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(())
 }
 
 fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
@@ -182,10 +279,14 @@ mod tests {
         assert!(prove(
             "(value Int32 COMMENT 'identifier') ENGINE = MergeTree ORDER BY value"
         ));
+        assert!(prove(
+            "(value Int32, INDEX value_idx value TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY value"
+        ));
+        assert!(prove(
+            "(value Int32, INDEX value_idx value TYPE bloom_filter(0.01) GRANULARITY 1, PROJECTION extra (SELECT value ORDER BY value)) ENGINE = MergeTree ORDER BY value"
+        ));
         for unsupported in [
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",
-            "(value Int32, INDEX value_idx value TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY value",
-            "(value Int32, PROJECTION extra (SELECT value)) ENGINE = MergeTree ORDER BY value",
             "(value Int32) ENGINE = MergeTree PARTITION BY value ORDER BY value",
             "(value Int32) ENGINE = MergeTree ORDER BY abs(value)",
             "(value Int32) ENGINE = MergeTree ORDER BY missing",

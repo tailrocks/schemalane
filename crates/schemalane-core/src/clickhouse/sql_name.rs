@@ -22,11 +22,36 @@ pub(super) struct LocalTable<'a> {
 pub(super) fn read_local_table<'a>(
     sql: &'a str,
     lexer: &mut Scanner<'_>,
-    mut target: Token,
+    target: Token,
     database: &str,
     history_table: &str,
 ) -> Result<LocalTable<'a>, TableTargetError> {
-    let mut name = identifier(sql, &target)?;
+    read_local_table_with(sql, lexer, target, database, history_table, false)
+}
+
+pub(super) fn read_catalog_table<'a>(
+    sql: &'a str,
+    lexer: &mut Scanner<'_>,
+    target: Token,
+    database: &str,
+    history_table: &str,
+) -> Result<LocalTable<'a>, TableTargetError> {
+    read_local_table_with(sql, lexer, target, database, history_table, true)
+}
+
+fn read_local_table_with<'a>(
+    sql: &'a str,
+    lexer: &mut Scanner<'_>,
+    mut target: Token,
+    database: &str,
+    history_table: &str,
+    catalog: bool,
+) -> Result<LocalTable<'a>, TableTargetError> {
+    let mut name = if catalog {
+        catalog_identifier(sql, &target)?
+    } else {
+        identifier(sql, &target)?
+    };
     let mut tail = lexer.next_token()?;
     if tail
         .as_ref()
@@ -38,7 +63,11 @@ pub(super) fn read_local_table<'a>(
         target = lexer
             .next_token()?
             .ok_or(TableTargetError::Unsupported(sql.len()))?;
-        name = identifier(sql, &target)?;
+        name = if catalog {
+            catalog_identifier(sql, &target)?
+        } else {
+            identifier(sql, &target)?
+        };
         tail = lexer.next_token()?;
     }
     if ["__schemalane_lock", history_table, "flyway_schema_history"].contains(&name.as_ref()) {
@@ -96,5 +125,44 @@ pub(super) fn identifier<'a>(
             Ok(Cow::Owned(inner.replace(escaped, decoded)))
         }
         _ => Err(invalid),
+    }
+}
+
+fn catalog_identifier<'a>(sql: &'a str, token: &Token) -> Result<Cow<'a, str>, TableTargetError> {
+    let raw = &sql[token.range.clone()];
+    let invalid = || TableTargetError::Unsupported(token.range.start);
+    match token.kind {
+        TokenKind::Word => Ok(Cow::Borrowed(raw)),
+        TokenKind::QuotedIdentifier => {
+            let inner = raw
+                .strip_prefix('`')
+                .and_then(|text| text.strip_suffix('`'))
+                .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+                .ok_or_else(&invalid)?;
+            if !inner.contains('\\') {
+                return if inner.contains('`') {
+                    Err(invalid())
+                } else {
+                    Ok(Cow::Borrowed(inner))
+                };
+            }
+            let mut decoded = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(character) = chars.next() {
+                if character == '`' {
+                    return Err(invalid());
+                }
+                if character != '\\' {
+                    decoded.push(character);
+                    continue;
+                }
+                match chars.next() {
+                    Some(escaped @ ('\\' | '`')) => decoded.push(escaped),
+                    _ => return Err(invalid()),
+                }
+            }
+            Ok(Cow::Owned(decoded))
+        }
+        _ => Err(invalid()),
     }
 }

@@ -183,20 +183,28 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
         "V5__column_comment.sql",
         "ALTER TABLE events COMMENT COLUMN id 'event identifier';",
     )?;
-    fixture.write("V6__more.sql", "INSERT INTO events VALUES (43);")?;
     fixture.write(
-        "V7__view.sql",
+        "V6__index.sql",
+        "ALTER TABLE events ADD INDEX event_id_index id TYPE minmax GRANULARITY 1;",
+    )?;
+    fixture.write(
+        "V7__projection.sql",
+        "ALTER TABLE events ADD PROJECTION event_ids (SELECT id ORDER BY id);",
+    )?;
+    fixture.write("V8__more.sql", "INSERT INTO events VALUES (43);")?;
+    fixture.write(
+        "V9__view.sql",
         "CREATE VIEW event_view AS SELECT id FROM events;",
     )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     let migrator = fixture.migrator()?;
-    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 7);
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 9);
     let identity = fixture.sql(
         "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 'event_view'",
     )?;
     fixture.write(
-        "V8__rename.sql",
+        "V10__rename.sql",
         "RENAME TABLE event_view TO renamed_events;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
@@ -207,6 +215,91 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
         identity
     );
     assert_eq!(fixture.sql("SELECT count() FROM renamed_events")?, "2");
+    fixture.write("V11__drop_view.sql", "DROP TABLE renamed_events;")?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("EXISTS TABLE renamed_events")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_fresh_rejects_literal_expressions_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.write("V4__dynamic.sql", "INSERT INTO events VALUES (now());")?;
+    let error = runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted a dynamic INSERT payload");
+    assert!(
+        error.to_string().contains("scalar literal VALUES"),
+        "{error}"
+    );
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_materialized_view_escapes_and_table_drop_survive_verification() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__escaped_target.sql",
+        "CREATE TABLE `mv``target` (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    )?;
+    fixture.write(
+        "V5__escaped_view.sql",
+        "CREATE MATERIALIZED VIEW `mv``tick` TO `mv``target` AS SELECT id FROM events;",
+    )?;
+    fixture.write("V6__more.sql", "INSERT INTO events VALUES (43);")?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 6);
+    assert_eq!(fixture.sql("SELECT count() FROM `mv``target`")?, "1");
+    fixture.write("V7__drop_view.sql", "DROP TABLE `mv``tick`;")?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("EXISTS TABLE `mv``tick`")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_literal_insert_rejects_triggered_history_read_graph() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE triggered_source (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("CREATE TABLE triggered_destination (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql(
+        "CREATE VIEW history_join AS SELECT e.id AS id FROM events e INNER JOIN flyway_schema_history h ON h.installed_rank = e.id",
+    )?;
+    fixture.sql(
+        "CREATE MATERIALIZED VIEW triggered_mv TO triggered_destination AS SELECT s.id AS id FROM triggered_source s INNER JOIN history_join h ON h.id = s.id",
+    )?;
+    fixture.write(
+        "V4__trigger.sql",
+        "INSERT INTO triggered_source VALUES (1);",
+    )?;
+    let error = runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("INSERT accepted a triggered view over reserved history");
+    assert!(error.to_string().contains("catalog"), "{error}");
+    assert_eq!(fixture.sql("SELECT count() FROM triggered_source")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM triggered_destination")?,
+        "0"
+    );
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
     Ok(())
 }
 

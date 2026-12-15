@@ -3,6 +3,7 @@ use crate::{
     SchemalaneError,
     clickhouse::{
         failed,
+        insert_policy::read_sources,
         object_policy::{ObjectChange, read_view_destination},
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
@@ -19,6 +20,13 @@ fn unsupported() -> SchemalaneError {
 pub(super) struct ObjectEvidence {
     identity: Option<ProtocolUuid>,
     destinations: BTreeMap<String, String>,
+}
+
+struct TriggeredReadGraph<'a> {
+    catalog: &'a BTreeMap<String, Object>,
+    destination_work: &'a mut Vec<String>,
+    visited: &'a mut BTreeSet<String>,
+    result: &'a mut BTreeMap<String, String>,
 }
 
 impl HeldMarker<'_> {
@@ -158,6 +166,41 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
+    async fn check_triggered_reads(
+        &mut self,
+        definition: &str,
+        database: &str,
+        history: &str,
+        ordinal: u32,
+        graph: &mut TriggeredReadGraph<'_>,
+    ) -> Result<(), SchemalaneError> {
+        let sources = |query: &str| read_sources(query, database, history).ok_or_else(unsupported);
+        let mut work = sources(definition)?;
+        while let Some(name) = work.pop() {
+            if !graph.visited.insert(name.clone()) {
+                continue;
+            }
+            let object = graph.catalog.get(&name).ok_or_else(unsupported)?;
+            let identity = ProtocolUuid::parse(&object.identity).map_err(failed)?;
+            graph
+                .result
+                .insert(name.clone(), identity.as_str().to_owned());
+            match object.engine.as_str() {
+                "View" => work.extend(sources(&object.definition)?),
+                "MaterializedView" => {
+                    let target = read_view_destination(&object.definition, database, history)
+                        .ok_or_else(unsupported)?;
+                    graph.destination_work.push(target);
+                    work.extend(sources(&object.definition)?);
+                }
+                engine if is_local_storage_engine(engine) => {}
+                _ => return Err(unsupported()),
+            }
+            self.check_read_columns(&name, ordinal).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_destinations(
         &mut self,
         target: &str,
@@ -183,6 +226,7 @@ impl HeldMarker<'_> {
         }
         let mut work = vec![target.to_owned()];
         let mut visited = BTreeSet::new();
+        let mut read_visited = BTreeSet::new();
         let mut result = BTreeMap::new();
         while let Some(name) = work.pop() {
             if !visited.insert(name.clone()) {
@@ -219,6 +263,19 @@ impl HeldMarker<'_> {
                     .ok_or_else(unsupported)?;
                 let identity = ProtocolUuid::parse(&view.identity).map_err(failed)?;
                 result.insert(view_name.clone(), identity.as_str().to_owned());
+                self.check_triggered_reads(
+                    &view.definition,
+                    &database,
+                    history,
+                    ordinal,
+                    &mut TriggeredReadGraph {
+                        catalog: &catalog,
+                        destination_work: &mut work,
+                        visited: &mut read_visited,
+                        result: &mut result,
+                    },
+                )
+                .await?;
                 work.push(next);
             }
         }

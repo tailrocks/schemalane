@@ -16,7 +16,7 @@ use crate::CancelToken;
 use crate::clickhouse::{
     alter_policy::TableComment,
     create_policy::PlainCreate,
-    drop_policy::{DropOperation, DropSyntax},
+    drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
     history_definition::LiveHistoryColumn,
@@ -37,11 +37,24 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
 ) -> Result<(), StorageWriteError> {
     let shapes = parse_known_write_shapes(source, database, history)?;
     let isolated = shapes.len() == 1;
-    for shape in &shapes {
-        if u32::try_from(shape.ordinal).is_err()
-            || !storage_shape_is_planned(&shape.operation, isolated)
-        {
+    for shape in shapes {
+        let ordinal = u32::try_from(shape.ordinal)
+            .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
+        if !storage_shape_is_planned(&shape.operation, isolated) {
             return Err(StorageWriteError::Unsupported(shape.ordinal));
+        }
+        match shape.operation {
+            OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
+                insert
+                    .into_literal_values()
+                    .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+            }
+            OperationShape::Insert(insert) => {
+                insert
+                    .select_sql(database)
+                    .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1065,6 +1078,20 @@ impl HeldMarker<'_> {
                 order,
             } if matches!(privilege, StoragePrivilege::DropTable) || !has_column_expressions => {
                 if matches!(engine.as_str(), "View" | "MaterializedView" | "Dictionary") {
+                    if matches!(privilege, StoragePrivilege::DropTable) {
+                        let kind = match engine.as_str() {
+                            "View" => CatalogDropKind::PlainView,
+                            "MaterializedView" => CatalogDropKind::IncrementalMaterializedView,
+                            "Dictionary" => CatalogDropKind::Dictionary,
+                            _ => CatalogDropKind::LocalStorage,
+                        };
+                        if !DropOperation::Table.accepts_catalog_kind(kind) {
+                            return Err(StorageWriteError::TargetChanged {
+                                ordinal,
+                                name: name.to_owned(),
+                            });
+                        }
+                    }
                     self.check_object_move(name, history, ordinal).await?;
                 } else if has_triggered_views {
                     if !matches!(privilege, StoragePrivilege::Insert) {
@@ -1329,6 +1356,34 @@ mod static_execution_tests {
         assert!(
             ensure_static_storage_execution("CREATE VIEW v AS SELECT 1", "events", "history")
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn insert_payloads_are_compiled_before_a_fresh_reset() {
+        for sql in [
+            "INSERT INTO changes VALUES (now())",
+            "INSERT INTO changes VALUES (1 + 2)",
+            "INSERT INTO changes SELECT value FROM source SETTINGS max_threads = 2",
+        ] {
+            let rejected = ensure_static_storage_execution(sql, "events", "history");
+            assert!(rejected.is_err(), "{sql}: {rejected:?}");
+        }
+        assert!(
+            ensure_static_storage_execution(
+                "INSERT INTO changes VALUES (-1), (2)",
+                "events",
+                "history"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_static_storage_execution(
+                "INSERT INTO changes SELECT value FROM source",
+                "events",
+                "history"
+            )
+            .is_ok()
         );
     }
 }

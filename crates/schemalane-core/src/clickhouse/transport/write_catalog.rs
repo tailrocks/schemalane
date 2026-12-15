@@ -138,7 +138,9 @@ impl<'target> BoundTransport<'target> {
             row.engine.as_str(),
             "View" | "MaterializedView" | "Dictionary"
         );
-        if (!local_storage && !object_move)
+        let object_drop = matches!(privilege, StoragePrivilege::DropTable)
+            && matches!(row.engine.as_str(), "View" | "MaterializedView");
+        if (!local_storage && !object_move && !object_drop)
             || row.dependencies_database.len() != row.dependencies_table.len()
             || row
                 .dependencies_database
