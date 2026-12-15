@@ -38,7 +38,7 @@ fn fingerprint(
 }
 
 impl SelectedFile<'_> {
-    fn repeat_safe(&self) -> bool {
+    pub(in crate::clickhouse::marker_lock) fn repeat_safe(&self) -> bool {
         self.source
             .strip_prefix('\u{feff}')
             .unwrap_or(self.source)

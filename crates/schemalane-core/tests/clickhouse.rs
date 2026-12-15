@@ -736,6 +736,38 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_recreate_after_drop_matches_up_and_fresh() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__recreate.sql",
+        "CREATE TABLE incarnation (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE incarnation ADD COLUMN y UInt16; \
+         DROP TABLE incarnation; \
+         CREATE TABLE incarnation (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         INSERT INTO incarnation VALUES (7);",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(fixture.sql("SELECT x FROM incarnation")?, "7");
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        4
+    );
+    assert_eq!(fixture.sql("SELECT x FROM incarnation")?, "7");
+    assert_eq!(
+        fixture.sql(
+            "SELECT count() FROM system.columns WHERE database = currentDatabase() \
+             AND table = 'incarnation' AND name = 'y'",
+        )?,
+        "0"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_preflights_detached_targets() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -2018,5 +2050,41 @@ fn clickhouse_repeat_safe_reuses_the_failed_rank() -> Result {
         "1\n2\n3"
     );
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_repeat_safe_preflights_history_comment_grant() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V3__metadata.sql",
+        "-- schemalane: repeat-safe\nALTER TABLE events MODIFY COMMENT 'event ids';",
+    )?;
+    fixture.sql("CREATE USER replay IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO replay")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://replay:secret@localhost:{}/default",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    fixture.sql("REVOKE ALTER TABLE ON default.flyway_schema_history FROM replay")?;
+    fixture.sql(
+        "GRANT ALTER SETTINGS, ALTER UPDATE(success, execution_time) \
+         ON default.flyway_schema_history TO replay",
+    )?;
+    fixture.sql("REVOKE ALTER MODIFY COMMENT ON default.flyway_schema_history FROM replay")?;
+    runtime
+        .block_on(migrator.up(&cancel))
+        .expect_err("repeat-safe replay accepted missing history COMMENT privilege");
+    assert_eq!(fixture.sql("EXISTS TABLE flyway_schema_history")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }

@@ -151,6 +151,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                 for name in syntax.targets {
                     let name = name.into_owned();
                     declarations.remove(&name);
+                    changed.remove(&name);
                     projected.insert(name, false);
                 }
             }
@@ -1889,6 +1890,22 @@ mod static_execution_tests {
             );
             let rejected = ensure_static_storage_execution(&script, "events", "history");
             assert!(rejected.is_err(), "{change}: {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn drop_clears_column_change_state_for_a_new_incarnation() {
+        for create in [
+            "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+            "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+        ] {
+            let script = format!(
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                 ALTER TABLE t ADD COLUMN y UInt16; DROP TABLE t; {create}; \
+                 INSERT INTO t VALUES (1)"
+            );
+            let accepted = ensure_static_storage_execution(&script, "events", "history");
+            assert!(accepted.is_ok(), "{create}: {accepted:?}");
         }
     }
 

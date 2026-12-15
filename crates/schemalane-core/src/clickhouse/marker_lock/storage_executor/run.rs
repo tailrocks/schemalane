@@ -11,7 +11,7 @@ use crate::{
     clickhouse::{
         history_contents::HistorySnapshot,
         reconciliation::{SelectedFile, local_sql_files, select_pending_files},
-        transport::{BoundTransport, TransportError},
+        transport::{BoundTransport, StoragePrivilege, TransportError},
     },
     discovery::DiscoveredMigration,
 };
@@ -101,6 +101,16 @@ pub(in crate::clickhouse::marker_lock) async fn apply_under_marker(
             return Err(release_after_read_only_failure(marker, failure, cancel).await);
         }
     };
+
+    if selected.iter().any(SelectedFile::repeat_safe)
+        && let Err(source) = marker
+            .bound
+            .require_storage_write_grant(history, StoragePrivilege::AlterComment, 0)
+            .await
+    {
+        let failure = StorageWriteError::Catalog { ordinal: 0, source }.into();
+        return Err(release_after_read_only_failure(marker, failure, cancel).await);
+    }
 
     let (snapshot, initialized) = match history_start {
         HistoryStart::Existing(snapshot) => (snapshot, false),
