@@ -14,9 +14,10 @@ use crate::{
             read_qualified_sources, read_sources,
         },
         object_policy::{
-            DictionarySource, local_table_name, read_catalog_dictionary_functions,
-            read_catalog_dictionary_source, read_catalog_join_functions, read_dictionary_functions,
-            read_dictionary_source, read_join_functions, read_view_destination,
+            DictionarySource, local_table_name, qualified_dictionary_name,
+            read_catalog_dictionary_functions, read_catalog_dictionary_source,
+            read_catalog_join_functions, read_dictionary_functions, read_dictionary_source,
+            read_join_functions, read_view_destination,
         },
         transport::is_local_storage_engine,
     },
@@ -80,7 +81,7 @@ impl HeldMarker<'_> {
 
     async fn preflight_dict_get_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        let table = local_table_name(name, &database).ok_or_else(unsupported)?;
+        let table = qualified_dictionary_name(name, &database)?;
         self.check_grant(&format!(
             "CHECK GRANT dictGet ON {}.{}",
             backquoted(&database),
@@ -148,7 +149,7 @@ impl HeldMarker<'_> {
             if !dictionaries.insert(name.clone()) {
                 continue;
             }
-            let table = local_table_name(&name, &database).ok_or_else(unsupported)?;
+            let table = qualified_dictionary_name(&name, &database)?;
             let Some(object) = catalog.get(table) else {
                 continue;
             };
@@ -311,7 +312,7 @@ impl HeldMarker<'_> {
         history: &str,
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
-        let table = local_table_name(name, self.bound.database()).ok_or_else(unsupported)?;
+        let table = qualified_dictionary_name(name, self.bound.database())?;
         let object = self.catalog_object(table).await?.ok_or_else(unsupported)?;
         if object.engine != "Dictionary" {
             return Err(unsupported());

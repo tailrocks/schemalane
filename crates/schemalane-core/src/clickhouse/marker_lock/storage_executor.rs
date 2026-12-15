@@ -30,8 +30,8 @@ use crate::clickhouse::{
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
     object_policy::{
-        ObjectChange, ObjectKind, local_table_name, read_dictionary_functions,
-        read_dictionary_source, read_join_functions,
+        ObjectChange, ObjectKind, local_table_name, qualified_dictionary_name,
+        read_dictionary_functions, read_dictionary_source, read_join_functions,
     },
     rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
@@ -73,6 +73,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
             }
             match shape.operation {
                 OperationShape::Object(change) => {
+                    ensure_dictionary_names_qualified(&change.sql, database)?;
                     if !static_object_reads_are_planned(&change, database, history, &projected)
                         || !static_object_is_planned(&change, &projected, file_index)
                     {
@@ -100,6 +101,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                     let sql = insert
                         .select_sql(database)
                         .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+                    ensure_dictionary_names_qualified(&sql, database)?;
                     if !static_reads_are_planned(&sql, database, history, &projected) {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
@@ -112,6 +114,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                             backquoted(&alter.table),
                             alter.action
                         );
+                        ensure_dictionary_names_qualified(&sql, database)?;
                         if !static_reads_are_planned(&sql, database, history, &projected) {
                             return Err(StorageWriteError::Unsupported(shape.ordinal));
                         }
@@ -381,6 +384,18 @@ fn static_read_name_is_planned(
     }
 }
 
+/// Name the unqualified dictionary reference, which the planned-read checks
+/// below would only report as an unsupported statement.
+fn ensure_dictionary_names_qualified(
+    sql: &str,
+    database: &str,
+) -> Result<(), crate::SchemalaneError> {
+    for name in read_dictionary_functions(sql).unwrap_or_default() {
+        qualified_dictionary_name(&name, database)?;
+    }
+    Ok(())
+}
+
 fn static_reads_are_planned_with_visited(
     sql: &str,
     database: &str,
@@ -395,7 +410,7 @@ fn static_reads_are_planned_with_visited(
     });
     let dictionaries = read_dictionary_functions(sql).is_some_and(|sources| {
         sources.iter().all(|name| {
-            let Some(name) = local_table_name(name, database) else {
+            let Ok(name) = qualified_dictionary_name(name, database) else {
                 return false;
             };
             matches!(
@@ -2728,14 +2743,14 @@ mod static_execution_tests {
     }
 
     #[test]
-    fn projected_dictionary_reads_use_the_live_database_rule() {
+    fn projected_dictionary_reads_require_the_migration_database_qualifier() {
         let prefix = [
             "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id",
             "CREATE DICTIONARY secret (id UInt64, v UInt64) PRIMARY KEY id \
              SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
             "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v",
         ];
-        for (qualifier, accepted) in [("", true), ("events.", true), ("outside.", false)] {
+        for (qualifier, accepted) in [("", false), ("events.", true), ("outside.", false)] {
             let mut files = prefix.to_vec();
             let insert = format!(
                 "INSERT INTO dest SELECT dictGetUInt64('{qualifier}secret', 'v', toUInt64(1))"

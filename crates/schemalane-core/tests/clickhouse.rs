@@ -27,6 +27,12 @@ const CLICKHOUSE_TAG: &str =
     "26.8.58.3@sha256:7688192a3311f664cc0ca0629a1f8e6b89ccfd37c13622e4e7cbd9a779155f82";
 const USERS_XML: &str = "<clickhouse><profiles><default><constraints><filter><const/></filter>\
     </constraints></default></profiles></clickhouse>";
+const XML_DICTIONARY: &str = "<clickhouse><dictionary><name>secret_dict</name><source><clickhouse>\
+    <host>localhost</host><port>9000</port><user>default</user>\
+    <query>SELECT toUInt64(1) AS id, 'xml' AS v</query></clickhouse></source>\
+    <lifetime>0</lifetime><layout><flat/></layout><structure><id><name>id</name></id>\
+    <attribute><name>v</name><type>String</type><null_value></null_value></attribute>\
+    </structure></dictionary></clickhouse>";
 const FAIL_RANK_3: &str = "ALTER TABLE flyway_schema_history UPDATE success = false \
     WHERE installed_rank = 3 SETTINGS mutations_sync = 1";
 const TLS_CONFIG: &str = "<clickhouse><https_port>8443</https_port><openSSL><server>\
@@ -68,6 +74,10 @@ impl Fixture {
             .with_copy_to(
                 "/etc/clickhouse-server/users.d/filter.xml",
                 USERS_XML.as_bytes().to_vec(),
+            )
+            .with_copy_to(
+                "/etc/clickhouse-server/secret_dictionary.xml",
+                XML_DICTIONARY.as_bytes().to_vec(),
             )
             .with_copy_to(
                 "/etc/clickhouse-server/config.d/https.xml",
@@ -1798,7 +1808,7 @@ fn clickhouse_fresh_preflights_direct_and_transitive_read_grants() -> Result {
     for sql in [
         "INSERT INTO dest SELECT id FROM src",
         "INSERT INTO dest SELECT id FROM src_view",
-        "INSERT INTO dest SELECT dictGetUInt64('lookup', 'id', 1)",
+        "INSERT INTO dest SELECT dictGetUInt64('freshdb.lookup', 'id', 1)",
         "ALTER TABLE dest DELETE WHERE id IN (SELECT id FROM src_view)",
     ] {
         fixture.sql("REVOKE SELECT ON freshdb.src FROM limited")?;
@@ -1821,7 +1831,7 @@ fn clickhouse_fresh_preflights_direct_and_transitive_read_grants() -> Result {
     fixture.sql("REVOKE dictGet ON freshdb.lookup FROM limited")?;
     fixture.write(
         "V4__read_grant.sql",
-        "INSERT INTO dest SELECT dictGetUInt64('lookup', 'id', 1);",
+        "INSERT INTO dest SELECT dictGetUInt64('freshdb.lookup', 'id', 1);",
     )?;
     runtime
         .block_on(migrator.fresh("yes", &cancel))
@@ -1850,7 +1860,7 @@ fn clickhouse_dict_get_does_not_require_dictionary_select() -> Result {
     fixture.write(
         "V6__dictionary.sql",
         "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
-         INSERT INTO dest SELECT toUInt64(dictHas('lookup', 1));",
+         INSERT INTO dest SELECT toUInt64(dictHas('freshdb.lookup', 1));",
     )?;
     let migrator = ClickHouseMigrator::new_with_root_certificates(
         ClickHouseTarget::parse(&format!(
@@ -2363,7 +2373,7 @@ fn clickhouse_dictionary_sources_are_validated_before_creation() -> Result {
     )?;
     fixture.write(
         "V4__dictionary.sql",
-        "CREATE DICTIONARY event_dictionary (id UInt64, value UInt64 EXPRESSION dictGet('bad_dictionary', 'value', 1)) \
+        "CREATE DICTIONARY event_dictionary (id UInt64, value UInt64 EXPRESSION dictGet('default.bad_dictionary', 'value', 1)) \
          PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
     )?;
@@ -2495,7 +2505,7 @@ fn clickhouse_unknown_typed_getters_fail_closed() -> Result {
     fixture.write(
         "V4__typed_getter.sql",
         "CREATE TABLE getter_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO getter_dest SELECT dictGetUInt64('safe_dictionary', 'value', 1);",
+         INSERT INTO getter_dest SELECT dictGetUInt64('default.safe_dictionary', 'value', 1);",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT value FROM getter_dest")?, "43");
@@ -2546,7 +2556,7 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
             "V4__dictionary_read.sql",
             &format!(
                 "CREATE TABLE dictionary_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-                 INSERT INTO dictionary_dest SELECT dictGet('{dictionary}', '{attribute}', 42);"
+                 INSERT INTO dictionary_dest SELECT dictGet('default.{dictionary}', '{attribute}', 42);"
             ),
         )?;
         runtime
@@ -2560,13 +2570,13 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     fixture.write(
         "V4__dictionary_read.sql",
         "CREATE TABLE dictionary_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO dictionary_dest SELECT dictGet('safe_dictionary', 'value', 42);",
+         INSERT INTO dictionary_dest SELECT dictGet('default.safe_dictionary', 'value', 42);",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     fixture.write(
         "V5__dictionary_view.sql",
         "CREATE VIEW safe_dictionary_view AS \
-         SELECT dictGetUInt64('safe_dictionary', 'value', 42) AS value;",
+         SELECT dictGetUInt64('default.safe_dictionary', 'value', 42) AS value;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     fixture.write(
@@ -2589,7 +2599,7 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
     )?;
     for query in [
-        "dictHas('bad_dictionary', 1)",
+        "dictHas('default.bad_dictionary', 1)",
         "dictIsIn('outside.secret_dictionary', 2, 1)",
     ] {
         fixture.write(
@@ -2610,11 +2620,11 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     fixture.write(
         "V7__membership.sql",
         "CREATE TABLE membership_dest (value UInt8) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO membership_dest SELECT dictHas('safe_hierarchy', 2);",
+         INSERT INTO membership_dest SELECT dictHas('default.safe_hierarchy', 2);",
     )?;
     fixture.write(
         "V8__hierarchy_view.sql",
-        "CREATE VIEW hierarchy_view AS SELECT dictIsIn('safe_hierarchy', 2, 1) AS value;",
+        "CREATE VIEW hierarchy_view AS SELECT dictIsIn('default.safe_hierarchy', 2, 1) AS value;",
     )?;
     fixture.write(
         "V9__hierarchy_view_read.sql",
@@ -2627,7 +2637,7 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     );
     fixture.write(
         "V10__root_alter.sql",
-        "ALTER TABLE events DELETE WHERE dictGetRoot('safe_hierarchy', 2) >= 0;",
+        "ALTER TABLE events DELETE WHERE dictGetRoot('default.safe_hierarchy', 2) >= 0;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
@@ -2644,7 +2654,7 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     fixture.write(
         "V11__redacted_dictionary.sql",
         "CREATE TABLE redacted_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO redacted_dest SELECT dictGet('redacted_dictionary', 'value', 42);",
+         INSERT INTO redacted_dest SELECT dictGet('default.redacted_dictionary', 'value', 42);",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT value FROM redacted_dest")?, "43");
@@ -2986,7 +2996,9 @@ fn clickhouse_sql_udfs_fail_closed_on_reads() -> Result {
          SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
     )?;
-    fixture.sql("CREATE FUNCTION opaque_read AS () -> dictGet('bad_dictionary', 'value', 1)")?;
+    fixture.sql(
+        "CREATE FUNCTION opaque_read AS () -> dictGet('default.bad_dictionary', 'value', 1)",
+    )?;
     fixture.write(
         "V4__udf.sql",
         "CREATE TABLE udf_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
@@ -3048,7 +3060,8 @@ fn clickhouse_apply_functions_validate_udf_and_sources() -> Result {
          SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
     )?;
-    fixture.sql("CREATE FUNCTION get_secret AS () -> dictGet('bad_dictionary', 'value', 1)")?;
+    fixture
+        .sql("CREATE FUNCTION get_secret AS () -> dictGet('default.bad_dictionary', 'value', 1)")?;
     fixture.write(
         "V4__apply.sql",
         "CREATE TABLE apply_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
@@ -3117,7 +3130,7 @@ fn clickhouse_materialized_destination_rejects_constraints() -> Result {
     assert_materialized_destination_expression_rejected(
         "constrained_dest",
         "(id UInt64, CONSTRAINT dictionary_check CHECK \
-         dictGet('destination_dictionary', 'value', id) > 0) \
+         dictGet('default.destination_dictionary', 'value', id) > 0) \
          ENGINE = MergeTree ORDER BY id",
     )
 }
@@ -3128,7 +3141,7 @@ fn clickhouse_materialized_destination_rejects_projections() -> Result {
     assert_materialized_destination_expression_rejected(
         "projected_dest",
         "(id UInt64, PROJECTION dictionary_projection \
-         (SELECT id, dictGet('destination_dictionary', 'value', id) AS value ORDER BY id)) \
+         (SELECT id, dictGet('default.destination_dictionary', 'value', id) AS value ORDER BY id)) \
          ENGINE = MergeTree ORDER BY id",
     )
 }
@@ -3139,7 +3152,7 @@ fn clickhouse_materialized_destination_rejects_table_ttl() -> Result {
     assert_materialized_destination_expression_rejected(
         "ttl_dest",
         "(id UInt64, ts DateTime) ENGINE = MergeTree ORDER BY id \
-         TTL ts + toIntervalDay(dictGet('destination_dictionary', 'value', 1))",
+         TTL ts + toIntervalDay(dictGet('default.destination_dictionary', 'value', 1))",
     )
 }
 
@@ -3159,7 +3172,7 @@ fn clickhouse_materialized_destination_rejects_executable_column_ttl() -> Result
     assert_materialized_destination_expression_rejected(
         "column_ttl_dest",
         "(ts DateTime, value UInt64 TTL ts + toIntervalDay( \
-         dictGetUInt64('destination_dictionary', 'value', 1))) \
+         dictGetUInt64('default.destination_dictionary', 'value', 1))) \
          ENGINE = MergeTree ORDER BY ts",
     )
 }
@@ -3308,7 +3321,7 @@ fn clickhouse_stored_column_expressions_are_rejected() -> Result {
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     fixture.sql(
-        "CREATE TABLE default_dest (id UInt64, copied UInt64 DEFAULT dictGet('bad_dictionary', 'value', 1)) \
+        "CREATE TABLE default_dest (id UInt64, copied UInt64 DEFAULT dictGet('default.bad_dictionary', 'value', 1)) \
          ENGINE = MergeTree ORDER BY id",
     )?;
     fixture.write(
@@ -3370,7 +3383,7 @@ fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
     fixture.write(
         "V4__quoted_read.sql",
         "CREATE TABLE quoted_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO quoted_dest SELECT `dictGet`('bad_dictionary', 'value', 1);",
+         INSERT INTO quoted_dest SELECT `dictGet`('default.bad_dictionary', 'value', 1);",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
@@ -3378,7 +3391,7 @@ fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
     fixture.write(
         "V4__quoted_read.sql",
         "CREATE TABLE quoted_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO quoted_dest SELECT `dictGet`('safe_dictionary', 'value', 42);",
+         INSERT INTO quoted_dest SELECT `dictGet`('default.safe_dictionary', 'value', 42);",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     fixture.write(
@@ -3395,7 +3408,7 @@ fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
     fixture.write(
         "V7__quoted_mv.sql",
         "CREATE MATERIALIZED VIEW quoted_mv TO quoted_mv_dest AS \
-         SELECT `dictGet`('safe_dictionary', 'value', 42) AS value FROM events;",
+         SELECT `dictGet`('default.safe_dictionary', 'value', 42) AS value FROM events;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     fixture.write("V8__quoted_trigger.sql", "INSERT INTO events VALUES (42);")?;
@@ -3413,7 +3426,7 @@ fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
         .expect_err("quoted joinGet bypassed source validation");
     fixture.write(
         "V9__quoted_alter.sql",
-        "ALTER TABLE alter_events DELETE WHERE id + 1 = `dictGet`('safe_dictionary', 'value', 42);",
+        "ALTER TABLE alter_events DELETE WHERE id + 1 = `dictGet`('default.safe_dictionary', 'value', 42);",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(
@@ -3514,6 +3527,134 @@ fn clickhouse_qualified_dictionary_wins_over_local_decoy() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    Ok(())
+}
+
+/// Creates `default.decoy_source` and a local dictionary `name` over it whose
+/// attribute `v` is `'local'`.
+fn create_local_decoy(fixture: &Fixture, name: &str) -> Result {
+    fixture.sql(
+        "CREATE TABLE IF NOT EXISTS decoy_source (id UInt64, v String) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO decoy_source VALUES (1, 'local')")?;
+    fixture.sql(&format!(
+        "CREATE DICTIONARY `{name}` (id UInt64, v String) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'decoy_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())"
+    ))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_unqualified_dictionary_names_cannot_reach_server_wide_dictionaries() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.source (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 'outside')")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, v String) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    // An Atomic dictionary is registered under its UUID string, and the server
+    // resolves a dot-free name against those registrations before the database.
+    let uuid = fixture.sql(
+        "SELECT toString(uuid) FROM system.dictionaries \
+         WHERE database = 'outside' AND name = 'secret'",
+    )?;
+    create_local_decoy(&fixture, &uuid)?;
+    create_local_decoy(&fixture, "secret_dict")?;
+    assert_eq!(
+        fixture.sql(&format!("SELECT dictGetString('{uuid}', 'v', toUInt64(1))"))?,
+        "outside"
+    );
+    assert_eq!(
+        fixture.sql("SELECT dictGetString('secret_dict', 'v', toUInt64(1))")?,
+        "xml"
+    );
+    for (index, name) in [uuid.as_str(), "secret_dict"].into_iter().enumerate() {
+        let file = format!("V{}__read.sql", 4 + index);
+        let read = |reference: &str| {
+            format!(
+                "CREATE TABLE dest{index} (v String) ENGINE = MergeTree ORDER BY v; \
+                 INSERT INTO dest{index} SELECT dictGetString('{reference}', 'v', toUInt64(1));"
+            )
+        };
+        fixture.write(&file, &read(name))?;
+        let error = runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("up read a server-wide dictionary through an unqualified name");
+        assert!(
+            error.to_string().contains("default.<dictionary>"),
+            "{error}"
+        );
+        assert_eq!(fixture.sql(&format!("EXISTS TABLE dest{index}"))?, "0");
+        // The same dictionaries read through the database catalog stay available.
+        fixture.write(&file, &read(&format!("default.{name}")))?;
+        runtime.block_on(fixture.migrator()?.up(&cancel))?;
+        assert_eq!(fixture.sql(&format!("SELECT v FROM dest{index}"))?, "local");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_fresh_rejects_unqualified_dictionary_names_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.source (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 'outside')")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, v String) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    let uuid = fixture.sql(
+        "SELECT toString(uuid) FROM system.dictionaries \
+         WHERE database = 'outside' AND name = 'secret'",
+    )?;
+    fixture.write(
+        "V4__src.sql",
+        "CREATE TABLE src (id UInt64, v String) ENGINE = MergeTree ORDER BY id;",
+    )?;
+    fixture.write(
+        "V5__dictionary.sql",
+        &format!(
+            "CREATE DICTIONARY `{uuid}` (id UInt64, v String) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(DB 'default' TABLE 'src')) \
+             LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());"
+        ),
+    )?;
+    fixture.write(
+        "V6__read.sql",
+        &format!(
+            "CREATE TABLE dest (v String) ENGINE = MergeTree ORDER BY v; \
+             INSERT INTO dest SELECT dictGetString('{uuid}', 'v', toUInt64(1));"
+        ),
+    )?;
+    let error = runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh read a server-wide dictionary through an unqualified name");
+    assert!(
+        error.to_string().contains("default.<dictionary>"),
+        "{error}"
+    );
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE dest")?, "0");
     Ok(())
 }
 
@@ -3719,7 +3860,7 @@ fn clickhouse_alter_scalar_reads_validate_sources() -> Result {
     )?;
     fixture.write(
         "V4__scalar_alter.sql",
-        "ALTER TABLE events DELETE WHERE id = dictGet('bad_dictionary', 'installed_rank', 42);",
+        "ALTER TABLE events DELETE WHERE id = dictGet('default.bad_dictionary', 'installed_rank', 42);",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
@@ -3727,7 +3868,7 @@ fn clickhouse_alter_scalar_reads_validate_sources() -> Result {
     assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
     fixture.write(
         "V4__scalar_alter.sql",
-        "ALTER TABLE events DELETE WHERE id + 1 = dictGet('safe_dictionary', 'value', 42);",
+        "ALTER TABLE events DELETE WHERE id + 1 = dictGet('default.safe_dictionary', 'value', 42);",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");

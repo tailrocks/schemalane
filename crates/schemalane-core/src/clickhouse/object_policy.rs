@@ -10,6 +10,8 @@ pub(in crate::clickhouse) use dictionaries::{
 pub(in crate::clickhouse) use joins::{read_catalog_join_functions, read_join_functions};
 pub(super) use views::read_view_destination;
 
+use crate::SchemalaneError;
+
 use super::{
     alter_policy::simple_ttl_column,
     drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
@@ -20,8 +22,8 @@ use super::{
     sql_name::{LocalTable, is_keyword, is_symbol, read_catalog_table, read_local_table},
 };
 
-/// Resolve a dictionary or Join name from a function argument against the
-/// migration database. A name qualified with another database has no local table.
+/// Resolve a Join name from a function argument against the migration database.
+/// A name qualified with another database has no local table.
 pub(in crate::clickhouse) fn local_table_name<'a>(
     name: &'a str,
     database: &str,
@@ -29,6 +31,26 @@ pub(in crate::clickhouse) fn local_table_name<'a>(
     match name.split_once('.') {
         Some((qualified, table)) => (qualified == database).then_some(table),
         None => Some(name),
+    }
+}
+
+/// Resolve a dictionary name from a function argument against the migration
+/// database. The server resolves a dot-free dictionary name through the server's
+/// external dictionary loader first: XML-config dictionaries and Atomic
+/// dictionaries registered under their UUID string win over the migration
+/// database. Only `<database>.<dictionary>` goes through the database catalog, so
+/// it is the only accepted form.
+pub(in crate::clickhouse) fn qualified_dictionary_name<'a>(
+    name: &'a str,
+    database: &str,
+) -> Result<&'a str, SchemalaneError> {
+    match name.split_once('.') {
+        Some((qualified, table)) if qualified == database && !table.contains('.') => Ok(table),
+        _ => Err(SchemalaneError::Validation(format!(
+            "ClickHouse dictionary reference '{name}' must be written '{database}.<dictionary>': \
+             an unqualified name resolves through server-wide dictionaries before the migration \
+             database"
+        ))),
     }
 }
 
@@ -576,6 +598,29 @@ impl ObjectChange {
 
 #[cfg(test)]
 mod tests {
+    use super::qualified_dictionary_name;
+
+    #[test]
+    fn dictionary_names_must_carry_the_migration_database() {
+        assert_eq!(
+            qualified_dictionary_name("events.dict", "events").ok(),
+            Some("dict")
+        );
+        for name in [
+            "dict",
+            "outside.dict",
+            "events.a.dict",
+            "0d7a53f5-8c4e-4e8a-9a35-1e1f1f3f3f3f",
+            ".dict",
+        ] {
+            let error = qualified_dictionary_name(name, "events").expect_err(name);
+            assert!(
+                error.to_string().contains("events.<dictionary>"),
+                "{name}: {error}"
+            );
+        }
+    }
+
     use super::{ObjectChange, StatementFamily};
 
     #[test]
