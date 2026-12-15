@@ -275,24 +275,6 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
-    async fn preflight_object_grant(
-        &mut self,
-        change: &ObjectChange,
-    ) -> Result<(), SchemalaneError> {
-        if let crate::clickhouse::object_policy::ObjectKind::Table(engine) = change.kind {
-            self.check_grant(&format!("CHECK GRANT TABLE ENGINE ON {engine}"))
-                .await?;
-        }
-        let action = if change.create { "CREATE" } else { "DROP" };
-        self.check_grant(&format!(
-            "CHECK GRANT {action} {} ON {}.{}",
-            change.kind.grant(),
-            backquoted(self.bound.database()),
-            backquoted(&change.name)
-        ))
-        .await
-    }
-
     async fn preflight_migration_grants(
         &mut self,
         config: &ClickHouseMigrator,
@@ -389,7 +371,7 @@ impl HeldMarker<'_> {
                         }
                     }
                     OperationShape::Object(change) => {
-                        self.preflight_object_grant(&change).await?;
+                        self.check_object_grants(&change).await?;
                         if change.create
                             && matches!(
                                 change.kind,
@@ -411,7 +393,7 @@ impl HeldMarker<'_> {
                     {
                         let change = ObjectChange::drop_object(&syntax, self.bound.database())
                             .ok_or_else(unsafe_catalog)?;
-                        self.preflight_object_grant(&change).await?;
+                        self.check_object_grants(&change).await?;
                     }
                     OperationShape::Drop(syntax) => {
                         let privilege = match syntax.operation {

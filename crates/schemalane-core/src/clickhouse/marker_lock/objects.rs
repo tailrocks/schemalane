@@ -63,6 +63,18 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
+    /// Every privilege the statement needs, derived from its shape. Live planning and
+    /// fresh preflight both check exactly this list.
+    pub(super) async fn check_object_grants(
+        &mut self,
+        change: &ObjectChange,
+    ) -> Result<(), SchemalaneError> {
+        for grant in change.required_grants(self.bound.database()) {
+            self.check_grant(&format!("CHECK GRANT {grant}")).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn inspect_object(
         &mut self,
         change: &ObjectChange,
@@ -75,17 +87,7 @@ impl HeldMarker<'_> {
         self.check_grant(&format!("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON {db}.*"))
             .await?;
         if !after {
-            if let crate::clickhouse::object_policy::ObjectKind::Table(engine) = change.kind {
-                self.check_grant(&format!("CHECK GRANT TABLE ENGINE ON {engine}"))
-                    .await?;
-            }
-            let action = if change.create { "CREATE" } else { "DROP" };
-            self.check_grant(&format!(
-                "CHECK GRANT {action} {} ON {db}.{}",
-                change.kind.grant(),
-                backquoted(&change.name)
-            ))
-            .await?;
+            self.check_object_grants(change).await?;
         }
         if self
             .bound

@@ -240,6 +240,32 @@ impl ObjectChange {
         })
     }
 
+    /// The privileges the server demands to run this statement, each as the tail of a
+    /// `CHECK GRANT`. A materialized view with a `TO` table reads and writes that table
+    /// when it is created.
+    pub(super) fn required_grants(&self, database: &str) -> Vec<String> {
+        let database = backquoted(database);
+        let mut grants = Vec::new();
+        if let ObjectKind::Table(engine) = self.kind {
+            grants.push(format!("TABLE ENGINE ON {engine}"));
+        }
+        let action = if self.create { "CREATE" } else { "DROP" };
+        grants.push(format!(
+            "{action} {} ON {database}.{}",
+            self.kind.grant(),
+            backquoted(&self.name)
+        ));
+        if self.create
+            && let Some(destination) = &self.destination
+        {
+            grants.push(format!(
+                "SELECT, INSERT ON {database}.{}",
+                backquoted(destination)
+            ));
+        }
+        grants
+    }
+
     pub(super) fn matches_engine(&self, engine: &str) -> bool {
         if self.create {
             return self.kind.engine() == engine;
@@ -622,6 +648,34 @@ mod tests {
     }
 
     use super::{ObjectChange, StatementFamily};
+
+    #[test]
+    fn required_grants_follow_the_statement_shape() {
+        let view = |sql: &str, family| ObjectChange::parse(sql, family, "db", "history").unwrap();
+        let mv = view(
+            "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src",
+            StatementFamily::CreateMaterializedView,
+        );
+        assert_eq!(
+            mv.required_grants("db"),
+            [
+                "CREATE VIEW ON `db`.`mv`".to_owned(),
+                "SELECT, INSERT ON `db`.`dest`".to_owned()
+            ]
+        );
+        let plain = view(
+            "CREATE VIEW v AS SELECT id FROM src",
+            StatementFamily::CreateView,
+        );
+        assert_eq!(plain.required_grants("db"), ["CREATE VIEW ON `db`.`v`"]);
+        let table =
+            ObjectChange::storage("CREATE TABLE t (id UInt64) ENGINE = Log", "db", "history")
+                .unwrap();
+        assert_eq!(
+            table.required_grants("db"),
+            ["TABLE ENGINE ON Log", "CREATE TABLE ON `db`.`t`"]
+        );
+    }
 
     #[test]
     fn generic_storage_create_rejects_table_expressions() {
