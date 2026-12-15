@@ -156,7 +156,6 @@ fn read_sources_with(
     let mut stack = Vec::new();
     let mut position = Position::Expression;
     let mut saw_select = false;
-    let mut array_join = false;
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
@@ -173,8 +172,11 @@ fn read_sources_with(
                 .ok()?
                 .is_some_and(|next| is_keyword(sql, &next, "JOIN"))
         {
-            array_join = true;
             position = Position::Expression;
+            let join = lexer.next_token().ok()??;
+            if !is_keyword(sql, &join, "JOIN") {
+                return None;
+            }
             previous = Some(token);
             current = lexer.next_token().ok()?;
             continue;
@@ -238,24 +240,20 @@ fn read_sources_with(
         match text {
             "(" | "[" => {
                 cte.open();
-                stack.push((text, position, array_join));
+                stack.push((text, position));
                 position = Position::Expression;
-                array_join = false;
             }
             ")" | "]" => {
-                let (open, outer, outer_array_join) = stack.pop()?;
+                let (open, outer) = stack.pop()?;
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
                 }
                 cte.close()?;
                 position = outer;
-                array_join = outer_array_join;
             }
-            "," if position == Position::Tables && !array_join => position = Position::Source,
+            "," if position == Position::Tables => position = Position::Source,
             "{" | "}" => return None,
-            _ if is_keyword(sql, &token, "FROM")
-                || (is_keyword(sql, &token, "JOIN") && !array_join) =>
-            {
+            _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
                 position = Position::Source;
             }
             _ if is_keyword(sql, &token, "SELECT") => {
@@ -273,7 +271,6 @@ fn read_sources_with(
                 }
             }
             _ if ends_tables(sql, &token) => {
-                array_join = false;
                 position = Position::Expression;
             }
             _ => {}
@@ -434,6 +431,26 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_join_after_array_join_is_a_physical_source() {
+        assert_eq!(
+            read_sources(
+                "SELECT s.secret FROM array_source ARRAY JOIN xs AS x JOIN outside.secrets AS s ON 1",
+                "default",
+                "history"
+            ),
+            None
+        );
+        assert_eq!(
+            read_sources(
+                "SELECT j.value FROM array_source ARRAY JOIN xs AS x JOIN joined AS j ON 1",
+                "default",
+                "history"
+            ),
+            Some(vec!["array_source".to_owned(), "joined".to_owned()])
+        );
     }
 
     #[test]

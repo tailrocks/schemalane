@@ -220,6 +220,23 @@ impl ObjectChange {
     }
 }
 
+const GENERIC_STORAGE_FORBIDDEN: &[&str] = &[
+    "CLUSTER",
+    "OUTFILE",
+    "INFILE",
+    "FUNCTION",
+    "POPULATE",
+    "REFRESH",
+    "FORMAT",
+    "DEFAULT",
+    "ALIAS",
+    "MATERIALIZED",
+    "EPHEMERAL",
+    "CONSTRAINT",
+    "PROJECTION",
+    "INDEX",
+];
+
 impl ObjectChange {
     pub(super) fn storage(sql: &str, database: &str, history: &str) -> Option<Self> {
         use super::{
@@ -254,21 +271,9 @@ impl ObjectChange {
         let mut column_start = true;
         while let Some(token) = lexer.next_token().ok()? {
             if token.kind == TokenKind::Separator
-                || [
-                    "CLUSTER",
-                    "OUTFILE",
-                    "INFILE",
-                    "FUNCTION",
-                    "POPULATE",
-                    "REFRESH",
-                    "FORMAT",
-                    "DEFAULT",
-                    "ALIAS",
-                    "MATERIALIZED",
-                    "EPHEMERAL",
-                ]
-                .iter()
-                .any(|word| is_keyword(sql, &token, word))
+                || GENERIC_STORAGE_FORBIDDEN
+                    .iter()
+                    .any(|word| is_keyword(sql, &token, word))
             {
                 return None;
             }
@@ -378,6 +383,24 @@ impl ObjectChange {
 #[cfg(test)]
 mod tests {
     use super::{ObjectChange, StatementFamily};
+
+    #[test]
+    fn generic_storage_create_rejects_table_expressions() {
+        for declaration in [
+            "CONSTRAINT positive CHECK id > 0",
+            "PROJECTION ids (SELECT id ORDER BY id)",
+            "INDEX id_index id TYPE minmax GRANULARITY 1",
+        ] {
+            let sql = format!(
+                "CREATE TABLE stored (id UInt64, {declaration}) \
+                 ENGINE = MergeTree ORDER BY id"
+            );
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_none(),
+                "{declaration}"
+            );
+        }
+    }
 
     #[test]
     fn generic_storage_create_rejects_stored_column_expressions() {

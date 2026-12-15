@@ -406,6 +406,49 @@ fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_history_layout_cannot_be_completed_by_alter() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__almost_history.sql",
+        "CREATE TABLE almost_history (installed_rank Int32, version Nullable(String), \
+         description String, type String, script String, checksum Nullable(Int32), \
+         installed_by String, installed_on DateTime, execution_time Int32, \
+         execution_result Bool) ENGINE = MergeTree ORDER BY installed_rank;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    for change in [
+        "ADD COLUMN success Bool",
+        "RENAME COLUMN execution_result TO success",
+    ] {
+        fixture.write(
+            "V5__complete_history.sql",
+            &format!("ALTER TABLE almost_history {change};"),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("ALTER completed the reserved history layout");
+        assert_eq!(
+            fixture.sql(
+                "SELECT count() FROM system.columns WHERE database = currentDatabase() \
+                 AND table = 'almost_history' AND name = 'success'",
+            )?,
+            "0",
+            "{change}"
+        );
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "4",
+            "{change}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_generic_create_rejects_expressions_before_write() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -425,6 +468,43 @@ fn clickhouse_generic_create_rejects_expressions_before_write() -> Result {
         "3"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_generic_create_rejects_table_expressions_before_write() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    for declaration in [
+        "CONSTRAINT positive CHECK id > 0",
+        "PROJECTION ids (SELECT id ORDER BY id)",
+        "INDEX id_index id TYPE minmax GRANULARITY 1",
+    ] {
+        fixture.write(
+            "V4__table_expression.sql",
+            &format!(
+                "CREATE TABLE table_expression (id UInt64, {declaration}) \
+                 ENGINE = MergeTree ORDER BY id;"
+            ),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("generic CREATE accepted a table-level expression");
+        assert_eq!(
+            fixture.sql("EXISTS TABLE table_expression")?,
+            "0",
+            "{declaration}"
+        );
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{declaration}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
     Ok(())
 }
 
@@ -695,6 +775,44 @@ fn clickhouse_dictionary_sources_are_validated_before_creation() -> Result {
     write_dictionary("events")?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("EXISTS DICTIONARY event_dictionary")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_guarded_dictionary_accepts_hidden_password() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE USER migration IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO migration")?;
+    fixture.sql(
+        "CREATE DICTIONARY credentialed_dictionary (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'events' USER 'migration' PASSWORD 'secret')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    let definition = fixture.sql("SHOW CREATE DICTIONARY credentialed_dictionary")?;
+    assert!(definition.contains("[HIDDEN]"), "{definition}");
+    fixture.write(
+        "V4__guarded_dictionary.sql",
+        "CREATE DICTIONARY IF NOT EXISTS credentialed_dictionary (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'events' USER 'migration' PASSWORD 'secret')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    )?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://migration:secret@localhost:{}/default",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 1);
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -1304,6 +1422,20 @@ fn clickhouse_array_join_sources_are_validated() -> Result {
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
         .expect_err("nested ARRAY JOIN hid an outer JOIN source");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE array_dest")?, "0");
+    fixture.write(
+        "V4__array_join.sql",
+        "CREATE TABLE array_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO array_dest SELECT s.secret FROM array_source ARRAY JOIN xs AS x \
+         JOIN outside.secrets AS s ON 1;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("ARRAY JOIN hid a subsequent ordinary JOIN source");
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"

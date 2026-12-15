@@ -120,20 +120,19 @@ impl HeldMarker<'_> {
                     .await?;
             }
             if object.engine == "Dictionary" {
-                let mut source =
-                    read_catalog_dictionary_source(&object.definition, &database, history)
-                        .ok_or_else(unsupported)?;
-                if after
-                    && change.create
-                    && source.password.as_deref() == Some("[HIDDEN]")
+                let source = read_catalog_dictionary_source(&object.definition, &database, history)
+                    .ok_or_else(unsupported)?;
+                let mut comparison = source.clone();
+                if change.create
+                    && comparison.password.as_deref() == Some("[HIDDEN]")
                     && let Some(expected) = &change.source
                 {
-                    source.password.clone_from(&expected.password);
+                    comparison.password.clone_from(&expected.password);
                 }
                 if change
                     .source
                     .as_ref()
-                    .is_some_and(|expected| expected != &source)
+                    .is_some_and(|expected| expected != &comparison)
                 {
                     return Err(unsupported());
                 }
@@ -308,7 +307,7 @@ impl HeldMarker<'_> {
                 *kind == TokenKind::Word
                     && matches!(
                         text.to_ascii_uppercase().as_str(),
-                        "CONSTRAINT" | "PROJECTION"
+                        "CONSTRAINT" | "PROJECTION" | "INDEX"
                     )
             }) {
                 return Err(unsupported());

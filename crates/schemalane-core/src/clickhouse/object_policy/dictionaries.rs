@@ -74,7 +74,7 @@ fn is_dictionary_function(name: &str) -> bool {
     .contains(&type_name)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::clickhouse) struct DictionarySource {
     pub(in crate::clickhouse) database: String,
     pub(in crate::clickhouse) table: String,

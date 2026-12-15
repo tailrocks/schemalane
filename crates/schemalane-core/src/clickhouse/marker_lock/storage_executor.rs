@@ -23,7 +23,7 @@ use crate::clickhouse::{
     drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
     history_contents::MigrationHistoryEntry,
-    history_definition::LiveHistoryColumn,
+    history_definition::{LiveHistoryColumn, history_column_names},
     insert_policy::{
         InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError, read_sources,
     },
@@ -35,6 +35,16 @@ use crate::clickhouse::{
     response::ResponseError,
     transport::{StorageObservation, StoragePrivilege, TransportError},
 };
+
+fn apply_checked_column_change(
+    change: &ColumnChange,
+    columns: &mut Vec<LiveHistoryColumn>,
+) -> bool {
+    change.apply(columns)
+        && !history_column_names()
+            .iter()
+            .all(|expected| columns.iter().any(|column| column.name() == *expected))
+}
 
 pub(in crate::clickhouse) fn ensure_static_storage_execution(
     source: &str,
@@ -114,7 +124,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                 }
                 if let Some(change) = &alter.column_change
                     && let Some(columns) = declarations.get_mut(alter.table.as_ref())
-                    && !change.apply(columns)
+                    && !apply_checked_column_change(change, columns)
                 {
                     return Err(StorageWriteError::TargetChanged {
                         ordinal,
@@ -640,7 +650,7 @@ impl HeldMarker<'_> {
                     ordinal,
                     name: table.to_string(),
                 })?;
-            if !change.apply(&mut columns) {
+            if !apply_checked_column_change(&change, &mut columns) {
                 return Err(StorageWriteError::TargetChanged {
                     ordinal,
                     name: table.into_owned(),
@@ -1838,6 +1848,24 @@ mod static_execution_tests {
         let missing = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
                        ALTER TABLE t ADD COLUMN y UInt16; INSERT INTO t VALUES (1)";
         assert!(ensure_static_storage_execution(missing, "events", "history").is_err());
+    }
+
+    #[test]
+    fn projected_column_changes_cannot_complete_history_layout() {
+        for change in [
+            "ADD COLUMN success Bool",
+            "RENAME COLUMN execution_result TO success",
+        ] {
+            let script = format!(
+                "CREATE TABLE almost_history (installed_rank Int32, version Nullable(String), \
+                 description String, type String, script String, checksum Nullable(Int32), \
+                 installed_by String, installed_on DateTime, execution_time Int32, \
+                 execution_result Bool) ENGINE = MergeTree ORDER BY installed_rank; \
+                 ALTER TABLE almost_history {change}"
+            );
+            let rejected = ensure_static_storage_execution(&script, "events", "history");
+            assert!(rejected.is_err(), "{change}: {rejected:?}");
+        }
     }
 
     #[test]
