@@ -10,7 +10,7 @@ use super::{HttpResponse, HttpTransport, TransportError};
 use crate::CancelToken;
 use crate::clickhouse::{
     bootstrap::{PreparedRequest, ProtocolUuid, RequestClass},
-    target::ClickHouseTarget,
+    target::{ClickHouseTarget, ClickHouseTargetError},
 };
 
 const BOOTSTRAP_PATH: &str = "/?database=events&query_id=test";
@@ -45,7 +45,7 @@ pub(super) async fn read_request(socket: &mut (impl AsyncRead + Unpin)) -> (Stri
 async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpResponse, TransportError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://user:password@{}/events",
+        "clickhouse+http://{}/events",
         listener.local_addr().unwrap()
     ))
     .unwrap();
@@ -65,7 +65,7 @@ async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpRespons
         let (mut socket, _) = listener.accept().await.unwrap();
         let (headers, body) = read_request(&mut socket).await;
         assert!(headers.starts_with(&format!("POST {BOOTSTRAP_PATH} HTTP/1.1\r\n")));
-        assert!(headers.contains("\r\nauthorization: Basic dXNlcjpwYXNzd29yZA==\r\n"));
+        assert!(!headers.to_ascii_lowercase().contains("\r\nauthorization:"));
         assert!(headers.contains("\r\nconnection: close\r\n"));
         assert_eq!(body, b"SELECT 1");
         socket.write_all(reply).await.unwrap();
@@ -77,6 +77,26 @@ async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpRespons
         .unwrap()
         .unwrap();
     response
+}
+
+#[test]
+fn plaintext_loopback_credentials_never_reach_a_rogue_listener() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let input = format!(
+            "clickhouse+http://user:password@{}/events",
+            listener.local_addr().unwrap()
+        );
+        let error = ClickHouseTarget::parse(&input).unwrap_err();
+        assert_eq!(error, ClickHouseTargetError::PlaintextCredentials);
+        assert!(!error.to_string().contains("password"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "credential rejection opened a bootstrap connection"
+        );
+    });
 }
 
 #[test]

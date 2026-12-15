@@ -544,8 +544,10 @@ schemalane migrate --migration-dir ./sql --clickhouse-server-uuid "$SERVER_UUID"
 schemalane migrate --migration-dir ./sql --clickhouse-server-uuid "$SERVER_UUID" validate
 ```
 
-Only literal loopback addresses allow `clickhouse+http://`. Supply versioned
-SQL files directly. The executor supports local table engines, views, local dictionaries,
+Only literal loopback addresses allow `clickhouse+http://`, and plaintext
+loopback URLs must be credential-free. Credentialed targets require verified
+`clickhouse+https://`; credentials are rejected before any loopback connection is
+attempted. Supply versioned SQL files directly. The executor supports local table engines, views, local dictionaries,
 literal and SELECT inserts, individual ALTER actions, table comments, drops,
 truncation, renames and exchanges. It rejects
 unsupported statement shapes before recording the file as started.

@@ -249,6 +249,12 @@ pub(super) fn check_local_alter<'sql>(
     while let Some(token) = lexer.next_token()? {
         let text = &action[token.range.clone()];
         reads_sources |= is_keyword(action, &token, "SELECT");
+        if is_keyword(action, &token, "IN") {
+            reads_sources |= lexer
+                .clone()
+                .next_token()?
+                .is_none_or(|next| !is_symbol(action, &next, "("));
+        }
         let invalid = TableCommentError::Unsupported(start + token.range.start);
         if token.kind == TokenKind::Word
             && [

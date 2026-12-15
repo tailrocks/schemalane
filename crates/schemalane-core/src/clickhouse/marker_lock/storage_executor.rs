@@ -1616,6 +1616,8 @@ mod static_execution_tests {
             "ALTER TABLE changes DELETE WHERE id IN (SELECT installed_rank FROM history)",
             "ALTER TABLE changes DELETE WHERE id IN (SELECT id FROM outside.source)",
             "ALTER TABLE changes UPDATE value = (SELECT id FROM history) WHERE id = 1",
+            "ALTER TABLE changes DELETE WHERE id IN history",
+            "ALTER TABLE changes DELETE WHERE id IN outside.lookup",
         ] {
             let rejected = ensure_static_storage_execution(sql, "events", "history");
             assert!(rejected.is_err(), "{sql}: {rejected:?}");
@@ -1623,6 +1625,8 @@ mod static_execution_tests {
         for sql in [
             "ALTER TABLE changes DELETE WHERE id IN (SELECT id FROM source)",
             "ALTER TABLE changes UPDATE value = (SELECT id FROM source) WHERE id = 1",
+            "ALTER TABLE changes DELETE WHERE id IN source",
+            "ALTER TABLE changes DELETE WHERE id IN (1, 2)",
             "ALTER TABLE changes DELETE WHERE id = 1",
         ] {
             assert!(

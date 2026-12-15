@@ -8,8 +8,9 @@ All notable changes to Schemalane are documented here.
 
 - `schemalane migrate --clickhouse-server-uuid <uuid>` applies versioned SQL
   files to a single-server ClickHouse 26.8 database named by a
-  `clickhouse+https://` `DATABASE_URL` (`clickhouse+http://` only on a literal
-  loopback address). `up`, `status`, `validate`, dry run, `repair` and `fresh`
+  `clickhouse+https://` `DATABASE_URL` (credential-free `clickhouse+http://`
+  only on a literal loopback address). Credentialed plaintext loopback URLs are
+  rejected before connecting. `up`, `status`, `validate`, dry run, `repair` and `fresh`
   bind both sessions to the trusted server UUID, take a catalog marker table as
   the single-writer lock and keep a Flyway-compatible `flyway_schema_history`.
   Unsupported statement shapes are refused before the file is recorded as

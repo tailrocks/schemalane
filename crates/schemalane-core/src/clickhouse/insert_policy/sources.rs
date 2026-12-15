@@ -93,7 +93,8 @@ fn read_sources_with(
             _ if is_keyword(sql, &token, "IN") => {
                 // IN can read a table without a FROM clause.
                 if !is_symbol(sql, &lexer.clone().next_token().ok()??, "(") {
-                    return None;
+                    saw_select = true;
+                    position = Position::Source;
                 }
             }
             _ if ends_tables(sql, &token) => position = Position::Expression,
@@ -132,6 +133,24 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{read_catalog_sources, read_sources};
+
+    #[test]
+    fn resolves_implicit_in_table_reads() {
+        assert_eq!(
+            read_sources(
+                "ALTER TABLE changes DELETE WHERE id IN lookup",
+                "default",
+                "history"
+            ),
+            Some(vec!["lookup".to_owned()])
+        );
+        for sql in [
+            "ALTER TABLE changes DELETE WHERE id IN history",
+            "ALTER TABLE changes DELETE WHERE id IN outside.lookup",
+        ] {
+            assert_eq!(read_sources(sql, "default", "history"), None);
+        }
+    }
 
     #[test]
     fn catalog_sources_decode_canonical_escapes_without_relaxing_input() {

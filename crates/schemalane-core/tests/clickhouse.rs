@@ -17,8 +17,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const CLICKHOUSE_TAG: &str =
     "26.8.58.3@sha256:7688192a3311f664cc0ca0629a1f8e6b89ccfd37c13622e4e7cbd9a779155f82";
 const USERS_XML: &str = "<clickhouse><profiles><default><constraints><filter><const/></filter>\
-    </constraints></default></profiles><users><default>\
-    <password replace='replace'>fixture</password></default></users></clickhouse>";
+    </constraints></default></profiles></clickhouse>";
 const FAIL_RANK_3: &str = "ALTER TABLE flyway_schema_history UPDATE success = false \
     WHERE installed_rank = 3 SETTINGS mutations_sync = 1";
 
@@ -78,8 +77,6 @@ impl Fixture {
                 "exec",
                 self.node.id(),
                 "clickhouse-client",
-                "--password",
-                "fixture",
                 "--query",
                 query,
             ])
@@ -97,7 +94,7 @@ impl Fixture {
 
     fn migrator(&self) -> Result<ClickHouseMigrator> {
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://default:fixture@127.0.0.1:{}/default",
+            "clickhouse+http://127.0.0.1:{}/default",
             self.port
         ))?;
         Ok(ClickHouseMigrator::new(
@@ -387,7 +384,7 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     fixture.sql("INSERT INTO dictionary_source VALUES (42, 43)")?;
     fixture.sql(
         "CREATE DICTIONARY safe_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
-         SOURCE(CLICKHOUSE(DB 'default' TABLE 'dictionary_source' USER 'default' PASSWORD 'fixture')) \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'dictionary_source')) \
          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
     )?;
     for dictionary in ["bad_dictionary", "invalid_dictionary"] {
@@ -445,18 +442,24 @@ fn clickhouse_alter_mutation_checks_subquery_sources() -> Result {
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
     fixture.sql("CREATE TABLE source_ids (id UInt64) ENGINE = MergeTree ORDER BY id")?;
     fixture.sql("INSERT INTO source_ids VALUES (42)")?;
-    fixture.write(
-        "V4__delete.sql",
-        "ALTER TABLE events DELETE WHERE id IN (SELECT installed_rank FROM flyway_schema_history);",
-    )?;
-    runtime
-        .block_on(fixture.migrator()?.up(&cancel))
-        .expect_err("ALTER accepted a reserved-history subquery");
-    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
-    assert_eq!(
-        fixture.sql("SELECT count() FROM flyway_schema_history")?,
-        "3"
-    );
+    for predicate in [
+        "id IN (SELECT installed_rank FROM flyway_schema_history)",
+        "id IN flyway_schema_history",
+        "id IN other_db.lookup",
+    ] {
+        fixture.write(
+            "V4__delete.sql",
+            &format!("ALTER TABLE events DELETE WHERE {predicate};"),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("ALTER accepted an unsafe predicate source");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3"
+        );
+    }
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     fixture.write(
         "V4__delete.sql",
@@ -464,9 +467,16 @@ fn clickhouse_alter_mutation_checks_subquery_sources() -> Result {
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
+    fixture.sql("INSERT INTO events VALUES (42)")?;
+    fixture.write(
+        "V5__implicit_delete.sql",
+        "ALTER TABLE events DELETE WHERE id IN source_ids;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
-        "4"
+        "5"
     );
     Ok(())
 }

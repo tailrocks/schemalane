@@ -36,6 +36,11 @@ pub enum ClickHouseTargetError {
     /// Plaintext is restricted to the two exact loopback literals.
     #[error("plaintext ClickHouse requires 127.0.0.1 or [::1]")]
     PlaintextRequiresLoopback,
+    /// Reusable credentials require an authenticated TLS channel.
+    #[error(
+        "plaintext ClickHouse does not accept credentials; use HTTPS or a credential-free local target"
+    )]
+    PlaintextCredentials,
     /// The URL did not name one valid database path segment.
     #[error("expected a single ClickHouse database name")]
     InvalidDatabase,
@@ -88,6 +93,9 @@ impl ClickHouseTarget {
         } else {
             ClickHouseEndpoint::HttpLoopback(plaintext_loopback(authority)?)
         };
+        if !https && auth.is_some() {
+            return Err(ClickHouseTargetError::PlaintextCredentials);
+        }
 
         Ok(Self {
             endpoint,
@@ -214,8 +222,14 @@ mod tests {
         assert!(!debug.contains("my@user"));
         assert!(!debug.contains("secret"));
 
-        let target = ClickHouseTarget::parse("clickhouse+http://reader@127.0.0.1/db").unwrap();
-        assert_eq!(target.auth.unwrap(), ("reader".into(), String::new()));
+        let target = ClickHouseTarget::parse("clickhouse+http://127.0.0.1/db").unwrap();
+        assert!(target.auth.is_none());
+        for userinfo in ["reader", "reader:secret"] {
+            assert_redacted_error(
+                &format!("clickhouse+http://{userinfo}@127.0.0.1/db"),
+                ClickHouseTargetError::PlaintextCredentials,
+            );
+        }
     }
 
     #[test]
