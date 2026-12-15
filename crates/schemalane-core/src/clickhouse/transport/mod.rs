@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     num::{NonZeroU32, NonZeroUsize},
     pin::pin,
     sync::Arc,
@@ -17,8 +17,11 @@ use hyper::{
     header::{self, HeaderName, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
-use rustls_platform_verifier::BuilderVerifierExt;
+use rustls_platform_verifier::{BuilderVerifierExt, Verifier};
+
 use serde::Deserialize;
+#[cfg(test)]
+use std::net::{Ipv4Addr, SocketAddr};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -26,7 +29,11 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, crypto::aws_lc_rs, pki_types::ServerName},
+    rustls::{
+        ClientConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, ServerName},
+    },
 };
 use url::{Host, Position, Url};
 
@@ -147,6 +154,7 @@ pub(super) enum TransportError {
 }
 
 enum Destination<'a> {
+    #[cfg(test)]
     Loopback(SocketAddr),
     Https {
         endpoint: &'a Url,
@@ -195,6 +203,41 @@ impl HttpResponse {
     }
 }
 
+fn https_destination<'a>(
+    target: &'a ClickHouseTarget,
+    root_certificates: &[CertificateDer<'static>],
+) -> Result<Destination<'a>, TransportError> {
+    let ClickHouseEndpoint::Https(endpoint) = target.endpoint();
+    #[cfg(test)]
+    if root_certificates.is_empty() {
+        return Ok(Destination::Loopback(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            endpoint.port().unwrap_or(8443),
+        )));
+    }
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let config = if root_certificates.is_empty() {
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .and_then(BuilderVerifierExt::with_platform_verifier)
+            .map_err(|_| TransportError::TlsConfig)?
+            .with_no_client_auth()
+    } else {
+        let verifier = Verifier::new_with_extra_roots(root_certificates.to_vec(), provider.clone())
+            .map_err(|_| TransportError::TlsConfig)?;
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TransportError::TlsConfig)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth()
+    };
+    Ok(Destination::Https {
+        endpoint,
+        connector: TlsConnector::from(Arc::new(config)),
+    })
+}
+
 impl<'a> HttpTransport<'a> {
     pub(super) fn new(
         target: &'a ClickHouseTarget,
@@ -203,22 +246,39 @@ impl<'a> HttpTransport<'a> {
         max_body: NonZeroUsize,
     ) -> Result<Self, TransportError> {
         let session_timeout = session_timeout(request_timeout, cancellation_timeout)?;
-        let destination = match target.endpoint() {
-            ClickHouseEndpoint::HttpLoopback(socket) => Destination::Loopback(*socket),
-            ClickHouseEndpoint::Https(endpoint) => {
-                let provider = Arc::new(aws_lc_rs::default_provider());
-                let config = ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .and_then(BuilderVerifierExt::with_platform_verifier)
-                    .map_err(|_| TransportError::TlsConfig)?
-                    .with_no_client_auth();
-                Destination::Https {
-                    endpoint,
-                    connector: TlsConnector::from(Arc::new(config)),
-                }
-            }
-        };
+        let destination = https_destination(target, &[])?;
 
+        let authorization = target
+            .auth
+            .as_ref()
+            .map(|(user, password)| {
+                let encoded = STANDARD.encode(format!("{user}:{password}"));
+                let mut header = HeaderValue::from_str(&format!("Basic {encoded}"))
+                    .map_err(|_| TransportError::Request)?;
+                header.set_sensitive(true);
+                Ok::<_, TransportError>(header)
+            })
+            .transpose()?;
+        Ok(Self {
+            target,
+            destination,
+            authorization,
+            request_timeout,
+            cancellation_timeout,
+            session_timeout,
+            max_body,
+        })
+    }
+
+    pub(super) fn new_with_root_certificates(
+        target: &'a ClickHouseTarget,
+        request_timeout: Duration,
+        cancellation_timeout: Duration,
+        max_body: NonZeroUsize,
+        root_certificates: &[CertificateDer<'static>],
+    ) -> Result<Self, TransportError> {
+        let session_timeout = session_timeout(request_timeout, cancellation_timeout)?;
+        let destination = https_destination(target, root_certificates)?;
         let authorization = target
             .auth
             .as_ref()
@@ -281,6 +341,7 @@ impl<'a> HttpTransport<'a> {
         sql: &str,
     ) -> Result<HttpResponse, TransportError> {
         match &self.destination {
+            #[cfg(test)]
             Destination::Loopback(socket) => {
                 let message = self.request(request, sql, &socket.to_string())?;
                 let io = TcpStream::connect(socket)

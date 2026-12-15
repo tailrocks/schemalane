@@ -5,12 +5,21 @@ use std::{
     error::Error,
     fs,
     process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use testcontainers::{
     Container, GenericImage, ImageExt, core::IntoContainerPort, runners::SyncRunner,
 };
 use tokio::{io::AsyncReadExt, net::TcpListener};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    },
+};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -20,6 +29,29 @@ const USERS_XML: &str = "<clickhouse><profiles><default><constraints><filter><co
     </constraints></default></profiles></clickhouse>";
 const FAIL_RANK_3: &str = "ALTER TABLE flyway_schema_history UPDATE success = false \
     WHERE installed_rank = 3 SETTINGS mutations_sync = 1";
+const TLS_CONFIG: &str = "<clickhouse><https_port>8443</https_port><openSSL><server>\
+    <certificateFile>/etc/clickhouse-server/localhost.pem</certificateFile>\
+    <privateKeyFile>/etc/clickhouse-server/localhost-key.pem</privateKeyFile>\
+    </server></openSSL></clickhouse>";
+const CA: &[u8] = include_bytes!("../src/clickhouse/transport/fixtures/local-test-ca.der");
+
+fn fixture_acceptor() -> TlsAcceptor {
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(
+                include_bytes!("../src/clickhouse/transport/fixtures/localhost.der").as_slice(),
+            )],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                include_bytes!("../src/clickhouse/transport/fixtures/localhost-test-key.der")
+                    .as_slice(),
+            )),
+        )
+        .unwrap();
+    TlsAcceptor::from(Arc::new(config))
+}
 
 struct Fixture {
     node: Container<GenericImage>,
@@ -31,14 +63,26 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let node = GenericImage::new("clickhouse/clickhouse-server", CLICKHOUSE_TAG)
-            .with_exposed_port(8123.tcp())
+            .with_exposed_port(8443.tcp())
             .with_env_var("CLICKHOUSE_SKIP_USER_SETUP", "1")
             .with_copy_to(
                 "/etc/clickhouse-server/users.d/filter.xml",
                 USERS_XML.as_bytes().to_vec(),
             )
+            .with_copy_to(
+                "/etc/clickhouse-server/config.d/https.xml",
+                TLS_CONFIG.as_bytes().to_vec(),
+            )
+            .with_copy_to(
+                "/etc/clickhouse-server/localhost.pem",
+                include_bytes!("../src/clickhouse/transport/fixtures/localhost.pem").to_vec(),
+            )
+            .with_copy_to(
+                "/etc/clickhouse-server/localhost-key.pem",
+                include_bytes!("../src/clickhouse/transport/fixtures/localhost-key.pem").to_vec(),
+            )
             .start()?;
-        let port = node.get_host_port_ipv4(8123)?;
+        let port = node.get_host_port_ipv4(8443)?;
         let files = tempfile::tempdir()?;
         let mut fixture = Self {
             node,
@@ -94,13 +138,14 @@ impl Fixture {
 
     fn migrator(&self) -> Result<ClickHouseMigrator> {
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://127.0.0.1:{}/default",
+            "clickhouse+https://localhost:{}/default",
             self.port
         ))?;
-        Ok(ClickHouseMigrator::new(
+        Ok(ClickHouseMigrator::new_with_root_certificates(
             target,
             &self.uuid,
             SchemalaneConfig::new().with_migrations_dir(self.files.path()),
+            vec![CertificateDer::from(CA)],
         )?)
     }
 }
@@ -111,26 +156,32 @@ fn clickhouse_cancellation_interrupts_bootstrap() -> Result {
     runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/default",
-            listener.local_addr()?
+            "clickhouse+https://localhost:{}/default",
+            listener.local_addr()?.port()
         ))?;
         let files = tempfile::tempdir()?;
-        let migrator = ClickHouseMigrator::new(
+        let migrator = ClickHouseMigrator::new_with_root_certificates(
             target,
             "00000000-0000-0000-0000-000000000001",
             SchemalaneConfig::new().with_migrations_dir(files.path()),
+            vec![CertificateDer::from(CA)],
         )?;
         let cancel = CancelToken::new();
         let server_cancel = cancel.clone();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await?;
+            let (socket, _) = listener.accept().await?;
+            let mut socket = fixture_acceptor().accept(socket).await?;
             let mut request = [0; 4096];
             assert!(socket.read(&mut request).await? > 0);
             server_cancel.cancel();
             let mut input = [0; 1];
             let closed =
-                tokio::time::timeout(Duration::from_secs(2), socket.read(&mut input)).await??;
-            assert_eq!(closed, 0);
+                tokio::time::timeout(Duration::from_secs(2), socket.read(&mut input)).await?;
+            assert!(
+                matches!(&closed, Ok(0))
+                    || closed
+                        .is_err_and(|error| { error.kind() == std::io::ErrorKind::UnexpectedEof })
+            );
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), listener.accept())
                     .await
@@ -293,14 +344,22 @@ fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
          ALTER TABLE nonliteral ADD COLUMN y UInt16; \
          INSERT INTO nonliteral SELECT 1, 2;",
     )?;
+    fixture.write(
+        "V16__rename_projection.sql",
+        "CREATE TABLE rename_source (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE rename_source ADD COLUMN y UInt16; \
+         RENAME TABLE rename_source TO rename_dest; \
+         INSERT INTO rename_dest SELECT 3, 4;",
+    )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 15);
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 16);
     assert_eq!(fixture.sql("EXISTS TABLE schema_events")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE comment_drop")?, "0");
     assert_eq!(fixture.sql("SELECT x, y FROM projected_schema")?, "9\t0");
     assert_eq!(fixture.sql("SELECT x, y, z FROM consecutive")?, "8\t0\t0");
     assert_eq!(fixture.sql("SELECT x, y FROM nonliteral")?, "1\t2");
+    assert_eq!(fixture.sql("SELECT x, y FROM rename_dest")?, "3\t4");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -382,6 +441,14 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
     runtime
         .block_on(fixture.migrator()?.fresh("yes", &cancel))
         .expect_err("fresh accepted RENAME without a projected source");
+    fixture.write(
+        "V4__dynamic.sql",
+        "CREATE TABLE vacant (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         DROP TABLE vacant; INSERT INTO vacant VALUES (1);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted an INSERT into a projected vacant table");
     assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history")?,

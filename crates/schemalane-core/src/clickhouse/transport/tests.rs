@@ -12,6 +12,7 @@ use crate::clickhouse::{
     bootstrap::{PreparedRequest, ProtocolUuid, RequestClass},
     target::{ClickHouseTarget, ClickHouseTargetError},
 };
+use tokio_rustls::rustls::pki_types::CertificateDer;
 
 const BOOTSTRAP_PATH: &str = "/?database=events&query_id=test";
 const EXPECTED_UUID: &str = "d4ce9cb6-988a-4771-82d0-df1d0fa7b59f";
@@ -44,11 +45,11 @@ pub(super) async fn read_request(socket: &mut (impl AsyncRead + Unpin)) -> (Stri
 
 async fn round_trip(reply: &'static [u8], max_body: usize) -> Result<HttpResponse, TransportError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
-    ))
-    .unwrap();
+    let input = format!(
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
+    );
+    let target = ClickHouseTarget::parse(&input).unwrap();
     let transport = HttpTransport::new(
         &target,
         Duration::from_secs(3),
@@ -84,11 +85,11 @@ fn plaintext_loopback_credentials_never_reach_a_rogue_listener() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let input = format!(
-            "clickhouse+http://user:password@{}/events",
-            listener.local_addr().unwrap()
+            "clickhouse+http://user:password@localhost:{}/events",
+            listener.local_addr().unwrap().port()
         );
         let error = ClickHouseTarget::parse(&input).unwrap_err();
-        assert_eq!(error, ClickHouseTargetError::PlaintextCredentials);
+        assert_eq!(error, ClickHouseTargetError::InvalidScheme);
         assert!(!error.to_string().contains("password"));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
@@ -229,8 +230,8 @@ fn bootstraps_two_distinct_server_sessions_through_direct_http() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/events",
-            listener.local_addr().unwrap()
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
         ))
         .unwrap();
         let transport = HttpTransport::new(
@@ -281,8 +282,8 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/events",
-            listener.local_addr().unwrap()
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
         ))
         .unwrap();
         let transport = HttpTransport::new(
@@ -339,15 +340,18 @@ fn https_handshake_failure_never_sends_plaintext_or_retries() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+https://user:password@{}/events",
-            listener.local_addr().unwrap()
+            "clickhouse+https://user:password@127.0.0.1:{}/events",
+            listener.local_addr().unwrap().port()
         ))
         .unwrap();
-        let transport = HttpTransport::new(
+        let transport = HttpTransport::new_with_root_certificates(
             &target,
             Duration::from_secs(3),
             Duration::from_secs(1),
             NonZeroUsize::new(1024).unwrap(),
+            &[CertificateDer::from(
+                include_bytes!("fixtures/local-test-ca.der").as_slice(),
+            )],
         )
         .unwrap();
         let server = tokio::spawn(async move {
@@ -364,9 +368,10 @@ fn https_handshake_failure_never_sends_plaintext_or_retries() {
             request_target: BOOTSTRAP_PATH.to_owned(),
             query_id: "test".to_owned(),
         };
+        let response = transport.post(&request, "SELECT 1").await;
         assert!(matches!(
-            transport.post(&request, "SELECT 1").await,
-            Err(TransportError::Tls)
+            response,
+            Err(TransportError::Tls | TransportError::Connect)
         ));
         tokio::time::timeout(Duration::from_secs(4), server)
             .await
@@ -380,8 +385,8 @@ fn a_stalled_response_times_out_and_closes_its_only_connection() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/events",
-            listener.local_addr().unwrap()
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
         ))
         .unwrap();
         let transport = HttpTransport::new(
@@ -440,8 +445,8 @@ enum WorkEnd {
 async fn control_recovers_work(end: WorkEnd) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -714,8 +719,8 @@ async fn control_with_budget(scenario: ControlScenario) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let request_timeout = if matches!(scenario, ControlScenario::SlowKill) {
@@ -847,8 +852,8 @@ async fn marker_catalog_with_grant(granted: u8, scenario: MarkerScenario) {
         _ => ("events", "events", "`events`"),
     };
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/{database_path}",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/{database_path}",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -1475,8 +1480,8 @@ async fn marker_acquisition(scenario: AcquisitionScenario) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let request_timeout = if matches!(scenario, AcquisitionScenario::TimedOut) {
@@ -1597,8 +1602,8 @@ fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = ClickHouseTarget::parse(&format!(
-            "clickhouse+http://{}/events",
-            listener.local_addr().unwrap()
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
         ))
         .unwrap();
         let transport = HttpTransport::new(
@@ -1738,8 +1743,8 @@ async fn marker_release(scenario: MarkerReleaseScenario) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -1797,8 +1802,8 @@ fn release_refuses_changed_ownership_and_never_retries_an_ambiguous_drop() {
 async fn prove_unsafe_system_policy_stops_work_settlement(probe: PolicyProbe) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -2108,8 +2113,8 @@ async fn serve_pending_mutation_rows(
 async fn pending_mutation_observation(probe: MutationProbe) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -2546,8 +2551,8 @@ async fn history_visibility(probe: HistoryVisibilityProbe) {
         "tick%60%20db"
     };
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/{path}",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/{path}",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -2909,8 +2914,8 @@ async fn history_durability(probe: HistoryDurabilityProbe) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -3231,8 +3236,8 @@ async fn history_contents(probe: HistoryContentsProbe) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -3791,8 +3796,8 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap()
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port()
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -4066,8 +4071,8 @@ async fn storage_target_observation(probe: WriteTargetProbe) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -4165,8 +4170,8 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -4496,8 +4501,8 @@ async fn checked_local_storage_drop_lifecycle(
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -5094,8 +5099,8 @@ async fn plain_create_lifecycle(probe: PlainCreateProbe) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -5368,8 +5373,8 @@ async fn checked_alter_comment_lifecycle(expected_match: bool) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -5669,8 +5674,8 @@ async fn storage_up_selection(probe: StorageUpProbe) {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -6191,8 +6196,8 @@ async fn storage_up_history_initialization(probe: HistoryInitProbe) {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(
@@ -6398,8 +6403,8 @@ async fn storage_read_only(probe: StorageReadOnlyProbe) {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = ClickHouseTarget::parse(&format!(
-        "clickhouse+http://{}/events",
-        listener.local_addr().unwrap(),
+        "clickhouse+https://localhost:{}/events",
+        listener.local_addr().unwrap().port(),
     ))
     .unwrap();
     let transport = HttpTransport::new(

@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn verifies_both_sessions_before_issuing_checked_requests() {
         let target =
-            ClickHouseTarget::parse("clickhouse+http://127.0.0.1/events%20%26%20archive").unwrap();
+            ClickHouseTarget::parse("clickhouse+https://localhost/events%20%26%20archive").unwrap();
         let ([work, control], pending) = bootstrap(&target).start();
         for (request, session) in [(&work, WORK), (&control, CONTROL)] {
             assert!(request.sql.starts_with("SELECT "));

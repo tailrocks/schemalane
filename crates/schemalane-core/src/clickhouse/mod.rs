@@ -39,6 +39,7 @@ use std::{
     num::NonZeroUsize,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio_rustls::rustls::pki_types::CertificateDer;
 use transport::{BoundTransport, HttpTransport};
 
 fn failed(error: impl std::error::Error + Send + Sync + 'static) -> SchemalaneError {
@@ -59,6 +60,7 @@ pub struct ClickHouseMigrator {
     history: String,
     installed_by: String,
     migrations: Vec<DiscoveredMigration>,
+    root_certificates: Vec<CertificateDer<'static>>,
 }
 
 /// A history snapshot with optional active marker details.
@@ -129,18 +131,41 @@ impl ClickHouseMigrator {
             history,
             installed_by,
             migrations,
+            root_certificates: Vec::new(),
         })
+    }
+
+    /// Configure additional trusted roots while retaining full certificate and hostname verification.
+    pub fn new_with_root_certificates(
+        target: ClickHouseTarget,
+        server: &str,
+        config: SchemalaneConfig,
+        root_certificates: Vec<CertificateDer<'static>>,
+    ) -> Result<Self, SchemalaneError> {
+        let mut migrator = Self::new(target, server, config)?;
+        migrator.root_certificates = root_certificates;
+        Ok(migrator)
     }
 
     async fn connect(&self, cancel: &CancelToken) -> Result<BoundTransport<'_>, SchemalaneError> {
         let limit = NonZeroUsize::new(16 * 1024 * 1024)
             .ok_or_else(|| SchemalaneError::Internal("empty response limit".into()))?;
-        let transport = HttpTransport::new(
-            &self.target,
-            Duration::from_secs(300),
-            Duration::from_secs(30),
-            limit,
-        )
+        let transport = if self.root_certificates.is_empty() {
+            HttpTransport::new(
+                &self.target,
+                Duration::from_secs(300),
+                Duration::from_secs(30),
+                limit,
+            )
+        } else {
+            HttpTransport::new_with_root_certificates(
+                &self.target,
+                Duration::from_secs(300),
+                Duration::from_secs(30),
+                limit,
+                &self.root_certificates,
+            )
+        }
         .map_err(failed)?;
         let server = self.server.clone();
         unless_cancelled(cancel, async move {

@@ -61,6 +61,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
         }
         match shape.operation {
             OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
+                if projected.get(insert.table.as_ref()) == Some(&false) {
+                    return Err(StorageWriteError::Unsupported(shape.ordinal));
+                }
                 let insert = insert
                     .into_literal_values()
                     .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
@@ -973,6 +976,7 @@ impl HeldMarker<'_> {
             });
         }
 
+        let expected = created_expectation(projected, source, creation);
         projected.insert(source.clone(), ProjectedName::Vacant);
         projected.insert(destination.clone(), binding);
         if let Some(columns) = projected.columns.remove(source) {
@@ -989,7 +993,7 @@ impl HeldMarker<'_> {
             targets: vec![
                 ExpectedStorageTarget {
                     name: source.clone(),
-                    expected: created_expectation(projected, source, creation),
+                    expected,
                 },
                 ExpectedStorageTarget {
                     name: destination.clone(),
@@ -1744,6 +1748,13 @@ mod static_execution_tests {
         let missing = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
                        ALTER TABLE t ADD COLUMN y UInt16; INSERT INTO t VALUES (1)";
         assert!(ensure_static_storage_execution(missing, "events", "history").is_err());
+    }
+
+    #[test]
+    fn projected_vacant_literal_writes_are_rejected() {
+        let script = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                      DROP TABLE t; INSERT INTO t VALUES (1)";
+        assert!(ensure_static_storage_execution(script, "events", "history").is_err());
     }
 
     #[test]

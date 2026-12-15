@@ -22,7 +22,7 @@ struct CteState {
     awaiting_cte: bool,
     name: Option<String>,
     seen_as: bool,
-    definition: Option<(String, usize)>,
+    definitions: Vec<(String, usize)>,
     scopes: Vec<HashSet<String>>,
 }
 
@@ -57,7 +57,7 @@ impl CteState {
         if self.with_list && !self.awaiting_cte && is_keyword(sql, token, "SELECT") {
             self.with_list = false;
         }
-        if self.with_list && &sql[token.range.clone()] == "," && self.definition.is_none() {
+        if self.with_list && &sql[token.range.clone()] == "," && self.definitions.is_empty() {
             self.awaiting_cte = true;
             self.name = None;
             self.seen_as = false;
@@ -66,8 +66,9 @@ impl CteState {
     }
 
     fn open(&mut self) -> Option<()> {
-        if self.with_list && self.seen_as && self.definition.is_none() {
-            self.definition = Some((self.name.take()?, self.scopes.len() - 1));
+        if self.with_list && self.seen_as {
+            self.definitions
+                .push((self.name.take()?, self.scopes.len() - 1));
             self.seen_as = false;
         }
         self.scopes.push(HashSet::new());
@@ -77,11 +78,11 @@ impl CteState {
     fn close(&mut self) -> Option<()> {
         self.scopes.pop()?;
         if self
-            .definition
-            .as_ref()
+            .definitions
+            .last()
             .is_some_and(|(_, depth)| depth + 1 == self.scopes.len())
         {
-            let (name, depth) = self.definition.take()?;
+            let (name, depth) = self.definitions.pop()?;
             self.scopes.get_mut(depth)?.insert(name);
             self.with_list = true;
             self.awaiting_cte = false;
@@ -367,6 +368,14 @@ mod tests {
             (
                 "WITH c AS (SELECT 1), d AS (SELECT * FROM c) SELECT * FROM d",
                 Vec::new(),
+            ),
+            (
+                "WITH c AS (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM c",
+                Vec::new(),
+            ),
+            (
+                "WITH c AS (WITH d AS (SELECT id FROM source) SELECT * FROM d) SELECT * FROM c",
+                vec!["source".to_owned()],
             ),
             (
                 "WITH c AS (SELECT id FROM source) SELECT id FROM c",

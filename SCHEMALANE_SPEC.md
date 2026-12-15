@@ -69,16 +69,15 @@ Schemalane CLI namespace:
 connector supplies the `tls-server-end-point` binding when TLS is active and the
 certificate supports it.
 
-ClickHouse URLs use `clickhouse+https://[user[:password]@]host[:port]/database`
-or `clickhouse+http://…`. The database path selects the target and fixes the current
+ClickHouse URLs use `clickhouse+https://[user[:password]@]host[:port]/database`.
+The database path selects the target and fixes the current
 database for every statement. ClickHouse SQL cannot override query settings
 or select a profile. HTTPS verifies the certificate and host name with the
-system trust store. Plain HTTP only accepts literal `127.0.0.1` or `[::1]` and
-requires a credential-free URL. Credentials on plaintext loopback are rejected
-before connecting; credentialed targets require verified HTTPS. Plain HTTP
-connects directly to the literal address without DNS or a proxy. Every other
-host requires verified HTTPS.
-When the URL has no port, HTTPS uses 8443 and HTTP uses 8123.
+system trust store. Plain HTTP is rejected before connecting. Every target,
+including loopback, requires verified HTTPS. Additional trusted roots may be
+configured explicitly for isolated fixtures; they extend trust without disabling
+certificate or hostname verification.
+When the URL has no port, HTTPS uses 8443.
 Take the expected server UUID from deployment configuration established through
 a trusted administrative connection. Keep the same UUID across retries and
 runners for the target database. Schemalane never learns a new UUID from the

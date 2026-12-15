@@ -1,8 +1,5 @@
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::NonZeroU16;
-
 use percent_encoding::percent_decode_str;
+use std::fmt;
 use url::Url;
 
 /// A validated `ClickHouse` HTTP target with authentication kept outside the endpoint.
@@ -17,15 +14,13 @@ pub struct ClickHouseTarget {
 pub enum ClickHouseEndpoint {
     /// A credential-free HTTPS URL whose host and certificate must be verified.
     Https(Url),
-    /// The literal loopback socket to dial directly without DNS or a proxy.
-    HttpLoopback(SocketAddr),
 }
 
 /// A `ClickHouse` URL rejected before any connection attempt.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum ClickHouseTargetError {
-    /// An exact `clickhouse+http` or `clickhouse+https` scheme was required.
-    #[error("expected a clickhouse+http or clickhouse+https URL")]
+    /// An exact `clickhouse+https` scheme was required.
+    #[error("expected a clickhouse+https URL")]
     InvalidScheme,
     /// A raw character or URL component was forbidden.
     #[error("ClickHouse URL contains a forbidden character or component")]
@@ -33,14 +28,6 @@ pub enum ClickHouseTargetError {
     /// The URL lacked a valid host or specified an invalid port.
     #[error("invalid ClickHouse host or port")]
     InvalidAuthority,
-    /// Plaintext is restricted to the two exact loopback literals.
-    #[error("plaintext ClickHouse requires 127.0.0.1 or [::1]")]
-    PlaintextRequiresLoopback,
-    /// Reusable credentials require an authenticated TLS channel.
-    #[error(
-        "plaintext ClickHouse does not accept credentials; use HTTPS or a credential-free local target"
-    )]
-    PlaintextCredentials,
     /// The URL did not name one valid database path segment.
     #[error("expected a single ClickHouse database name")]
     InvalidDatabase,
@@ -55,11 +42,7 @@ pub enum ClickHouseTargetError {
 impl ClickHouseTarget {
     /// Parse and validate a `ClickHouse` URL before creating a transport.
     pub fn parse(input: &str) -> Result<Self, ClickHouseTargetError> {
-        let (https, remainder) = if let Some(rest) = input.strip_prefix("clickhouse+https://") {
-            (true, rest)
-        } else if let Some(rest) = input.strip_prefix("clickhouse+http://") {
-            (false, rest)
-        } else {
+        let Some(remainder) = input.strip_prefix("clickhouse+https://") else {
             return Err(ClickHouseTargetError::InvalidScheme);
         };
         if remainder.contains(['?', '#', '\\'])
@@ -88,14 +71,7 @@ impl ClickHouseTarget {
         if authority.is_empty() || authority.ends_with(':') {
             return Err(ClickHouseTargetError::InvalidAuthority);
         }
-        let endpoint = if https {
-            ClickHouseEndpoint::Https(https_endpoint(authority)?)
-        } else {
-            ClickHouseEndpoint::HttpLoopback(plaintext_loopback(authority)?)
-        };
-        if !https && auth.is_some() {
-            return Err(ClickHouseTargetError::PlaintextCredentials);
-        }
+        let endpoint = ClickHouseEndpoint::Https(https_endpoint(authority)?);
 
         Ok(Self {
             endpoint,
@@ -104,7 +80,7 @@ impl ClickHouseTarget {
         })
     }
 
-    /// Return the credential-free HTTPS endpoint or direct plaintext socket.
+    /// Return the credential-free HTTPS endpoint.
     pub fn endpoint(&self) -> &ClickHouseEndpoint {
         &self.endpoint
     }
@@ -139,30 +115,6 @@ fn https_endpoint(authority: &str) -> Result<Url, ClickHouseTargetError> {
             .map_err(|()| ClickHouseTargetError::InvalidAuthority)?;
     }
     Ok(endpoint)
-}
-
-fn plaintext_loopback(authority: &str) -> Result<SocketAddr, ClickHouseTargetError> {
-    let (ip, suffix) = if let Some(suffix) = authority.strip_prefix("127.0.0.1") {
-        (IpAddr::V4(Ipv4Addr::LOCALHOST), suffix)
-    } else if let Some(suffix) = authority.strip_prefix("[::1]") {
-        (IpAddr::V6(Ipv6Addr::LOCALHOST), suffix)
-    } else {
-        return Err(ClickHouseTargetError::PlaintextRequiresLoopback);
-    };
-    let port = if suffix.is_empty() {
-        8123
-    } else {
-        let port = suffix
-            .strip_prefix(':')
-            .ok_or(ClickHouseTargetError::PlaintextRequiresLoopback)?;
-        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(ClickHouseTargetError::InvalidAuthority);
-        }
-        port.parse::<NonZeroU16>()
-            .map_err(|_| ClickHouseTargetError::InvalidAuthority)?
-            .get()
-    };
-    Ok(SocketAddr::new(ip, port))
 }
 
 fn parse_auth(userinfo: &str) -> Result<(String, String), ClickHouseTargetError> {
@@ -201,8 +153,6 @@ fn decode(input: &str) -> Result<String, ClickHouseTargetError> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use super::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
 
     #[test]
@@ -211,9 +161,7 @@ mod tests {
             "clickhouse+https://my%40user:secret%3A%252F@warehouse.example/analytics%20db",
         )
         .unwrap();
-        let ClickHouseEndpoint::Https(endpoint) = target.endpoint() else {
-            panic!("expected HTTPS");
-        };
+        let ClickHouseEndpoint::Https(endpoint) = target.endpoint();
         assert_eq!(endpoint.as_str(), "https://warehouse.example:8443/");
         assert_eq!(target.database(), "analytics db");
         assert_eq!(target.auth.as_ref().unwrap().0, "my@user");
@@ -222,13 +170,12 @@ mod tests {
         assert!(!debug.contains("my@user"));
         assert!(!debug.contains("secret"));
 
-        let target = ClickHouseTarget::parse("clickhouse+http://127.0.0.1/db").unwrap();
-        assert!(target.auth.is_none());
-        for userinfo in ["reader", "reader:secret"] {
-            assert_redacted_error(
-                &format!("clickhouse+http://{userinfo}@127.0.0.1/db"),
-                ClickHouseTargetError::PlaintextCredentials,
-            );
+        for input in [
+            "clickhouse+http://127.0.0.1/db",
+            "clickhouse+http://reader@127.0.0.1/db",
+            "clickhouse+http://reader:secret@127.0.0.1/db",
+        ] {
+            assert_redacted_error(input, ClickHouseTargetError::InvalidScheme);
         }
     }
 
@@ -246,32 +193,14 @@ mod tests {
             ("clickhouse+https://[::1]:9443/db", "https://[::1]:9443/"),
         ] {
             let target = ClickHouseTarget::parse(input).unwrap();
-            let ClickHouseEndpoint::Https(endpoint) = target.endpoint() else {
-                panic!("expected HTTPS");
-            };
+            let ClickHouseEndpoint::Https(endpoint) = target.endpoint();
             assert_eq!(endpoint.as_str(), expected);
             assert!(target.auth.is_none());
         }
     }
 
     #[test]
-    fn returns_direct_loopback_sockets_with_default_and_explicit_ports() {
-        for (input, expected) in [
-            ("clickhouse+http://127.0.0.1/db", "127.0.0.1:8123"),
-            ("clickhouse+http://127.0.0.1:80/db", "127.0.0.1:80"),
-            ("clickhouse+http://[::1]/db", "[::1]:8123"),
-            ("clickhouse+http://[::1]:80/db", "[::1]:80"),
-        ] {
-            let target = ClickHouseTarget::parse(input).unwrap();
-            let ClickHouseEndpoint::HttpLoopback(address) = target.endpoint() else {
-                panic!("expected direct socket");
-            };
-            assert_eq!(*address, expected.parse::<SocketAddr>().unwrap());
-        }
-    }
-
-    #[test]
-    fn refuses_plaintext_outside_exact_loopback_literals() {
+    fn refuses_every_plaintext_target() {
         for host in [
             "localhost",
             "warehouse.example",
@@ -285,7 +214,7 @@ mod tests {
             "[::ffff:127.0.0.1]",
         ] {
             let input = format!("clickhouse+http://reader:secret@{host}/db");
-            assert_redacted_error(&input, ClickHouseTargetError::PlaintextRequiresLoopback);
+            assert_redacted_error(&input, ClickHouseTargetError::InvalidScheme);
         }
     }
 
@@ -334,7 +263,7 @@ mod tests {
     fn refuses_invalid_plaintext_ports() {
         for host in ["127.0.0.1:0", "127.0.0.1:65536", "[::1]:+80", "[::1]:"] {
             let input = format!("clickhouse+http://reader:secret@{host}/db");
-            assert_redacted_error(&input, ClickHouseTargetError::InvalidAuthority);
+            assert_redacted_error(&input, ClickHouseTargetError::InvalidScheme);
         }
     }
 
