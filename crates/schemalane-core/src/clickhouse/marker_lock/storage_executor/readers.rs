@@ -69,7 +69,22 @@ impl HeldMarker<'_> {
         .await
     }
 
-    async fn preflight_named_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
+    /// A dictionary source is already decoded into its table name: the name is a
+    /// table, never a `database.table` function argument.
+    async fn preflight_dictionary_source_grant(
+        &mut self,
+        table: String,
+    ) -> Result<(), SchemalaneError> {
+        let database = self.bound.database().to_owned();
+        self.preflight_select_grant(&ReadSource {
+            database: Some(database),
+            table,
+        })
+        .await
+    }
+
+    /// A `joinGet` argument is text the server resolves: split it like the server does.
+    async fn preflight_join_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
         let table = local_table_name(name, &database).ok_or_else(unsupported)?;
         self.preflight_select_grant(&ReadSource {
@@ -100,7 +115,7 @@ impl HeldMarker<'_> {
             if !self.dictionary_source_is_allowed(&source) {
                 return Err(unsupported());
             }
-            return self.preflight_named_grant(&source.table).await;
+            return self.preflight_dictionary_source_grant(source.table).await;
         }
         let mut work = read_qualified_sources(sql, &database, history).ok_or_else(unsupported)?;
         let mut dictionary_work = read_dictionary_functions(sql).ok_or_else(unsupported)?;
@@ -157,11 +172,11 @@ impl HeldMarker<'_> {
             }
             let source = read_catalog_dictionary_source(&object.definition, &database, history)
                 .ok_or_else(unsupported)?;
-            self.preflight_named_grant(&source.table).await?;
+            self.preflight_dictionary_source_grant(source.table).await?;
         }
         let mut joins = BTreeSet::new();
         while let Some(name) = join_work.pop() {
-            self.preflight_named_grant(&name).await?;
+            self.preflight_join_grant(&name).await?;
             joins.insert(name);
         }
         Ok(())
