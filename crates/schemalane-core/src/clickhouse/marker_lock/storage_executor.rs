@@ -353,9 +353,9 @@ fn static_read_name_is_planned(
                     matches!(
                         projected.get(name.as_str()),
                         Some(ProjectedName::Created {
-                            kind: ObjectKind::Table(engine),
+                            kind: ObjectKind::Table(_),
                             ..
-                        }) if *engine != "Memory"
+                        })
                     )
                 })
             {
@@ -431,9 +431,9 @@ fn static_object_reads_are_planned(
         !matches!(
             projected.get(name.as_str()),
             Some(ProjectedName::Created {
-                kind: ObjectKind::Table(engine),
+                kind: ObjectKind::Table(_),
                 ..
-            }) if *engine != "Memory"
+            })
         )
     }) {
         return false;

@@ -95,6 +95,7 @@ impl HeldMarker<'_> {
         history: &str,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
+        self.check_user_functions(sql, false, 0).await?;
         if let Some(source) = read_dictionary_source(sql, &database, history) {
             return self.preflight_named_grant(&source.table).await;
         }
@@ -274,7 +275,7 @@ impl HeldMarker<'_> {
             .bound
             .prepare_checked(RequestClass::Control, ordinal)
             .map_err(failed)?
-            .send("SELECT name, toString(origin) AS origin FROM system.functions WHERE origin != 'System' FORMAT JSON")
+            .send("SELECT name, toString(origin) AS origin FROM system.functions WHERE origin != 'System' UNION ALL SELECT name, 'TableFunction' AS origin FROM system.table_functions FORMAT JSON")
             .await
             .map_err(failed)?;
         let functions = response

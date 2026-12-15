@@ -1324,6 +1324,35 @@ fn clickhouse_guarded_objects_follow_rename_and_exchange() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_memory_materialized_view_matches_up_and_fresh() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__memory_mv.sql",
+        "CREATE TABLE mem (id UInt64) ENGINE = Memory;",
+    )?;
+    fixture.write(
+        "V5__memory_mv.sql",
+        "CREATE MATERIALIZED VIEW mv TO mem AS SELECT 1 AS id;",
+    )?;
+    fixture.write(
+        "V6__memory_mv.sql",
+        "CREATE TABLE read_dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO read_dest SELECT id FROM mv;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 6);
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        6
+    );
+    assert_eq!(fixture.sql("SELECT count() FROM read_dest")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_guarded_generic_tables_follow_moves() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
@@ -2534,6 +2563,60 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT value FROM redacted_dest")?, "43");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_cluster_table_functions_are_rejected_from_registry() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    for (function, arguments) in [
+        ("urlCluster", "'cluster', 'https://example.com'"),
+        ("hdfsCluster", "'cluster', 'hdfs://example.com'"),
+        (
+            "azureBlobStorageCluster",
+            "'cluster', 'account', 'container', 'path'",
+        ),
+    ] {
+        fixture.write(
+            "V4__cluster_function.sql",
+            &format!(
+                "CREATE TABLE candidates (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                 CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                 INSERT INTO dest SELECT in(id, {function}({arguments})) FROM candidates;"
+            ),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("up accepted a remote cluster table function");
+        assert_eq!(fixture.sql("EXISTS TABLE dest")?, "0", "{function}");
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a remote cluster table function");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{function}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    fixture.write(
+        "V4__cluster_function.sql",
+        "CREATE TABLE candidates (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO candidates VALUES (1); \
+         CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO dest SELECT in(id, toUInt64(1)) FROM candidates;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        4
+    );
+    assert_eq!(fixture.sql("SELECT id FROM dest")?, "1");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
