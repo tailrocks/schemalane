@@ -734,6 +734,97 @@ fn clickhouse_stored_column_expressions_are_rejected() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE TABLE invalid_source (installed_rank Int32, value UInt64, version Nullable(String), \
+         description String, type String, script String, checksum Nullable(Int32), \
+         installed_by String, installed_on DateTime64(3), execution_time Int32, success Bool) \
+         ENGINE = MergeTree ORDER BY installed_rank",
+    )?;
+    fixture
+        .sql("INSERT INTO invalid_source VALUES (1, 43, NULL, '', '', '', '', '', 0, 0, true)")?;
+    fixture.sql(
+        "CREATE DICTIONARY bad_dictionary (installed_rank Int32, value UInt64) PRIMARY KEY installed_rank \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(
+        "CREATE TABLE dictionary_source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO dictionary_source VALUES (42, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY safe_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'dictionary_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql("CREATE TABLE safe_join (id UInt64, value UInt64) ENGINE = Join(ANY, LEFT, id)")?;
+    fixture.sql("INSERT INTO safe_join VALUES (42, 43)")?;
+    fixture.write(
+        "V4__quoted_read.sql",
+        "CREATE TABLE quoted_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO quoted_dest SELECT `dictGet`('bad_dictionary', 'value', 1);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("quoted dictGet bypassed source validation");
+    fixture.write(
+        "V4__quoted_read.sql",
+        "CREATE TABLE quoted_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO quoted_dest SELECT `dictGet`('safe_dictionary', 'value', 42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.write(
+        "V5__quoted_join_view.sql",
+        "CREATE VIEW quoted_join_view AS \
+         SELECT `joinGet`('safe_join', 'value', toUInt64(42)) AS value;",
+    )?;
+    fixture.write(
+        "V6__quoted_join_read.sql",
+        "INSERT INTO quoted_dest SELECT value FROM quoted_join_view;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 2);
+    fixture.sql("CREATE TABLE quoted_mv_dest (value UInt64) ENGINE = MergeTree ORDER BY value")?;
+    fixture.write(
+        "V7__quoted_mv.sql",
+        "CREATE MATERIALIZED VIEW quoted_mv TO quoted_mv_dest AS \
+         SELECT `dictGet`('safe_dictionary', 'value', 42) AS value FROM events;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.write("V8__quoted_trigger.sql", "INSERT INTO events VALUES (42);")?;
+    let applied = runtime.block_on(fixture.migrator()?.up(&cancel));
+    let history = fixture.sql("SELECT version, success FROM flyway_schema_history")?;
+    assert_eq!(applied.map_err(|error| format!("{error}: {history}"))?, 1);
+    fixture.sql("CREATE TABLE alter_events (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO alter_events VALUES (42)")?;
+    fixture.write(
+        "V9__quoted_alter.sql",
+        "ALTER TABLE alter_events DELETE WHERE id = `joinGet`('outside.secret_join', 'value', 42);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("quoted joinGet bypassed source validation");
+    fixture.write(
+        "V9__quoted_alter.sql",
+        "ALTER TABLE alter_events DELETE WHERE id + 1 = `dictGet`('safe_dictionary', 'value', 42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(
+        fixture.sql("SELECT value FROM quoted_dest ORDER BY value")?,
+        "43\n43"
+    );
+    assert_eq!(fixture.sql("SELECT value FROM quoted_mv_dest")?, "43");
+    assert_eq!(fixture.sql("SELECT count() FROM alter_events")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_join_get_reads_resolve_local_tables() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

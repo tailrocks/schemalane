@@ -1,7 +1,7 @@
 use super::read_argument;
 use crate::clickhouse::{
     scanner::{Scanner, Token, TokenKind},
-    sql_name::is_symbol,
+    sql_name::{catalog_identifier, identifier, is_symbol},
 };
 
 pub(in crate::clickhouse) fn read_join_functions(sql: &str) -> Option<Vec<String>> {
@@ -16,7 +16,18 @@ fn read_join_functions_with(sql: &str, catalog: bool) -> Option<Vec<String>> {
     let mut lexer = Scanner::new(sql);
     let mut names = Vec::new();
     while let Some(token) = lexer.next_token().ok()? {
-        if token.kind != TokenKind::Word || !is_join_function(&sql[token.range.clone()]) {
+        if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            continue;
+        }
+        let function = if catalog {
+            catalog_identifier(sql, &token)
+        } else {
+            identifier(sql, &token)
+        };
+        let Ok(function) = function else {
+            continue;
+        };
+        if !is_join_function(&function) {
             continue;
         }
         let mut lookahead = lexer.clone();
@@ -51,10 +62,15 @@ mod tests {
                    joinGetOrNull('other_join', 'value', id), \
                    joinGetCustom('user_function', 'value', id), \
                    joinGetUInt64('typed_user_function', 'value', id), \
-                   `joinGet`('quoted_user_function', 'value', id)";
+                   `joinGet`('quoted_join', 'value', id), \
+                   `joinGetCustom`('ignored_user_function', 'value', id)";
         assert_eq!(
             read_join_functions(sql),
-            Some(vec!["safe_join".to_owned(), "other_join".to_owned()])
+            Some(vec![
+                "safe_join".to_owned(),
+                "other_join".to_owned(),
+                "quoted_join".to_owned()
+            ])
         );
         assert_eq!(
             read_catalog_join_functions(

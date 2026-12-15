@@ -15,7 +15,18 @@ fn read_dictionary_functions_with(sql: &str, catalog: bool) -> Option<Vec<String
     let mut lexer = Scanner::new(sql);
     let mut names = Vec::new();
     while let Some(token) = lexer.next_token().ok()? {
-        if token.kind != TokenKind::Word || !is_dictionary_function(&sql[token.range.clone()]) {
+        if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            continue;
+        }
+        let function = if catalog {
+            catalog_identifier(sql, &token)
+        } else {
+            identifier(sql, &token)
+        };
+        let Ok(function) = function else {
+            continue;
+        };
+        if !is_dictionary_function(&function) {
             continue;
         }
         let mut lookahead = lexer.clone();
@@ -219,7 +230,8 @@ mod tests {
                    dictGetRoot('sixth', id), \
                    dictHasCustom('user_membership', id), \
                    dictGetCustom('user_function', 'value', id), \
-                   `dictGet`('quoted_user_function', 'value', id)";
+                   `dictGet`('quoted_dictionary', 'value', id), \
+                   `dictGetCustom`('ignored_user_function', 'value', id)";
         assert_eq!(
             read_dictionary_functions(sql),
             Some(vec![
@@ -228,7 +240,8 @@ mod tests {
                 "third".to_owned(),
                 "fourth".to_owned(),
                 "fifth".to_owned(),
-                "sixth".to_owned()
+                "sixth".to_owned(),
+                "quoted_dictionary".to_owned()
             ])
         );
         assert_eq!(
