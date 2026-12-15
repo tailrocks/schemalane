@@ -18,7 +18,7 @@ use super::{
 };
 use crate::CancelToken;
 use crate::clickhouse::{
-    alter_policy::{LocalAlter, TableComment},
+    alter_policy::{ColumnChange, LocalAlter, TableComment},
     create_policy::PlainCreate,
     drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
@@ -59,11 +59,30 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
         {
             return Err(StorageWriteError::Unsupported(shape.ordinal));
         }
+        let vacant_target = match &shape.operation {
+            OperationShape::Insert(insert) => projected.get(insert.table.as_ref()) == Some(&false),
+            OperationShape::Alter(alter) => projected.get(alter.table.as_ref()) == Some(&false),
+            OperationShape::Comment(comment) => {
+                projected.get(comment.table.as_ref()) == Some(&false)
+            }
+            OperationShape::Drop(syntax)
+                if matches!(
+                    syntax.operation,
+                    DropOperation::Table | DropOperation::TruncateTable
+                ) && !syntax.if_exists =>
+            {
+                syntax
+                    .targets
+                    .iter()
+                    .any(|name| projected.get(name.as_ref()) == Some(&false))
+            }
+            _ => false,
+        };
+        if vacant_target {
+            return Err(StorageWriteError::Unsupported(shape.ordinal));
+        }
         match shape.operation {
             OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
-                if projected.get(insert.table.as_ref()) == Some(&false) {
-                    return Err(StorageWriteError::Unsupported(shape.ordinal));
-                }
                 let insert = insert
                     .into_literal_values()
                     .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
@@ -293,6 +312,7 @@ enum ProjectedName {
 struct Projection<'sql> {
     names: HashMap<Cow<'sql, str>, ProjectedName>,
     columns: HashMap<Cow<'sql, str>, Vec<LiveHistoryColumn>>,
+    orders: HashMap<Cow<'sql, str>, PlainStorageOrder>,
 }
 
 impl<'sql> std::ops::Deref for Projection<'sql> {
@@ -317,6 +337,7 @@ fn created_expectation(projected: &Projection<'_>, name: &str, ordinal: u32) -> 
             TargetExpectation::CreatedSchema {
                 ordinal,
                 columns: columns.clone(),
+                order: projected.orders.get(name).cloned(),
             }
         })
 }
@@ -328,6 +349,7 @@ enum TargetExpectation {
     CreatedSchema {
         ordinal: u32,
         columns: Vec<LiveHistoryColumn>,
+        order: Option<PlainStorageOrder>,
     },
 }
 
@@ -380,7 +402,11 @@ impl TargetExpectation {
                                 && actual.order == expected.order))
                     })
             }
-            Self::CreatedSchema { ordinal, columns } => observed
+            Self::CreatedSchema {
+                ordinal,
+                columns,
+                order,
+            } => observed
                 .zip(created.get(ordinal))
                 .is_some_and(|(actual, expected)| {
                     actual.uuid == expected.uuid
@@ -390,7 +416,7 @@ impl TargetExpectation {
                                 | StoragePrivilege::Truncate
                                 | StoragePrivilege::Alter
                         ) || (columns_match(&actual.columns, columns)
-                            && actual.order == expected.order))
+                            && actual.order.as_ref() == order.as_ref().or(expected.order.as_ref())))
                 }),
         }
     }
@@ -617,6 +643,12 @@ impl HeldMarker<'_> {
                     name: table.into_owned(),
                 });
             }
+            if let ColumnChange::Rename { from, to } = &change
+                && let Some(PlainStorageOrder::Column(key)) = projected.orders.get_mut(&table)
+                && key == from
+            {
+                key.clone_from(to);
+            }
             projected.columns.insert(table, columns);
         }
         Ok(statement)
@@ -803,6 +835,9 @@ impl HeldMarker<'_> {
         projected
             .columns
             .insert(create.table.clone(), create.live_columns());
+        projected
+            .orders
+            .insert(create.table.clone(), create.storage_order());
         projected.insert(
             create.table.clone(),
             ProjectedName::Created {
@@ -982,6 +1017,9 @@ impl HeldMarker<'_> {
         if let Some(columns) = projected.columns.remove(source) {
             projected.columns.insert(destination.clone(), columns);
         }
+        if let Some(order) = projected.orders.remove(source) {
+            projected.orders.insert(destination.clone(), order);
+        }
         let database = backquoted(self.bound.database());
         Ok(StorageWrite {
             ordinal,
@@ -1093,6 +1131,7 @@ impl HeldMarker<'_> {
                     TargetExpectation::CreatedSchema {
                         ordinal: creation,
                         columns: columns.clone(),
+                        order: projected.orders.get(&insert.table).cloned(),
                     }
                 } else {
                     insert
@@ -1176,6 +1215,7 @@ impl HeldMarker<'_> {
             }
             projected.insert(name.clone(), ProjectedName::Vacant);
             projected.columns.remove(&name);
+            projected.orders.remove(&name);
             targets.push(ExpectedStorageTarget { name, expected });
         }
         let database = backquoted(self.bound.database());
@@ -1679,6 +1719,53 @@ pub(in crate::clickhouse) enum StorageWriteError {
 }
 
 #[cfg(test)]
+mod projection_tests {
+    use std::collections::HashMap;
+
+    use super::{ProjectedName, Projection, StorageTargetEvidence, created_expectation};
+    use crate::clickhouse::{
+        bootstrap::ProtocolUuid, history_definition::LiveHistoryColumn,
+        literal_insert_layout::PlainStorageOrder, transport::StoragePrivilege,
+    };
+
+    #[test]
+    fn created_schema_expectation_uses_the_projected_sorting_key() {
+        let uuid = ProtocolUuid::parse("851b95f7-4867-40fc-8108-f8960f468233").unwrap();
+        let original = StorageTargetEvidence {
+            uuid: uuid.clone(),
+            engine: "MergeTree".into(),
+            columns: vec![LiveHistoryColumn::new("x".into(), "UInt8".into())],
+            order: Some(PlainStorageOrder::Column("x".into())),
+        };
+        let observed = StorageTargetEvidence {
+            uuid,
+            engine: "MergeTree".into(),
+            columns: vec![LiveHistoryColumn::new("y".into(), "UInt8".into())],
+            order: Some(PlainStorageOrder::Column("y".into())),
+        };
+        let mut created = HashMap::new();
+        created.insert(1, original);
+        let mut projected = Projection::default();
+        projected.insert(
+            "t".into(),
+            ProjectedName::Created {
+                index: 0,
+                ordinal: 1,
+            },
+        );
+        projected.columns.insert(
+            "t".into(),
+            vec![LiveHistoryColumn::new("y".into(), "UInt8".into())],
+        );
+        projected
+            .orders
+            .insert("t".into(), PlainStorageOrder::Column("y".into()));
+        let expected = created_expectation(&projected, "t", 1);
+        assert!(expected.matches(Some(&observed), &created, StoragePrivilege::Insert));
+    }
+}
+
+#[cfg(test)]
 mod static_execution_tests {
     use super::ensure_static_storage_execution;
 
@@ -1751,10 +1838,30 @@ mod static_execution_tests {
     }
 
     #[test]
-    fn projected_vacant_literal_writes_are_rejected() {
-        let script = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
-                      DROP TABLE t; INSERT INTO t VALUES (1)";
-        assert!(ensure_static_storage_execution(script, "events", "history").is_err());
+    fn projected_vacant_writes_are_rejected_for_every_statement_variant() {
+        for write in [
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t SELECT 1",
+            "ALTER TABLE t ADD COLUMN y UInt16",
+            "ALTER TABLE t MODIFY COMMENT 'changed'",
+            "TRUNCATE TABLE t",
+            "DROP TABLE t",
+        ] {
+            let script = format!(
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; DROP TABLE t; {write}"
+            );
+            let rejected = ensure_static_storage_execution(&script, "events", "history");
+            assert!(rejected.is_err(), "{write}: {rejected:?}");
+        }
+        assert!(
+            ensure_static_storage_execution(
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                 DROP TABLE t; DROP TABLE IF EXISTS t",
+                "events",
+                "history"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

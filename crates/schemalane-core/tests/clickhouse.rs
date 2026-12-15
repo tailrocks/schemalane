@@ -179,8 +179,13 @@ fn clickhouse_cancellation_interrupts_bootstrap() -> Result {
                 tokio::time::timeout(Duration::from_secs(2), socket.read(&mut input)).await?;
             assert!(
                 matches!(&closed, Ok(0))
-                    || closed
-                        .is_err_and(|error| { error.kind() == std::io::ErrorKind::UnexpectedEof })
+                    || closed.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        )
+                    }),
+                "cancelled socket read returned {closed:?}"
             );
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), listener.accept())
@@ -401,6 +406,30 @@ fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_generic_create_rejects_expressions_before_write() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.write(
+        "V4__stored_default.sql",
+        "CREATE TABLE stored_default (id UInt64, copied UInt64 DEFAULT 1) \
+         ENGINE = MergeTree ORDER BY id;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("generic CREATE accepted a stored DEFAULT expression");
+    assert_eq!(fixture.sql("EXISTS TABLE stored_default")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -489,6 +518,30 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    for write in [
+        "INSERT INTO vacant SELECT 1",
+        "ALTER TABLE vacant ADD COLUMN y UInt16",
+        "ALTER TABLE vacant MODIFY COMMENT 'changed'",
+        "TRUNCATE TABLE vacant",
+        "DROP TABLE vacant",
+    ] {
+        fixture.write(
+            "V4__dynamic.sql",
+            &format!(
+                "CREATE TABLE vacant (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                 DROP TABLE vacant; {write};"
+            ),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a write to a projected vacant table");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{write}");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{write}"
+        );
+    }
     Ok(())
 }
 
@@ -894,6 +947,59 @@ fn clickhouse_apply_functions_validate_udf_and_sources() -> Result {
     assert_eq!(fixture.sql("SELECT value FROM apply_dest")?, "1");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
+}
+
+fn assert_materialized_destination_expression_rejected(table: &str, declaration: &str) -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE TABLE dictionary_source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO dictionary_source VALUES (1, 1)")?;
+    fixture.sql(
+        "CREATE DICTIONARY destination_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'dictionary_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(&format!("CREATE TABLE {table} {declaration}"))?;
+    fixture.write(
+        "V4__destination_expression.sql",
+        &format!("CREATE MATERIALIZED VIEW {table}_mv TO {table} AS SELECT id FROM events;"),
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("materialized-view destination accepted a table-level expression");
+    assert_eq!(fixture.sql(&format!("EXISTS TABLE {table}_mv"))?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_materialized_destination_rejects_constraints() -> Result {
+    assert_materialized_destination_expression_rejected(
+        "constrained_dest",
+        "(id UInt64, CONSTRAINT dictionary_check CHECK \
+         dictGet('destination_dictionary', 'value', id) > 0) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_materialized_destination_rejects_projections() -> Result {
+    assert_materialized_destination_expression_rejected(
+        "projected_dest",
+        "(id UInt64, PROJECTION dictionary_projection \
+         (SELECT id, dictGet('destination_dictionary', 'value', id) AS value ORDER BY id)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
 }
 
 #[test]

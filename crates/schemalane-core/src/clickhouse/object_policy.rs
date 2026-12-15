@@ -255,7 +255,17 @@ impl ObjectChange {
         while let Some(token) = lexer.next_token().ok()? {
             if token.kind == TokenKind::Separator
                 || [
-                    "CLUSTER", "OUTFILE", "INFILE", "FUNCTION", "POPULATE", "REFRESH", "FORMAT",
+                    "CLUSTER",
+                    "OUTFILE",
+                    "INFILE",
+                    "FUNCTION",
+                    "POPULATE",
+                    "REFRESH",
+                    "FORMAT",
+                    "DEFAULT",
+                    "ALIAS",
+                    "MATERIALIZED",
+                    "EPHEMERAL",
                 ]
                 .iter()
                 .any(|word| is_keyword(sql, &token, word))
@@ -368,6 +378,28 @@ impl ObjectChange {
 #[cfg(test)]
 mod tests {
     use super::{ObjectChange, StatementFamily};
+
+    #[test]
+    fn generic_storage_create_rejects_stored_column_expressions() {
+        for expression in ["DEFAULT 1", "ALIAS id", "MATERIALIZED id", "EPHEMERAL id"] {
+            let sql = format!(
+                "CREATE TABLE stored (id UInt64, copied UInt64 {expression}) \
+                 ENGINE = MergeTree ORDER BY id"
+            );
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_none(),
+                "{expression}"
+            );
+        }
+        assert!(
+            ObjectChange::storage(
+                "CREATE TABLE stored (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "default",
+                "history"
+            )
+            .is_some()
+        );
+    }
 
     #[test]
     fn dictionary_sources_are_local_complete_and_unreserved() {

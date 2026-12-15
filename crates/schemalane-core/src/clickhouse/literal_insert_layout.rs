@@ -7,7 +7,7 @@ use super::{
     scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
 };
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum PlainStorageOrder {
     NoOrder,
     Empty,

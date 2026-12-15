@@ -58,6 +58,14 @@ impl PlainCreate<'_> {
             .collect()
     }
 
+    pub(super) fn storage_order(&self) -> PlainStorageOrder {
+        self.order
+            .as_ref()
+            .map_or(PlainStorageOrder::Empty, |column| {
+                PlainStorageOrder::Column(column.clone())
+            })
+    }
+
     pub(super) fn confirms_layout(
         &self,
         observed: &[LiveHistoryColumn],

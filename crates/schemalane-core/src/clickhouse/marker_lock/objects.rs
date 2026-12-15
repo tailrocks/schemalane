@@ -3,11 +3,13 @@ use crate::{
     SchemalaneError,
     clickhouse::{
         failed,
+        history_definition::lexemes,
         insert_policy::read_catalog_sources,
         object_policy::{
             ObjectChange, read_catalog_dictionary_functions, read_catalog_dictionary_source,
             read_catalog_join_functions, read_view_destination,
         },
+        scanner::TokenKind,
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
 };
@@ -301,6 +303,16 @@ impl HeldMarker<'_> {
                 continue;
             }
             let item = catalog.get(&name).ok_or_else(unsupported)?;
+            let definition = lexemes(&item.definition).map_err(failed)?;
+            if definition.iter().any(|(kind, text)| {
+                *kind == TokenKind::Word
+                    && matches!(
+                        text.to_ascii_uppercase().as_str(),
+                        "CONSTRAINT" | "PROJECTION"
+                    )
+            }) {
+                return Err(unsupported());
+            }
             let StorageObservation::Local { uuid, .. } = self
                 .bound
                 .observe_storage_target(&name, history, StoragePrivilege::Alter, ordinal)
