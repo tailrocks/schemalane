@@ -1111,10 +1111,20 @@ fn has_executable_input(node: &NodeEnum) -> bool {
             .is_some_and(|value| value.contains_key("Sval"))
     }
 
+    fn has_type_modifier(value: &serde_json::Value) -> bool {
+        value
+            .as_object()
+            .and_then(|map| map.get("typmods"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|typmods| !typmods.is_empty())
+    }
+
     fn walk(value: &serde_json::Value, regclass_literal: bool) -> bool {
         match value {
             serde_json::Value::Object(map) => {
-                if map.contains_key("TypeCast") || (!regclass_literal && is_unknown_literal(value))
+                if map.contains_key("TypeCast")
+                    || has_type_modifier(value)
+                    || (!regclass_literal && is_unknown_literal(value))
                 {
                     return true;
                 }
@@ -2342,6 +2352,18 @@ mod tests {
             "CREATE VIEW v AS SELECT accept_checked('{1}')",
             "CREATE FUNCTION checked() RETURNS int LANGUAGE sql RETURN accept_checked('{1}')",
             "CREATE FUNCTION checked() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT accept_checked('{1}'); END",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn type_modifiers_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE FUNCTION f(x public.checked_type(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE TABLE holder(x public.checked_type(1))",
+            "CREATE VIEW v AS SELECT '1'::public.checked_type(1)",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
         }

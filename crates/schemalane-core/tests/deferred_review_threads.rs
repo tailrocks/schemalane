@@ -478,6 +478,58 @@ fn implicit_domain_array_input_matches_plain() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn custom_type_modifier_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE TYPE public.checked_type;
+                 CREATE FUNCTION public.checked_type_in(cstring) RETURNS public.checked_type
+                 AS 'int4in' LANGUAGE internal IMMUTABLE STRICT;
+                 CREATE FUNCTION public.checked_type_out(public.checked_type) RETURNS cstring
+                 AS 'int4out' LANGUAGE internal IMMUTABLE STRICT;
+                 CREATE FUNCTION public.checked_type_typmod_in(cstring[]) RETURNS integer
+                 LANGUAGE sql IMMUTABLE AS $$
+                 SELECT 1 / (pg_catalog.to_regclass(current_schema() || '.t_idx') IS NOT NULL)::int
+                 $$;
+                 CREATE TYPE public.checked_type (
+                 INPUT = public.checked_type_in,
+                 OUTPUT = public.checked_type_out,
+                 TYPMOD_IN = public.checked_type_typmod_in,
+                 INTERNALLENGTH = 4,
+                 PASSEDBYVALUE);",
+            )
+            .await?;
+        drop(client);
+        for (schema, definition) in [
+            (
+                "type_modifier_function",
+                "CREATE FUNCTION f(x public.checked_type(1)) RETURNS int
+                 LANGUAGE sql AS 'SELECT 1'",
+            ),
+            (
+                "type_modifier_table",
+                "CREATE TABLE holder(x public.checked_type(1))",
+            ),
+            (
+                "type_modifier_view",
+                "CREATE VIEW v AS SELECT '1'::public.checked_type(1)",
+            ),
+        ] {
+            let sql = format!("CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); {definition};");
+            same_catalog_on(&pool, schema, &sql)
+                .await
+                .map_err(|error| format!("{schema}: {}", error_sources(error.as_ref())))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn parameter_default_domain_array_input_matches_plain() -> TestResult {
     let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
