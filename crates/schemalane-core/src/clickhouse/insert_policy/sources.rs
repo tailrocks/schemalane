@@ -160,6 +160,7 @@ fn read_sources_with(
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
+    let mut previous = None;
     while let Some(token) = current {
         if token.kind == TokenKind::Separator || forbidden_clause(sql, &token) {
             return None;
@@ -174,6 +175,7 @@ fn read_sources_with(
         {
             array_join = true;
             position = Position::Expression;
+            previous = Some(token);
             current = lexer.next_token().ok()?;
             continue;
         }
@@ -212,11 +214,24 @@ fn read_sources_with(
                 {
                     sources.push(table.name.into_owned());
                 }
+                previous = None;
                 current = table.tail;
                 continue;
             }
         }
+        if position == Position::Tables && is_keyword(sql, &token, "AS") {
+            let alias = lexer.next_token().ok()??;
+            if catalog {
+                catalog_identifier(sql, &alias).ok()?
+            } else {
+                identifier(sql, &alias).ok()?
+            };
+            previous = Some(alias);
+            current = lexer.next_token().ok()?;
+            continue;
+        }
         if cte.keyword(sql, &token, &lexer, catalog)? {
+            previous = Some(token);
             current = lexer.next_token().ok()?;
             continue;
         }
@@ -247,6 +262,9 @@ fn read_sources_with(
                 saw_select = true;
                 position = Position::Expression;
             }
+            _ if function_form_in(sql, &token, previous.as_ref(), &lexer)? => {
+                return None;
+            }
             _ if is_keyword(sql, &token, "IN") => {
                 // IN can read a table without a FROM clause.
                 if !is_symbol(sql, &lexer.clone().next_token().ok()??, "(") {
@@ -260,6 +278,7 @@ fn read_sources_with(
             }
             _ => {}
         }
+        previous = Some(token);
         current = lexer.next_token().ok()?;
     }
     ((saw_select || has_scalar_reads) && stack.is_empty() && position != Position::Source)
@@ -307,6 +326,36 @@ pub(in crate::clickhouse) fn read_function_calls(
         names.insert(name.into_owned());
     }
     Some(names)
+}
+
+fn function_form_in(
+    sql: &str,
+    token: &Token,
+    previous: Option<&Token>,
+    lexer: &Scanner,
+) -> Option<bool> {
+    if !is_keyword(sql, token, "IN") && !is_keyword(sql, token, "NOTIN") {
+        return Some(false);
+    }
+    if !is_symbol(sql, &lexer.clone().next_token().ok()??, "(") {
+        return Some(false);
+    }
+    Some(previous.is_none_or(|previous| {
+        if is_keyword(sql, token, "IN") && is_keyword(sql, previous, "NOT") {
+            return false;
+        }
+        match previous.kind {
+            TokenKind::Word => [
+                "SELECT", "WHERE", "PREWHERE", "HAVING", "QUALIFY", "AND", "OR", "NOT", "ON",
+                "CASE", "WHEN", "THEN", "ELSE", "AS", "BY", "UPDATE", "DELETE", "SET", "VALUES",
+            ]
+            .iter()
+            .any(|keyword| is_keyword(sql, previous, keyword)),
+            TokenKind::Number | TokenKind::StringLiteral | TokenKind::QuotedIdentifier => false,
+            TokenKind::Symbol => !matches!(&sql[previous.range.clone()], ")" | "]"),
+            TokenKind::Separator => true,
+        }
+    }))
 }
 
 fn ends_tables(sql: &str, token: &Token) -> bool {
@@ -531,6 +580,44 @@ mod tests {
                 "history"
             ),
             Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn function_form_in_table_reads_are_rejected() {
+        for sql in [
+            "SELECT in(id, lookup)",
+            "SELECT notIn(id, lookup)",
+            "SELECT in(id, outside.lookup)",
+            "ALTER TABLE changes DELETE WHERE in(id, lookup)",
+        ] {
+            assert_eq!(read_sources(sql, "default", "history"), None, "{sql}");
+        }
+        assert_eq!(
+            read_sources("SELECT 1 IN (1, 2)", "default", "history"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            read_sources("SELECT 1 NOT IN (1, 2)", "default", "history"),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn explicit_keyword_aliases_do_not_hide_later_sources() {
+        for sql in [
+            "SELECT s.secret FROM safe AS WHERE, outside.secrets AS s",
+            "SELECT s.secret FROM (SELECT id FROM safe) AS ORDER, outside.secrets AS s",
+        ] {
+            assert_eq!(read_sources(sql, "default", "history"), None, "{sql}");
+        }
+        assert_eq!(
+            read_sources(
+                "SELECT j.value FROM safe AS WHERE, joined AS j",
+                "default",
+                "history"
+            ),
+            Some(vec!["safe".to_owned(), "joined".to_owned()])
         );
     }
 

@@ -179,15 +179,14 @@ impl HeldMarker<'_> {
         history: &str,
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
-        let mut object = self.catalog_object(name).await?;
-        if object.is_none()
-            && let Some((database, table)) = name.split_once('.')
-        {
+        let object = if let Some((database, table)) = name.split_once('.') {
             if database != self.bound.database() {
                 return Err(unsupported());
             }
-            object = self.catalog_object(table).await?;
-        }
+            self.catalog_object(table).await?
+        } else {
+            self.catalog_object(name).await?
+        };
         let object = object.ok_or_else(unsupported)?;
         if object.engine != "Dictionary" {
             return Err(unsupported());
@@ -204,15 +203,14 @@ impl HeldMarker<'_> {
         name: &str,
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
-        let mut object = self.catalog_object(name).await?;
-        if object.is_none()
-            && let Some((database, table)) = name.split_once('.')
-        {
+        let object = if let Some((database, table)) = name.split_once('.') {
             if database != self.bound.database() {
                 return Err(unsupported());
             }
-            object = self.catalog_object(table).await?;
-        }
+            self.catalog_object(table).await?
+        } else {
+            self.catalog_object(name).await?
+        };
         let object = object.ok_or_else(unsupported)?;
         if object.engine != "Join" {
             return Err(unsupported());

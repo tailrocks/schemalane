@@ -542,6 +542,19 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
             "{write}"
         );
     }
+    fixture.write(
+        "V4__dynamic.sql",
+        "CREATE TABLE IF NOT EXISTS repeated (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         CREATE TABLE IF NOT EXISTS repeated (x UInt8) ENGINE = MergeTree ORDER BY x;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted a repeated guarded CREATE");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
     Ok(())
 }
 
@@ -1173,6 +1186,88 @@ fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
     assert_eq!(fixture.sql("SELECT value FROM quoted_mv_dest")?, "43");
     assert_eq!(fixture.sql("SELECT count() FROM alter_events")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_function_in_and_keyword_alias_sources_are_validated() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO outside.secrets VALUES (43)")?;
+    fixture.sql("CREATE TABLE safe (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO safe VALUES (1)")?;
+    fixture.write(
+        "V4__function_in.sql",
+        "CREATE TABLE in_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO in_dest SELECT in(1, outside.secrets);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("function-form IN bypassed table validation");
+    assert_eq!(fixture.sql("EXISTS TABLE in_dest")?, "0");
+    fixture.write(
+        "V4__function_in.sql",
+        "CREATE TABLE alias_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO alias_dest SELECT s.secret FROM safe AS WHERE, outside.secrets AS s;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("explicit keyword alias bypassed table validation");
+    assert_eq!(fixture.sql("EXISTS TABLE alias_dest")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_qualified_dictionary_wins_over_local_decoy() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(
+        "CREATE TABLE decoy_source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO decoy_source VALUES (1, 1)")?;
+    fixture.sql(
+        "CREATE DICTIONARY `outside.secret` (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'decoy_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V4__qualified_dictionary.sql",
+        "CREATE TABLE dictionary_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO dictionary_dest SELECT dictGet('outside.secret', 'value', 1);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("qualified dictionary resolved a local decoy");
+    assert_eq!(fixture.sql("EXISTS TABLE dictionary_dest")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
     Ok(())
 }
 

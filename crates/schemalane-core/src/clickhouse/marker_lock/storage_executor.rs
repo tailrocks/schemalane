@@ -123,6 +123,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                 }
             }
             OperationShape::Create(create) => {
+                if projected.get(create.table.as_ref()) == Some(&true) {
+                    return Err(StorageWriteError::Unsupported(shape.ordinal));
+                }
                 let columns = create.live_columns();
                 let table = create.table.into_owned();
                 declarations.insert(table.clone(), columns);
@@ -1835,6 +1838,33 @@ mod static_execution_tests {
         let missing = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
                        ALTER TABLE t ADD COLUMN y UInt16; INSERT INTO t VALUES (1)";
         assert!(ensure_static_storage_execution(missing, "events", "history").is_err());
+    }
+
+    #[test]
+    fn repeated_projected_creates_are_rejected_before_a_fresh_reset() {
+        for create in [
+            "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+            "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+        ] {
+            for second in [
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+            ] {
+                let script = format!("{create}; {second}");
+                let rejected = ensure_static_storage_execution(&script, "events", "history");
+                assert!(rejected.is_err(), "{script}: {rejected:?}");
+            }
+        }
+        assert!(
+            ensure_static_storage_execution(
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                 DROP TABLE t; CREATE TABLE IF NOT EXISTS t (x UInt8) \
+                 ENGINE = MergeTree ORDER BY x",
+                "events",
+                "history"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
