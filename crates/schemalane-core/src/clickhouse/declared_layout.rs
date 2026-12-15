@@ -8,7 +8,7 @@
 
 use super::{
     column_type::canonical_type,
-    history_definition::{Lexeme, LiveHistoryColumn},
+    history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     literal_insert_layout::{PlainStorageOrder, verify_declaration},
     marker_catalog::backquoted,
     scanner::{
@@ -62,10 +62,12 @@ impl Tok {
 pub(super) fn declared_layout(declaration: &str, engine: &str) -> Option<DeclaredLayout> {
     let (mut tokens, columns_end, named_engine) = read_tokens(declaration)?;
     let storage = tokens.split_off(columns_end + 1);
-    let (mut canonical, columns) = canonical_columns(&tokens)?;
-    canonical.extend(canonical_storage(storage, named_engine, engine)?);
+    let (mut canonical, columns, ttl_columns) = canonical_columns(&tokens)?;
+    let (storage, keys) = canonical_storage(storage, named_engine, engine)?;
+    canonical.extend(storage);
     let lexemes: Vec<Lexeme<'_>> = canonical.iter().map(Tok::lexeme).collect();
     let order = verify_declaration(lexemes.get(1..)?, engine, &columns)?;
+    keys.are_consistent(&columns, &ttl_columns)?;
     Some(DeclaredLayout { columns, order })
 }
 
@@ -112,12 +114,13 @@ fn read_tokens(declaration: &str) -> Option<(Vec<Tok>, usize, bool)> {
     Some((tokens, columns_end, named_engine))
 }
 
-/// `( columns )` with every column type written as the server persists it, and the
-/// columns themselves.
-fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>)> {
+/// `( columns )` with every column type written as the server persists it, the columns
+/// themselves, and the names of those with a `TTL`.
+fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>, Vec<String>)> {
     let inner = tokens.get(1..tokens.len().checked_sub(1)?)?;
     let mut canonical = vec![Tok::new(Symbol, "(")];
     let mut columns = Vec::new();
+    let mut ttl_columns = Vec::new();
     let mut level = 0usize;
     let mut start = 0;
     let mut definitions = Vec::new();
@@ -158,8 +161,12 @@ fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>
             return None;
         }
         let type_tokens = canonical_type(&lexemes)?;
+        let column_name = name.name.clone().unwrap_or_else(|| name.text.clone());
+        if clauses.iter().any(|token| token.is_word("TTL")) {
+            ttl_columns.push(column_name.clone());
+        }
         columns.push(LiveHistoryColumn::new(
-            name.name.clone().unwrap_or_else(|| name.text.clone()),
+            column_name,
             render_type(&type_tokens),
         ));
         if position > 0 {
@@ -170,7 +177,7 @@ fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>
         canonical.extend(clauses.iter().cloned());
     }
     canonical.push(Tok::new(Symbol, ")"));
-    Some((canonical, columns))
+    Some((canonical, columns, ttl_columns))
 }
 
 /// A key clause the server accepts in any order, and the place it prints it.
@@ -187,7 +194,11 @@ enum KeyClause {
 /// table without `ORDER BY` gets its primary key, or an empty `tuple()` when it has none.
 /// The server takes `SETTINGS` and `COMMENT` only after the keys, in that order, so the
 /// verifier still refuses them anywhere else.
-fn canonical_storage(mut storage: Vec<Tok>, named_engine: bool, engine: &str) -> Option<Vec<Tok>> {
+fn canonical_storage(
+    mut storage: Vec<Tok>,
+    named_engine: bool,
+    engine: &str,
+) -> Option<(Vec<Tok>, KeyColumns)> {
     if !named_engine {
         storage.splice(
             0..0,
@@ -199,7 +210,7 @@ fn canonical_storage(mut storage: Vec<Tok>, named_engine: bool, engine: &str) ->
         );
     }
     if !engine.ends_with("MergeTree") {
-        return Some(storage);
+        return Some((storage, KeyColumns::default()));
     }
     let mut head = 3;
     if storage.get(head).is_some_and(|token| token.is_symbol("("))
@@ -233,10 +244,101 @@ fn canonical_storage(mut storage: Vec<Tok>, named_engine: bool, engine: &str) ->
         clauses.push((KeyClause::Order, tokens));
     }
     clauses.sort_by_key(|(clause, _)| *clause);
+    let key = |wanted: KeyClause| {
+        clauses
+            .iter()
+            .find(|(clause, tokens)| *clause == wanted && tokens.len() == 3)
+            .map(|(_, tokens)| tokens[2].clone())
+    };
+    let keys = KeyColumns {
+        partition: key(KeyClause::Partition),
+        primary: key(KeyClause::Primary),
+        order: key(KeyClause::Order),
+        sample: key(KeyClause::Sample),
+    };
     let mut canonical = storage[..head].to_vec();
     canonical.extend(clauses.into_iter().flat_map(|(_, tokens)| tokens));
     canonical.extend(storage[end..].iter().cloned());
-    Some(canonical)
+    Some((canonical, keys))
+}
+
+/// The columns the key clauses of a `MergeTree` declaration name.
+#[derive(Default)]
+struct KeyColumns {
+    partition: Option<Tok>,
+    primary: Option<Tok>,
+    order: Option<Tok>,
+    sample: Option<Tok>,
+}
+
+/// The families the server refuses in a key, wherever they nest.
+const UNKEYABLE: &[&str] = &[
+    "Nullable",
+    "AggregateFunction",
+    "SimpleAggregateFunction",
+    "Variant",
+    "Dynamic",
+    "JSON",
+    "QBit",
+];
+
+impl KeyColumns {
+    /// The rules the server applies to the keys of a `CREATE TABLE` once the clauses parse,
+    /// each probed on 26.8.58.3: a primary key is the sorting key, a sampling expression
+    /// is in the primary key and an unsigned integer, no key column is `Nullable`, an
+    /// aggregate state or a `Variant`, `Dynamic` or `JSON` value, a partition key is not
+    /// a float, and no key column has a column `TTL`.
+    fn are_consistent(&self, columns: &[LiveHistoryColumn], ttl_columns: &[String]) -> Option<()> {
+        let column = |key: &Tok| {
+            columns
+                .iter()
+                .find(|column| identifier_is(key.lexeme(), column.name()))
+        };
+        let sorting = self.order.as_ref().map(&column);
+        let primary = match &self.primary {
+            Some(primary) => {
+                // The sorting key is a single column or empty, so the primary key must
+                // be that column.
+                let primary = column(primary)?;
+                (sorting? == Some(primary)).then_some(Some(primary))?
+            }
+            None => sorting.flatten(),
+        };
+        if let Some(sample) = &self.sample {
+            let sample = column(sample)?;
+            (primary == Some(sample)).then_some(())?;
+            matches!(
+                sample.type_name(),
+                "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Bool"
+            )
+            .then_some(())?;
+        }
+        for (key, is_partition) in [
+            (&self.order, false),
+            (&self.primary, false),
+            (&self.sample, false),
+            (&self.partition, true),
+        ] {
+            let Some(key) = key else {
+                continue;
+            };
+            let column = column(key)?;
+            if ttl_columns.iter().any(|name| name == column.name()) {
+                return None;
+            }
+            if is_partition && matches!(column.type_name(), "Float32" | "Float64" | "BFloat16") {
+                return None;
+            }
+            let words = lexemes(column.type_name()).ok()?;
+            if words
+                .iter()
+                .any(|(kind, text)| *kind == Word && UNKEYABLE.contains(text))
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
 }
 
 /// The key clause that starts `tokens` and its length in tokens.
@@ -323,6 +425,75 @@ mod tests {
             ),
             (
                 "(id UInt64) ENGINE = MergeTree ORDER BY id ORDER BY id",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                declared_layout(declaration, "MergeTree").is_some(),
+                accepted,
+                "{declaration}"
+            );
+        }
+    }
+
+    /// Each row was probed on 26.8.58.3: the server accepts the table exactly when
+    /// `accepted` says so.
+    #[test]
+    fn keys_follow_the_rules_the_server_applies() {
+        for (declaration, accepted) in [
+            (
+                "(a UInt64, b UInt64) ORDER BY a PRIMARY KEY a SAMPLE BY a",
+                true,
+            ),
+            ("(a UInt64) ORDER BY a SAMPLE BY a", true),
+            ("(a UInt8) PRIMARY KEY a SAMPLE BY a", true),
+            ("(a Bool) ORDER BY a SAMPLE BY a", true),
+            ("(a UInt64, b UInt64) ORDER BY a SAMPLE BY b", false),
+            (
+                "(a UInt64, b UInt64) ORDER BY a PRIMARY KEY a SAMPLE BY b",
+                false,
+            ),
+            ("(a UInt64) ORDER BY tuple() SAMPLE BY a", false),
+            ("(a Int64) ORDER BY a SAMPLE BY a", false),
+            ("(a UInt128) ORDER BY a SAMPLE BY a", false),
+            ("(a String) ORDER BY a SAMPLE BY a", false),
+            ("(a UInt64, b UInt64) ORDER BY a PRIMARY KEY a", true),
+            ("(a UInt64, b UInt64) ORDER BY a PRIMARY KEY b", false),
+            ("(a UInt64, b UInt64) ORDER BY tuple() PRIMARY KEY a", false),
+            ("(a UInt64, b UInt64) PRIMARY KEY a PARTITION BY b", true),
+            ("(a Nullable(UInt64)) ORDER BY a", false),
+            (
+                "(a UInt64, b Nullable(UInt64)) ORDER BY a PARTITION BY b",
+                false,
+            ),
+            ("(a UInt64, b Nullable(UInt64)) ORDER BY a", true),
+            ("(a Array(Nullable(UInt8))) ORDER BY a", false),
+            ("(a LowCardinality(Nullable(String))) ORDER BY a", false),
+            (
+                "(a AggregateFunction(sum, UInt64)) ORDER BY tuple() PARTITION BY a",
+                false,
+            ),
+            (
+                "(a UInt64, b SimpleAggregateFunction(sum, UInt64)) ORDER BY a",
+                true,
+            ),
+            ("(a SimpleAggregateFunction(sum, UInt64)) ORDER BY a", false),
+            ("(a Tuple(Variant(UInt8, String))) ORDER BY a", false),
+            ("(a Float64) ORDER BY a", true),
+            ("(a Float64) ORDER BY tuple() PARTITION BY a", false),
+            ("(a Array(Float64)) ORDER BY tuple() PARTITION BY a", true),
+            ("(a Enum8('Nullable' = 1)) ORDER BY a", true),
+            (
+                "(a UInt64, d DateTime TTL d + INTERVAL 1 DAY) ORDER BY a",
+                true,
+            ),
+            (
+                "(a UInt64, d DateTime TTL d + INTERVAL 1 DAY) ORDER BY d",
+                false,
+            ),
+            ("(a UInt64 CODEC(ZSTD(3)), d DateTime) ORDER BY a", true),
+            (
+                "(a UInt64, d DateTime TTL d + INTERVAL 1 DAY) ORDER BY a PARTITION BY d",
                 false,
             ),
         ] {

@@ -492,9 +492,20 @@ fn read_storage_settings(sql: &str, lexer: &mut Scanner<'_>) -> Option<()> {
             return None;
         }
         let value = lexer.next_token().ok()??;
-        if value.kind != TokenKind::Number || sql[value.range].parse::<u64>().is_err() {
-            return None;
-        }
+        let number = (value.kind == TokenKind::Number)
+            .then(|| sql[value.range].parse::<u64>().ok())
+            .flatten()?;
+        // The server refuses a zero granularity and a boolean setting that is not 0 or 1.
+        let admitted = if is_keyword(sql, &setting, "index_granularity") {
+            number > 0
+        } else if is_keyword(sql, &setting, "fsync_after_insert")
+            || is_keyword(sql, &setting, "fsync_part_directory")
+        {
+            number <= 1
+        } else {
+            true
+        };
+        admitted.then_some(())?;
         let Some(separator) = lexer.next_token().ok()? else {
             return Some(());
         };
@@ -685,6 +696,27 @@ mod tests {
             table.required_grants("db"),
             ["TABLE ENGINE ON Log", "CREATE TABLE ON `db`.`t`"]
         );
+    }
+
+    #[test]
+    fn storage_settings_keep_the_values_the_server_accepts() {
+        for (settings, accepted) in [
+            ("index_granularity = 4096", true),
+            ("index_granularity = 0", false),
+            ("fsync_after_insert = 1, fsync_part_directory = 0", true),
+            ("fsync_after_insert = 2", false),
+            ("fsync_part_directory = 5", false),
+            ("non_replicated_deduplication_window = 0", true),
+        ] {
+            let sql = format!(
+                "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id SETTINGS {settings}"
+            );
+            assert_eq!(
+                ObjectChange::storage(&sql, "db", "history").is_some(),
+                accepted,
+                "{settings}"
+            );
+        }
     }
 
     #[test]
