@@ -4979,6 +4979,194 @@ fn differential_cases() -> Vec<Differential> {
                 ("V5__i.sql", "INSERT INTO t VALUES (255);"),
             ],
         ),
+        // The server's key rules, each probed on 26.8.58.3.
+        differential(
+            "generic CREATE with SAMPLE BY a column outside the primary key",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a SAMPLE BY b;",
+            )],
+        ),
+        differential(
+            "generic CREATE with SAMPLE BY with an empty ORDER BY",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64) ENGINE = MergeTree ORDER BY tuple() SAMPLE BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with SAMPLE BY a signed column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a Int64) ENGINE = MergeTree ORDER BY a SAMPLE BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with SAMPLE BY a string column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a String) ENGINE = MergeTree ORDER BY a SAMPLE BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with SAMPLE BY the primary key column",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, b UInt64) ENGINE = MergeTree PRIMARY KEY a ORDER BY a SAMPLE BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with PRIMARY KEY other than the ORDER BY column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a PRIMARY KEY b;",
+            )],
+        ),
+        differential(
+            "generic CREATE with PRIMARY KEY with an empty ORDER BY",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64) ENGINE = MergeTree ORDER BY tuple() PRIMARY KEY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with Nullable ORDER BY column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a Nullable(UInt64)) ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with Nullable PARTITION BY column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, b Nullable(UInt64)) ENGINE = MergeTree ORDER BY a PARTITION BY b;",
+            )],
+        ),
+        differential(
+            "generic CREATE with Nullable column outside the keys",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, b Nullable(UInt64)) ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with aggregate state ORDER BY column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a AggregateFunction(sum, UInt64)) ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with aggregate state outside the keys",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, b SimpleAggregateFunction(sum, UInt64)) ENGINE = AggregatingMergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with floating point PARTITION BY column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a Float64) ENGINE = MergeTree ORDER BY tuple() PARTITION BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with floating point ORDER BY column",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a Float64) ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with column TTL on an ORDER BY column",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, d DateTime TTL d + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY d;",
+            )],
+        ),
+        differential(
+            "generic CREATE with column TTL outside the keys",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64, d DateTime TTL d + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "generic CREATE with index_granularity of zero",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 0;",
+            )],
+        ),
+        differential(
+            "generic CREATE with boolean setting set to 2",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64) ENGINE = MergeTree ORDER BY a SETTINGS fsync_after_insert = 2;",
+            )],
+        ),
+        differential(
+            "generic CREATE with boolean settings set to 0 and 1",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt64) ENGINE = MergeTree ORDER BY a SETTINGS fsync_after_insert = 1, fsync_part_directory = 0;",
+            )],
+        ),
+        // IS [NOT] DISTINCT FROM compares values; its FROM reads no table.
+        differential(
+            "INSERT SELECT comparing with IS NOT DISTINCT FROM",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt64, other UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__i.sql",
+                    "INSERT INTO t SELECT id, id FROM events WHERE id IS NOT DISTINCT FROM id;",
+                ),
+            ],
+        ),
+        differential(
+            "a materialized view comparing with IS DISTINCT FROM",
+            true,
+            &[
+                (
+                    "V4__src.sql",
+                    "CREATE TABLE src (id UInt64, other UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__dest.sql",
+                    "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V6__mv.sql",
+                    "CREATE MATERIALIZED VIEW mv TO dest AS \
+                     SELECT id IS DISTINCT FROM other AS id FROM src;",
+                ),
+                ("V7__i.sql", "INSERT INTO src VALUES (1, 2);"),
+            ],
+        ),
         // The server reports type aliases by their canonical names.
         differential(
             "INSERT into columns declared with type aliases",
