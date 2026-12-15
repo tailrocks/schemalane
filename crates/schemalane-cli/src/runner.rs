@@ -91,7 +91,7 @@ impl EmbeddedRunner {
 
 /// Runs the standalone CLI and exits using the specification's error code.
 pub async fn run_cli() {
-    exit_on_error(run_cli_with(std::env::args_os()).await);
+    exit_on_error(Box::pin(run_cli_with(std::env::args_os())).await);
 }
 
 fn exit_on_error(result: Result<(), SchemalaneError>) {
@@ -108,7 +108,7 @@ where
     T: Into<OsString> + Clone,
 {
     let cli = Cli::parse_from(args);
-    run_root_cli(cli).await
+    Box::pin(run_root_cli(cli)).await
 }
 
 // ── CLI argument definitions ────────────────────────────────────────────────

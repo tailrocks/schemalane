@@ -137,11 +137,9 @@ impl ObjectChange {
                 return None;
             }
             if kind == ObjectKind::Dictionary
-                && [
-                    "HOST", "PORT", "PASSWORD", "USER", "QUERY", "REPLICA", "SECURE",
-                ]
-                .iter()
-                .any(|word| is_keyword(suffix, &token, word))
+                && ["HOST", "PORT", "QUERY", "REPLICA", "SECURE"]
+                    .iter()
+                    .any(|word| is_keyword(suffix, &token, word))
             {
                 return None;
             }
@@ -389,7 +387,27 @@ mod tests {
         let source = change.source.unwrap();
         assert_eq!(source.database, "default");
         assert_eq!(source.table, "events");
+        assert!(source.user.is_none() && source.password.is_none());
+        let credentials =
+            dictionary("DB 'default' TABLE 'events' USER 'migration' PASSWORD 'secret'")
+                .unwrap()
+                .source
+                .unwrap();
+        assert_eq!(credentials.user.as_deref(), Some("migration"));
+        assert_eq!(credentials.password.as_deref(), Some("secret"));
         assert!(dictionary("TABLE events DB default").is_some());
+        let expression = "CREATE DICTIONARY events_dict (id UInt64, value UInt64 EXPRESSION dictGet('outside', 'value', 1)) \
+                          PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
+                          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())";
+        assert!(
+            ObjectChange::parse(
+                expression,
+                StatementFamily::CreateDictionary,
+                "default",
+                "history"
+            )
+            .is_none()
+        );
         for source in [
             "DB 'default' TABLE 'history'",
             "DB 'default' TABLE 'flyway_schema_history'",

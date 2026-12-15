@@ -29,6 +29,19 @@ fn has_stored_expression(default_type: &str, default_expression: &str) -> bool {
     !default_type.is_empty() || !default_expression.is_empty()
 }
 
+fn dictionary_credentials_match(
+    source: &DictionarySource,
+    migration: Option<&(String, String)>,
+) -> bool {
+    match migration {
+        Some((user, password)) => {
+            source.user.as_deref() == Some(user.as_str())
+                && source.password.as_deref() == Some(password.as_str())
+        }
+        None => source.user.is_none() && source.password.is_none(),
+    }
+}
+
 impl HeldMarker<'_> {
     pub(super) async fn check_read_sources(
         &mut self,
@@ -209,7 +222,9 @@ impl HeldMarker<'_> {
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        if source.database != database {
+        if source.database != database
+            || !dictionary_credentials_match(source, self.bound.credentials())
+        {
             return Err(unsupported());
         }
         self.check_grant(&format!(
@@ -286,7 +301,39 @@ impl HeldMarker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::has_stored_expression;
+    use super::{DictionarySource, dictionary_credentials_match, has_stored_expression};
+
+    #[test]
+    fn dictionary_credentials_follow_migration_identity() {
+        let source = |user: Option<&str>, password: Option<&str>| DictionarySource {
+            database: "default".to_owned(),
+            table: "events".to_owned(),
+            user: user.map(str::to_owned),
+            password: password.map(str::to_owned),
+        };
+        assert!(dictionary_credentials_match(&source(None, None), None));
+        assert!(!dictionary_credentials_match(
+            &source(Some("default"), None),
+            None
+        ));
+        let identity = ("migration".to_owned(), "secret".to_owned());
+        assert!(dictionary_credentials_match(
+            &source(Some("migration"), Some("secret")),
+            Some(&identity)
+        ));
+        assert!(!dictionary_credentials_match(
+            &source(None, None),
+            Some(&identity)
+        ));
+        assert!(!dictionary_credentials_match(
+            &source(Some("other"), Some("secret")),
+            Some(&identity)
+        ));
+        assert!(!dictionary_credentials_match(
+            &source(Some("migration"), Some("other")),
+            Some(&identity)
+        ));
+    }
 
     #[test]
     fn stored_expressions_are_detected() {

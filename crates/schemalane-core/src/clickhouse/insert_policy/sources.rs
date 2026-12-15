@@ -39,12 +39,13 @@ fn read_sources_with(
     history: &str,
     catalog: bool,
 ) -> Option<Vec<String>> {
-    let has_scalar_reads = if catalog {
-        !read_catalog_dictionary_functions(sql)?.is_empty()
-            || !read_catalog_join_functions(sql)?.is_empty()
-    } else {
-        !read_dictionary_functions(sql)?.is_empty() || !read_join_functions(sql)?.is_empty()
-    };
+    let has_scalar_reads = !read_function_calls(sql, catalog)?.is_empty()
+        || if catalog {
+            !read_catalog_dictionary_functions(sql)?.is_empty()
+                || !read_catalog_join_functions(sql)?.is_empty()
+        } else {
+            !read_dictionary_functions(sql)?.is_empty() || !read_join_functions(sql)?.is_empty()
+        };
     let mut lexer = Scanner::new(sql);
     let mut sources = Vec::new();
     let mut stack = Vec::new();
@@ -147,10 +148,11 @@ fn read_sources_with(
                     return None;
                 }
                 cte_scopes.pop()?;
-                if let Some((name, depth)) = cte_definition.take() {
-                    if depth + 1 != cte_scopes.len() {
-                        return None;
-                    }
+                if cte_definition
+                    .as_ref()
+                    .is_some_and(|(_, depth)| depth + 1 == cte_scopes.len())
+                {
+                    let (name, depth) = cte_definition.take()?;
                     cte_scopes.get_mut(depth)?.insert(name);
                     with_list = true;
                     awaiting_cte = false;
@@ -258,6 +260,18 @@ mod tests {
         for (sql, expected) in [
             ("WITH c AS (SELECT 1 AS x) SELECT x FROM c", Vec::new()),
             (
+                "WITH c AS (SELECT arrayJoin([1, 2]) AS x) SELECT x FROM c",
+                Vec::new(),
+            ),
+            (
+                "WITH c AS (SELECT (SELECT 1) AS x) SELECT x FROM c",
+                Vec::new(),
+            ),
+            (
+                "WITH c AS (SELECT (1 + 2) AS x) SELECT x FROM c",
+                Vec::new(),
+            ),
+            (
                 "WITH c AS (SELECT 1), d AS (SELECT * FROM c) SELECT * FROM d",
                 Vec::new(),
             ),
@@ -305,7 +319,7 @@ mod tests {
                 "default",
                 "history"
             ),
-            None
+            Some(Vec::new())
         );
     }
 

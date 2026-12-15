@@ -405,11 +405,18 @@ fn clickhouse_ctes_resolve_underlying_sources() -> Result {
         "V6__nested_ctes.sql",
         "INSERT INTO cte_dest WITH c AS (SELECT 1 AS x), d AS (SELECT x FROM c) SELECT x FROM d;",
     )?;
+    fixture.write(
+        "V7__nested_function_ctes.sql",
+        "INSERT INTO cte_dest WITH c AS (SELECT arrayJoin([1]) AS x), d AS (SELECT x FROM c) SELECT x FROM d;",
+    )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 6);
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 7);
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
-    assert_eq!(fixture.sql("SELECT id FROM cte_dest ORDER BY id")?, "1\n7");
+    assert_eq!(
+        fixture.sql("SELECT id FROM cte_dest ORDER BY id")?,
+        "1\n1\n7"
+    );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -450,6 +457,29 @@ fn clickhouse_dictionary_sources_are_validated_before_creation() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    fixture.sql(
+        "CREATE DICTIONARY bad_dictionary (installed_rank Int32, value UInt64) PRIMARY KEY installed_rank \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V4__dictionary.sql",
+        "CREATE DICTIONARY event_dictionary (id UInt64, value UInt64 EXPRESSION dictGet('bad_dictionary', 'value', 1)) \
+         PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("dictionary accepted an executable attribute");
+    fixture.write(
+        "V4__dictionary.sql",
+        "CREATE DICTIONARY event_dictionary (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'events' USER 'default' PASSWORD '')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("dictionary accepted credentials different from migration identity");
     write_dictionary("events")?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("EXISTS DICTIONARY event_dictionary")?, "1");

@@ -118,8 +118,16 @@ impl HeldMarker<'_> {
                     .await?;
             }
             if object.engine == "Dictionary" {
-                let source = read_catalog_dictionary_source(&object.definition, &database, history)
-                    .ok_or_else(unsupported)?;
+                let mut source =
+                    read_catalog_dictionary_source(&object.definition, &database, history)
+                        .ok_or_else(unsupported)?;
+                if after
+                    && change.create
+                    && source.password.as_deref() == Some("[HIDDEN]")
+                    && let Some(expected) = &change.source
+                {
+                    source.password.clone_from(&expected.password);
+                }
                 if change
                     .source
                     .as_ref()

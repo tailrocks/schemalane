@@ -28,7 +28,7 @@ pub(crate) async fn run_root_cli(cli: Cli) -> Result<(), SchemalaneError> {
             );
             Ok(())
         }
-        RootCommand::Migrate(args) => run_migrate_cli(*args).await,
+        RootCommand::Migrate(args) => Box::pin(run_migrate_cli(*args)).await,
     }
 }
 

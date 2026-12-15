@@ -4,6 +4,7 @@ use super::scanner::TokenKind::{Number, QuotedIdentifier, Symbol, Word};
 use super::{
     create_policy::read_column_type,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
+    insert_policy::read_function_calls,
     marker_catalog::backquoted,
     object_policy::{read_dictionary_functions, read_join_functions},
     scanner::{ScanError, Scanner, Token, TokenKind},
@@ -378,9 +379,12 @@ pub(super) fn check_local_alter<'sql>(
         None
     };
     let action = &sql[start..];
-    let has_scalar_reads = !read_dictionary_functions(action)
+    let has_scalar_reads = !read_function_calls(action, false)
         .ok_or(TableCommentError::Unsupported(start))?
         .is_empty()
+        || !read_dictionary_functions(action)
+            .ok_or(TableCommentError::Unsupported(start))?
+            .is_empty()
         || !read_join_functions(action)
             .ok_or(TableCommentError::Unsupported(start))?
             .is_empty();
@@ -525,7 +529,7 @@ mod tests {
             "ALTER TABLE changes DELETE WHERE id = joinGetUInt64('lookup', 'id', 1)",
         ] {
             let alter = check_local_alter(sql, "events", "history").unwrap();
-            assert!(!alter.reads_sources, "{sql}");
+            assert!(alter.reads_sources, "{sql}");
         }
     }
 

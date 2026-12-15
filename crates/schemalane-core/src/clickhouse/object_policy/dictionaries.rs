@@ -78,6 +78,8 @@ fn is_dictionary_function(name: &str) -> bool {
 pub(in crate::clickhouse) struct DictionarySource {
     pub(in crate::clickhouse) database: String,
     pub(in crate::clickhouse) table: String,
+    pub(in crate::clickhouse) user: Option<String>,
+    pub(in crate::clickhouse) password: Option<String>,
 }
 
 pub(in crate::clickhouse) fn read_dictionary_source(
@@ -105,6 +107,9 @@ fn read_dictionary_source_with(
     let mut lexer = Scanner::new(sql);
     let mut source = None;
     while let Some(token) = lexer.next_token().ok()? {
+        if is_keyword(sql, &token, "EXPRESSION") {
+            return None;
+        }
         if is_keyword(sql, &token, "SOURCE") {
             if source.is_some() {
                 return None;
@@ -133,18 +138,26 @@ fn read_clickhouse_source(
     }
     let mut source_database = None;
     let mut table = None;
+    let mut user = None;
+    let mut password = None;
     loop {
         let argument = next(lexer)?;
         if is_symbol(sql, &argument, ")") {
             break;
         }
-        if catalog && (is_keyword(sql, &argument, "USER") || is_keyword(sql, &argument, "PASSWORD"))
-        {
+        if is_keyword(sql, &argument, "USER") || is_keyword(sql, &argument, "PASSWORD") {
             let value = next(lexer)?;
             if value.kind != TokenKind::StringLiteral {
                 return None;
             }
-            read_argument(sql, &value, true)?;
+            let value = read_argument(sql, &value, catalog)?;
+            if is_keyword(sql, &argument, "USER") {
+                if user.replace(value).is_some() {
+                    return None;
+                }
+            } else if password.replace(value).is_some() {
+                return None;
+            }
             continue;
         }
         let database_argument = is_keyword(sql, &argument, "DB");
@@ -165,6 +178,8 @@ fn read_clickhouse_source(
     Some(DictionarySource {
         database: source_database?,
         table: table?,
+        user,
+        password,
     })
 }
 

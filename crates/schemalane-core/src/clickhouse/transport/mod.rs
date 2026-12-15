@@ -335,6 +335,10 @@ impl<'a> HttpTransport<'a> {
 }
 
 impl<'target> BoundTransport<'target> {
+    pub(in crate::clickhouse) fn credentials(&self) -> Option<&(String, String)> {
+        self.transport.target.auth.as_ref()
+    }
+
     /// Choose the output format for a control statement without a SQL FORMAT clause.
     pub(super) fn prepare_json_control(
         &mut self,
