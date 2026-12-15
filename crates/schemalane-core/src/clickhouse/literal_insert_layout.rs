@@ -68,6 +68,9 @@ pub(super) fn verify_plain_storage(
         }
         let kind = lexemes(column.type_name()).ok()?;
         tail = remainder.strip_prefix(kind.as_slice())?;
+        if let [(Word, "COMMENT"), (StringLiteral, _), rest @ ..] = tail {
+            tail = rest;
+        }
         if declared.peek().is_some() {
             tail = tail.strip_prefix(&[(Symbol, ",")])?;
         }
@@ -175,6 +178,9 @@ mod tests {
         ));
         assert!(prove(
             "(value Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
+        ));
+        assert!(prove(
+            "(value Int32 COMMENT 'identifier') ENGINE = MergeTree ORDER BY value"
         ));
         for unsupported in [
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",

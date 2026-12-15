@@ -27,7 +27,7 @@ pub use target::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
 
 use crate::{
     CancelToken, SchemalaneConfig, SchemalaneError, SchemalaneMigrator, StatusReport,
-    discovery::DiscoveredMigration,
+    control::unless_cancelled, discovery::DiscoveredMigration,
 };
 use bootstrap::ProtocolUuid;
 use marker_lock::{
@@ -132,24 +132,26 @@ impl ClickHouseMigrator {
         })
     }
 
-    async fn connect(&self) -> Result<BoundTransport<'_>, SchemalaneError> {
+    async fn connect(&self, cancel: &CancelToken) -> Result<BoundTransport<'_>, SchemalaneError> {
         let limit = NonZeroUsize::new(16 * 1024 * 1024)
             .ok_or_else(|| SchemalaneError::Internal("empty response limit".into()))?;
-        HttpTransport::new(
+        let transport = HttpTransport::new(
             &self.target,
             Duration::from_secs(300),
             Duration::from_secs(30),
             limit,
         )
-        .map_err(failed)?
-        .bootstrap(self.server.clone())
+        .map_err(failed)?;
+        let server = self.server.clone();
+        unless_cancelled(cancel, async move {
+            transport.bootstrap(server).await.map_err(failed)
+        })
         .await
-        .map_err(failed)
     }
 
     /// Apply pending SQL files under one catalog marker.
     pub async fn up(&self, cancel: &CancelToken) -> Result<usize, SchemalaneError> {
-        let bound = self.connect().await?;
+        let bound = self.connect(cancel).await?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(failed)?
@@ -171,7 +173,7 @@ impl ClickHouseMigrator {
 
     /// Inspect history without taking a marker.
     pub async fn status(&self, cancel: &CancelToken) -> Result<ClickHouseStatus, SchemalaneError> {
-        let observation = observe_read_only(self.connect().await?, &self.history, cancel)
+        let observation = observe_read_only(self.connect(cancel).await?, &self.history, cancel)
             .await
             .map_err(read_error)?;
         let status = observation.status(&self.migrations).map_err(read_error)?;
@@ -180,7 +182,7 @@ impl ClickHouseMigrator {
 
     /// Check local files against one read-only snapshot.
     pub async fn validate(&self, cancel: &CancelToken) -> Result<StatusReport, SchemalaneError> {
-        let observation = observe_read_only(self.connect().await?, &self.history, cancel)
+        let observation = observe_read_only(self.connect(cancel).await?, &self.history, cancel)
             .await
             .map_err(read_error)?;
         observation.validate(&self.migrations).map_err(read_error)?;
@@ -192,7 +194,7 @@ impl ClickHouseMigrator {
 
     /// Preview the pending statement boundaries without writing.
     pub async fn dry_run(&self, cancel: &CancelToken) -> Result<Vec<Value>, SchemalaneError> {
-        let observation = observe_read_only(self.connect().await?, &self.history, cancel)
+        let observation = observe_read_only(self.connect(cancel).await?, &self.history, cancel)
             .await
             .map_err(read_error)?;
         Ok(observation.dry_run(&self.migrations).map_err(read_error)?.into_iter().map(|file|json!({"script":file.script,"sql":file.sql,"statements":file.statements.len()})).collect())
@@ -206,7 +208,7 @@ impl ClickHouseMigrator {
     ) -> Result<Value, SchemalaneError> {
         let confirmation = RepairConfirmation::parse(confirmation).map_err(failed)?;
         let report = run_history_repair(
-            self.connect().await?,
+            self.connect(cancel).await?,
             &self.history,
             confirmation,
             &self.migrations,

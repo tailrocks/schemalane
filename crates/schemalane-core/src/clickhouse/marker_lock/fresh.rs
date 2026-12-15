@@ -369,7 +369,7 @@ pub(in crate::clickhouse) async fn run_fresh(
         ensure_static_storage_execution(file.source, config.target.database(), &config.history)
             .map_err(failed)?;
     }
-    let mut marker = acquire_releasable_marker(config.connect().await?, cancel)
+    let mut marker = acquire_releasable_marker(config.connect(cancel).await?, cancel)
         .await
         .map_err(failed)?;
     let plan = match marker.fresh_plan(config, cancel).await {

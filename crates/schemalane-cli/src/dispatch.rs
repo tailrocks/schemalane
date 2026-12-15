@@ -61,21 +61,21 @@ async fn run_migrate_cli(args: MigrateArgs) -> Result<(), SchemalaneError> {
         .as_deref()
         .filter(|url| url.starts_with("clickhouse+"))
     {
-        if schema.is_some()
-            || allow_delegated_history_owner
-            || history_lock_timeout.is_some()
-            || advisory_lock_id.is_some()
-            || migration_dir.join("Cargo.toml").is_file()
-        {
-            return Err(SchemalaneError::Validation(
-                "ClickHouse requires standalone SQL without PostgreSQL options".into(),
-            ));
-        }
         let dir = if migration_dir_explicit {
             migration_dir
         } else {
             Path::new(DEFAULT_SQL_DIR).to_owned()
         };
+        if schema.is_some()
+            || allow_delegated_history_owner
+            || history_lock_timeout.is_some()
+            || advisory_lock_id.is_some()
+            || dir.join("Cargo.toml").is_file()
+        {
+            return Err(SchemalaneError::Validation(
+                "ClickHouse requires standalone SQL without PostgreSQL options".into(),
+            ));
+        }
         let config = SchemalaneConfig::new()
             .with_history_table(history_table)
             .with_migrations_dir(dir)
