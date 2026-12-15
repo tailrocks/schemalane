@@ -340,6 +340,28 @@ fn next_column_token(sql: &str, lexer: &mut Scanner<'_>) -> Result<Token, TableC
         .ok_or(TableCommentError::Unsupported(sql.len()))
 }
 
+fn alter_declaration(action: &str) -> Option<Vec<Lexeme<'_>>> {
+    let mut declaration = lexemes(action).ok()?;
+    declaration.remove(0);
+    if matches!(declaration.get(1), Some((Word, text)) if text.eq_ignore_ascii_case("IF"))
+        && matches!(declaration.get(2), Some((Word, text)) if text.eq_ignore_ascii_case("NOT"))
+        && matches!(declaration.get(3), Some((Word, text)) if text.eq_ignore_ascii_case("EXISTS"))
+    {
+        declaration.drain(1..4);
+    }
+    let positioned = if matches!(declaration.last(), Some((Word, text)) if text.eq_ignore_ascii_case("FIRST"))
+    {
+        1
+    } else if matches!(declaration.get(declaration.len().checked_sub(2)?), Some((Word, text)) if text.eq_ignore_ascii_case("AFTER"))
+    {
+        2
+    } else {
+        0
+    };
+    declaration.truncate(declaration.len() - positioned);
+    Some(declaration)
+}
+
 pub(super) fn check_local_alter<'sql>(
     sql: &'sql str,
     database: &str,
@@ -390,11 +412,11 @@ pub(super) fn check_local_alter<'sql>(
     if is_keyword(sql, &first, "ADD")
         && (is_keyword(sql, &second, "INDEX") || is_keyword(sql, &second, "PROJECTION"))
     {
-        let declaration = lexemes(action)?;
+        let declaration = alter_declaration(action).ok_or(TableCommentError::Unsupported(start))?;
         let valid = if is_keyword(sql, &second, "INDEX") {
-            check_index_declaration(&declaration[1..])
+            check_index_declaration(&declaration)
         } else {
-            check_projection_declaration(&declaration[1..])
+            check_projection_declaration(&declaration)
         };
         if valid.is_none() {
             return Err(TableCommentError::Unsupported(second.range.end));
@@ -649,6 +671,8 @@ mod tests {
         for sql in [
             "ALTER TABLE changes ADD PROJECTION ids (SELECT id ORDER BY id)",
             "ALTER TABLE changes ADD INDEX id_index id TYPE minmax GRANULARITY 1",
+            "ALTER TABLE changes ADD INDEX IF NOT EXISTS id_index id TYPE minmax GRANULARITY 1 FIRST",
+            "ALTER TABLE changes ADD PROJECTION IF NOT EXISTS ids (SELECT id ORDER BY id) AFTER id_index",
             "ALTER TABLE changes MATERIALIZE PROJECTION ids",
         ] {
             assert!(check_local_alter(sql, "events", "history").is_ok(), "{sql}");
@@ -657,6 +681,8 @@ mod tests {
             "ALTER TABLE changes ADD PROJECTION computed (SELECT id + 1)",
             "ALTER TABLE changes ADD PROJECTION outside (SELECT dictGetUInt64('outside.secret', 'value', 1))",
             "ALTER TABLE changes ADD INDEX computed id + 1 TYPE minmax GRANULARITY 1",
+            "ALTER TABLE changes ADD INDEX IF NOT EXISTS computed id + 1 TYPE minmax GRANULARITY 1 FIRST",
+            "ALTER TABLE changes ADD PROJECTION IF NOT EXISTS computed (SELECT id + 1) FIRST",
         ] {
             assert!(
                 check_local_alter(sql, "events", "history").is_err(),

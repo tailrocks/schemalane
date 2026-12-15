@@ -505,6 +505,26 @@ fn clickhouse_generic_create_rejects_expressions_before_write() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_generic_create_accepts_engine_names_at_eof() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    for (version, engine) in [(4, "Null"), (5, "Log"), (6, "TinyLog"), (7, "StripeLog")] {
+        let table = format!("eof_{engine}");
+        fixture.write(
+            &format!("V{version}__eof_engine.sql"),
+            &format!("CREATE TABLE {table} (id UInt64) ENGINE = {engine}"),
+        )?;
+        assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+        assert_eq!(fixture.sql(&format!("EXISTS TABLE {table}"))?, "1");
+    }
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_generic_create_rejects_table_expressions_before_write() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -721,6 +741,28 @@ fn clickhouse_alter_validates_added_and_persisted_declarations() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_alter_accepts_guarded_and_positioned_declarations() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__guarded_index.sql",
+        "ALTER TABLE events ADD INDEX IF NOT EXISTS event_id_index id TYPE minmax GRANULARITY 1 FIRST;",
+    )?;
+    fixture.write(
+        "V5__guarded_projection.sql",
+        "ALTER TABLE events ADD PROJECTION IF NOT EXISTS event_ids (SELECT id ORDER BY id) AFTER event_id_index;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 5);
+    let definition = fixture.sql("SHOW CREATE TABLE events")?;
+    assert!(definition.contains("event_id_index"), "{definition}");
+    assert!(definition.contains("event_ids"), "{definition}");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -979,6 +1021,43 @@ fn clickhouse_fresh_projects_object_ownership_before_cleanup() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_rejects_writes_to_projected_objects_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    for create in [
+        "CREATE VIEW reused AS SELECT 1;",
+        "CREATE DICTIONARY reused (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    ] {
+        for write in [
+            "INSERT INTO reused VALUES (1)",
+            "ALTER TABLE reused ADD COLUMN y UInt16",
+            "ALTER TABLE reused MODIFY COMMENT 'changed'",
+            "TRUNCATE TABLE reused",
+            "TRUNCATE TABLE IF EXISTS reused",
+        ] {
+            fixture.write("V4__object_write.sql", create)?;
+            fixture.write("V5__object_write.sql", &format!("{write};"))?;
+            runtime
+                .block_on(fixture.migrator()?.fresh("yes", &cancel))
+                .expect_err("fresh accepted a write to a projected non-table");
+            assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{write}");
+            assert_eq!(
+                fixture.sql("SELECT count() FROM flyway_schema_history")?,
+                "3",
+                "{write}"
+            );
+            assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_guarded_create_matches_up_and_fresh_across_files() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
@@ -1005,6 +1084,53 @@ fn clickhouse_guarded_create_matches_up_and_fresh_across_files() -> Result {
         7
     );
     assert_eq!(fixture.sql("EXISTS TABLE guarded")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_guarded_objects_match_up_and_fresh_across_files() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__guarded_object.sql",
+        "CREATE TABLE mv_dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    )?;
+    fixture.write("V5__guarded_object.sql", "CREATE VIEW reused AS SELECT 1;")?;
+    fixture.write(
+        "V6__guarded_object.sql",
+        "CREATE VIEW IF NOT EXISTS reused AS SELECT 1;",
+    )?;
+    fixture.write(
+        "V7__guarded_object.sql",
+        "CREATE DICTIONARY reused_dict (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    )?;
+    fixture.write(
+        "V8__guarded_object.sql",
+        "CREATE DICTIONARY IF NOT EXISTS reused_dict (id UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'events')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    )?;
+    fixture.write(
+        "V9__guarded_object.sql",
+        "CREATE MATERIALIZED VIEW reused_mv TO mv_dest AS SELECT id FROM events;",
+    )?;
+    fixture.write(
+        "V10__guarded_object.sql",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS reused_mv TO mv_dest AS SELECT id FROM events;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 10);
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        10
+    );
+    assert_eq!(fixture.sql("EXISTS VIEW reused")?, "1");
+    assert_eq!(fixture.sql("EXISTS DICTIONARY reused_dict")?, "1");
+    assert_eq!(fixture.sql("EXISTS VIEW reused_mv")?, "1");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -1323,6 +1449,49 @@ fn clickhouse_fresh_preflights_direct_and_transitive_read_grants() -> Result {
         .block_on(migrator.fresh("yes", &cancel))
         .expect_err("fresh accepted a Join read without SELECT privilege");
     assert_preserved()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_fresh_select_grant_preserves_quoted_dotted_names() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql("CREATE DATABASE freshdb")?;
+    fixture.sql("CREATE USER limited IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO limited")?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://limited:secret@localhost:{}/freshdb",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE freshdb.`source.v1` (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO freshdb.`source.v1` VALUES (7)")?;
+    fixture.write(
+        "V4__read_grant.sql",
+        "CREATE TABLE `source.v1` (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO `source.v1` VALUES (7); \
+         CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO dest SELECT id FROM `source.v1`;",
+    )?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://limited:secret@localhost:{}/freshdb",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    assert_eq!(runtime.block_on(migrator.fresh("yes", &cancel))?, 4);
+    assert_eq!(fixture.sql("SELECT id FROM freshdb.dest")?, "7");
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
     Ok(())
 }
 
@@ -2108,6 +2277,36 @@ fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    for expression in [
+        "arrayCompact(protected_udf, [1])",
+        "arrayPartialSort(protected_udf, 1, [1])",
+        "arrayPartialReverseSort(protected_udf, 1, [1])",
+        "mapSort(protected_udf, map('a', 1))",
+        "mapReverseSort(protected_udf, map('a', 1))",
+        "mapPartialSort(protected_udf, 1, map('a', 1))",
+        "mapPartialReverseSort(protected_udf, 1, map('a', 1))",
+    ] {
+        fixture.write(
+            "V4__higher_order.sql",
+            &format!(
+                "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+                 INSERT INTO higher_dest SELECT {expression};"
+            ),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("higher-order bare UDF argument bypassed validation");
+        assert_eq!(
+            fixture.sql("EXISTS TABLE higher_dest")?,
+            "0",
+            "{expression}"
+        );
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{expression}"
+        );
+    }
     fixture.write(
         "V4__higher_order.sql",
         "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \

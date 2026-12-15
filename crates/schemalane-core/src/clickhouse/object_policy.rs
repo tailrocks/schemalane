@@ -17,7 +17,7 @@ use super::{
     marker_catalog::backquoted,
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
-    sql_name::{LocalTable, is_keyword, read_catalog_table, read_local_table},
+    sql_name::{LocalTable, is_keyword, is_symbol, read_catalog_table, read_local_table},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +203,10 @@ impl ObjectChange {
         })
     }
 
+    pub(super) fn definition_sql(&self) -> String {
+        self.sql.replacen("IF NOT EXISTS ", "", 1)
+    }
+
     pub(super) fn matches_engine(&self, engine: &str) -> bool {
         if self.create {
             return self.kind.engine() == engine;
@@ -316,6 +320,21 @@ fn key_tail_is_clause(sql: &str, lexer: &Scanner) -> Option<bool> {
     }))
 }
 
+fn engine_arguments_are_empty(sql: &str, lexer: &mut Scanner<'_>) -> Option<()> {
+    let mut lookahead = lexer.clone();
+    if lookahead
+        .next_token()
+        .ok()?
+        .is_some_and(|token| is_symbol(sql, &token, "("))
+    {
+        *lexer = lookahead;
+        if !is_symbol(sql, &lexer.next_token().ok()??, ")") {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool) -> Option<()> {
     let mut lexer = Scanner::new(sql);
     let mut depth = 0usize;
@@ -394,9 +413,7 @@ const GENERIC_STORAGE_FORBIDDEN: &[&str] = &[
 impl ObjectChange {
     pub(super) fn storage(sql: &str, database: &str, history: &str) -> Option<Self> {
         use super::{
-            history_definition::history_column_names,
-            sql_name::{identifier, is_symbol},
-            transport::local_engine,
+            history_definition::history_column_names, sql_name::identifier, transport::local_engine,
         };
         let mut lexer = Scanner::new(sql);
         for keyword in ["CREATE", "TABLE"] {
@@ -468,13 +485,7 @@ impl ObjectChange {
                     return None;
                 }
                 engine = Some(local_engine(&sql[next.range])?);
-                let mut lookahead = lexer.clone();
-                if is_symbol(sql, &lookahead.next_token().ok()??, "(") {
-                    lexer = lookahead;
-                    if !is_symbol(sql, &lexer.next_token().ok()??, ")") {
-                        return None;
-                    }
-                }
+                engine_arguments_are_empty(sql, &mut lexer)?;
             } else if is_keyword(sql, &token, "SETTINGS") {
                 if depth != 0 || !engine?.ends_with("MergeTree") {
                     return None;
@@ -667,6 +678,13 @@ mod tests {
 
     #[test]
     fn generic_storage_create_rejects_deprecated_engine_arguments() {
+        for engine in ["Memory", "Null", "Log", "TinyLog", "StripeLog"] {
+            let sql = format!("CREATE TABLE stored (id UInt64) ENGINE = {engine}");
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_some(),
+                "{engine}"
+            );
+        }
         assert!(
             ObjectChange::storage(
                 "CREATE TABLE stored (id UInt64, ts DateTime) ENGINE = MergeTree() ORDER BY id",

@@ -9,7 +9,10 @@ use crate::{
         bootstrap::RequestClass,
         failed,
         history_definition::history_column_names,
-        insert_policy::{read_catalog_sources, read_function_calls, read_sources},
+        insert_policy::{
+            ReadSource, read_catalog_qualified_sources, read_catalog_sources, read_function_calls,
+            read_qualified_sources, read_sources,
+        },
         object_policy::{
             DictionarySource, read_catalog_dictionary_functions, read_catalog_dictionary_source,
             read_catalog_join_functions, read_dictionary_functions, read_dictionary_source,
@@ -48,7 +51,17 @@ fn dictionary_credentials_match(
 }
 
 impl HeldMarker<'_> {
-    async fn preflight_select_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
+    async fn preflight_select_grant(&mut self, source: &ReadSource) -> Result<(), SchemalaneError> {
+        let database = source.database.as_deref().unwrap_or(self.bound.database());
+        self.check_grant(&format!(
+            "CHECK GRANT SELECT ON {}.{}",
+            backquoted(database),
+            backquoted(&source.table)
+        ))
+        .await
+    }
+
+    async fn preflight_named_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
         let table = if let Some((source_database, table)) = name.split_once('.') {
             if source_database != database {
@@ -58,11 +71,10 @@ impl HeldMarker<'_> {
         } else {
             name
         };
-        self.check_grant(&format!(
-            "CHECK GRANT SELECT ON {}.{}",
-            backquoted(&database),
-            backquoted(table)
-        ))
+        self.preflight_select_grant(&ReadSource {
+            database: Some(database),
+            table: table.to_owned(),
+        })
         .await
     }
 
@@ -73,9 +85,9 @@ impl HeldMarker<'_> {
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
         if let Some(source) = read_dictionary_source(sql, &database, history) {
-            return self.preflight_select_grant(&source.table).await;
+            return self.preflight_named_grant(&source.table).await;
         }
-        let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
+        let mut work = read_qualified_sources(sql, &database, history).ok_or_else(unsupported)?;
         let mut dictionary_work = read_dictionary_functions(sql).ok_or_else(unsupported)?;
         let mut join_work = read_join_functions(sql).ok_or_else(unsupported)?;
         if work.is_empty() && dictionary_work.is_empty() && join_work.is_empty() {
@@ -88,15 +100,16 @@ impl HeldMarker<'_> {
                 return Err(unsupported());
             }
         }
-        let sources =
-            |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
+        let sources = |query: &str| {
+            read_catalog_qualified_sources(query, &database, history).ok_or_else(unsupported)
+        };
         let mut visited = BTreeSet::new();
         while let Some(name) = work.pop() {
             self.preflight_select_grant(&name).await?;
-            if !visited.insert(name.clone()) {
+            if !visited.insert(name.table.clone()) {
                 continue;
             }
-            let Some(object) = catalog.get(&name) else {
+            let Some(object) = catalog.get(&name.table) else {
                 continue;
             };
             match object.engine.as_str() {
@@ -116,7 +129,7 @@ impl HeldMarker<'_> {
         }
         let mut dictionaries = BTreeSet::new();
         while let Some(name) = dictionary_work.pop() {
-            self.preflight_select_grant(&name).await?;
+            self.preflight_named_grant(&name).await?;
             if !dictionaries.insert(name.clone()) {
                 continue;
             }
@@ -131,11 +144,11 @@ impl HeldMarker<'_> {
             }
             let source = read_catalog_dictionary_source(&object.definition, &database, history)
                 .ok_or_else(unsupported)?;
-            self.preflight_select_grant(&source.table).await?;
+            self.preflight_named_grant(&source.table).await?;
         }
         let mut joins = BTreeSet::new();
         while let Some(name) = join_work.pop() {
-            self.preflight_select_grant(&name).await?;
+            self.preflight_named_grant(&name).await?;
             joins.insert(name);
         }
         Ok(())

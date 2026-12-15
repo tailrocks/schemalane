@@ -177,13 +177,20 @@ impl CteState {
     }
 }
 
+#[derive(Debug)]
+pub(in crate::clickhouse) struct ReadSource {
+    pub(in crate::clickhouse) database: Option<String>,
+    pub(in crate::clickhouse) table: String,
+}
+
 /// Collect direct reads in statement order. Catalog resolution follows stored views separately.
 pub(in crate::clickhouse) fn read_sources(
     sql: &str,
     database: &str,
     history: &str,
 ) -> Option<Vec<String>> {
-    read_sources_with(sql, database, history, false)
+    read_qualified_sources(sql, database, history)
+        .map(|sources| sources.into_iter().map(|source| source.table).collect())
 }
 
 pub(in crate::clickhouse) fn read_catalog_sources(
@@ -191,6 +198,23 @@ pub(in crate::clickhouse) fn read_catalog_sources(
     database: &str,
     history: &str,
 ) -> Option<Vec<String>> {
+    read_catalog_qualified_sources(sql, database, history)
+        .map(|sources| sources.into_iter().map(|source| source.table).collect())
+}
+
+pub(in crate::clickhouse) fn read_qualified_sources(
+    sql: &str,
+    database: &str,
+    history: &str,
+) -> Option<Vec<ReadSource>> {
+    read_sources_with(sql, database, history, false)
+}
+
+pub(in crate::clickhouse) fn read_catalog_qualified_sources(
+    sql: &str,
+    database: &str,
+    history: &str,
+) -> Option<Vec<ReadSource>> {
     read_sources_with(sql, database, history, true)
 }
 
@@ -200,7 +224,7 @@ fn read_sources_with(
     database: &str,
     history: &str,
     catalog: bool,
-) -> Option<Vec<String>> {
+) -> Option<Vec<ReadSource>> {
     let has_scalar_reads = !read_function_calls(sql, catalog)?.is_empty()
         || if catalog {
             !read_catalog_dictionary_functions(sql)?.is_empty()
@@ -278,7 +302,10 @@ fn read_sources_with(
                         .rev()
                         .any(|scope| scope.contains(table.name.as_ref()))
                 {
-                    sources.push(table.name.into_owned());
+                    sources.push(ReadSource {
+                        database: qualified.then(|| database.to_owned()),
+                        table: table.name.into_owned(),
+                    });
                 }
                 current = table.tail;
                 continue;
@@ -477,10 +504,12 @@ fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Opti
     Some(name.into_owned())
 }
 
+// ClickHouse FunctionArrayMapped registrations and the map adapter's lambda functions.
 const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
     "arrayAll",
-    "arrayAggregate",
     "arrayAvg",
+    "arrayBottomK",
+    "arrayCompact",
     "arrayCount",
     "arrayCumSum",
     "arrayCumSumNonNegative",
@@ -490,36 +519,40 @@ const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
     "arrayFilter",
     "arrayFirst",
     "arrayFirstIndex",
-    "arrayFirstIndexOrNull",
     "arrayFirstOrNull",
     "arrayFold",
     "arrayLast",
     "arrayLastIndex",
-    "arrayLastIndexOrNull",
     "arrayLastOrNull",
     "arrayMap",
     "arrayMax",
+    "arrayMaxIndex",
     "arrayMin",
+    "arrayMinIndex",
+    "arrayPackBitGroupsToFixedString",
+    "arrayPackBitGroupsToString",
+    "arrayPackBitGroupsToUInt64",
+    "arrayPackBitsToFixedString",
+    "arrayPackBitsToString",
+    "arrayPackBitsToUInt64",
+    "arrayPartialReverseSort",
+    "arrayPartialSort",
     "arrayProduct",
-    "arrayReduce",
-    "arrayReduceInRanges",
     "arrayReverseFill",
     "arrayReverseSort",
     "arrayReverseSplit",
     "arraySort",
     "arraySplit",
     "arraySum",
+    "arrayTopK",
     "mapAll",
     "mapApply",
-    "mapArgMax",
-    "mapArgMin",
-    "mapAvg",
     "mapExists",
     "mapFilter",
-    "mapMap",
-    "mapMax",
-    "mapMin",
-    "mapSum",
+    "mapPartialReverseSort",
+    "mapPartialSort",
+    "mapReverseSort",
+    "mapSort",
 ];
 
 const TABLE_FUNCTIONS: &[&str] = &[
@@ -773,7 +806,10 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{IN_FAMILY, read_catalog_sources, read_function_calls, read_sources};
+    use super::{
+        HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_sources, read_function_calls,
+        read_qualified_sources, read_sources,
+    };
 
     #[test]
     fn array_join_expressions_do_not_become_tables() {
@@ -885,6 +921,16 @@ mod tests {
         let calls = read_function_calls("SELECT if(flag, 1, 0)", false).unwrap();
         assert!(calls.contains("if"), "{calls:?}");
         assert!(!calls.contains("flag"), "{calls:?}");
+    }
+
+    #[test]
+    fn all_upstream_higher_order_functions_collect_bare_callbacks() {
+        for function in HIGHER_ORDER_FUNCTIONS {
+            let calls =
+                read_function_calls(&format!("SELECT {function}(protected_udf, [1])"), false)
+                    .unwrap();
+            assert!(calls.contains("protected_udf"), "{function}: {calls:?}");
+        }
     }
 
     #[test]
@@ -1269,6 +1315,20 @@ mod tests {
         ] {
             assert_eq!(read_sources(sql, "default", "history"), None);
         }
+    }
+
+    #[test]
+    fn source_qualification_is_preserved_separately_from_decoded_dots() {
+        let local = read_qualified_sources("SELECT id FROM `source.v1`", "default", "history")
+            .expect("quoted local source");
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].database, None);
+        assert_eq!(local[0].table, "source.v1");
+        let qualified =
+            read_qualified_sources("SELECT id FROM default.`source.v1`", "default", "history")
+                .expect("qualified local source");
+        assert_eq!(qualified[0].database.as_deref(), Some("default"));
+        assert_eq!(qualified[0].table, "source.v1");
     }
 
     #[test]
