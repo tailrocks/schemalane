@@ -509,6 +509,9 @@ mod tests {
         for sql in [
             "ALTER TABLE changes DELETE WHERE id = dictGet('lookup', 'id', 1)",
             "ALTER TABLE changes DELETE WHERE id = dictGetOrNull('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE dictHas('lookup', 1)",
+            "ALTER TABLE changes DELETE WHERE dictIsIn('lookup', 1, 1)",
+            "ALTER TABLE changes DELETE WHERE id = dictGetRoot('lookup', 1)",
             "ALTER TABLE changes DELETE WHERE id = joinGet('lookup', 'id', 1)",
             "ALTER TABLE changes DELETE WHERE id = joinGetOrNull('lookup', 'id', 1)",
         ] {
@@ -517,6 +520,7 @@ mod tests {
         }
         for sql in [
             "ALTER TABLE changes DELETE WHERE id = dictGetCustom('lookup', 'id', 1)",
+            "ALTER TABLE changes DELETE WHERE dictHasCustom('lookup', 1)",
             "ALTER TABLE changes DELETE WHERE id = joinGetCustom('lookup', 'id', 1)",
             "ALTER TABLE changes DELETE WHERE id = joinGetUInt64('lookup', 'id', 1)",
         ] {

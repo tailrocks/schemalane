@@ -37,6 +37,9 @@ fn is_dictionary_function(name: &str) -> bool {
         "dictGet",
         "dictGetOrDefault",
         "dictGetOrNull",
+        "dictHas",
+        "dictIsIn",
+        "dictGetRoot",
         "dictGetDesc",
         "dictGetHierarchy",
         "dictGetChildren",
@@ -211,6 +214,10 @@ mod tests {
         let sql = "SELECT dictGet('events', 'value', id), \
                    dictGetUInt64OrDefault('other', 'value', id, 0), \
                    dictGetOrNull('third', 'value', id), \
+                   dictHas('fourth', id), \
+                   dictIsIn('fifth', id, id), \
+                   dictGetRoot('sixth', id), \
+                   dictHasCustom('user_membership', id), \
                    dictGetCustom('user_function', 'value', id), \
                    `dictGet`('quoted_user_function', 'value', id)";
         assert_eq!(
@@ -218,7 +225,10 @@ mod tests {
             Some(vec![
                 "events".to_owned(),
                 "other".to_owned(),
-                "third".to_owned()
+                "third".to_owned(),
+                "fourth".to_owned(),
+                "fifth".to_owned(),
+                "sixth".to_owned()
             ])
         );
         assert_eq!(

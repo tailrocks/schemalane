@@ -477,6 +477,59 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
         fixture.sql("SELECT value FROM dictionary_dest ORDER BY value")?,
         "43\n43"
     );
+    fixture.sql(
+        "CREATE TABLE hierarchy_source (id UInt64, parent_id UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO hierarchy_source VALUES (0, 0), (1, 0), (2, 1)")?;
+    fixture.sql(
+        "CREATE DICTIONARY safe_hierarchy (id UInt64, parent_id UInt64 HIERARCHICAL) \
+         PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'default' TABLE 'hierarchy_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    for query in [
+        "dictHas('bad_dictionary', 1)",
+        "dictIsIn('outside.secret_dictionary', 2, 1)",
+    ] {
+        fixture.write(
+            "V7__membership.sql",
+            &format!(
+                "CREATE TABLE membership_dest (value UInt8) ENGINE = MergeTree ORDER BY value; \
+                 INSERT INTO membership_dest SELECT {query};"
+            ),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("dictionary membership read bypassed source validation");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "6"
+        );
+    }
+    fixture.write(
+        "V7__membership.sql",
+        "CREATE TABLE membership_dest (value UInt8) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO membership_dest SELECT dictHas('safe_hierarchy', 2);",
+    )?;
+    fixture.write(
+        "V8__hierarchy_view.sql",
+        "CREATE VIEW hierarchy_view AS SELECT dictIsIn('safe_hierarchy', 2, 1) AS value;",
+    )?;
+    fixture.write(
+        "V9__hierarchy_view_read.sql",
+        "INSERT INTO membership_dest SELECT value FROM hierarchy_view;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    assert_eq!(
+        fixture.sql("SELECT value FROM membership_dest ORDER BY value")?,
+        "1\n1"
+    );
+    fixture.write(
+        "V10__root_alter.sql",
+        "ALTER TABLE events DELETE WHERE dictGetRoot('safe_hierarchy', 2) >= 0;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
