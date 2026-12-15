@@ -328,7 +328,7 @@ checksum = "7c44b0c0fa34bd077f3473afd09952afcf544fbc7c282c90a7f8563b1be2bce3"
 dependencies = [
  "bollard-buildkit-proto",
  "hex",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "prost 0.14.6",
  "rand",
  "serde_json",
