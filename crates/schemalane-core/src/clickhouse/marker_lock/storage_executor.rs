@@ -36,7 +36,10 @@ use crate::clickhouse::{
     rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
     response::ResponseError,
-    transport::{StorageObservation, StoragePrivilege, TransportError},
+    transport::{
+        StorageObservation, StoragePrivilege, TransportError, engine_accepts_insert,
+        is_merge_tree_engine,
+    },
 };
 
 fn apply_checked_column_change(
@@ -228,13 +231,19 @@ fn static_object_is_planned(
     }
 }
 
-fn projected_target_is_not_created_table(name: &str, projected: &Projection<'_>) -> bool {
+/// Whether `name` is not a table created earlier in the projection whose engine
+/// the live planner would accept for this write.
+fn projected_target_is_not_created_table(
+    name: &str,
+    projected: &Projection<'_>,
+    accepts_engine: fn(&str) -> bool,
+) -> bool {
     !matches!(
         projected.get(name),
         Some(ProjectedName::Created {
-            kind: ObjectKind::Table(_),
+            kind: ObjectKind::Table(engine),
             ..
-        })
+        }) if accepts_engine(engine)
     )
 }
 
@@ -259,13 +268,19 @@ fn static_targets_are_planned(
     }
     let vacant = match operation {
         OperationShape::Insert(insert) => {
-            projected_target_is_not_created_table(&insert.table, projected)
+            projected_target_is_not_created_table(&insert.table, projected, engine_accepts_insert)
         }
-        OperationShape::Alter(alter) => {
-            projected_target_is_not_created_table(&alter.table, projected)
-        }
+        OperationShape::Alter(alter) => projected_target_is_not_created_table(
+            &alter.table,
+            projected,
+            if alter.requires_merge_tree {
+                is_merge_tree_engine
+            } else {
+                |_| true
+            },
+        ),
         OperationShape::Comment(comment) => {
-            projected_target_is_not_created_table(&comment.table, projected)
+            projected_target_is_not_created_table(&comment.table, projected, |_| true)
         }
         OperationShape::Drop(syntax) if syntax.operation == DropOperation::TruncateTable => syntax
             .targets
@@ -1170,7 +1185,10 @@ impl HeldMarker<'_> {
         for target in &statement.targets {
             // Plain CREATE emits MergeTree. IF NOT EXISTS can instead reuse
             // a live table, possibly renamed later in this file.
-            if let Some(ProjectedName::Created { index, .. }) = projected.get(&target.name) {
+            if let Some(ProjectedName::Created { index, kind, .. }) = projected.get(&target.name) {
+                if !matches!(kind, ObjectKind::Table(engine) if is_merge_tree_engine(engine)) {
+                    return Err(StorageWriteError::Unsupported(shape_ordinal));
+                }
                 let creation = statements
                     .get(*index)
                     .ok_or(StorageWriteError::Unsupported(shape_ordinal))?;
@@ -2670,6 +2688,38 @@ mod static_execution_tests {
                 let rejected = ensure_static_files([create, write], "events", "history");
                 assert!(rejected.is_err(), "{create}; {write}: {rejected:?}");
             }
+        }
+    }
+
+    #[test]
+    fn projected_table_engines_follow_the_live_write_policy() {
+        let create = |engine: &str| {
+            let order = if engine.ends_with("MergeTree") {
+                " ORDER BY tuple()"
+            } else {
+                ""
+            };
+            format!("CREATE TABLE t (id UInt64) ENGINE = {engine}{order}")
+        };
+        for (engine, insert, merge_tree) in [
+            ("Memory", false, false),
+            ("Null", true, false),
+            ("Log", true, false),
+            ("ReplacingMergeTree", true, true),
+        ] {
+            for write in ["INSERT INTO t VALUES (1)", "INSERT INTO t SELECT 1"] {
+                let result = ensure_static_files([create(engine).as_str(), write], "e", "h");
+                assert_eq!(result.is_ok(), insert, "{engine}; {write}: {result:?}");
+            }
+            let result = ensure_static_files(
+                [
+                    create(engine).as_str(),
+                    "ALTER TABLE t MODIFY SETTING index_granularity = 4096",
+                ],
+                "e",
+                "h",
+            );
+            assert_eq!(result.is_ok(), merge_tree, "{engine}: {result:?}");
         }
     }
 

@@ -67,6 +67,16 @@ pub(in crate::clickhouse) fn is_local_storage_engine(engine: &str) -> bool {
     local_engine(engine).is_some()
 }
 
+/// Engine rules for write targets. Live observation and every static projection
+/// (fresh preflight, planned creations) call these so they cannot drift.
+pub(in crate::clickhouse) fn engine_accepts_insert(engine: &str) -> bool {
+    engine != "Memory"
+}
+
+pub(in crate::clickhouse) fn is_merge_tree_engine(engine: &str) -> bool {
+    is_local_storage_engine(engine) && engine.ends_with("MergeTree")
+}
+
 impl<'target> BoundTransport<'target> {
     /// Read a resolved name on the checked control session while schema changes are excluded.
     /// The caller must check the held marker and apply statement-specific policy to the result.
@@ -213,7 +223,7 @@ impl<'target> BoundTransport<'target> {
         } else {
             None
         };
-        if row.engine == "Memory" && matches!(privilege, StoragePrivilege::Insert) {
+        if !engine_accepts_insert(&row.engine) && matches!(privilege, StoragePrivilege::Insert) {
             return Err(TransportError::WriteCatalogTarget);
         }
         Ok(StorageObservation::Local {

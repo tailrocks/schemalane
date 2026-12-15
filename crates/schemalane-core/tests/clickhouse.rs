@@ -1212,6 +1212,42 @@ fn clickhouse_fresh_rejects_writes_to_projected_objects_before_cleanup() -> Resu
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_applies_the_live_engine_policy_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    for write in [
+        "INSERT INTO mem VALUES (1)",
+        "INSERT INTO mem SELECT 1",
+        "ALTER TABLE mem MODIFY SETTING min_bytes_to_keep = 1",
+    ] {
+        fixture.write(
+            "V4__memory.sql",
+            "CREATE TABLE mem (id UInt64) ENGINE = Memory;",
+        )?;
+        fixture.write("V5__memory_write.sql", &format!("{write};"))?;
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a write the live engine policy rejects");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{write}");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{write}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("up accepted a write the live engine policy rejects");
+        fixture.sql("DROP TABLE IF EXISTS mem")?;
+        fixture.sql("ALTER TABLE flyway_schema_history DELETE WHERE installed_rank > 3 SETTINGS mutations_sync = 1")?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_guarded_create_matches_up_and_fresh_across_files() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(

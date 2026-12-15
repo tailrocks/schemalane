@@ -11,7 +11,9 @@ use crate::{
             read_catalog_join_functions, read_view_destination,
         },
         scanner::TokenKind,
-        transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
+        transport::{
+            StorageObservation, StoragePrivilege, is_local_storage_engine, is_merge_tree_engine,
+        },
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +56,7 @@ impl HeldMarker<'_> {
 
     pub(super) async fn require_merge_tree(&mut self, name: &str) -> Result<(), SchemalaneError> {
         let object = self.catalog_object(name).await?.ok_or_else(unsupported)?;
-        if !is_local_storage_engine(&object.engine) || !object.engine.ends_with("MergeTree") {
+        if !is_merge_tree_engine(&object.engine) {
             return Err(unsupported());
         }
         ProtocolUuid::parse(&object.identity).map_err(failed)?;

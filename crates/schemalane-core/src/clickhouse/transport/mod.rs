@@ -38,7 +38,8 @@ use tokio_rustls::{
 use url::{Host, Position, Url};
 
 pub(super) use write_catalog::{
-    StorageObservation, StoragePrivilege, is_local_storage_engine, local_engine,
+    StorageObservation, StoragePrivilege, engine_accepts_insert, is_local_storage_engine,
+    is_merge_tree_engine, local_engine,
 };
 
 use super::{
