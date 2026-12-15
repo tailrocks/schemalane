@@ -173,12 +173,22 @@ pub(super) struct HttpTransport<'a> {
     max_body: NonZeroUsize,
 }
 
+/// What keeps the work session alive between its own requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkSession {
+    /// No work request is running, so every completed control request touches the session.
+    Idle,
+    /// A work request has been sent and the server has not been seen to finish it.
+    /// The session is busy, so a touch would only collide with that query.
+    Busy,
+    /// Nothing is written through the work session, so nothing needs it alive.
+    Unused,
+}
+
 pub(super) struct BoundTransport<'a> {
     transport: HttpTransport<'a>,
     sessions: Option<VerifiedSessions<'a>>,
-    /// A work request has been sent and the server has not been seen to finish it.
-    /// The work session is busy, so a touch would only collide with that query.
-    work_in_flight: bool,
+    work_session: WorkSession,
 }
 
 pub(super) struct HttpResponse {
@@ -327,7 +337,7 @@ impl<'a> HttpTransport<'a> {
         Ok(BoundTransport {
             transport: self,
             sessions: Some(sessions),
-            work_in_flight: false,
+            work_session: WorkSession::Idle,
         })
     }
 
@@ -1058,7 +1068,9 @@ impl<'target> BoundTransport<'target> {
              WHERE startsWith(query_id, '{prefix}') FORMAT JSON"
         );
         let empty = self.read_empty_process_count(&sql, ordinal).await?;
-        self.work_in_flight &= !empty;
+        if empty && self.work_session == WorkSession::Busy {
+            self.work_session = WorkSession::Idle;
+        }
         Ok(empty)
     }
 
@@ -1096,6 +1108,13 @@ impl<'target> BoundTransport<'target> {
         Ok(parse_process_count(&row.active_work)? == 0)
     }
 
+    /// Give up the work session: this binding only observes, so nothing is ever
+    /// written through it and no control request needs to keep it alive.
+    pub(super) fn into_read_only(mut self) -> Self {
+        self.work_session = WorkSession::Unused;
+        self
+    }
+
     /// Touch the work session after a control request, so that it never idles for
     /// longer than one control request between its own requests. The server closes a
     /// named session after `session_timeout` seconds without use, and a control-only
@@ -1106,8 +1125,9 @@ impl<'target> BoundTransport<'target> {
     /// or ALTER settlement. While a work request may still run, the session is busy
     /// and settlement owns the timing: the session timeout already covers one
     /// control request and one cancellation budget after the query releases it.
+    /// A read-only observation never writes through the work session, so it skips the touch.
     async fn keep_idle_work_session_alive(&mut self, ordinal: u32) -> Result<(), TransportError> {
-        if self.work_in_flight {
+        if self.work_session != WorkSession::Idle {
             return Ok(());
         }
         let mut touch = self.prepare_checked(RequestClass::Keepalive, ordinal)?;
@@ -1243,10 +1263,17 @@ impl CheckedPost<'_, '_> {
     /// Send once. A work request marks the work session busy until its response
     /// completes, and every completed control request leaves the work session touched.
     async fn send_once(mut self, sql: &str) -> Result<(HttpResponse, String), TransportError> {
-        self.bound.work_in_flight |= matches!(self.class, RequestClass::Work);
+        if matches!(self.class, RequestClass::Work) && self.bound.work_session == WorkSession::Idle
+        {
+            self.bound.work_session = WorkSession::Busy;
+        }
         let response = self.exchange(sql).await?;
         match self.class {
-            RequestClass::Work => self.bound.work_in_flight = false,
+            RequestClass::Work => {
+                if self.bound.work_session == WorkSession::Busy {
+                    self.bound.work_session = WorkSession::Idle;
+                }
+            }
             RequestClass::Control => {
                 self.bound
                     .keep_idle_work_session_alive(self.ordinal)

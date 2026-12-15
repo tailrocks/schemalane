@@ -1,4 +1,13 @@
-use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -6,7 +15,7 @@ use tokio::{
     runtime::Builder,
 };
 
-use super::{HttpResponse, HttpTransport, TransportError};
+use super::{HttpResponse, HttpTransport, TransportError, WorkSession};
 use crate::CancelToken;
 use crate::clickhouse::{
     bootstrap::{PreparedRequest, ProtocolUuid, RequestClass},
@@ -170,12 +179,12 @@ fn request_parameters(headers: &str) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
     url::form_urlencoded::parse(query.as_bytes()).collect()
 }
 
-async fn serve_bootstrap(listener: &TcpListener, idle_seconds: u32) -> [String; 2] {
+async fn serve_bootstrap(listener: &Listener, idle_seconds: u32) -> [String; 2] {
     serve_bootstrap_in_database(listener, idle_seconds, "events").await
 }
 
 async fn serve_bootstrap_in_database(
-    listener: &TcpListener,
+    listener: &Listener,
     idle_seconds: u32,
     database: &str,
 ) -> [String; 2] {
@@ -339,7 +348,7 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
 
 /// Read one raw request, check its session, class and SQL, and return its query ID.
 async fn expect_request(
-    listener: &TcpListener,
+    listener: &Listener,
     session: &str,
     class_suffix: &str,
     sql: &[u8],
@@ -785,11 +794,22 @@ async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str)
 /// A scripted server socket. Its script ends with the last request it describes, but
 /// the client still sends a keepalive after a final control request. Dropping the
 /// listener hands it to a task that answers such stragglers until it stays quiet.
-struct Listener(Option<TcpListener>);
+struct Listener {
+    socket: Option<TcpListener>,
+    keepalives: Arc<AtomicUsize>,
+}
 
 impl Listener {
     async fn bind() -> Self {
-        Self(Some(TcpListener::bind("127.0.0.1:0").await.unwrap()))
+        Self {
+            socket: Some(TcpListener::bind("127.0.0.1:0").await.unwrap()),
+            keepalives: Arc::default(),
+        }
+    }
+
+    /// The work-session keepalives that `accept` has answered so far.
+    fn keepalives(&self) -> usize {
+        self.keepalives.load(Ordering::SeqCst)
     }
 }
 
@@ -797,19 +817,23 @@ impl std::ops::Deref for Listener {
     type Target = TcpListener;
 
     fn deref(&self) -> &TcpListener {
-        self.0.as_ref().unwrap()
+        self.socket.as_ref().unwrap()
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         if let (Some(listener), Ok(runtime)) =
-            (self.0.take(), tokio::runtime::Handle::try_current())
+            (self.socket.take(), tokio::runtime::Handle::try_current())
         {
+            let keepalives = Arc::clone(&self.keepalives);
             runtime.spawn(async move {
-                while tokio::time::timeout(Duration::from_millis(500), accept(&listener))
-                    .await
-                    .is_ok()
+                while tokio::time::timeout(
+                    Duration::from_millis(500),
+                    accept_counting(&listener, &keepalives),
+                )
+                .await
+                .is_ok()
                 {}
             });
         }
@@ -819,7 +843,14 @@ impl Drop for Listener {
 /// Accept the next scripted request. Every completed control request is followed by
 /// a work-session keepalive, so scripts answer those here and describe only the
 /// requests that carry the migration. Tests of the keepalive itself accept raw.
-async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+async fn accept(listener: &Listener) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+    accept_counting(listener, &listener.keepalives).await
+}
+
+async fn accept_counting(
+    listener: &TcpListener,
+    keepalives: &AtomicUsize,
+) -> (tokio::net::TcpStream, std::net::SocketAddr) {
     loop {
         let (socket, peer) = listener.accept().await.unwrap();
         // A script's idle-check deadline may cancel this future. Answer in a task
@@ -827,6 +858,7 @@ async fn accept(listener: &TcpListener) -> (tokio::net::TcpStream, std::net::Soc
         if let Some(socket) = tokio::spawn(answer_keepalive(socket)).await.unwrap() {
             return (socket, peer);
         }
+        keepalives.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -875,7 +907,7 @@ enum PolicyProbe {
 }
 
 async fn serve_system_policy_probe(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     probe: PolicyProbe,
@@ -1004,7 +1036,7 @@ async fn control_with_budget(scenario: ControlScenario) {
         .query_id()
         .to_owned();
     // The work request is out and unanswered, so the work session is busy.
-    bound.work_in_flight = true;
+    bound.work_session = WorkSession::Busy;
     let start = Instant::now();
     let result = bound.cancel_and_observe_empty_work(&work_id, 1).await;
     if matches!(scenario, ControlScenario::SlowKill) {
@@ -1146,7 +1178,7 @@ fn observed_marker_uuid(scenario: MarkerScenario) -> &'static str {
 }
 
 async fn serve_marker_catalog(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     database: &str,
     scenario: MarkerScenario,
@@ -1225,7 +1257,7 @@ async fn serve_marker_catalog(
     comment
 }
 
-async fn serve_marker_grant(listener: &TcpListener, control: &str, granted: u8, sequence: u32) {
+async fn serve_marker_grant(listener: &Listener, control: &str, granted: u8, sequence: u32) {
     use serde_json::json;
 
     let (mut socket, _) = accept(listener).await;
@@ -1249,7 +1281,7 @@ async fn serve_marker_grant(listener: &TcpListener, control: &str, granted: u8, 
 }
 
 async fn serve_marker_definition(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     quoted_database: &str,
     comment: &str,
@@ -1327,7 +1359,7 @@ async fn serve_marker_definition(
 }
 
 async fn send_marker_absence(
-    listener: &TcpListener,
+    listener: &Listener,
     mut socket: tokio::net::TcpStream,
     control: &str,
     scenario: MarkerScenario,
@@ -1452,7 +1484,7 @@ enum AcquisitionScenario {
 }
 
 async fn serve_marker_observation(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     scenario: MarkerScenario,
     first_sequence: u32,
@@ -1472,7 +1504,7 @@ async fn serve_marker_observation(
 }
 
 async fn serve_marker_create(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     scenario: AcquisitionScenario,
     cancel: &CancelToken,
@@ -1541,7 +1573,7 @@ async fn expect_marker_socket_closed(socket: &mut tokio::net::TcpStream) {
 }
 
 async fn serve_marker_settlement(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     work_id: &str,
     scenario: AcquisitionScenario,
@@ -1604,7 +1636,7 @@ async fn serve_marker_settlement(
 }
 
 async fn stall_marker_inspection(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     expected_sql: &str,
@@ -1886,7 +1918,7 @@ enum MarkerReleaseScenario {
 }
 
 async fn serve_marker_drop(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     scenario: MarkerReleaseScenario,
     sequence: u32,
@@ -2161,7 +2193,7 @@ async fn serve_mutation_probe(listener: Listener, probe: MutationProbe) {
 }
 
 async fn serve_mutation_database_definition(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: MutationProbe,
     sequence: u32,
@@ -2205,7 +2237,7 @@ enum MutationInventory<'a> {
 }
 
 async fn serve_live_mutation_inventory(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: MutationProbe,
     sequence: u32,
@@ -2276,7 +2308,7 @@ async fn serve_live_mutation_inventory(
 }
 
 async fn serve_pending_mutation_rows(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: MutationProbe,
     sequence: u32,
@@ -2551,7 +2583,7 @@ async fn serve_history_visibility_probe(listener: Listener, probe: HistoryVisibi
 }
 
 async fn serve_persisted_history_definition(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: HistoryVisibilityProbe,
 ) {
@@ -2606,7 +2638,7 @@ fn persisted_history_statement(qualified: &str, uuid: &str, ttl: &str) -> String
 }
 
 async fn serve_live_history_layout(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: HistoryVisibilityProbe,
 ) {
@@ -2675,7 +2707,7 @@ fn live_history_table_response(uuid: &str, sorting_key: &str) -> String {
 }
 
 async fn serve_live_history_columns(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: HistoryVisibilityProbe,
 ) {
@@ -2919,7 +2951,7 @@ enum HistoryDurabilityProbe {
 }
 
 async fn serve_history_durability_read(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     expected_sql: &str,
@@ -2936,7 +2968,7 @@ async fn serve_history_durability_read(
 }
 
 async fn serve_write_history_observation(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     first_sequence: u32,
     uuid: &str,
@@ -3005,7 +3037,7 @@ async fn serve_write_history_observation(
 }
 
 async fn serve_history_settings_alter(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     probe: HistoryDurabilityProbe,
 ) -> String {
@@ -3045,7 +3077,7 @@ async fn serve_history_settings_alter(
 }
 
 async fn serve_history_migration_grants(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     granted: bool,
@@ -3312,7 +3344,7 @@ const HISTORY_UUID_SELECT_PREFIX: &str = "SELECT installed_rank, hex(version) AS
      execution_time, toUInt8(success) AS row_success FROM `events`.`history` UUID '";
 
 async fn read_history_uuid_request(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
 ) -> (TcpStream, String, String) {
@@ -3619,7 +3651,7 @@ enum HistoryFixtureRow {
 }
 
 async fn serve_pending_history_snapshot(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     probe: PendingInsertProbe,
@@ -3630,7 +3662,7 @@ async fn serve_pending_history_snapshot(
 }
 
 async fn serve_history_snapshot_at_uuid(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     probe: PendingInsertProbe,
@@ -3650,7 +3682,7 @@ async fn serve_history_snapshot_at_uuid(
 }
 
 async fn serve_history_content_without_marker(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     first_sequence: u32,
     probe: PendingInsertProbe,
@@ -3754,7 +3786,7 @@ fn drop_file_checksum() -> i32 {
 }
 
 async fn serve_pending_history_mutations(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     changes_present: bool,
@@ -3782,7 +3814,7 @@ async fn serve_pending_history_mutations(
 }
 
 async fn serve_pending_history_preflight(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     probe: PendingInsertProbe,
@@ -3907,7 +3939,7 @@ async fn serve_pending_history_insert(listener: Listener, probe: PendingInsertPr
 }
 
 async fn serve_history_settlement(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     work_id: &str,
     start: u32,
@@ -3925,7 +3957,7 @@ async fn serve_history_settlement(
 }
 
 async fn serve_history_success(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     pending_id: &str,
@@ -4141,7 +4173,7 @@ enum WriteTargetProbe {
 }
 
 async fn serve_storage_target(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     probe: WriteTargetProbe,
@@ -4150,7 +4182,7 @@ async fn serve_storage_target(
 }
 
 async fn serve_named_storage_target(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     probe: WriteTargetProbe,
@@ -4790,7 +4822,7 @@ fn checked_local_storage_drop_verifies_success_and_completed_marker_release() {
     });
 }
 
-async fn serve_literal_insert_grant(listener: &TcpListener, control: &str, sequence: u32) {
+async fn serve_literal_insert_grant(listener: &Listener, control: &str, sequence: u32) {
     let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -4822,7 +4854,7 @@ enum InsertDefinitionProbe {
 }
 
 async fn serve_literal_insert_definition(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     probe: InsertDefinitionProbe,
@@ -4831,7 +4863,7 @@ async fn serve_literal_insert_definition(
 }
 
 async fn serve_named_insert_definition(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     probe: InsertDefinitionProbe,
@@ -4874,7 +4906,7 @@ async fn serve_named_insert_definition(
     .await;
 }
 
-async fn serve_literal_insert(listener: &TcpListener, work: &str, sequence: u32) {
+async fn serve_literal_insert(listener: &Listener, work: &str, sequence: u32) {
     let (mut socket, _) = accept(listener).await;
     let (headers, sql) = read_request(&mut socket).await;
     let parameters = request_parameters(&headers);
@@ -5028,7 +5060,7 @@ async fn serve_plain_create_lifecycle(listener: Listener, probe: PlainCreateProb
 }
 
 async fn serve_plain_create_preflight(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: PlainCreateProbe,
 ) -> Option<u32> {
@@ -5086,7 +5118,7 @@ async fn serve_plain_create_preflight(
 }
 
 async fn serve_projected_insert_and_drop(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     probe: PlainCreateProbe,
@@ -5126,7 +5158,7 @@ async fn serve_projected_insert_and_drop(
 }
 
 async fn serve_rename_grants(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     start: u32,
     source: &str,
@@ -5151,7 +5183,7 @@ async fn serve_rename_grants(
 }
 
 async fn serve_projected_rename_round_trip(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     probe: PlainCreateProbe,
@@ -5189,7 +5221,7 @@ async fn serve_projected_rename_round_trip(
 }
 
 async fn serve_rename_step(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     start: u32,
@@ -5256,7 +5288,7 @@ async fn serve_rename_step(
 }
 
 async fn serve_second_storage_file(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     changed_previous: bool,
@@ -5569,7 +5601,7 @@ async fn serve_alter_comment_lifecycle(listener: Listener, matches: bool) {
     );
 }
 
-async fn serve_alter_comment_readback(listener: &TcpListener, control: &str, matches: bool) {
+async fn serve_alter_comment_readback(listener: &Listener, control: &str, matches: bool) {
     let expected = history_hex("Owner's events");
     let sql = format!(
         "SELECT toString(uuid) AS table_uuid, toUInt8(comment = unhex('{expected}')) AS comment_matches \
@@ -5774,7 +5806,7 @@ async fn serve_storage_up_selection(
 }
 
 async fn cancel_storage_up_read(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     expected_sql: &str,
@@ -5796,7 +5828,7 @@ async fn cancel_storage_up_read(
 }
 
 async fn serve_storage_up_first_file_preflight(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     probe: StorageUpProbe,
@@ -5835,7 +5867,7 @@ async fn serve_storage_up_first_file_preflight(
 }
 
 async fn serve_storage_up_create_until_cancelled(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     cancel: &CancelToken,
@@ -6030,7 +6062,7 @@ enum HistoryInitProbe {
 }
 
 async fn serve_history_vacancy(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: HistoryInitProbe,
 ) -> Option<u32> {
@@ -6039,7 +6071,7 @@ async fn serve_history_vacancy(
 }
 
 async fn serve_history_definition_vacancy(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: HistoryInitProbe,
     first_sequence: u32,
@@ -6131,7 +6163,7 @@ async fn serve_history_definition_vacancy(
 }
 
 async fn serve_initialize_history(
-    listener: &TcpListener,
+    listener: &Listener,
     work: &str,
     control: &str,
     probe: HistoryInitProbe,
@@ -6209,7 +6241,7 @@ async fn serve_initialize_history(
 }
 
 async fn serve_history_read_settings_probe(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     probe: HistoryInitProbe,
 ) -> bool {
@@ -6254,7 +6286,7 @@ async fn serve_history_read_settings_probe(
 }
 
 async fn serve_history_initialization_settlement(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     query_id: &str,
     uuid: &str,
@@ -6289,7 +6321,7 @@ async fn serve_history_initialization_settlement(
 }
 
 async fn serve_history_initialization_access(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     marker_query_id: &str,
     probe: HistoryInitProbe,
@@ -6342,7 +6374,7 @@ async fn serve_history_initialization_access(
 }
 
 async fn serve_history_initialization_read_denial(
-    listener: &TcpListener,
+    listener: &Listener,
     control: &str,
     sequence: u32,
     expected_sql: &str,
@@ -6611,6 +6643,8 @@ async fn serve_storage_read_only(listener: Listener, probe: StorageReadOnlyProbe
             .await
             .is_err()
     );
+    // Observation never writes through the work session, so nothing keeps it alive.
+    assert_eq!(listener.keepalives(), 0);
 }
 
 async fn storage_read_only(probe: StorageReadOnlyProbe) {

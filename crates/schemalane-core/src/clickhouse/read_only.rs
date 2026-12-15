@@ -84,10 +84,11 @@ pub(super) enum ReadOnlyError {
 }
 
 pub(super) async fn observe_read_only(
-    mut bound: BoundTransport<'_>,
+    bound: BoundTransport<'_>,
     history_name: &str,
     cancel: &CancelToken,
 ) -> Result<ReadOnlyObservation, ReadOnlyError> {
+    let mut bound = bound.into_read_only();
     let observe = async {
         let before = inspect_marker(&mut bound)
             .await
