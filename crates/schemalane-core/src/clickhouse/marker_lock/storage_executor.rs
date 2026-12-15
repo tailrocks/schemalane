@@ -5,7 +5,7 @@ pub(in crate::clickhouse) use run::{StorageUpError, run_storage_up};
 
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     pin::pin,
 };
 
@@ -55,6 +55,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
     let isolated = shapes.len() == 1;
     let mut projected = HashMap::new();
     let mut declarations: HashMap<String, Vec<LiveHistoryColumn>> = HashMap::new();
+    let mut changed = HashSet::new();
     for shape in shapes {
         let ordinal = u32::try_from(shape.ordinal)
             .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
@@ -111,6 +112,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                 }
             }
             OperationShape::Alter(alter) => {
+                if alter.column_change.is_some() {
+                    changed.insert(alter.table.to_string());
+                }
                 if alter.reads_sources {
                     let sql = format!(
                         "ALTER TABLE {}.{} {}",
@@ -133,7 +137,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                 }
             }
             OperationShape::Create(create) => {
-                if projected.get(create.table.as_ref()) == Some(&true) {
+                if projected.get(create.table.as_ref()) == Some(&true)
+                    || changed.contains(create.table.as_ref())
+                {
                     return Err(StorageWriteError::Unsupported(shape.ordinal));
                 }
                 let columns = create.live_columns();
@@ -813,6 +819,12 @@ impl HeldMarker<'_> {
         statement_index: usize,
         cancel: &CancelToken,
     ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        if create.if_not_exists && projected.columns.contains_key(&create.table) {
+            return Err(StorageWriteError::TargetChanged {
+                ordinal,
+                name: create.table.into_owned(),
+            });
+        }
         let privilege = StoragePrivilege::CreateTable;
         self.require_storage_write_access(&create.table, ordinal, privilege, cancel)
             .await?;
@@ -1862,6 +1874,18 @@ mod static_execution_tests {
                  installed_by String, installed_on DateTime, execution_time Int32, \
                  execution_result Bool) ENGINE = MergeTree ORDER BY installed_rank; \
                  ALTER TABLE almost_history {change}"
+            );
+            let rejected = ensure_static_storage_execution(&script, "events", "history");
+            assert!(rejected.is_err(), "{change}: {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn guarded_create_after_a_column_change_is_rejected_before_a_fresh_reset() {
+        for change in ["ADD COLUMN y UInt16", "RENAME COLUMN x TO y"] {
+            let script = format!(
+                "ALTER TABLE t {change}; CREATE TABLE IF NOT EXISTS t (x UInt8) \
+                 ENGINE = MergeTree ORDER BY x"
             );
             let rejected = ensure_static_storage_execution(&script, "events", "history");
             assert!(rejected.is_err(), "{change}: {rejected:?}");

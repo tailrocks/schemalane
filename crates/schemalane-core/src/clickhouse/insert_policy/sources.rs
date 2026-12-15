@@ -13,6 +13,7 @@ use crate::clickhouse::sql_name::{catalog_identifier, identifier};
 enum Position {
     Expression,
     Source,
+    InSource,
     Tables,
 }
 
@@ -40,10 +41,14 @@ impl CteState {
         &mut self,
         sql: &str,
         token: &Token,
+        group_by: bool,
         lexer: &Scanner,
         catalog: bool,
     ) -> Option<bool> {
         if is_keyword(sql, token, "WITH") {
+            if group_by {
+                return Some(false);
+            }
             self.clause = WithClause::AwaitingDefinition;
             return Some(true);
         }
@@ -156,6 +161,7 @@ fn read_sources_with(
     let mut stack = Vec::new();
     let mut position = Position::Expression;
     let mut saw_select = false;
+    let mut group_by = false;
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
@@ -181,8 +187,12 @@ fn read_sources_with(
             current = lexer.next_token().ok()?;
             continue;
         }
-        if position == Position::Source {
-            position = Position::Tables;
+        if matches!(position, Position::Source | Position::InSource) {
+            position = if position == Position::InSource {
+                Position::Expression
+            } else {
+                Position::Tables
+            };
             if is_symbol(sql, &token, "(") {
                 // A parenthesized table expression could hide an unintroduced first table.
                 let first = lexer.clone().next_token().ok()??;
@@ -232,7 +242,7 @@ fn read_sources_with(
             current = lexer.next_token().ok()?;
             continue;
         }
-        if cte.keyword(sql, &token, &lexer, catalog)? {
+        if cte.keyword(sql, &token, group_by, &lexer, catalog)? {
             previous = Some(token);
             current = lexer.next_token().ok()?;
             continue;
@@ -240,25 +250,29 @@ fn read_sources_with(
         match text {
             "(" | "[" => {
                 cte.open();
-                stack.push((text, position));
+                stack.push((text, position, group_by));
                 position = Position::Expression;
+                group_by = false;
             }
             ")" | "]" => {
-                let (open, outer) = stack.pop()?;
+                let (open, outer, outer_group_by) = stack.pop()?;
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
                 }
                 cte.close()?;
                 position = outer;
+                group_by = outer_group_by;
             }
             "," if position == Position::Tables => position = Position::Source,
             "{" | "}" => return None,
             _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
                 position = Position::Source;
+                group_by = false;
             }
             _ if is_keyword(sql, &token, "SELECT") => {
                 saw_select = true;
                 position = Position::Expression;
+                group_by = false;
             }
             _ if function_form_in(sql, &token, previous.as_ref(), &lexer)? => {
                 return None;
@@ -267,19 +281,22 @@ fn read_sources_with(
                 // IN can read a table without a FROM clause.
                 if !is_symbol(sql, &lexer.clone().next_token().ok()??, "(") {
                     saw_select = true;
-                    position = Position::Source;
+                    position = Position::InSource;
                 }
             }
             _ if ends_tables(sql, &token) => {
                 position = Position::Expression;
+                group_by = is_keyword(sql, &token, "GROUP");
             }
             _ => {}
         }
         previous = Some(token);
         current = lexer.next_token().ok()?;
     }
-    ((saw_select || has_scalar_reads) && stack.is_empty() && position != Position::Source)
-        .then_some(sources)
+    ((saw_select || has_scalar_reads)
+        && stack.is_empty()
+        && !matches!(position, Position::Source | Position::InSource))
+    .then_some(sources)
 }
 
 pub(in crate::clickhouse) fn read_function_calls(
@@ -580,6 +597,42 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn group_by_with_modifiers_are_not_cte_definitions() {
+        for modifier in ["ROLLUP", "CUBE", "TOTALS"] {
+            let sql = format!("INSERT INTO dest SELECT sum(x) FROM src GROUP BY x WITH {modifier}");
+            assert_eq!(
+                read_sources(&sql, "default", "history"),
+                Some(vec!["src".to_owned()]),
+                "{modifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_in_restores_expression_commas_after_one_operand() {
+        for (sql, expected) in [
+            (
+                "INSERT INTO dest SELECT if(id IN lookup, 1, 0) FROM source",
+                vec!["lookup".to_owned(), "source".to_owned()],
+            ),
+            (
+                "SELECT id IN lookup, 1 FROM source",
+                vec!["lookup".to_owned(), "source".to_owned()],
+            ),
+            (
+                "SELECT id NOT IN lookup, 1 FROM source",
+                vec!["lookup".to_owned(), "source".to_owned()],
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

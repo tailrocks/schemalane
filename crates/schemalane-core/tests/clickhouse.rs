@@ -449,6 +449,38 @@ fn clickhouse_history_layout_cannot_be_completed_by_alter() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_guarded_create_after_alter_is_rejected_before_write() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE guarded_existing (x UInt8) ENGINE = MergeTree ORDER BY x")?;
+    fixture.write(
+        "V4__guarded_existing.sql",
+        "ALTER TABLE guarded_existing ADD COLUMN y UInt16; \
+         CREATE TABLE IF NOT EXISTS guarded_existing (x UInt8) \
+         ENGINE = MergeTree ORDER BY x;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("guarded CREATE used a stale pre-ALTER schema");
+    assert_eq!(
+        fixture.sql(
+            "SELECT count() FROM system.columns WHERE database = currentDatabase() \
+             AND table = 'guarded_existing' AND name = 'y'",
+        )?,
+        "0"
+    );
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_generic_create_rejects_expressions_before_write() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -635,6 +667,52 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_group_by_with_modifiers_execute() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__aggregate_modifiers.sql",
+        "CREATE TABLE aggregate_source (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         CREATE TABLE aggregate_dest (total UInt64) ENGINE = MergeTree ORDER BY total; \
+         INSERT INTO aggregate_source VALUES (7); \
+         INSERT INTO aggregate_dest SELECT sum(x) FROM aggregate_source GROUP BY x WITH ROLLUP; \
+         INSERT INTO aggregate_dest SELECT sum(x) FROM aggregate_source GROUP BY x WITH CUBE; \
+         INSERT INTO aggregate_dest SELECT sum(x) FROM aggregate_source GROUP BY x WITH TOTALS;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(
+        fixture.sql("SELECT count() FROM aggregate_dest WHERE total = 7")?,
+        "5"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_implicit_in_preserves_expression_commas() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__implicit_in.sql",
+        "CREATE TABLE lookup_source (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         CREATE TABLE scalar_source (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         CREATE TABLE in_dest (value UInt8) ENGINE = MergeTree ORDER BY value; \
+         CREATE TABLE in_dest_two (flag UInt8, one UInt8) ENGINE = MergeTree ORDER BY flag; \
+         INSERT INTO lookup_source VALUES (1); \
+         INSERT INTO scalar_source VALUES (1); \
+         INSERT INTO in_dest SELECT if(id IN lookup_source, 1, 0) FROM scalar_source; \
+         INSERT INTO in_dest_two SELECT id IN lookup_source, 1 FROM scalar_source;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(fixture.sql("SELECT value FROM in_dest")?, "1");
+    assert_eq!(fixture.sql("SELECT flag, one FROM in_dest_two")?, "1\t1");
     Ok(())
 }
 
