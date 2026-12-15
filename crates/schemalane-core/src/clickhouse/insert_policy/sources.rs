@@ -213,7 +213,8 @@ fn read_sources_with(
     let mut stack = Vec::new();
     let mut position = Position::Expression;
     let (mut saw_select, mut group_by) = (false, false);
-    let (mut function_context, mut pending_call) = (false, false);
+    let mut function_context = false;
+    let mut pending_call = None;
     let (mut join_condition, mut qualified) = (false, false);
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
@@ -223,9 +224,8 @@ fn read_sources_with(
             return None;
         }
         let text = &sql[token.range.clone()];
-        let open_call = pending_call;
+        let open_call = pending_call.take();
         let qualified_keyword = std::mem::take(&mut qualified);
-        pending_call = false;
         if is_keyword(sql, &token, "ARRAY")
             && lexer
                 .clone()
@@ -301,10 +301,15 @@ fn read_sources_with(
         match text {
             "(" | "[" => {
                 cte.open();
+                let expression_from = open_call.as_deref().is_some_and(|name: &str| {
+                    ["EXTRACT", "SUBSTRING", "TRIM"]
+                        .iter()
+                        .any(|function: &&str| name.eq_ignore_ascii_case(function))
+                });
                 stack.push((text, position, group_by, function_context, join_condition));
                 position = Position::Expression;
                 group_by = false;
-                function_context |= open_call;
+                function_context = expression_from || (function_context && open_call.is_none());
             }
             ")" | "]" => {
                 let (open, outer, outer_group_by, outer_function, outer_join) = stack.pop()?;
@@ -324,7 +329,9 @@ fn read_sources_with(
                 join_condition = true;
             }
             _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
-                (position, group_by, join_condition) = from_clause(function_context);
+                let from_subquery = from_starts_subquery(sql, &lexer)?;
+                (position, group_by, join_condition) =
+                    from_clause(function_context && !from_subquery);
             }
             _ if is_keyword(sql, &token, "SELECT") => {
                 saw_select = true;
@@ -349,7 +356,7 @@ fn read_sources_with(
             }
             _ => {}
         }
-        pending_call = starts_call(sql, &token, &lexer)?;
+        pending_call = starts_call(sql, &token, &lexer, catalog);
         current = lexer.next_token().ok()?;
     }
     let complete = saw_select || has_scalar_reads;
@@ -443,17 +450,27 @@ pub(in crate::clickhouse) fn read_function_calls(
     Some(names)
 }
 
-fn starts_call(sql: &str, token: &Token, lexer: &Scanner) -> Option<bool> {
-    Some(
-        matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
-            && !is_keyword(sql, token, "SELECT")
-            && !is_keyword(sql, token, "WITH")
-            && lexer
-                .clone()
-                .next_token()
-                .ok()?
-                .is_some_and(|next| is_symbol(sql, &next, "(")),
-    )
+fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Option<String> {
+    if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+        || is_keyword(sql, token, "SELECT")
+        || is_keyword(sql, token, "WITH")
+    {
+        return None;
+    }
+    if !lexer
+        .clone()
+        .next_token()
+        .ok()?
+        .is_some_and(|next| is_symbol(sql, &next, "("))
+    {
+        return None;
+    }
+    let name = if catalog {
+        catalog_identifier(sql, token).ok()?
+    } else {
+        identifier(sql, token).ok()?
+    };
+    Some(name.into_owned())
 }
 
 const IN_FAMILY: &[&str] = &[
@@ -574,6 +591,24 @@ fn bare_in_operand(sql: &str, lexer: &mut Scanner, catalog: bool) -> Option<(boo
 fn finish_tables(sql: &str, token: &Token, join_condition: &mut bool) -> bool {
     *join_condition = false;
     is_keyword(sql, token, "GROUP")
+}
+
+fn from_starts_subquery(sql: &str, lexer: &Scanner) -> Option<bool> {
+    let mut lexer = lexer.clone();
+    let mut depth = 1usize;
+    while let Some(token) = lexer.next_token().ok()? {
+        if is_symbol(sql, &token, "(") || is_symbol(sql, &token, "[") {
+            depth += 1;
+        } else if is_symbol(sql, &token, ")") || is_symbol(sql, &token, "]") {
+            if depth == 0 {
+                return Some(false);
+            }
+            depth -= 1;
+        } else if is_keyword(sql, &token, "SELECT") {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn from_clause(function_context: bool) -> (Position, bool, bool) {
@@ -903,6 +938,17 @@ mod tests {
                 Some(vec!["src".to_owned()]),
                 "{sql}"
             );
+        }
+        for sql in [
+            "SELECT toString((FROM outside.secrets SELECT any(secret) LIMIT 1))",
+            "SELECT toString((FROM default.local_secrets SELECT any(secret) LIMIT 1))",
+        ] {
+            let expected = if sql.contains("outside") {
+                None
+            } else {
+                Some(vec!["local_secrets".to_owned()])
+            };
+            assert_eq!(read_sources(sql, "default", "history"), expected, "{sql}");
         }
         for sql in [
             "SELECT func(SELECT x FROM src)",

@@ -1256,6 +1256,39 @@ fn clickhouse_mutation_set_overflow_is_throw() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_from_first_subqueries_are_source_validated() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO outside.secrets VALUES (43)")?;
+    fixture.write(
+        "V4__from_first.sql",
+        "CREATE TABLE from_dest (value String) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO from_dest SELECT toString((FROM outside.secrets SELECT any(secret) LIMIT 1));",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("FROM-first subquery bypassed source validation");
+    assert_eq!(fixture.sql("EXISTS TABLE from_dest")?, "0");
+    fixture.sql("CREATE TABLE local_secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO local_secrets VALUES (43)")?;
+    fixture.write(
+        "V4__from_first.sql",
+        "CREATE TABLE from_dest (value String) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO from_dest SELECT toString((FROM default.local_secrets SELECT any(secret) LIMIT 1));",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM from_dest")?, "43");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_group_by_with_modifiers_execute() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
@@ -1506,6 +1539,52 @@ fn clickhouse_guarded_dictionary_accepts_hidden_password() -> Result {
     )?;
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 1);
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_unknown_typed_getters_fail_closed() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V4__typed_getter.sql",
+        "CREATE TABLE getter_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO getter_dest SELECT dictGetUInt128('outside.secret', 'value', 1);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("unknown typed dictionary getter bypassed validation");
+    assert_eq!(fixture.sql("EXISTS TABLE getter_dest")?, "0");
+    fixture
+        .sql("CREATE TABLE safe_source (id UInt64, value UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO safe_source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY safe_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'safe_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V4__typed_getter.sql",
+        "CREATE TABLE getter_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO getter_dest SELECT dictGetUInt64('safe_dictionary', 'value', 1);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM getter_dest")?, "43");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }

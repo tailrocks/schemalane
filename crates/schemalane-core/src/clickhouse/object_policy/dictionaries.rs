@@ -27,6 +27,9 @@ fn read_dictionary_functions_with(sql: &str, catalog: bool) -> Option<Vec<String
             continue;
         };
         if !is_dictionary_function(&function) {
+            if function.starts_with("dictGet") {
+                return None;
+            }
             continue;
         }
         let mut lookahead = lexer.clone();
@@ -244,9 +247,7 @@ mod tests {
                    dictIsIn('fifth', id, id), \
                    dictGetRoot('sixth', id), \
                    dictHasCustom('user_membership', id), \
-                   dictGetCustom('user_function', 'value', id), \
-                   `dictGet`('quoted_dictionary', 'value', id), \
-                   `dictGetCustom`('ignored_user_function', 'value', id)";
+                   `dictGet`('quoted_dictionary', 'value', id)";
         assert_eq!(
             read_dictionary_functions(sql),
             Some(vec![
@@ -266,6 +267,17 @@ mod tests {
         assert_eq!(
             read_dictionary_functions("SELECT 'dictGet(literal)'"),
             Some(Vec::new())
+        );
+        for sql in [
+            "SELECT dictGetUInt128('outside.secret', 'value', 1)",
+            "SELECT dictGetCustom('user_function', 'value', id)",
+            "SELECT `dictGetCustom`('user_function', 'value', id)",
+        ] {
+            assert_eq!(read_dictionary_functions(sql), None, "{sql}");
+        }
+        assert_eq!(
+            read_dictionary_functions("SELECT dictGetUInt64('safe_dictionary', 'value', 1)"),
+            Some(vec!["safe_dictionary".to_owned()])
         );
     }
 }
