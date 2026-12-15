@@ -46,145 +46,190 @@ fn apply_checked_column_change(
             .all(|expected| columns.iter().any(|column| column.name() == *expected))
 }
 
-pub(in crate::clickhouse) fn ensure_static_storage_execution(
-    source: &str,
+pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
+    sources: impl IntoIterator<Item = &'sql str>,
     database: &str,
     history: &str,
 ) -> Result<(), StorageWriteError> {
-    let shapes = parse_known_write_shapes(source, database, history)?;
-    let isolated = shapes.len() == 1;
-    let mut projected = HashMap::new();
-    let mut declarations: HashMap<String, Vec<LiveHistoryColumn>> = HashMap::new();
-    let mut changed = HashSet::new();
-    for shape in shapes {
-        let ordinal = u32::try_from(shape.ordinal)
-            .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
-        if !storage_shape_is_planned(&shape.operation, isolated) {
-            return Err(StorageWriteError::Unsupported(shape.ordinal));
-        }
-        if !isolated
-            && let OperationShape::Move(moves) = &shape.operation
-            && let [movement] = moves.as_slice()
-            && (projected.get(movement.source.as_ref()) != Some(&true)
-                || projected.get(movement.destination.as_ref()) == Some(&true))
-        {
-            return Err(StorageWriteError::Unsupported(shape.ordinal));
-        }
-        let vacant_target = match &shape.operation {
-            OperationShape::Insert(insert) => projected.get(insert.table.as_ref()) == Some(&false),
-            OperationShape::Alter(alter) => projected.get(alter.table.as_ref()) == Some(&false),
-            OperationShape::Comment(comment) => {
-                projected.get(comment.table.as_ref()) == Some(&false)
+    let mut projected = Projection::default();
+    let mut statement_index = 0;
+    for (file_index, source) in sources.into_iter().enumerate() {
+        let shapes = parse_known_write_shapes(source, database, history)?;
+        let isolated = shapes.len() == 1;
+        for shape in shapes {
+            let ordinal = u32::try_from(shape.ordinal)
+                .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
+            if !storage_shape_is_planned(&shape.operation, isolated) {
+                return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
-            OperationShape::Drop(syntax)
-                if matches!(
-                    syntax.operation,
-                    DropOperation::Table | DropOperation::TruncateTable
-                ) && !syntax.if_exists =>
-            {
-                syntax
-                    .targets
-                    .iter()
-                    .any(|name| projected.get(name.as_ref()) == Some(&false))
+            if !static_targets_are_planned(&shape.operation, &projected, isolated, file_index) {
+                return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
-            _ => false,
-        };
-        if vacant_target {
-            return Err(StorageWriteError::Unsupported(shape.ordinal));
-        }
-        match shape.operation {
-            OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
-                let insert = insert
-                    .into_literal_values()
-                    .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
-                if let Some(columns) = declarations.get(insert.table.as_ref()) {
-                    insert
-                        .validate_column_types(columns)
-                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+            match shape.operation {
+                OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
+                    let insert = insert
+                        .into_literal_values()
+                        .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+                    if let Some(columns) = projected.columns.get(insert.table.as_ref()) {
+                        insert.validate_column_types(columns).map_err(|source| {
+                            StorageWriteError::LiteralTypes { ordinal, source }
+                        })?;
+                    }
                 }
-            }
-            OperationShape::Insert(insert) => {
-                let sql = insert
-                    .select_sql(database)
-                    .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
-                if !static_reads_are_planned(&sql, database, history, &projected) {
-                    return Err(StorageWriteError::Unsupported(shape.ordinal));
-                }
-            }
-            OperationShape::Alter(alter) => {
-                if alter.column_change.is_some() {
-                    changed.insert(alter.table.to_string());
-                }
-                if alter.reads_sources {
-                    let sql = format!(
-                        "ALTER TABLE {}.{} {}",
-                        backquoted(database),
-                        backquoted(&alter.table),
-                        alter.action
-                    );
+                OperationShape::Insert(insert) => {
+                    let sql = insert
+                        .select_sql(database)
+                        .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
                     if !static_reads_are_planned(&sql, database, history, &projected) {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
                 }
-                if let Some(change) = &alter.column_change
-                    && let Some(columns) = declarations.get_mut(alter.table.as_ref())
-                    && !apply_checked_column_change(change, columns)
-                {
-                    return Err(StorageWriteError::TargetChanged {
-                        ordinal,
-                        name: alter.table.into_owned(),
-                    });
-                }
-            }
-            OperationShape::Create(create) => {
-                if projected.get(create.table.as_ref()) == Some(&true)
-                    || changed.contains(create.table.as_ref())
-                {
-                    return Err(StorageWriteError::Unsupported(shape.ordinal));
-                }
-                let columns = create.live_columns();
-                let table = create.table.into_owned();
-                declarations.insert(table.clone(), columns);
-                projected.insert(table, true);
-            }
-            OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
-                for name in syntax.targets {
-                    let name = name.into_owned();
-                    declarations.remove(&name);
-                    changed.remove(&name);
-                    projected.insert(name, false);
-                }
-            }
-            OperationShape::Move(moves) => {
-                for movement in moves {
-                    let source = movement.source.into_owned();
-                    let destination = movement.destination.into_owned();
-                    if let Some(columns) = declarations.remove(&source) {
-                        declarations.insert(destination.clone(), columns);
+                OperationShape::Alter(alter) => {
+                    if alter.reads_sources {
+                        let sql = format!(
+                            "ALTER TABLE {}.{} {}",
+                            backquoted(database),
+                            backquoted(&alter.table),
+                            alter.action
+                        );
+                        if !static_reads_are_planned(&sql, database, history, &projected) {
+                            return Err(StorageWriteError::Unsupported(shape.ordinal));
+                        }
                     }
-                    if changed.remove(&source) {
-                        changed.insert(destination.clone());
+                    if let Some(change) = &alter.column_change
+                        && !projected.change_columns(alter.table.as_ref(), change)
+                    {
+                        return Err(StorageWriteError::TargetChanged {
+                            ordinal,
+                            name: alter.table.into_owned(),
+                        });
                     }
-                    projected.insert(source, false);
-                    projected.insert(destination, true);
                 }
+                OperationShape::Create(create) => {
+                    if matches!(
+                        projected.get(create.table.as_ref()),
+                        Some(ProjectedName::Created { .. })
+                    ) || projected.changed.contains(create.table.as_ref())
+                    {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    }
+                    projected.create_table(&create, statement_index, file_index, ordinal);
+                }
+                OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
+                    for name in syntax.targets {
+                        projected.drop_table(name);
+                    }
+                }
+                OperationShape::Move(moves) => {
+                    for movement in moves {
+                        if isolated && !static_live_move_is_planned(&movement, &projected) {
+                            return Err(StorageWriteError::Unsupported(shape.ordinal));
+                        }
+                        match movement.operation {
+                            MoveOperation::Rename | MoveOperation::RenameIfExists
+                                if movement.operation == MoveOperation::Rename
+                                    || !matches!(
+                                        projected.get(movement.source.as_ref()),
+                                        Some(ProjectedName::Vacant)
+                                    ) =>
+                            {
+                                projected.rename(movement.source.as_ref(), movement.destination);
+                            }
+                            MoveOperation::Exchange => {
+                                projected.exchange(movement.source, movement.destination.as_ref());
+                            }
+                            MoveOperation::Rename | MoveOperation::RenameIfExists => {}
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            statement_index += 1;
         }
     }
     Ok(())
+}
+
+fn static_targets_are_planned(
+    operation: &OperationShape<'_>,
+    projected: &Projection<'_>,
+    isolated: bool,
+    file_index: usize,
+) -> bool {
+    if let OperationShape::Move(moves) = operation
+        && !isolated
+        && let [movement] = moves.as_slice()
+        && (!matches!(
+            projected.get(movement.source.as_ref()),
+            Some(ProjectedName::Created { file, .. }) if *file == file_index
+        ) || matches!(
+            projected.get(movement.destination.as_ref()),
+            Some(ProjectedName::Created { .. })
+        ))
+    {
+        return false;
+    }
+    let vacant = match operation {
+        OperationShape::Insert(insert) => matches!(
+            projected.get(insert.table.as_ref()),
+            Some(ProjectedName::Vacant)
+        ),
+        OperationShape::Alter(alter) => matches!(
+            projected.get(alter.table.as_ref()),
+            Some(ProjectedName::Vacant)
+        ),
+        OperationShape::Comment(comment) => matches!(
+            projected.get(comment.table.as_ref()),
+            Some(ProjectedName::Vacant)
+        ),
+        OperationShape::Drop(syntax)
+            if matches!(
+                syntax.operation,
+                DropOperation::Table | DropOperation::TruncateTable
+            ) && !syntax.if_exists =>
+        {
+            syntax
+                .targets
+                .iter()
+                .any(|name| matches!(projected.get(name.as_ref()), Some(ProjectedName::Vacant)))
+        }
+        _ => false,
+    };
+    !vacant
+}
+
+fn static_live_move_is_planned(movement: &TableMove<'_>, projected: &Projection<'_>) -> bool {
+    if matches!(
+        projected.get(movement.source.as_ref()),
+        Some(ProjectedName::Vacant)
+    ) {
+        return movement.operation == MoveOperation::RenameIfExists;
+    }
+    if movement.operation == MoveOperation::Exchange
+        && matches!(
+            projected.get(movement.destination.as_ref()),
+            Some(ProjectedName::Vacant)
+        )
+    {
+        return false;
+    }
+    movement.operation == MoveOperation::Exchange
+        || !matches!(
+            projected.get(movement.destination.as_ref()),
+            Some(ProjectedName::Created { .. })
+        )
 }
 
 fn static_reads_are_planned(
     sql: &str,
     database: &str,
     history: &str,
-    projected: &HashMap<String, bool>,
+    projected: &Projection<'_>,
 ) -> bool {
     read_sources(sql, database, history).is_some_and(|sources| {
         sources
             .iter()
-            .all(|name| projected.get(name) != Some(&false))
+            .all(|name| !matches!(projected.get(name.as_str()), Some(ProjectedName::Vacant)))
     })
 }
 
@@ -328,7 +373,11 @@ struct ExpectedStorageTarget<'sql> {
 #[derive(Clone, Copy)]
 enum ProjectedName {
     Vacant,
-    Created { index: usize, ordinal: u32 },
+    Created {
+        index: usize,
+        file: usize,
+        ordinal: u32,
+    },
 }
 
 #[derive(Default)]
@@ -336,6 +385,113 @@ struct Projection<'sql> {
     names: HashMap<Cow<'sql, str>, ProjectedName>,
     columns: HashMap<Cow<'sql, str>, Vec<LiveHistoryColumn>>,
     orders: HashMap<Cow<'sql, str>, PlainStorageOrder>,
+    changed: HashSet<String>,
+}
+
+impl<'sql> Projection<'sql> {
+    fn create_table(
+        &mut self,
+        create: &PlainCreate<'sql>,
+        index: usize,
+        file: usize,
+        ordinal: u32,
+    ) {
+        self.columns
+            .insert(create.table.clone(), create.live_columns());
+        self.orders
+            .insert(create.table.clone(), create.storage_order());
+        self.insert(
+            create.table.clone(),
+            ProjectedName::Created {
+                index,
+                file,
+                ordinal,
+            },
+        );
+    }
+
+    fn change_columns(&mut self, table: &str, change: &ColumnChange) -> bool {
+        self.changed.insert(table.to_owned());
+        if !self
+            .columns
+            .get_mut(table)
+            .is_none_or(|columns| apply_checked_column_change(change, columns))
+        {
+            return false;
+        }
+        if let ColumnChange::Rename { from, to } = change
+            && let Some(order) = self.orders.get_mut(table)
+            && matches!(order, PlainStorageOrder::Column(key) if key == from)
+        {
+            *order = PlainStorageOrder::Column(to.clone());
+        }
+        true
+    }
+
+    fn drop_table(&mut self, name: Cow<'sql, str>) {
+        self.columns.remove(&name);
+        self.orders.remove(&name);
+        self.changed.remove(name.as_ref());
+        self.insert(name, ProjectedName::Vacant);
+    }
+
+    fn rename(&mut self, source: &str, destination: Cow<'sql, str>) {
+        let binding = self.get(source).copied();
+        self.insert(Cow::Owned(source.to_owned()), ProjectedName::Vacant);
+        if let Some(binding) = binding {
+            self.insert(destination.clone(), binding);
+        } else {
+            self.remove(&destination);
+        }
+        if let Some(columns) = self.columns.remove(source) {
+            self.columns.insert(destination.clone(), columns);
+        }
+        if let Some(order) = self.orders.remove(source) {
+            self.orders.insert(destination.clone(), order);
+        }
+        if self.changed.remove(source) {
+            self.changed.insert(destination.into_owned());
+        }
+    }
+
+    fn exchange(&mut self, source: Cow<'sql, str>, destination: &str) {
+        let source_binding = self.get(&source).copied();
+        let destination_binding = self.get(destination).copied();
+        match source_binding {
+            Some(binding) => self.insert(Cow::Owned(destination.to_owned()), binding),
+            None => self.remove(destination),
+        };
+        match destination_binding {
+            Some(binding) => self.insert(source.clone(), binding),
+            None => self.remove(&source),
+        };
+        let source_columns = self.columns.remove(&source);
+        let destination_columns = self.columns.remove(destination);
+        if let Some(columns) = source_columns {
+            self.columns
+                .insert(Cow::Owned(destination.to_owned()), columns);
+        }
+        if let Some(columns) = destination_columns {
+            self.columns.insert(source.clone(), columns);
+        }
+        let source_order = self.orders.remove(&source);
+        let destination_order = self.orders.remove(destination);
+        if let Some(order) = source_order {
+            self.orders
+                .insert(Cow::Owned(destination.to_owned()), order);
+        }
+        if let Some(order) = destination_order {
+            self.orders.insert(source.clone(), order);
+        }
+        let source_changed = self.changed.remove(source.as_ref());
+        let destination_changed = self.changed.remove(destination);
+        if source_changed {
+            self.changed.insert(destination.to_owned());
+        }
+        if destination_changed {
+            self.changed.insert(source.into_owned());
+        }
+    }
 }
 
 impl<'sql> std::ops::Deref for Projection<'sql> {
@@ -657,31 +813,23 @@ impl HeldMarker<'_> {
                 .await?;
         }
         if let Some(change) = column_change {
-            let mut columns = projected
-                .columns
-                .get(&table)
-                .cloned()
-                .or_else(|| {
-                    statement
-                        .targets
-                        .first()
-                        .and_then(|target| match &target.expected {
-                            TargetExpectation::Live(evidence) => Some(evidence.columns.clone()),
-                            _ => None,
-                        })
-                })
-                .ok_or_else(|| StorageWriteError::TargetChanged {
-                    ordinal,
-                    name: table.to_string(),
-                })?;
-            if !apply_checked_column_change(&change, &mut columns) {
-                return Err(StorageWriteError::TargetChanged {
-                    ordinal,
-                    name: table.into_owned(),
-                });
+            if !projected.columns.contains_key(&table) {
+                let columns = statement
+                    .targets
+                    .first()
+                    .and_then(|target| match &target.expected {
+                        TargetExpectation::Live(evidence) => Some(evidence.columns.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: table.to_string(),
+                    })?;
+                projected.columns.insert(table.clone(), columns);
             }
-            if let ColumnChange::Rename { from, to } = &change {
-                let order = projected.orders.get(&table).cloned().or_else(|| {
+            if matches!(change, ColumnChange::Rename { .. })
+                && !projected.orders.contains_key(&table)
+                && let Some(order) =
                     statement
                         .targets
                         .first()
@@ -689,18 +837,15 @@ impl HeldMarker<'_> {
                             TargetExpectation::Live(evidence) => evidence.order.clone(),
                             _ => None,
                         })
-                });
-                if let Some(order) = order {
-                    let order = match order {
-                        PlainStorageOrder::Column(key) if key == *from => {
-                            PlainStorageOrder::Column(to.clone())
-                        }
-                        other => other,
-                    };
-                    projected.orders.insert(table.clone(), order);
-                }
+            {
+                projected.orders.insert(table.clone(), order);
             }
-            projected.columns.insert(table, columns);
+            if !projected.change_columns(table.as_ref(), &change) {
+                return Err(StorageWriteError::TargetChanged {
+                    ordinal,
+                    name: table.into_owned(),
+                });
+            }
         }
         Ok(statement)
     }
@@ -845,7 +990,9 @@ impl HeldMarker<'_> {
         statement_index: usize,
         cancel: &CancelToken,
     ) -> Result<StorageWrite<'sql>, StorageWriteError> {
-        if create.if_not_exists && projected.columns.contains_key(&create.table) {
+        if projected.changed.contains(create.table.as_ref())
+            || (create.if_not_exists && projected.columns.contains_key(&create.table))
+        {
             return Err(StorageWriteError::TargetChanged {
                 ordinal,
                 name: create.table.into_owned(),
@@ -883,19 +1030,7 @@ impl HeldMarker<'_> {
                 }
             },
         };
-        projected
-            .columns
-            .insert(create.table.clone(), create.live_columns());
-        projected
-            .orders
-            .insert(create.table.clone(), create.storage_order());
-        projected.insert(
-            create.table.clone(),
-            ProjectedName::Created {
-                index: statement_index,
-                ordinal,
-            },
-        );
+        projected.create_table(&create, statement_index, 0, ordinal);
         let sql = create.qualified_sql(self.bound.database());
         Ok(StorageWrite {
             ordinal,
@@ -1028,11 +1163,9 @@ impl HeldMarker<'_> {
         }
         let source = &movement.source;
         let destination = &movement.destination;
-        let Some(
-            binding @ ProjectedName::Created {
-                ordinal: creation, ..
-            },
-        ) = projected.get(source).copied()
+        let Some(ProjectedName::Created {
+            ordinal: creation, ..
+        }) = projected.get(source).copied()
         else {
             return Err(StorageWriteError::Unsupported(ordinal as usize));
         };
@@ -1063,14 +1196,7 @@ impl HeldMarker<'_> {
         }
 
         let expected = created_expectation(projected, source, creation);
-        projected.insert(source.clone(), ProjectedName::Vacant);
-        projected.insert(destination.clone(), binding);
-        if let Some(columns) = projected.columns.remove(source) {
-            projected.columns.insert(destination.clone(), columns);
-        }
-        if let Some(order) = projected.orders.remove(source) {
-            projected.orders.insert(destination.clone(), order);
-        }
+        projected.rename(source.as_ref(), destination.clone());
         let database = backquoted(self.bound.database());
         Ok(StorageWrite {
             ordinal,
@@ -1165,6 +1291,7 @@ impl HeldMarker<'_> {
             Some(ProjectedName::Created {
                 index,
                 ordinal: creation,
+                ..
             }) => {
                 let declaration = statements
                     .get(index)
@@ -1266,9 +1393,7 @@ impl HeldMarker<'_> {
                     name: name.into_owned(),
                 });
             }
-            projected.insert(name.clone(), ProjectedName::Vacant);
-            projected.columns.remove(&name);
-            projected.orders.remove(&name);
+            projected.drop_table(name.clone());
             targets.push(ExpectedStorageTarget { name, expected });
         }
         let database = backquoted(self.bound.database());
@@ -1806,6 +1931,7 @@ mod projection_tests {
             "t".into(),
             ProjectedName::Created {
                 index: 0,
+                file: 0,
                 ordinal: 1,
             },
         );
@@ -1842,7 +1968,15 @@ mod projection_tests {
 
 #[cfg(test)]
 mod static_execution_tests {
-    use super::ensure_static_storage_execution;
+    use super::{StorageWriteError, ensure_static_storage_execution as ensure_static_files};
+
+    fn ensure_static_storage_execution(
+        source: &str,
+        database: &str,
+        history: &str,
+    ) -> Result<(), StorageWriteError> {
+        ensure_static_files([source], database, history)
+    }
 
     #[test]
     fn multi_object_files_are_rejected_before_a_fresh_reset() {
@@ -2023,6 +2157,96 @@ mod static_execution_tests {
     }
 
     #[test]
+    fn projected_vacant_writes_are_rejected_across_files() {
+        for write in [
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t SELECT 1",
+            "ALTER TABLE t ADD COLUMN y UInt16",
+            "ALTER TABLE t MODIFY COMMENT 'changed'",
+            "TRUNCATE TABLE t",
+            "DROP TABLE t",
+            "RENAME TABLE t TO moved",
+        ] {
+            let rejected = ensure_static_files(
+                [
+                    "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                    "DROP TABLE t",
+                    write,
+                ],
+                "events",
+                "history",
+            );
+            assert!(rejected.is_err(), "{write}: {rejected:?}");
+        }
+        let accepted = ensure_static_files(
+            [
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "DROP TABLE t",
+                "DROP TABLE IF EXISTS t",
+            ],
+            "events",
+            "history",
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    #[test]
+    fn projected_declarations_and_incarnations_cross_file_boundaries() {
+        for files in [
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "ALTER TABLE t ADD COLUMN y UInt16",
+                "INSERT INTO t VALUES (1)",
+            ],
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "ALTER TABLE t ADD COLUMN y UInt16",
+                "RENAME TABLE t TO moved",
+                "INSERT INTO moved VALUES (1)",
+            ],
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "ALTER TABLE t ADD COLUMN y UInt16",
+                "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+            ],
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+            ],
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "RENAME TABLE t TO moved; INSERT INTO moved VALUES (1)",
+            ],
+        ] {
+            let rejected = ensure_static_files(files, "events", "history");
+            assert!(rejected.is_err(), "{rejected:?}");
+        }
+        let accepted = ensure_static_files(
+            [
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "ALTER TABLE t ADD COLUMN y UInt16",
+                "DROP TABLE t",
+                "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "INSERT INTO t VALUES (1)",
+            ],
+            "events",
+            "history",
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
+        let accepted = ensure_static_files(
+            [
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "ALTER TABLE t ADD COLUMN y UInt16",
+                "RENAME TABLE t TO moved",
+                "INSERT INTO moved VALUES (1, 2)",
+            ],
+            "events",
+            "history",
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    #[test]
     fn projected_literal_types_are_checked_before_a_fresh_reset() {
         for insert in [
             "INSERT INTO t VALUES (256)",
@@ -2101,6 +2325,27 @@ mod static_execution_tests {
         assert!(
             ensure_static_storage_execution("EXCHANGE TABLES a AND b", "events", "history").is_ok()
         );
+    }
+
+    #[test]
+    fn ordered_live_moves_use_the_updated_cross_file_projection() {
+        let files = [
+            "CREATE TABLE a (x UInt8) ENGINE = MergeTree ORDER BY x",
+            "DROP TABLE IF EXISTS b",
+            "RENAME TABLE a TO b, b TO c",
+        ];
+        let accepted = ensure_static_files(
+            files.into_iter().chain(["INSERT INTO c VALUES (1)"]),
+            "events",
+            "history",
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
+        let rejected = ensure_static_files(
+            files.into_iter().chain(["INSERT INTO b VALUES (1)"]),
+            "events",
+            "history",
+        );
+        assert!(rejected.is_err(), "{rejected:?}");
     }
 
     #[test]

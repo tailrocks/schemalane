@@ -553,10 +553,12 @@ pub(in crate::clickhouse) async fn run_fresh(
     cancel: &CancelToken,
 ) -> Result<usize, SchemalaneError> {
     let files = local_sql_files(&config.migrations)?;
-    for file in &files {
-        ensure_static_storage_execution(file.source, config.target.database(), &config.history)
-            .map_err(failed)?;
-    }
+    ensure_static_storage_execution(
+        files.iter().map(|file| file.source),
+        config.target.database(),
+        &config.history,
+    )
+    .map_err(failed)?;
     let mut marker = acquire_releasable_marker(config.connect(cancel).await?, cancel)
         .await
         .map_err(failed)?;

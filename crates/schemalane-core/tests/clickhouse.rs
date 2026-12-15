@@ -792,6 +792,92 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_rejects_cross_file_projection_errors_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    for write in [
+        "INSERT INTO vacant VALUES (1)",
+        "INSERT INTO vacant SELECT 1",
+        "ALTER TABLE vacant ADD COLUMN y UInt16",
+        "ALTER TABLE vacant MODIFY COMMENT 'changed'",
+        "TRUNCATE TABLE vacant",
+        "DROP TABLE vacant",
+        "RENAME TABLE vacant TO moved",
+    ] {
+        fixture.write(
+            "V4__projected.sql",
+            "CREATE TABLE vacant (x UInt8) ENGINE = MergeTree ORDER BY x;",
+        )?;
+        fixture.write("V5__projected.sql", "DROP TABLE vacant;")?;
+        fixture.write("V6__projected.sql", &format!("{write};"))?;
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a cross-file write to a projected vacant table");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{write}");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{write}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    for (alter, guarded) in [
+        (
+            "ALTER TABLE projected MODIFY COMMENT 'initial';",
+            "CREATE TABLE IF NOT EXISTS projected (x UInt8) ENGINE = MergeTree ORDER BY x",
+        ),
+        (
+            "ALTER TABLE projected ADD COLUMN y UInt16;",
+            "CREATE TABLE IF NOT EXISTS projected (x UInt8) ENGINE = MergeTree ORDER BY x",
+        ),
+        (
+            "ALTER TABLE projected ADD COLUMN y UInt16;",
+            "INSERT INTO projected VALUES (1)",
+        ),
+    ] {
+        fixture.write(
+            "V4__projected.sql",
+            "CREATE TABLE projected (x UInt8) ENGINE = MergeTree ORDER BY x;",
+        )?;
+        fixture.write("V5__projected.sql", alter)?;
+        fixture.write("V6__projected.sql", &format!("{guarded};"))?;
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh lost a cross-file declaration or incarnation flag");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{guarded}");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{guarded}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    fixture.write(
+        "V4__projected.sql",
+        "CREATE TABLE projected (x UInt8) ENGINE = MergeTree ORDER BY x;",
+    )?;
+    fixture.write(
+        "V5__projected.sql",
+        "ALTER TABLE projected ADD COLUMN y UInt16;",
+    )?;
+    fixture.write("V6__projected.sql", "RENAME TABLE projected TO moved;")?;
+    fixture.write("V7__insert_moved.sql", "INSERT INTO moved VALUES (1);")?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh lost a declaration across a cross-file RENAME");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_recreate_after_drop_matches_up_and_fresh() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
