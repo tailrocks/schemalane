@@ -1044,6 +1044,49 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_declarations_collect_no_name_the_server_registry_denies() {
+        // These are the registered table functions that also read as keywords, engines or
+        // INSERT targets. Column types and codecs match no registry name, so they may
+        // stay in the set without ever being denied.
+        let denied = [
+            "values",
+            "numbers",
+            "format",
+            "null",
+            "view",
+            "dictionary",
+            "merge",
+            "input",
+            "file",
+            "url",
+            "remote",
+            "cluster",
+            "s3",
+            "join",
+        ];
+        for sql in [
+            "INSERT INTO numbers (id) SELECT 1",
+            "INSERT INTO db.values (id, note) SELECT 1, 'a'",
+            "CREATE TABLE numbers (id UInt64, stamp DateTime64(3, 'UTC'), n Nullable(String) \
+             CODEC(ZSTD(1)), t Array(LowCardinality(String)), m Map(String, UInt8), \
+             d Decimal(10, 2), f FixedString(4), e Enum8('a' = 1)) ENGINE = ReplacingMergeTree \
+             PARTITION BY id ORDER BY (id) PRIMARY KEY (id) SETTINGS index_granularity = 8192",
+            "CREATE TABLE view (id UInt64) ENGINE = Null",
+            "CREATE DICTIONARY dictionary (id UInt64, v String DEFAULT 'x') PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(TABLE 't')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+            "ALTER TABLE merge MODIFY COLUMN v Nullable(String) CODEC(ZSTD(1))",
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            for name in denied {
+                assert!(
+                    !calls.iter().any(|call| call.eq_ignore_ascii_case(name)),
+                    "{sql}: {calls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_upstream_higher_order_functions_collect_bare_callbacks() {
         for function in HIGHER_ORDER_FUNCTIONS {
             let calls =

@@ -2805,6 +2805,39 @@ fn clickhouse_every_statement_is_checked_against_the_function_registry() -> Resu
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_names_that_match_registry_entries_are_not_calls() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    // `numbers`, `values` and `view` are registered table functions, and `Nullable`,
+    // `DateTime64` and the codec names sit in call position. None of them is a call.
+    fixture.write(
+        "V4__registry_names.sql",
+        "CREATE TABLE numbers (id UInt64, note Nullable(String)) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO numbers (id) SELECT 1; \
+         INSERT INTO numbers (id, note) VALUES (2, 'two');",
+    )?;
+    fixture.write(
+        "V5__registry_names.sql",
+        "CREATE TABLE view (id UInt64, note Nullable(String) CODEC(ZSTD(1)) COMMENT 'n', \
+         stamp DateTime64(3), tags Array(LowCardinality(String)), attrs Map(String, UInt8)) ENGINE = ReplacingMergeTree ORDER BY id \
+         SETTINGS index_granularity = 8192;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 2);
+    assert_eq!(fixture.sql("SELECT id FROM numbers ORDER BY id")?, "1\n2");
+    assert_eq!(fixture.sql("EXISTS TABLE view")?, "1");
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        5
+    );
+    assert_eq!(fixture.sql("SELECT id FROM numbers ORDER BY id")?, "1\n2");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_client_header_reads_never_disclose_credentials() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
