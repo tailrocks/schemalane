@@ -287,13 +287,20 @@ fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
          ALTER TABLE comment_drop MODIFY COMMENT 'comment'; \
          DROP TABLE comment_drop;",
     )?;
+    fixture.write(
+        "V15__nonliteral.sql",
+        "CREATE TABLE nonliteral (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE nonliteral ADD COLUMN y UInt16; \
+         INSERT INTO nonliteral SELECT 1, 2;",
+    )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 14);
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 15);
     assert_eq!(fixture.sql("EXISTS TABLE schema_events")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE comment_drop")?, "0");
     assert_eq!(fixture.sql("SELECT x, y FROM projected_schema")?, "9\t0");
     assert_eq!(fixture.sql("SELECT x, y, z FROM consecutive")?, "8\t0\t0");
+    assert_eq!(fixture.sql("SELECT x, y FROM nonliteral")?, "1\t2");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -648,6 +655,23 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
+    fixture.sql(
+        "CREATE TABLE redacted_source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO redacted_source VALUES (42, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY redacted_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'redacted_source' USER 'default' PASSWORD '')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V11__redacted_dictionary.sql",
+        "CREATE TABLE redacted_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO redacted_dest SELECT dictGet('redacted_dictionary', 'value', 42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM redacted_dest")?, "43");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -936,6 +960,37 @@ fn clickhouse_quoted_scalar_functions_validate_sources() -> Result {
     );
     assert_eq!(fixture.sql("SELECT value FROM quoted_mv_dest")?, "43");
     assert_eq!(fixture.sql("SELECT count() FROM alter_events")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_array_join_sources_are_validated() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE TABLE array_source (id UInt64, xs Array(UInt64)) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO array_source VALUES (1, [42])")?;
+    fixture.write(
+        "V4__array_join.sql",
+        "CREATE TABLE array_dest (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         INSERT INTO array_dest SELECT x FROM array_source ARRAY JOIN (SELECT installed_rank AS x FROM flyway_schema_history);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("ARRAY JOIN subquery bypassed reserved-source validation");
+    fixture.write(
+        "V4__array_join.sql",
+        "CREATE TABLE array_dest (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         INSERT INTO array_dest SELECT x FROM array_source ARRAY JOIN xs AS x;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT x FROM array_dest")?, "42");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }

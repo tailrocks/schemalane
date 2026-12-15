@@ -16,6 +16,82 @@ enum Position {
     Tables,
 }
 
+#[derive(Default)]
+struct CteState {
+    with_list: bool,
+    awaiting_cte: bool,
+    name: Option<String>,
+    seen_as: bool,
+    definition: Option<(String, usize)>,
+    scopes: Vec<HashSet<String>>,
+}
+
+impl CteState {
+    fn keyword(&mut self, sql: &str, token: &Token, catalog: bool) -> Option<bool> {
+        if is_keyword(sql, token, "WITH") {
+            self.with_list = true;
+            self.awaiting_cte = true;
+            self.name = None;
+            self.seen_as = false;
+            return Some(true);
+        }
+        if self.with_list && self.awaiting_cte {
+            if !is_keyword(sql, token, "RECURSIVE") {
+                self.name = Some(
+                    if catalog {
+                        catalog_identifier(sql, token).ok()?
+                    } else {
+                        identifier(sql, token).ok()?
+                    }
+                    .into_owned(),
+                );
+                self.awaiting_cte = false;
+                self.seen_as = false;
+            }
+            return Some(true);
+        }
+        if self.with_list && is_keyword(sql, token, "AS") && self.name.is_some() {
+            self.seen_as = true;
+            return Some(true);
+        }
+        if self.with_list && !self.awaiting_cte && is_keyword(sql, token, "SELECT") {
+            self.with_list = false;
+        }
+        if self.with_list && &sql[token.range.clone()] == "," && self.definition.is_none() {
+            self.awaiting_cte = true;
+            self.name = None;
+            self.seen_as = false;
+        }
+        Some(false)
+    }
+
+    fn open(&mut self) -> Option<()> {
+        if self.with_list && self.seen_as && self.definition.is_none() {
+            self.definition = Some((self.name.take()?, self.scopes.len() - 1));
+            self.seen_as = false;
+        }
+        self.scopes.push(HashSet::new());
+        Some(())
+    }
+
+    fn close(&mut self) -> Option<()> {
+        self.scopes.pop()?;
+        if self
+            .definition
+            .as_ref()
+            .is_some_and(|(_, depth)| depth + 1 == self.scopes.len())
+        {
+            let (name, depth) = self.definition.take()?;
+            self.scopes.get_mut(depth)?.insert(name);
+            self.with_list = true;
+            self.awaiting_cte = false;
+            self.name = None;
+            self.seen_as = false;
+        }
+        Some(())
+    }
+}
+
 /// Collect direct reads in statement order. Catalog resolution follows stored views separately.
 pub(in crate::clickhouse) fn read_sources(
     sql: &str,
@@ -51,18 +127,27 @@ fn read_sources_with(
     let mut stack = Vec::new();
     let mut position = Position::Expression;
     let mut saw_select = false;
-    let mut with_list = false;
-    let mut awaiting_cte = false;
-    let mut cte_name = None;
-    let mut seen_as = false;
-    let mut cte_definition = None;
-    let mut cte_scopes = vec![HashSet::new()];
+    let mut array_join = false;
+    let mut cte = CteState::default();
+    cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
     while let Some(token) = current {
         if token.kind == TokenKind::Separator || forbidden_clause(sql, &token) {
             return None;
         }
         let text = &sql[token.range.clone()];
+        if is_keyword(sql, &token, "ARRAY")
+            && lexer
+                .clone()
+                .next_token()
+                .ok()?
+                .is_some_and(|next| is_keyword(sql, &next, "JOIN"))
+        {
+            array_join = true;
+            position = Position::Expression;
+            current = lexer.next_token().ok()?;
+            continue;
+        }
         if position == Position::Source {
             position = Position::Tables;
             if is_symbol(sql, &token, "(") {
@@ -90,7 +175,8 @@ fn read_sources_with(
                     return None;
                 }
                 if qualified
-                    || !cte_scopes
+                    || !cte
+                        .scopes
                         .iter()
                         .rev()
                         .any(|scope| scope.contains(table.name.as_ref()))
@@ -101,50 +187,13 @@ fn read_sources_with(
                 continue;
             }
         }
-        if is_keyword(sql, &token, "WITH") {
-            with_list = true;
-            awaiting_cte = true;
-            cte_name = None;
-            seen_as = false;
+        if cte.keyword(sql, &token, catalog)? {
             current = lexer.next_token().ok()?;
             continue;
-        }
-        if with_list && awaiting_cte {
-            if !is_keyword(sql, &token, "RECURSIVE") {
-                cte_name = Some(
-                    if catalog {
-                        catalog_identifier(sql, &token).ok()?
-                    } else {
-                        identifier(sql, &token).ok()?
-                    }
-                    .into_owned(),
-                );
-                awaiting_cte = false;
-                seen_as = false;
-            }
-            current = lexer.next_token().ok()?;
-            continue;
-        }
-        if with_list && is_keyword(sql, &token, "AS") && cte_name.is_some() {
-            seen_as = true;
-            current = lexer.next_token().ok()?;
-            continue;
-        }
-        if with_list && !awaiting_cte && is_keyword(sql, &token, "SELECT") {
-            with_list = false;
-        }
-        if with_list && text == "," && cte_definition.is_none() {
-            awaiting_cte = true;
-            cte_name = None;
-            seen_as = false;
         }
         match text {
             "(" | "[" => {
-                if with_list && seen_as && cte_definition.is_none() {
-                    cte_definition = Some((cte_name.take()?, cte_scopes.len() - 1));
-                    seen_as = false;
-                }
-                cte_scopes.push(HashSet::new());
+                cte.open()?;
                 stack.push((text, position));
                 position = Position::Expression;
             }
@@ -153,23 +202,14 @@ fn read_sources_with(
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
                 }
-                cte_scopes.pop()?;
-                if cte_definition
-                    .as_ref()
-                    .is_some_and(|(_, depth)| depth + 1 == cte_scopes.len())
-                {
-                    let (name, depth) = cte_definition.take()?;
-                    cte_scopes.get_mut(depth)?.insert(name);
-                    with_list = true;
-                    awaiting_cte = false;
-                    cte_name = None;
-                    seen_as = false;
-                }
+                cte.close()?;
                 position = outer;
             }
-            "," if position == Position::Tables => position = Position::Source,
+            "," if position == Position::Tables && !array_join => position = Position::Source,
             "{" | "}" => return None,
-            _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
+            _ if is_keyword(sql, &token, "FROM")
+                || (is_keyword(sql, &token, "JOIN") && !array_join) =>
+            {
                 position = Position::Source;
             }
             _ if is_keyword(sql, &token, "SELECT") => {
@@ -183,7 +223,10 @@ fn read_sources_with(
                     position = Position::Source;
                 }
             }
-            _ if ends_tables(sql, &token) => position = Position::Expression,
+            _ if ends_tables(sql, &token) => {
+                array_join = false;
+                position = Position::Expression;
+            }
             _ => {}
         }
         current = lexer.next_token().ok()?;
@@ -263,6 +306,27 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{read_catalog_sources, read_function_calls, read_sources};
+
+    #[test]
+    fn array_join_expressions_do_not_become_tables() {
+        for (sql, expected) in [
+            (
+                "SELECT id FROM source ARRAY JOIN xs AS x",
+                vec!["source".to_owned()],
+            ),
+            ("SELECT x FROM xs ARRAY JOIN [1, 2]", vec!["xs".to_owned()]),
+            (
+                "SELECT x FROM xs ARRAY JOIN (SELECT id FROM source)",
+                vec!["xs".to_owned(), "source".to_owned()],
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected),
+                "{sql}"
+            );
+        }
+    }
 
     #[test]
     fn function_calls_are_collected_for_udf_checks() {

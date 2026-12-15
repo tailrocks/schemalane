@@ -306,6 +306,18 @@ impl std::ops::DerefMut for Projection<'_> {
     }
 }
 
+fn created_expectation(projected: &Projection<'_>, name: &str, ordinal: u32) -> TargetExpectation {
+    projected
+        .columns
+        .get(name)
+        .map_or(TargetExpectation::CreatedBy(ordinal), |columns| {
+            TargetExpectation::CreatedSchema {
+                ordinal,
+                columns: columns.clone(),
+            }
+        })
+}
+
 enum TargetExpectation {
     Vacant,
     Live(StorageTargetEvidence),
@@ -369,11 +381,13 @@ impl TargetExpectation {
                 .zip(created.get(ordinal))
                 .is_some_and(|(actual, expected)| {
                     actual.uuid == expected.uuid
-                        && columns_match(&actual.columns, columns)
                         && (matches!(
                             privilege,
-                            StoragePrivilege::DropTable | StoragePrivilege::Truncate
-                        ) || actual.order == expected.order)
+                            StoragePrivilege::DropTable
+                                | StoragePrivilege::Truncate
+                                | StoragePrivilege::Alter
+                        ) || (columns_match(&actual.columns, columns)
+                            && actual.order == expected.order))
                 }),
         }
     }
@@ -660,7 +674,9 @@ impl HeldMarker<'_> {
         self.require_storage_write_access(&name, ordinal, privilege, cancel)
             .await?;
         let expected = match projected.get(&name) {
-            Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(*ordinal),
+            Some(ProjectedName::Created { ordinal, .. }) => {
+                created_expectation(projected, &name, *ordinal)
+            }
             Some(ProjectedName::Vacant) => {
                 return Err(StorageWriteError::TargetChanged {
                     ordinal,
@@ -703,7 +719,9 @@ impl HeldMarker<'_> {
             .await?;
         let expected = match projected.get(&name) {
             Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
-            Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(*ordinal),
+            Some(ProjectedName::Created { ordinal, .. }) => {
+                created_expectation(projected, &name, *ordinal)
+            }
             None => {
                 let observed = self
                     .observe_write_target(&name, history, ordinal, privilege, cancel)
@@ -971,7 +989,7 @@ impl HeldMarker<'_> {
             targets: vec![
                 ExpectedStorageTarget {
                     name: source.clone(),
-                    expected: TargetExpectation::CreatedBy(creation),
+                    expected: created_expectation(projected, source, creation),
                 },
                 ExpectedStorageTarget {
                     name: destination.clone(),
@@ -996,14 +1014,7 @@ impl HeldMarker<'_> {
         let expected = match projected.get(&comment.table) {
             Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
             Some(ProjectedName::Created { ordinal, .. }) => {
-                if let Some(columns) = projected.columns.get(&comment.table) {
-                    TargetExpectation::CreatedSchema {
-                        ordinal: *ordinal,
-                        columns: columns.clone(),
-                    }
-                } else {
-                    TargetExpectation::CreatedBy(*ordinal)
-                }
+                created_expectation(projected, &comment.table, *ordinal)
             }
             None => {
                 let mut evidence = self

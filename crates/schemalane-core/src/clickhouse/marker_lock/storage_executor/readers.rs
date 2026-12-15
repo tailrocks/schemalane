@@ -36,9 +36,14 @@ fn dictionary_credentials_match(
     match migration {
         Some((user, password)) => {
             source.user.as_deref() == Some(user.as_str())
-                && source.password.as_deref() == Some(password.as_str())
+                && (source.password.as_deref() == Some("[HIDDEN]")
+                    || source.password.as_deref() == Some(password.as_str()))
         }
-        None => source.user.is_none() && source.password.is_none(),
+        None => {
+            (source.user.is_none() && source.password.is_none())
+                || (source.user.as_deref() == Some("default")
+                    && source.password.as_deref() == Some("[HIDDEN]"))
+        }
     }
 }
 
@@ -331,6 +336,18 @@ mod tests {
         ));
         assert!(!dictionary_credentials_match(
             &source(Some("migration"), Some("other")),
+            Some(&identity)
+        ));
+        assert!(dictionary_credentials_match(
+            &source(Some("migration"), Some("[HIDDEN]")),
+            Some(&identity)
+        ));
+        assert!(dictionary_credentials_match(
+            &source(Some("default"), Some("[HIDDEN]")),
+            None
+        ));
+        assert!(!dictionary_credentials_match(
+            &source(Some("other"), Some("[HIDDEN]")),
             Some(&identity)
         ));
     }
