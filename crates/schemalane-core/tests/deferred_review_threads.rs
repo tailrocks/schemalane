@@ -334,6 +334,52 @@ fn quoted_regclass_literal_matches_plain() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn array_regclass_literal_matches_plain() -> TestResult {
+    same_catalog(
+        "array_regclass_literal",
+        r"CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+           CREATE VIEW v AS SELECT '{t\_idx}'::regclass[];",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn inline_partitioned_foreign_key_flushes_cross_schema_key() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE SCHEMA a; CREATE SCHEMA b;
+                 CREATE TABLE b.child(id int) PARTITION BY RANGE(id);
+                 CREATE TABLE b.child_default PARTITION OF b.child DEFAULT;",
+            )
+            .await?;
+        drop(client);
+        let (_temp, dir) = migrations(&[(
+            "V1__foreign_key.sql",
+            "CREATE TABLE a.parent(id int PRIMARY KEY);
+             ALTER TABLE b.child ADD FOREIGN KEY(id) REFERENCES a.parent(id);",
+        )])?;
+        let runner = migrator(&dir, "bulk");
+        runner
+            .up_deferred(&pool, &DeferPolicy::default().with_primary_keys(true))
+            .await?;
+        runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute("INSERT INTO a.parent VALUES (1); INSERT INTO b.child VALUES (1)")
+            .await?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",

@@ -187,8 +187,9 @@ statement flushes pending indexes and foreign keys when it can execute SQL or
 when Schemalane cannot establish which catalog names it resolves or creates.
 Row writes and `ALTER TABLE` flush pending work before execution. An
 `ALTER TABLE` that only adds foreign keys is stored in the deferred set and
-flushes a pending object only when that statement names it; with foreign keys
-left inline, that `ALTER TABLE` still flushes pending work before it runs. A
+flushes a pending object when that statement names it or its key supports a
+referenced table. With foreign keys left inline, or when deferral falls back to
+inline execution, that `ALTER TABLE` still flushes pending work before it runs. A
 `CREATE FUNCTION` or `CREATE PROCEDURE` in `sql` or `plpgsql`, whose language
 uses the built-in validator, and a `CREATE VIEW` retain pending work. Before
 they run, Schemalane flushes each pending object whose name appears anywhere in
@@ -198,9 +199,9 @@ on a table that the view or SQL body names, because PostgreSQL resolves
 grouping by a primary key when it creates them. `CREATE OR REPLACE` retains
 pending work only for trigger functions and procedures. Other replacements,
 other languages, a SQL body that cannot be parsed, and a PL/pgSQL body with
-Unicode-escaped identifiers flush pending work. Doubled-quote identifier
-escapes in a definition also flush pending work because raw text matching
-cannot decode them. A basic heap table definition can retain pending work when
+Unicode-escaped identifiers flush pending work. Doubled-quote or backslash
+input escapes in a definition also flush pending work because raw text matching
+cannot decode nested identifier and array input forms. A basic heap table definition can retain pending work when
 its names are independent. For a single unnamed
 primary or unique key, Schemalane compares
 the PostgreSQL-generated name with and without the pending reservations and

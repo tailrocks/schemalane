@@ -856,10 +856,26 @@ pub(super) fn alter_is_deferred_foreign_key_only(alter: &AlterTableStmt) -> bool
 
 fn named_object_hits<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&'a DeferredEntry> {
     let names = idents_in(node);
+    let NodeEnum::AlterTableStmt(alter) = node else {
+        unreachable!("foreign-key-only ALTER is the only caller")
+    };
+    let referenced: Vec<&str> = alter
+        .cmds
+        .iter()
+        .filter_map(|cmd| cmd.node.as_ref())
+        .filter_map(|cmd| match cmd {
+            NodeEnum::AlterTableCmd(cmd) => cmd.def.as_deref().and_then(foreign_key),
+            _ => None,
+        })
+        .filter_map(|constraint| constraint.pktable.as_ref())
+        .map(|table| table.relname.as_str())
+        .collect();
     pending
         .iter()
         .filter(|entry| {
             entry.kind == DeferredKind::ForeignKey
+                || ((entry.kind == DeferredKind::UniqueIndex || entry.kind.is_key_constraint())
+                    && referenced.contains(&entry.relation_name.as_str()))
                 || match entry.created_name() {
                     Some(name) => names.iter().any(|candidate| candidate == name),
                     None => entry.kind.is_index() || entry.kind.is_key_constraint(),
@@ -1088,10 +1104,12 @@ fn definition_observations<'a>(
 ) -> Vec<&'a DeferredEntry> {
     let idents: Vec<String> = idents_in(node).into_iter().chain(body).collect();
     let texts: Vec<String> = idents.iter().map(|text| text.to_lowercase()).collect();
-    let escaped_identifiers = texts.iter().any(|text| text.contains("\"\""));
+    let escaped_inputs = texts
+        .iter()
+        .any(|text| text.contains("\"\"") || text.contains('\\'));
     let mentioned = |name: &str| {
         let name = name.to_lowercase();
-        escaped_identifiers || texts.iter().any(|text| text.contains(&name))
+        escaped_inputs || texts.iter().any(|text| text.contains(&name))
     };
     pending
         .iter()
@@ -2201,6 +2219,21 @@ mod tests {
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
         }
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        let array = node_of(r"CREATE VIEW v AS SELECT '{t\_idx}'::regclass[]");
+        assert_eq!(entries_to_flush(&array, &pending).len(), 1);
+    }
+
+    #[test]
+    fn foreign_key_only_alter_flushes_referenced_keys() {
+        let pending = vec![
+            pending_entry(DeferredKind::PrimaryKey, "parent", Some("parent_pkey")),
+            pending_entry(DeferredKind::Index, "other", Some("other_idx")),
+        ];
+        let alter = node_of("ALTER TABLE b.child ADD FOREIGN KEY(id) REFERENCES a.parent(id)");
+        let due = entries_to_flush(&alter, &pending);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, DeferredKind::PrimaryKey);
     }
 
     #[test]
