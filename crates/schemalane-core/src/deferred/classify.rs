@@ -1066,6 +1066,31 @@ fn returns_trigger(function: &CreateFunctionStmt) -> bool {
 }
 
 fn has_executable_input(node: &NodeEnum) -> bool {
+    fn is_regclass_input(call: &serde_json::Map<String, serde_json::Value>) -> bool {
+        fn name(value: &serde_json::Value) -> Option<&str> {
+            value
+                .as_object()?
+                .get("node")
+                .unwrap_or(value)
+                .as_object()?
+                .get("String")?
+                .as_object()?
+                .get("sval")?
+                .as_str()
+        }
+
+        call.get("funcname")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| items.iter().map(name).collect::<Option<Vec<_>>>())
+            .is_some_and(|names| {
+                let name = match names.as_slice() {
+                    ["pg_catalog", name] => *name,
+                    _ => return false,
+                };
+                matches!(name, "regclass" | "to_regclass" | "pg_relation_size")
+            })
+    }
+
     fn has_literal(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Object(map) => {
@@ -1083,6 +1108,7 @@ fn has_executable_input(node: &NodeEnum) -> bool {
                     || map
                         .get("FuncCall")
                         .and_then(serde_json::Value::as_object)
+                        .filter(|call| !is_regclass_input(call))
                         .and_then(|call| call.get("args"))
                         .is_some_and(has_literal)
                     || map.values().any(walk)
@@ -2293,6 +2319,26 @@ mod tests {
             "CREATE FUNCTION checked() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT accept_checked('{1}'); END",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn regclass_function_literals_keep_unrelated_foreign_keys() {
+        let mut foreign_key =
+            pending_entry(DeferredKind::ForeignKey, "child", Some("child_parent_fk"));
+        foreign_key.seq = 2;
+        let pending = vec![
+            pending_entry(DeferredKind::Index, "child", Some("child_note_idx")),
+            foreign_key,
+        ];
+        for sql in [
+            "CREATE FUNCTION note_size() RETURNS bigint LANGUAGE sql AS $$ SELECT pg_catalog.pg_relation_size('child_note_idx') $$",
+            "CREATE VIEW v AS SELECT pg_catalog.to_regclass('child_note_idx')",
+            "CREATE FUNCTION note_oid() RETURNS regclass LANGUAGE sql RETURN pg_catalog.regclass('child_note_idx')",
+        ] {
+            let due = entries_to_flush(&node_of(sql), &pending);
+            assert_eq!(due.len(), 1, "{sql}");
+            assert_eq!(due[0].kind, DeferredKind::Index, "{sql}");
         }
     }
 
