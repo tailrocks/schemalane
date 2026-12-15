@@ -478,6 +478,46 @@ fn implicit_domain_array_input_matches_plain() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn implicit_operator_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));
+                 CREATE TABLE public.holder(a public.checked_int[]);",
+            )
+            .await?;
+        drop(client);
+        for (schema, definition) in [
+            (
+                "operator_view_domain",
+                "CREATE VIEW v AS SELECT a = '{1}' FROM public.holder",
+            ),
+            (
+                "operator_return_domain",
+                "CREATE FUNCTION checked_return() RETURNS boolean LANGUAGE sql
+                 RETURN (SELECT a = '{1}' FROM public.holder)",
+            ),
+            (
+                "operator_atomic_domain",
+                "CREATE FUNCTION checked_atomic() RETURNS boolean LANGUAGE sql
+                 BEGIN ATOMIC SELECT a = '{1}' FROM public.holder; END",
+            ),
+        ] {
+            let sql = format!("CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); {definition};");
+            same_catalog_on(&pool, schema, &sql).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",

@@ -1101,23 +1101,48 @@ fn has_executable_input(node: &NodeEnum) -> bool {
         }
     }
 
-    fn walk(value: &serde_json::Value) -> bool {
+    fn is_unknown_literal(value: &serde_json::Value) -> bool {
+        value
+            .as_object()
+            .and_then(|map| map.get("AConst"))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|constant| constant.get("val"))
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|value| value.contains_key("Sval"))
+    }
+
+    fn walk(value: &serde_json::Value, regclass_literal: bool) -> bool {
         match value {
             serde_json::Value::Object(map) => {
-                map.contains_key("TypeCast")
-                    || map
-                        .get("FuncCall")
-                        .and_then(serde_json::Value::as_object)
-                        .filter(|call| !is_regclass_input(call))
-                        .and_then(|call| call.get("args"))
-                        .is_some_and(has_literal)
-                    || map.values().any(walk)
+                if map.contains_key("TypeCast") || (!regclass_literal && is_unknown_literal(value))
+                {
+                    return true;
+                }
+                if let Some(call) = map.get("FuncCall").and_then(serde_json::Value::as_object) {
+                    if is_regclass_input(call) {
+                        return call.iter().any(|(key, value)| {
+                            match (key.as_str(), value.as_array()) {
+                                ("args", Some(args)) => {
+                                    args.iter().any(|argument| walk(argument, true))
+                                }
+                                _ => walk(value, false),
+                            }
+                        });
+                    }
+                    if call.get("args").is_some_and(has_literal) {
+                        return true;
+                    }
+                }
+                map.iter()
+                    .any(|(key, value)| walk(value, regclass_literal && key == "node"))
             }
-            serde_json::Value::Array(items) => items.iter().any(walk),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|value| walk(value, regclass_literal))
+            }
             _ => false,
         }
     }
-    serde_json::to_value(node).is_ok_and(|value| walk(&value))
+    serde_json::to_value(node).is_ok_and(|value| walk(&value, false))
 }
 
 fn function_body_names(function: &CreateFunctionStmt) -> Option<Vec<String>> {
@@ -2317,6 +2342,18 @@ mod tests {
             "CREATE VIEW v AS SELECT accept_checked('{1}')",
             "CREATE FUNCTION checked() RETURNS int LANGUAGE sql RETURN accept_checked('{1}')",
             "CREATE FUNCTION checked() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT accept_checked('{1}'); END",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn implicit_operator_inputs_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE VIEW v AS SELECT a = '{1}' FROM holder",
+            "CREATE FUNCTION checked() RETURNS boolean LANGUAGE sql RETURN (SELECT a = '{1}' FROM holder)",
+            "CREATE FUNCTION checked() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT a = '{1}' FROM holder; END",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
         }
