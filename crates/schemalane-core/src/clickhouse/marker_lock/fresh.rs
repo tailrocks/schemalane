@@ -6,8 +6,10 @@ use super::{
 use crate::{
     CancelToken, SchemalaneError,
     clickhouse::{
-        ClickHouseMigrator, failed,
-        object_policy::read_view_destination,
+        ClickHouseMigrator,
+        execution_policy::{OperationShape, parse_known_write_shapes},
+        failed,
+        object_policy::{ObjectChange, read_view_destination},
         reconciliation::{local_sql_files, select_pending_files},
         scanner::{Scanner, TokenKind},
         sql_name::identifier,
@@ -74,6 +76,12 @@ fn drop_order(
     let mut identities = BTreeSet::new();
     let mut found_marker = false;
     for item in objects {
+        if matches!(
+            item.database.as_str(),
+            "system" | "information_schema" | "INFORMATION_SCHEMA"
+        ) {
+            continue;
+        }
         if item.database != database {
             if item
                 .dependencies_database
@@ -263,6 +271,125 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
+    async fn preflight_object_grant(
+        &mut self,
+        change: &ObjectChange,
+    ) -> Result<(), SchemalaneError> {
+        if let crate::clickhouse::object_policy::ObjectKind::Table(engine) = change.kind {
+            self.check_grant(&format!("CHECK GRANT TABLE ENGINE ON {engine}"))
+                .await?;
+        }
+        let action = if change.create { "CREATE" } else { "DROP" };
+        self.check_grant(&format!(
+            "CHECK GRANT {action} {} ON {}.{}",
+            change.kind.grant(),
+            backquoted(self.bound.database()),
+            backquoted(&change.name)
+        ))
+        .await
+    }
+
+    async fn preflight_migration_grants(
+        &mut self,
+        config: &ClickHouseMigrator,
+    ) -> Result<(), SchemalaneError> {
+        for file in local_sql_files(&config.migrations)? {
+            for shape in
+                parse_known_write_shapes(file.source, config.target.database(), &config.history)
+                    .map_err(failed)?
+            {
+                let ordinal = u32::try_from(shape.ordinal).map_err(failed)?;
+                match shape.operation {
+                    OperationShape::Create(create) => {
+                        self.bound
+                            .require_storage_write_grant(
+                                &create.table,
+                                StoragePrivilege::CreateTable,
+                                ordinal,
+                            )
+                            .await
+                            .map_err(failed)?;
+                    }
+                    OperationShape::Insert(insert) => {
+                        self.bound
+                            .require_storage_write_grant(
+                                &insert.table,
+                                StoragePrivilege::Insert,
+                                ordinal,
+                            )
+                            .await
+                            .map_err(failed)?;
+                    }
+                    OperationShape::Alter(alter) => {
+                        self.bound
+                            .require_storage_write_grant(
+                                &alter.table,
+                                StoragePrivilege::Alter,
+                                ordinal,
+                            )
+                            .await
+                            .map_err(failed)?;
+                    }
+                    OperationShape::Comment(comment) => {
+                        self.bound
+                            .require_storage_write_grant(
+                                &comment.table,
+                                StoragePrivilege::AlterComment,
+                                ordinal,
+                            )
+                            .await
+                            .map_err(failed)?;
+                    }
+                    OperationShape::Move(moves) => {
+                        for movement in moves {
+                            for (name, privilege) in [
+                                (&movement.source, StoragePrivilege::RenameSource),
+                                (&movement.destination, StoragePrivilege::RenameDestination),
+                            ] {
+                                self.bound
+                                    .require_storage_write_grant(name, privilege, ordinal)
+                                    .await
+                                    .map_err(failed)?;
+                            }
+                        }
+                    }
+                    OperationShape::Object(change) => {
+                        self.preflight_object_grant(&change).await?;
+                    }
+                    OperationShape::Drop(syntax)
+                        if matches!(
+                            syntax.operation,
+                            crate::clickhouse::drop_policy::DropOperation::View
+                                | crate::clickhouse::drop_policy::DropOperation::Dictionary
+                        ) =>
+                    {
+                        let change = ObjectChange::drop_object(&syntax, self.bound.database())
+                            .ok_or_else(unsafe_catalog)?;
+                        self.preflight_object_grant(&change).await?;
+                    }
+                    OperationShape::Drop(syntax) => {
+                        let privilege = match syntax.operation {
+                            crate::clickhouse::drop_policy::DropOperation::Table => {
+                                StoragePrivilege::DropTable
+                            }
+                            crate::clickhouse::drop_policy::DropOperation::TruncateTable => {
+                                StoragePrivilege::Truncate
+                            }
+                            _ => return Err(unsafe_catalog()),
+                        };
+                        for name in syntax.targets {
+                            self.bound
+                                .require_storage_write_grant(&name, privilege, ordinal)
+                                .await
+                                .map_err(failed)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn fresh_plan(
         &mut self,
         config: &ClickHouseMigrator,
@@ -284,6 +411,7 @@ impl HeldMarker<'_> {
         self.check_grant("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*")
             .await?;
         self.require_no_detached_tables().await?;
+        self.preflight_migration_grants(config).await?;
         let plan = drop_order(
             self.fresh_catalog().await?,
             self.bound.database(),

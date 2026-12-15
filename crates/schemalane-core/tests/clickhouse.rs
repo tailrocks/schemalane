@@ -768,6 +768,63 @@ fn clickhouse_fresh_preflights_detached_targets() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_preflights_migration_create_grants() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    fixture.sql("CREATE DATABASE freshdb")?;
+    fixture.sql("CREATE USER limited IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO limited")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://limited:secret@localhost:{}/freshdb",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.sql("REVOKE CREATE TABLE ON freshdb.denied_create FROM limited")?;
+    fixture.write(
+        "V4__denied_create.sql",
+        "CREATE TABLE denied_create (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    )?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://limited:secret@localhost:{}/freshdb",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let identity = |table: &str| {
+        fixture.sql(&format!(
+            "SELECT toString(uuid) FROM system.tables WHERE database = 'freshdb' \
+             AND name = '{table}'"
+        ))
+    };
+    let events_identity = identity("events")?;
+    let history_identity = identity("flyway_schema_history")?;
+    runtime
+        .block_on(migrator.fresh("yes", &cancel))
+        .expect_err("fresh accepted a target without CREATE privilege");
+    assert_eq!(fixture.sql("SELECT id FROM freshdb.events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM freshdb.flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(identity("events")?, events_identity);
+    assert_eq!(identity("flyway_schema_history")?, history_identity);
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.denied_create")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_group_by_with_modifiers_execute() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
@@ -786,6 +843,24 @@ fn clickhouse_group_by_with_modifiers_execute() -> Result {
         fixture.sql("SELECT count() FROM aggregate_dest WHERE total = 7")?,
         "5"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_order_by_with_fill_executes() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__with_fill.sql",
+        "CREATE TABLE fill_source (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         CREATE TABLE fill_dest (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         INSERT INTO fill_source VALUES (7); \
+         INSERT INTO fill_dest SELECT x FROM fill_source ORDER BY x WITH FILL;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(fixture.sql("SELECT x FROM fill_dest")?, "7");
     Ok(())
 }
 
@@ -1507,11 +1582,20 @@ fn clickhouse_function_in_and_keyword_alias_sources_are_validated() -> Result {
     fixture.write(
         "V4__function_in.sql",
         "CREATE TABLE in_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
-         INSERT INTO in_dest WITH in(1, outside.secrets) AS x SELECT x;",
+         INSERT INTO in_dest WITH globalIn(1, outside.secrets) AS x SELECT x;",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
         .expect_err("function-form IN bypassed table validation");
+    assert_eq!(fixture.sql("EXISTS TABLE in_dest")?, "0");
+    fixture.write(
+        "V4__function_in.sql",
+        "CREATE TABLE in_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO in_dest WITH globalNotIn(1, outside.secrets) AS x SELECT x;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("globalNotIn bypassed table validation");
     assert_eq!(fixture.sql("EXISTS TABLE in_dest")?, "0");
     fixture.write(
         "V4__function_in.sql",

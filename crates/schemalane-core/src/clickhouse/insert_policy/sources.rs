@@ -49,6 +49,15 @@ impl CteState {
             if group_by {
                 return Some(false);
             }
+            let mut lookahead = lexer.clone();
+            if is_keyword(sql, &lookahead.next_token().ok()??, "FILL")
+                && lookahead
+                    .next_token()
+                    .ok()?
+                    .is_none_or(|next| !is_keyword(sql, &next, "AS"))
+            {
+                return Some(false);
+            }
             self.clause = WithClause::AwaitingDefinition;
             return Some(true);
         }
@@ -336,8 +345,10 @@ pub(in crate::clickhouse) fn read_function_calls(
     Some(names)
 }
 
+const IN_FAMILY: &[&str] = &["IN", "NOTIN", "GLOBALIN", "GLOBALNOTIN"];
+
 fn function_form_in(sql: &str, token: &Token, lexer: &Scanner) -> Option<bool> {
-    if !is_keyword(sql, token, "IN") && !is_keyword(sql, token, "NOTIN") {
+    if !IN_FAMILY.iter().any(|name| is_keyword(sql, token, name)) {
         return Some(false);
     }
     let mut lexer = lexer.clone();
@@ -622,6 +633,26 @@ mod tests {
     }
 
     #[test]
+    fn order_by_with_fill_is_not_a_cte_definition() {
+        for suffix in ["", " STEP 1"] {
+            let sql = format!("INSERT INTO dest SELECT x FROM src ORDER BY x WITH FILL{suffix}");
+            assert_eq!(
+                read_sources(&sql, "default", "history"),
+                Some(vec!["src".to_owned()]),
+                "{suffix}"
+            );
+        }
+        assert_eq!(
+            read_sources(
+                "WITH fill AS (SELECT id FROM source) SELECT id FROM fill",
+                "default",
+                "history"
+            ),
+            Some(vec!["source".to_owned()])
+        );
+    }
+
+    #[test]
     fn implicit_in_restores_expression_commas_after_one_operand() {
         for (sql, expected) in [
             (
@@ -671,6 +702,10 @@ mod tests {
             "SELECT in(id, outside.lookup)",
             "INSERT INTO leak WITH in(1, outside.secrets) AS x SELECT x",
             "SELECT in(1, lookup) AS x",
+            "SELECT globalIn(id, outside.secrets)",
+            "SELECT globalNotIn(id, lookup)",
+            "INSERT INTO leak WITH globalIn(1, outside.secrets) AS x SELECT x",
+            "INSERT INTO leak WITH globalNotIn(1, outside.secrets) AS x SELECT x",
             "ALTER TABLE changes DELETE WHERE in(id, lookup)",
         ] {
             assert_eq!(read_sources(sql, "default", "history"), None, "{sql}");
@@ -681,6 +716,14 @@ mod tests {
         );
         assert_eq!(
             read_sources("SELECT 1 NOT IN (1, 2)", "default", "history"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            read_sources("SELECT 1 GLOBAL IN (1, 2)", "default", "history"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            read_sources("SELECT 1 GLOBAL NOT IN (1, 2)", "default", "history"),
             Some(Vec::new())
         );
     }
