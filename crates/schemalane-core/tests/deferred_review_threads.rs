@@ -408,6 +408,35 @@ fn domain_array_input_flushes_pending_index() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn sql_standard_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));",
+            )
+            .await?;
+        drop(client);
+        same_catalog_on(
+            &pool,
+            "sql_body_domain",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+             CREATE FUNCTION checked_return() RETURNS public.checked_int[] LANGUAGE sql
+             RETURN '{1}'::public.checked_int[];
+             CREATE FUNCTION checked_atomic() RETURNS public.checked_int[] LANGUAGE sql
+             BEGIN ATOMIC SELECT '{1}'::public.checked_int[]; END;",
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",

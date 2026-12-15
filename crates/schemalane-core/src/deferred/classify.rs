@@ -1001,11 +1001,13 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
         NodeEnum::IndexStmt(index) if plain_index_build(index) => {
             Observed::Only(index_name_hits(index, pending))
         }
+        NodeEnum::CreateFunctionStmt(_) | NodeEnum::ViewStmt(_) if has_typecast(node) => {
+            Observed::All
+        }
         NodeEnum::CreateFunctionStmt(function) => match function_body_names(function) {
             Some(body) => Observed::Only(definition_observations(node, body, pending)),
             None => Observed::All,
         },
-        NodeEnum::ViewStmt(_) if has_typecast(node) => Observed::All,
         NodeEnum::ViewStmt(_) => Observed::Only(definition_observations(node, Vec::new(), pending)),
         NodeEnum::AlterTableStmt(alter) if alter_is_deferred_foreign_key_only(alter) => {
             Observed::Only(named_object_hits(node, pending))
@@ -2259,6 +2261,8 @@ mod tests {
         for sql in [
             "CREATE VIEW v AS SELECT '{1}'::checked_int[]",
             "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql AS $$ SELECT '{1}'::checked_int[] $$",
+            "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql RETURN '{1}'::checked_int[]",
+            "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql BEGIN ATOMIC SELECT '{1}'::checked_int[]; END",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
         }
