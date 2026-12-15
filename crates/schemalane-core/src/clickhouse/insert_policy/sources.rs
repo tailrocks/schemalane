@@ -72,6 +72,11 @@ fn read_sources_with(
                     return None;
                 }
             } else {
+                let qualified = lexer
+                    .clone()
+                    .next_token()
+                    .ok()?
+                    .is_some_and(|next| is_symbol(sql, &next, "."));
                 let table = if catalog {
                     read_catalog_table(sql, &mut lexer, token, database, history).ok()?
                 } else {
@@ -84,10 +89,11 @@ fn read_sources_with(
                 {
                     return None;
                 }
-                if !cte_scopes
-                    .iter()
-                    .rev()
-                    .any(|scope| scope.contains(table.name.as_ref()))
+                if qualified
+                    || !cte_scopes
+                        .iter()
+                        .rev()
+                        .any(|scope| scope.contains(table.name.as_ref()))
                 {
                     sources.push(table.name.into_owned());
                 }
@@ -196,6 +202,22 @@ pub(in crate::clickhouse) fn read_function_calls(
         if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
             continue;
         }
+        if is_keyword(sql, &token, "APPLY") {
+            let mut lookahead = lexer.clone();
+            if is_symbol(sql, &lookahead.next_token().ok()??, "(") {
+                let argument = lookahead.next_token().ok()??;
+                if matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+                    let name = if catalog {
+                        catalog_identifier(sql, &argument).ok()?
+                    } else {
+                        identifier(sql, &argument).ok()?
+                    };
+                    names.insert(name.into_owned());
+                    lexer = lookahead;
+                    continue;
+                }
+            }
+        }
         let mut lookahead = lexer.clone();
         let Some(next) = lookahead.next_token().ok()? else {
             continue;
@@ -253,6 +275,13 @@ mod tests {
             assert!(calls.contains(name));
         }
         assert!(!calls.contains("id"));
+        for sql in [
+            "SELECT * APPLY(get_secret) FROM safe_source",
+            "SELECT * APPLY(`get_secret`) FROM safe_source",
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            assert!(calls.contains("get_secret"), "{sql}: {calls:?}");
+        }
     }
 
     #[test]
@@ -288,6 +317,10 @@ mod tests {
                 vec!["c".to_owned()],
             ),
             ("WITH source AS (SELECT 1) SELECT * FROM source", Vec::new()),
+            (
+                "WITH remote_data AS (SELECT 1) SELECT secret FROM default.remote_data",
+                vec!["remote_data".to_owned()],
+            ),
         ] {
             assert_eq!(
                 read_sources(sql, "default", "history"),

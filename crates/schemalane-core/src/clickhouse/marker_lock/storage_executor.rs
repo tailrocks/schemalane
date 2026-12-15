@@ -51,6 +51,14 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
         if !storage_shape_is_planned(&shape.operation, isolated) {
             return Err(StorageWriteError::Unsupported(shape.ordinal));
         }
+        if !isolated
+            && let OperationShape::Move(moves) = &shape.operation
+            && let [movement] = moves.as_slice()
+            && (projected.get(movement.source.as_ref()) != Some(&true)
+                || projected.get(movement.destination.as_ref()) == Some(&true))
+        {
+            return Err(StorageWriteError::Unsupported(shape.ordinal));
+        }
         match shape.operation {
             OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
                 let insert = insert
@@ -462,8 +470,7 @@ impl HeldMarker<'_> {
                     .await?
                 }
                 OperationShape::Comment(comment) => {
-                    let projection = projected.get(&comment.table).copied();
-                    self.plan_table_comment(comment, projection, history, ordinal, cancel)
+                    self.plan_table_comment(comment, &projected, history, ordinal, cancel)
                         .await?
                 }
                 OperationShape::Alter(alter) => {
@@ -978,7 +985,7 @@ impl HeldMarker<'_> {
     async fn plan_table_comment<'sql>(
         &mut self,
         comment: TableComment<'sql>,
-        projection: Option<ProjectedName>,
+        projected: &Projection<'sql>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
@@ -986,13 +993,31 @@ impl HeldMarker<'_> {
         let privilege = StoragePrivilege::AlterComment;
         self.require_storage_write_access(&comment.table, ordinal, privilege, cancel)
             .await?;
-        let expected = match projection {
+        let expected = match projected.get(&comment.table) {
             Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
-            Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(ordinal),
-            None => self
-                .observe_write_target(&comment.table, history, ordinal, privilege, cancel)
-                .await?
-                .map_or(TargetExpectation::Vacant, TargetExpectation::Live),
+            Some(ProjectedName::Created { ordinal, .. }) => {
+                if let Some(columns) = projected.columns.get(&comment.table) {
+                    TargetExpectation::CreatedSchema {
+                        ordinal: *ordinal,
+                        columns: columns.clone(),
+                    }
+                } else {
+                    TargetExpectation::CreatedBy(*ordinal)
+                }
+            }
+            None => {
+                let mut evidence = self
+                    .observe_write_target(&comment.table, history, ordinal, privilege, cancel)
+                    .await?
+                    .ok_or_else(|| StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: comment.table.to_string(),
+                    })?;
+                if let Some(columns) = projected.columns.get(&comment.table) {
+                    evidence.columns.clone_from(columns);
+                }
+                TargetExpectation::Live(evidence)
+            }
         };
         if matches!(expected, TargetExpectation::Vacant) {
             return Err(StorageWriteError::TargetChanged {
@@ -1113,10 +1138,20 @@ impl HeldMarker<'_> {
                 Some(ProjectedName::Created { ordinal, .. }) => {
                     TargetExpectation::CreatedBy(*ordinal)
                 }
-                None => self
-                    .observe_write_target(&name, history, ordinal, privilege, cancel)
-                    .await?
-                    .map_or(TargetExpectation::Vacant, TargetExpectation::Live),
+                None => {
+                    let observed = self
+                        .observe_write_target(&name, history, ordinal, privilege, cancel)
+                        .await?;
+                    match observed {
+                        Some(mut evidence) => {
+                            if let Some(columns) = projected.columns.get(&name) {
+                                evidence.columns.clone_from(columns);
+                            }
+                            TargetExpectation::Live(evidence)
+                        }
+                        None => TargetExpectation::Vacant,
+                    }
+                }
             };
             if matches!(expected, TargetExpectation::Vacant) && !syntax.if_exists {
                 return Err(StorageWriteError::TargetChanged {
@@ -1758,6 +1793,23 @@ mod static_execution_tests {
                 "history"
             )
             .is_ok()
+        );
+        assert!(
+            ensure_static_storage_execution(
+                "CREATE TABLE other (id UInt64) ENGINE = MergeTree ORDER BY id; RENAME TABLE a TO c",
+                "events",
+                "history"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_static_storage_execution(
+                "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                 CREATE TABLE b (id UInt64) ENGINE = MergeTree ORDER BY id; RENAME TABLE a TO b",
+                "events",
+                "history"
+            )
+            .is_err()
         );
         assert!(
             ensure_static_storage_execution("EXCHANGE TABLES a AND b", "events", "history").is_ok()

@@ -275,13 +275,23 @@ fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
          ALTER TABLE consecutive ADD COLUMN z UInt16; \
          INSERT INTO consecutive (x) VALUES (8);",
     )?;
+    fixture.write(
+        "V12__comment.sql",
+        "ALTER TABLE schema_events MODIFY COMMENT 'schema';",
+    )?;
+    fixture.write("V13__drop.sql", "DROP TABLE schema_events;")?;
+    fixture.write(
+        "V14__comment_drop.sql",
+        "CREATE TABLE comment_drop (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE comment_drop ADD COLUMN y UInt16; \
+         ALTER TABLE comment_drop MODIFY COMMENT 'comment'; \
+         DROP TABLE comment_drop;",
+    )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 11);
-    assert_eq!(
-        fixture.sql("SELECT renamed FROM schema_events ORDER BY renamed")?,
-        "1\n2\n3\n7\n256"
-    );
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 14);
+    assert_eq!(fixture.sql("EXISTS TABLE schema_events")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE comment_drop")?, "0");
     assert_eq!(fixture.sql("SELECT x, y FROM projected_schema")?, "9\t0");
     assert_eq!(fixture.sql("SELECT x, y, z FROM consecutive")?, "8\t0\t0");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
@@ -361,6 +371,10 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
     runtime
         .block_on(fixture.migrator()?.fresh("yes", &cancel))
         .expect_err("fresh accepted a reserved CTE source");
+    fixture.write("V4__dynamic.sql", "RENAME TABLE missing TO dest;")?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted RENAME without a projected source");
     assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
@@ -409,9 +423,28 @@ fn clickhouse_ctes_resolve_underlying_sources() -> Result {
         "V7__nested_function_ctes.sql",
         "INSERT INTO cte_dest WITH c AS (SELECT arrayJoin([1]) AS x), d AS (SELECT x FROM c) SELECT x FROM d;",
     )?;
+    fixture.sql("CREATE TABLE remote_data (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO remote_data VALUES (42)")?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 7);
+    fixture.write(
+        "V8__qualified_cte.sql",
+        "CREATE TABLE qualified_dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO qualified_dest WITH remote_data AS (SELECT 1) \
+         SELECT id FROM outside.remote_data;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("qualified CTE reference bypassed source validation");
+    fixture.write(
+        "V8__qualified_cte.sql",
+        "CREATE TABLE qualified_dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO qualified_dest WITH remote_data AS (SELECT 1) \
+         SELECT id FROM default.remote_data;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT id FROM qualified_dest")?, "42");
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
     assert_eq!(
         fixture.sql("SELECT id FROM cte_dest ORDER BY id")?,
@@ -675,6 +708,60 @@ fn clickhouse_sql_udfs_fail_closed_on_reads() -> Result {
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT value FROM udf_dest")?, "42");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_apply_functions_validate_udf_and_sources() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE safe_source (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO safe_source VALUES (42)")?;
+    fixture.sql(
+        "CREATE TABLE invalid_source (installed_rank Int32, value UInt64, version Nullable(String), \
+         description String, type String, script String, checksum Nullable(Int32), \
+         installed_by String, installed_on DateTime64(3), execution_time Int32, success Bool) \
+         ENGINE = MergeTree ORDER BY installed_rank",
+    )?;
+    fixture
+        .sql("INSERT INTO invalid_source VALUES (1, 43, NULL, '', '', '', '', '', 0, 0, true)")?;
+    fixture.sql(
+        "CREATE DICTIONARY bad_dictionary (installed_rank Int32, value UInt64) PRIMARY KEY installed_rank \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql("CREATE FUNCTION get_secret AS () -> dictGet('bad_dictionary', 'value', 1)")?;
+    fixture.write(
+        "V4__apply.sql",
+        "CREATE TABLE apply_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO apply_dest SELECT * APPLY(get_secret) FROM safe_source;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("APPLY UDF bypassed source validation");
+    fixture.write(
+        "V5__apply_view.sql",
+        "CREATE VIEW apply_view AS SELECT * APPLY(`get_secret`) FROM safe_source;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("quoted APPLY UDF bypassed source validation");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fs::remove_file(fixture.files.path().join("V5__apply_view.sql"))?;
+    fixture.write(
+        "V4__apply.sql",
+        "CREATE TABLE apply_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO apply_dest SELECT * APPLY(count) FROM safe_source;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM apply_dest")?, "1");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
