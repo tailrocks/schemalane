@@ -1,7 +1,9 @@
 mod alter_policy;
 mod bootstrap;
+mod column_type;
 mod create_policy;
 mod database_catalog;
+mod declared_layout;
 mod drop_policy;
 mod execution_policy;
 mod history_contents;

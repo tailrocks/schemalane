@@ -15,9 +15,9 @@ use crate::SchemalaneError;
 
 use super::{
     alter_policy::simple_ttl_column,
+    declared_layout::{DeclaredLayout, declared_layout},
     drop_policy::{DropOperation, DropSyntax},
     history_definition::{identifier_is, lexemes},
-    literal_insert_layout::{DeclaredLayout, declared_layout},
     marker_catalog::backquoted,
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
