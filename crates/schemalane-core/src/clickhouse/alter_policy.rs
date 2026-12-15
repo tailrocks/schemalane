@@ -366,7 +366,7 @@ pub(super) fn check_local_alter<'sql>(
     let allowed = match sql[first.range.clone()].to_ascii_uppercase().as_str() {
         "ADD" | "DROP" => &["COLUMN", "INDEX", "PROJECTION"][..],
         "MODIFY" => &["COLUMN", "TTL", "SETTING"],
-        "MATERIALIZE" => &["COLUMN", "INDEX", "PROJECTION", "TTL"],
+        "MATERIALIZE" => &["COLUMN", "INDEX", "PROJECTION"],
         "CLEAR" => &["INDEX", "PROJECTION"],
         "RENAME" | "COMMENT" => &["COLUMN"],
         "RESET" => &["SETTING"],
@@ -628,6 +628,13 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn materialize_ttl_is_rejected_before_persisted_expression_execution() {
+        assert!(
+            check_local_alter("ALTER TABLE changes MATERIALIZE TTL", "events", "history").is_err()
+        );
     }
 
     #[test]

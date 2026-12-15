@@ -277,6 +277,9 @@ impl ObjectChange {
             {
                 return None;
             }
+            if depth == 0 && is_keyword(sql, &token, "TTL") {
+                return None;
+            }
             if column_start {
                 let name = identifier(sql, &token).ok()?;
                 if !["INDEX", "CONSTRAINT", "PROJECTION"]
@@ -400,6 +403,32 @@ mod tests {
                 "{declaration}"
             );
         }
+    }
+
+    #[test]
+    fn generic_storage_create_rejects_table_ttl_but_not_column_ttl() {
+        for storage in [
+            "TTL ts + INTERVAL 1 DAY",
+            "TTL ts + INTERVAL 1 DAY GROUP BY id SET id = dictGet('outside.secret', 'value', 1)",
+        ] {
+            let sql = format!(
+                "CREATE TABLE stored (id UInt64, ts DateTime) \
+                 ENGINE = MergeTree ORDER BY id {storage}"
+            );
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_none(),
+                "{storage}"
+            );
+        }
+        assert!(
+            ObjectChange::storage(
+                "CREATE TABLE stored (id UInt64, ts DateTime, value UInt64 TTL ts + INTERVAL 1 DAY) \
+                 ENGINE = MergeTree ORDER BY id",
+                "default",
+                "history"
+            )
+            .is_some()
+        );
     }
 
     #[test]

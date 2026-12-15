@@ -165,7 +165,6 @@ fn read_sources_with(
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
-    let mut previous = None;
     while let Some(token) = current {
         if token.kind == TokenKind::Separator || forbidden_clause(sql, &token) {
             return None;
@@ -183,7 +182,6 @@ fn read_sources_with(
             if !is_keyword(sql, &join, "JOIN") {
                 return None;
             }
-            previous = Some(token);
             current = lexer.next_token().ok()?;
             continue;
         }
@@ -226,7 +224,6 @@ fn read_sources_with(
                 {
                     sources.push(table.name.into_owned());
                 }
-                previous = None;
                 current = table.tail;
                 continue;
             }
@@ -238,12 +235,10 @@ fn read_sources_with(
             } else {
                 identifier(sql, &alias).ok()?
             };
-            previous = Some(alias);
             current = lexer.next_token().ok()?;
             continue;
         }
         if cte.keyword(sql, &token, group_by, &lexer, catalog)? {
-            previous = Some(token);
             current = lexer.next_token().ok()?;
             continue;
         }
@@ -274,7 +269,7 @@ fn read_sources_with(
                 position = Position::Expression;
                 group_by = false;
             }
-            _ if function_form_in(sql, &token, previous.as_ref(), &lexer)? => {
+            _ if function_form_in(sql, &token, &lexer)? => {
                 return None;
             }
             _ if is_keyword(sql, &token, "IN") => {
@@ -290,7 +285,6 @@ fn read_sources_with(
             }
             _ => {}
         }
-        previous = Some(token);
         current = lexer.next_token().ok()?;
     }
     ((saw_select || has_scalar_reads)
@@ -342,34 +336,50 @@ pub(in crate::clickhouse) fn read_function_calls(
     Some(names)
 }
 
-fn function_form_in(
-    sql: &str,
-    token: &Token,
-    previous: Option<&Token>,
-    lexer: &Scanner,
-) -> Option<bool> {
+fn function_form_in(sql: &str, token: &Token, lexer: &Scanner) -> Option<bool> {
     if !is_keyword(sql, token, "IN") && !is_keyword(sql, token, "NOTIN") {
         return Some(false);
     }
-    if !is_symbol(sql, &lexer.clone().next_token().ok()??, "(") {
+    let mut lexer = lexer.clone();
+    if !is_symbol(sql, &lexer.next_token().ok()??, "(") {
         return Some(false);
     }
-    Some(previous.is_none_or(|previous| {
-        if is_keyword(sql, token, "IN") && is_keyword(sql, previous, "NOT") {
-            return false;
+    let first = lexer.clone().next_token().ok()??;
+    if is_keyword(sql, &first, "SELECT") || is_keyword(sql, &first, "WITH") {
+        return Some(false);
+    }
+    let mut expecting_value = true;
+    let mut saw_value = false;
+    let mut signed = false;
+    while let Some(token) = lexer.next_token().ok()? {
+        if is_symbol(sql, &token, ")") {
+            return Some(!saw_value || expecting_value);
         }
-        match previous.kind {
-            TokenKind::Word => [
-                "SELECT", "WHERE", "PREWHERE", "HAVING", "QUALIFY", "AND", "OR", "NOT", "ON",
-                "CASE", "WHEN", "THEN", "ELSE", "AS", "BY", "UPDATE", "DELETE", "SET", "VALUES",
-            ]
-            .iter()
-            .any(|keyword| is_keyword(sql, previous, keyword)),
-            TokenKind::Number | TokenKind::StringLiteral | TokenKind::QuotedIdentifier => false,
-            TokenKind::Symbol => !matches!(&sql[previous.range.clone()], ")" | "]"),
-            TokenKind::Separator => true,
+        if expecting_value {
+            if matches!(token.kind, TokenKind::Number | TokenKind::StringLiteral)
+                || matches!(token.kind, TokenKind::Word)
+                    && ["NULL", "TRUE", "FALSE"]
+                        .iter()
+                        .any(|literal| is_keyword(sql, &token, literal))
+            {
+                saw_value = true;
+                expecting_value = false;
+                signed = false;
+            } else if is_symbol(sql, &token, "-") || is_symbol(sql, &token, "+") {
+                if signed {
+                    return Some(true);
+                }
+                signed = true;
+            } else {
+                return Some(true);
+            }
+        } else if is_symbol(sql, &token, ",") {
+            expecting_value = true;
+        } else {
+            return Some(true);
         }
-    }))
+    }
+    None
 }
 
 fn ends_tables(sql: &str, token: &Token) -> bool {
@@ -659,6 +669,8 @@ mod tests {
             "SELECT in(id, lookup)",
             "SELECT notIn(id, lookup)",
             "SELECT in(id, outside.lookup)",
+            "INSERT INTO leak WITH in(1, outside.secrets) AS x SELECT x",
+            "SELECT in(1, lookup) AS x",
             "ALTER TABLE changes DELETE WHERE in(id, lookup)",
         ] {
             assert_eq!(read_sources(sql, "default", "history"), None, "{sql}");

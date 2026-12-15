@@ -237,6 +237,32 @@ impl HeldMarker<'_> {
             Err(unsafe_catalog())
         }
     }
+    async fn require_no_detached_tables(&mut self) -> Result<(), SchemalaneError> {
+        #[derive(Deserialize)]
+        struct Detached {
+            database: String,
+        }
+
+        let (response, id) = self
+            .bound
+            .prepare_checked(RequestClass::Control, 0)
+            .map_err(failed)?
+            .send("SELECT database FROM system.detached_tables FORMAT JSON")
+            .await
+            .map_err(failed)?;
+        let detached = response
+            .completed()
+            .read_rows::<Detached>(&id, &[("database", "String")])
+            .map_err(failed)?;
+        if detached
+            .iter()
+            .any(|item| item.database == self.bound.database())
+        {
+            return Err(unsafe_catalog());
+        }
+        Ok(())
+    }
+
     async fn fresh_plan(
         &mut self,
         config: &ClickHouseMigrator,
@@ -257,6 +283,7 @@ impl HeldMarker<'_> {
         confirm_idle_history(self, cancel).await.map_err(failed)?;
         self.check_grant("CHECK GRANT SHOW TABLES, SHOW COLUMNS ON *.*")
             .await?;
+        self.require_no_detached_tables().await?;
         let plan = drop_order(
             self.fresh_catalog().await?,
             self.bound.database(),

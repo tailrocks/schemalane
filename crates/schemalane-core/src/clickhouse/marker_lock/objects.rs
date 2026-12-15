@@ -303,14 +303,23 @@ impl HeldMarker<'_> {
             }
             let item = catalog.get(&name).ok_or_else(unsupported)?;
             let definition = lexemes(&item.definition).map_err(failed)?;
-            if definition.iter().any(|(kind, text)| {
-                *kind == TokenKind::Word
-                    && matches!(
+            let mut depth = 0usize;
+            for (kind, text) in definition {
+                if kind == TokenKind::Word
+                    && (matches!(
                         text.to_ascii_uppercase().as_str(),
                         "CONSTRAINT" | "PROJECTION" | "INDEX"
-                    )
-            }) {
-                return Err(unsupported());
+                    ) || depth == 0 && text.eq_ignore_ascii_case("TTL"))
+                {
+                    return Err(unsupported());
+                }
+                if kind == TokenKind::Symbol {
+                    match text {
+                        "(" | "[" => depth += 1,
+                        ")" | "]" => depth = depth.checked_sub(1).ok_or_else(unsupported)?,
+                        _ => {}
+                    }
+                }
             }
             let StorageObservation::Local { uuid, .. } = self
                 .bound
