@@ -1,3 +1,5 @@
+use std::collections::{BTreeSet, HashSet};
+
 use super::{
     Scanner, Token, TokenKind, is_keyword, is_symbol, read_catalog_table, read_local_table,
 };
@@ -5,6 +7,7 @@ use crate::clickhouse::object_policy::{
     read_catalog_dictionary_functions, read_catalog_join_functions, read_dictionary_functions,
     read_join_functions,
 };
+use crate::clickhouse::sql_name::{catalog_identifier, identifier};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
@@ -47,6 +50,12 @@ fn read_sources_with(
     let mut stack = Vec::new();
     let mut position = Position::Expression;
     let mut saw_select = false;
+    let mut with_list = false;
+    let mut awaiting_cte = false;
+    let mut cte_name = None;
+    let mut seen_as = false;
+    let mut cte_definition = None;
+    let mut cte_scopes = vec![HashSet::new()];
     let mut current = lexer.next_token().ok()?;
     while let Some(token) = current {
         if token.kind == TokenKind::Separator || forbidden_clause(sql, &token) {
@@ -74,13 +83,61 @@ fn read_sources_with(
                 {
                     return None;
                 }
-                sources.push(table.name.into_owned());
+                if !cte_scopes
+                    .iter()
+                    .rev()
+                    .any(|scope| scope.contains(table.name.as_ref()))
+                {
+                    sources.push(table.name.into_owned());
+                }
                 current = table.tail;
                 continue;
             }
         }
+        if is_keyword(sql, &token, "WITH") {
+            with_list = true;
+            awaiting_cte = true;
+            cte_name = None;
+            seen_as = false;
+            current = lexer.next_token().ok()?;
+            continue;
+        }
+        if with_list && awaiting_cte {
+            if !is_keyword(sql, &token, "RECURSIVE") {
+                cte_name = Some(
+                    if catalog {
+                        catalog_identifier(sql, &token).ok()?
+                    } else {
+                        identifier(sql, &token).ok()?
+                    }
+                    .into_owned(),
+                );
+                awaiting_cte = false;
+                seen_as = false;
+            }
+            current = lexer.next_token().ok()?;
+            continue;
+        }
+        if with_list && is_keyword(sql, &token, "AS") && cte_name.is_some() {
+            seen_as = true;
+            current = lexer.next_token().ok()?;
+            continue;
+        }
+        if with_list && !awaiting_cte && is_keyword(sql, &token, "SELECT") {
+            with_list = false;
+        }
+        if with_list && text == "," && cte_definition.is_none() {
+            awaiting_cte = true;
+            cte_name = None;
+            seen_as = false;
+        }
         match text {
             "(" | "[" => {
+                if with_list && seen_as && cte_definition.is_none() {
+                    cte_definition = Some((cte_name.take()?, cte_scopes.len() - 1));
+                    seen_as = false;
+                }
+                cte_scopes.push(HashSet::new());
                 stack.push((text, position));
                 position = Position::Expression;
             }
@@ -88,6 +145,17 @@ fn read_sources_with(
                 let (open, outer) = stack.pop()?;
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
+                }
+                cte_scopes.pop()?;
+                if let Some((name, depth)) = cte_definition.take() {
+                    if depth + 1 != cte_scopes.len() {
+                        return None;
+                    }
+                    cte_scopes.get_mut(depth)?.insert(name);
+                    with_list = true;
+                    awaiting_cte = false;
+                    cte_name = None;
+                    seen_as = false;
                 }
                 position = outer;
             }
@@ -114,6 +182,33 @@ fn read_sources_with(
     }
     ((saw_select || has_scalar_reads) && stack.is_empty() && position != Position::Source)
         .then_some(sources)
+}
+
+pub(in crate::clickhouse) fn read_function_calls(
+    sql: &str,
+    catalog: bool,
+) -> Option<BTreeSet<String>> {
+    let mut lexer = Scanner::new(sql);
+    let mut names = BTreeSet::new();
+    while let Some(token) = lexer.next_token().ok()? {
+        if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            continue;
+        }
+        let mut lookahead = lexer.clone();
+        let Some(next) = lookahead.next_token().ok()? else {
+            continue;
+        };
+        if !is_symbol(sql, &next, "(") {
+            continue;
+        }
+        let name = if catalog {
+            catalog_identifier(sql, &token).ok()?
+        } else {
+            identifier(sql, &token).ok()?
+        };
+        names.insert(name.into_owned());
+    }
+    Some(names)
 }
 
 fn ends_tables(sql: &str, token: &Token) -> bool {
@@ -143,7 +238,58 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_catalog_sources, read_sources};
+    use super::{read_catalog_sources, read_function_calls, read_sources};
+
+    #[test]
+    fn function_calls_are_collected_for_udf_checks() {
+        let calls = read_function_calls(
+            "SELECT toUInt64(id), dictGet('d', 'v', id), custom_read(id), `quoted_fn`(id)",
+            false,
+        )
+        .unwrap();
+        for name in ["toUInt64", "dictGet", "custom_read", "quoted_fn"] {
+            assert!(calls.contains(name));
+        }
+        assert!(!calls.contains("id"));
+    }
+
+    #[test]
+    fn cte_bindings_resolve_underlying_reads_in_scope() {
+        for (sql, expected) in [
+            ("WITH c AS (SELECT 1 AS x) SELECT x FROM c", Vec::new()),
+            (
+                "WITH c AS (SELECT 1), d AS (SELECT * FROM c) SELECT * FROM d",
+                Vec::new(),
+            ),
+            (
+                "WITH c AS (SELECT id FROM source) SELECT id FROM c",
+                vec!["source".to_owned()],
+            ),
+            (
+                "INSERT INTO cte_dest WITH c AS (SELECT id FROM cte_source) SELECT id FROM c",
+                vec!["cte_source".to_owned()],
+            ),
+            (
+                "WITH c AS (SELECT id FROM c) SELECT id FROM c",
+                vec!["c".to_owned()],
+            ),
+            ("WITH source AS (SELECT 1) SELECT * FROM source", Vec::new()),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            read_sources(
+                "WITH c AS (SELECT installed_rank FROM history) SELECT * FROM c",
+                "default",
+                "history"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn scalar_reads_do_not_require_select_or_from() {

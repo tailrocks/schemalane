@@ -9,7 +9,7 @@ use crate::{
         bootstrap::RequestClass,
         failed,
         history_definition::history_column_names,
-        insert_policy::{read_catalog_sources, read_sources},
+        insert_policy::{read_catalog_sources, read_function_calls, read_sources},
         object_policy::{
             DictionarySource, read_catalog_dictionary_functions, read_catalog_dictionary_source,
             read_catalog_join_functions, read_dictionary_functions, read_dictionary_source,
@@ -42,6 +42,7 @@ impl HeldMarker<'_> {
             self.check_dictionary_source(&source, ordinal).await?;
             return Ok(());
         }
+        self.check_user_functions(sql, false, ordinal).await?;
         let sources =
             |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
         let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
@@ -80,6 +81,8 @@ impl HeldMarker<'_> {
                     join_work.extend(
                         read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
                     );
+                    self.check_user_functions(&object.definition, true, ordinal)
+                        .await?;
                 }
                 "MaterializedView" => {
                     let target = read_view_destination(&object.definition, &database, history)
@@ -93,6 +96,8 @@ impl HeldMarker<'_> {
                     join_work.extend(
                         read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
                     );
+                    self.check_user_functions(&object.definition, true, ordinal)
+                        .await?;
                 }
                 engine if is_local_storage_engine(engine) => {}
                 _ => return Err(unsupported()),
@@ -110,6 +115,42 @@ impl HeldMarker<'_> {
             if joins.insert(name.clone()) {
                 self.check_join_read(&name, ordinal).await?;
             }
+        }
+        Ok(())
+    }
+
+    pub(in crate::clickhouse::marker_lock) async fn check_user_functions(
+        &mut self,
+        sql: &str,
+        catalog: bool,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
+        #[derive(Deserialize)]
+        struct Function {
+            name: String,
+            origin: String,
+        }
+
+        let calls = read_function_calls(sql, catalog).ok_or_else(unsupported)?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let (response, id) = self
+            .bound
+            .prepare_checked(RequestClass::Control, ordinal)
+            .map_err(failed)?
+            .send("SELECT name, toString(origin) AS origin FROM system.functions WHERE origin != 'System' FORMAT JSON")
+            .await
+            .map_err(failed)?;
+        let functions = response
+            .completed()
+            .read_rows::<Function>(&id, &[("name", "String"), ("origin", "String")])
+            .map_err(failed)?;
+        if functions
+            .iter()
+            .any(|function| function.origin != "System" && calls.contains(&function.name))
+        {
+            return Err(unsupported());
         }
         Ok(())
     }

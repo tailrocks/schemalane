@@ -660,14 +660,19 @@ impl HeldMarker<'_> {
                     name: name.into_owned(),
                 });
             }
-            None => TargetExpectation::Live(
-                self.observe_write_target(&name, history, ordinal, privilege, cancel)
+            None => {
+                let mut evidence = self
+                    .observe_write_target(&name, history, ordinal, privilege, cancel)
                     .await?
                     .ok_or_else(|| StorageWriteError::TargetChanged {
                         ordinal,
                         name: name.to_string(),
-                    })?,
-            ),
+                    })?;
+                if let Some(columns) = projected.columns.get(&name) {
+                    evidence.columns.clone_from(columns);
+                }
+                TargetExpectation::Live(evidence)
+            }
         };
         Ok(StorageWrite {
             ordinal,
@@ -692,10 +697,20 @@ impl HeldMarker<'_> {
         let expected = match projected.get(&name) {
             Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
             Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(*ordinal),
-            None => self
-                .observe_write_target(&name, history, ordinal, privilege, cancel)
-                .await?
-                .map_or(TargetExpectation::Vacant, TargetExpectation::Live),
+            None => {
+                let observed = self
+                    .observe_write_target(&name, history, ordinal, privilege, cancel)
+                    .await?;
+                match observed {
+                    Some(mut evidence) => {
+                        if let Some(columns) = projected.columns.get(&name) {
+                            evidence.columns.clone_from(columns);
+                        }
+                        TargetExpectation::Live(evidence)
+                    }
+                    None => TargetExpectation::Vacant,
+                }
+            }
         };
         if matches!(expected, TargetExpectation::Vacant) && !if_exists {
             return Err(StorageWriteError::TargetChanged {

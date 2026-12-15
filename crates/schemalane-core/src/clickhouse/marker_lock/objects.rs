@@ -199,6 +199,7 @@ impl HeldMarker<'_> {
     ) -> Result<(), SchemalaneError> {
         let sources =
             |query: &str| read_catalog_sources(query, database, history).ok_or_else(unsupported);
+        self.check_user_functions(definition, true, ordinal).await?;
         let mut work = sources(definition)?;
         let mut dictionary_work =
             read_catalog_dictionary_functions(definition).ok_or_else(unsupported)?;
@@ -222,6 +223,8 @@ impl HeldMarker<'_> {
                     join_work.extend(
                         read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
                     );
+                    self.check_user_functions(&object.definition, true, ordinal)
+                        .await?;
                 }
                 "MaterializedView" => {
                     let target = read_view_destination(&object.definition, database, history)
@@ -235,6 +238,8 @@ impl HeldMarker<'_> {
                     join_work.extend(
                         read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
                     );
+                    self.check_user_functions(&object.definition, true, ordinal)
+                        .await?;
                 }
                 engine if is_local_storage_engine(engine) => {}
                 _ => return Err(unsupported()),
