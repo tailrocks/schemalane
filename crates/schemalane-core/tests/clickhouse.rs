@@ -223,7 +223,7 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
-fn clickhouse_fresh_rejects_literal_expressions_before_cleanup() -> Result {
+fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
@@ -240,6 +240,75 @@ fn clickhouse_fresh_rejects_literal_expressions_before_cleanup() -> Result {
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    fixture.write(
+        "V4__dynamic.sql",
+        "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         CREATE TABLE b (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         EXCHANGE TABLES a AND b;",
+    )?;
+    let error = runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted a non-isolated EXCHANGE");
+    assert!(error.to_string().contains("outside"), "{error}");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_alter_mutation_checks_subquery_sources() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE source_ids (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("INSERT INTO source_ids VALUES (42)")?;
+    fixture.write(
+        "V4__delete.sql",
+        "ALTER TABLE events DELETE WHERE id IN (SELECT installed_rank FROM flyway_schema_history);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("ALTER accepted a reserved-history subquery");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    fixture.write(
+        "V4__delete.sql",
+        "ALTER TABLE events DELETE WHERE id IN (SELECT id FROM source_ids);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "4"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_guarded_truncate_handles_missing_and_live_tables() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write("V4__missing.sql", "TRUNCATE TABLE IF EXISTS missing;")?;
+    fixture.write("V5__events.sql", "TRUNCATE TABLE IF EXISTS events;")?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 5);
+    assert_eq!(fixture.sql("SELECT count() FROM events")?, "0");
+    assert_eq!(fixture.sql("EXISTS TABLE missing")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history WHERE success")?,
+        "5"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())

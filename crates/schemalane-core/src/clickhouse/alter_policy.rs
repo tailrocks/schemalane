@@ -88,6 +88,7 @@ pub(super) struct LocalAlter<'sql> {
     pub(super) table: Cow<'sql, str>,
     pub(super) action: &'sql str,
     pub(super) requires_merge_tree: bool,
+    pub(super) reads_sources: bool,
 }
 
 pub(super) fn check_local_alter<'sql>(
@@ -139,12 +140,15 @@ pub(super) fn check_local_alter<'sql>(
             table,
             action,
             requires_merge_tree: true,
+            reads_sources: false,
         });
     }
     let mut lexer = Scanner::new(action);
     let mut depth = 0usize;
+    let mut reads_sources = false;
     while let Some(token) = lexer.next_token()? {
         let text = &action[token.range.clone()];
+        reads_sources |= is_keyword(action, &token, "SELECT");
         let invalid = TableCommentError::Unsupported(start + token.range.start);
         if token.kind == TokenKind::Word
             && [
@@ -183,6 +187,7 @@ pub(super) fn check_local_alter<'sql>(
         table,
         action,
         requires_merge_tree: false,
+        reads_sources,
     })
 }
 

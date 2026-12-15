@@ -165,6 +165,9 @@ pub(super) fn parse_known_write_shapes<'sql>(
             ) || matches!(
                 &operation,
                 OperationShape::Insert(insert) if insert.data == InsertSource::Select
+            ) || matches!(
+                &operation,
+                OperationShape::Alter(alter) if alter.reads_sources
             );
             if reads_query && read_sources(sql, database, history).is_none() {
                 return Err(ShapeError::Unsupported { ordinal, offset });

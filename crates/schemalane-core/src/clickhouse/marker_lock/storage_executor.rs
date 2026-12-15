@@ -78,11 +78,20 @@ fn storage_shape_is_planned(operation: &OperationShape<'_>, isolated: bool) -> b
         {
             true
         }
+        OperationShape::Move(moves) => {
+            isolated
+                || matches!(
+                    moves.as_slice(),
+                    [TableMove {
+                        operation: MoveOperation::Rename,
+                        ..
+                    }]
+                )
+        }
         OperationShape::Create(_)
         | OperationShape::Comment(_)
         | OperationShape::Alter(_)
-        | OperationShape::Insert(_)
-        | OperationShape::Move(_) => true,
+        | OperationShape::Insert(_) => true,
         OperationShape::Drop(_) => false,
     }
 }
@@ -107,7 +116,10 @@ struct ExistingWrite<'sql> {
 
 enum StorageEffect<'sql> {
     Insert(InsertSource),
-    Alter { requires_merge_tree: bool },
+    Alter {
+        requires_merge_tree: bool,
+        reads_sources: bool,
+    },
     Truncate,
     Drop,
     Create(PlainCreate<'sql>),
@@ -122,6 +134,10 @@ impl StorageEffect<'_> {
         matches!(
             self,
             Self::Insert(InsertSource::Select)
+                | Self::Alter {
+                    reads_sources: true,
+                    ..
+                }
                 | Self::Object(
                     ObjectChange {
                         create: true,
@@ -298,6 +314,7 @@ impl HeldMarker<'_> {
                 }
                 OperationShape::Alter(alter) => {
                     let requires_merge_tree = alter.requires_merge_tree;
+                    let reads_sources = alter.reads_sources;
                     let sql = format!(
                         "ALTER TABLE {}.{} {}",
                         backquoted(self.bound.database()),
@@ -309,6 +326,7 @@ impl HeldMarker<'_> {
                         sql,
                         effect: StorageEffect::Alter {
                             requires_merge_tree,
+                            reads_sources,
                         },
                     };
                     let statement = self
@@ -341,21 +359,14 @@ impl HeldMarker<'_> {
                     if syntax.operation == DropOperation::TruncateTable
                         && syntax.targets.len() == 1 =>
                 {
+                    let if_exists = syntax.if_exists;
                     let Some(name) = syntax.targets.into_iter().next() else {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     };
-                    let sql = format!(
-                        "TRUNCATE TABLE {}.{} SYNC",
-                        backquoted(self.bound.database()),
-                        backquoted(&name)
-                    );
-                    let write = ExistingWrite {
-                        name,
-                        sql,
-                        effect: StorageEffect::Truncate,
-                    };
-                    self.plan_existing(write, &projected, history, ordinal, cancel)
-                        .await?
+                    self.plan_storage_truncate(
+                        name, if_exists, &projected, history, ordinal, cancel,
+                    )
+                    .await?
                 }
                 OperationShape::Insert(insert) => {
                     let insert = insert
@@ -467,6 +478,45 @@ impl HeldMarker<'_> {
             sql,
             targets: vec![ExpectedStorageTarget { name, expected }],
             effect,
+        })
+    }
+
+    async fn plan_storage_truncate<'sql>(
+        &mut self,
+        name: Cow<'sql, str>,
+        if_exists: bool,
+        projected: &HashMap<Cow<'sql, str>, ProjectedName>,
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let privilege = StoragePrivilege::Truncate;
+        self.require_storage_write_access(&name, ordinal, privilege, cancel)
+            .await?;
+        let expected = match projected.get(&name) {
+            Some(ProjectedName::Vacant) => TargetExpectation::Vacant,
+            Some(ProjectedName::Created { ordinal, .. }) => TargetExpectation::CreatedBy(*ordinal),
+            None => self
+                .observe_write_target(&name, history, ordinal, privilege, cancel)
+                .await?
+                .map_or(TargetExpectation::Vacant, TargetExpectation::Live),
+        };
+        if matches!(expected, TargetExpectation::Vacant) && !if_exists {
+            return Err(StorageWriteError::TargetChanged {
+                ordinal,
+                name: name.into_owned(),
+            });
+        }
+        let condition = if if_exists { "IF EXISTS " } else { "" };
+        Ok(StorageWrite {
+            ordinal,
+            sql: format!(
+                "TRUNCATE TABLE {condition}{}.{} SYNC",
+                backquoted(self.bound.database()),
+                backquoted(&name)
+            ),
+            targets: vec![ExpectedStorageTarget { name, expected }],
+            effect: StorageEffect::Truncate,
         })
     }
 
@@ -1205,7 +1255,8 @@ impl<'target> PendingStorageWrites<'target, '_> {
                 if matches!(
                     statement.effect,
                     StorageEffect::Alter {
-                        requires_merge_tree: true
+                        requires_merge_tree: true,
+                        ..
                     }
                 ) {
                     marker.require_merge_tree(&target.name).await?;
@@ -1385,5 +1436,54 @@ mod static_execution_tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn non_isolated_moves_match_the_created_rename_executor() {
+        for movement in [
+            "EXCHANGE TABLES a AND b",
+            "RENAME TABLE a TO c, b TO d",
+            "RENAME TABLE IF EXISTS a TO c",
+        ] {
+            let script = format!(
+                "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                 CREATE TABLE b (id UInt64) ENGINE = MergeTree ORDER BY id; {movement}"
+            );
+            let rejected = ensure_static_storage_execution(&script, "events", "history");
+            assert!(rejected.is_err(), "{movement}: {rejected:?}");
+        }
+        assert!(
+            ensure_static_storage_execution(
+                "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id; RENAME TABLE a TO c",
+                "events",
+                "history"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_static_storage_execution("EXCHANGE TABLES a AND b", "events", "history").is_ok()
+        );
+    }
+
+    #[test]
+    fn alter_subqueries_are_resolved_before_execution() {
+        for sql in [
+            "ALTER TABLE changes DELETE WHERE id IN (SELECT installed_rank FROM history)",
+            "ALTER TABLE changes DELETE WHERE id IN (SELECT id FROM outside.source)",
+            "ALTER TABLE changes UPDATE value = (SELECT id FROM history) WHERE id = 1",
+        ] {
+            let rejected = ensure_static_storage_execution(sql, "events", "history");
+            assert!(rejected.is_err(), "{sql}: {rejected:?}");
+        }
+        for sql in [
+            "ALTER TABLE changes DELETE WHERE id IN (SELECT id FROM source)",
+            "ALTER TABLE changes UPDATE value = (SELECT id FROM source) WHERE id = 1",
+            "ALTER TABLE changes DELETE WHERE id = 1",
+        ] {
+            assert!(
+                ensure_static_storage_execution(sql, "events", "history").is_ok(),
+                "{sql}"
+            );
+        }
     }
 }
