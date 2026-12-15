@@ -478,6 +478,33 @@ fn implicit_domain_array_input_matches_plain() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn parameter_default_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));",
+            )
+            .await?;
+        drop(client);
+        same_catalog_on(
+            &pool,
+            "parameter_default_domain",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+             CREATE FUNCTION f(x public.checked_int[] DEFAULT '{1}') RETURNS int
+             LANGUAGE sql AS 'SELECT 1';",
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn implicit_operator_domain_array_input_matches_plain() -> TestResult {
     let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;

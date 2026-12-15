@@ -2348,6 +2348,15 @@ mod tests {
     }
 
     #[test]
+    fn parameter_default_inputs_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        let function = node_of(
+            "CREATE FUNCTION f(x public.checked_int[] DEFAULT '{1}') RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        );
+        assert_eq!(entries_to_flush(&function, &pending).len(), 1);
+    }
+
+    #[test]
     fn implicit_operator_inputs_flush_pending_work_conservatively() {
         let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
         for sql in [
