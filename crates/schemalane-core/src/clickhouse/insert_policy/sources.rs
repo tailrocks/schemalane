@@ -36,13 +36,33 @@ struct CteState {
     scopes: Vec<HashSet<String>>,
 }
 
+fn consume_cte_columns(sql: &str, lexer: &mut Scanner) -> Option<()> {
+    let mut depth = 1usize;
+    while let Some(token) = lexer.next_token().ok()? {
+        if is_symbol(sql, &token, "(") || is_symbol(sql, &token, "[") {
+            depth += 1;
+        } else if is_symbol(sql, &token, ")") || is_symbol(sql, &token, "]") {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(());
+            }
+        } else if depth == 1
+            && !is_symbol(sql, &token, ",")
+            && !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+        {
+            return None;
+        }
+    }
+    None
+}
+
 impl CteState {
     fn keyword(
         &mut self,
         sql: &str,
         token: &Token,
         group_by: bool,
-        lexer: &Scanner,
+        lexer: &mut Scanner,
         catalog: bool,
     ) -> Option<bool> {
         if is_keyword(sql, token, "WITH") {
@@ -66,8 +86,26 @@ impl CteState {
                 return Some(true);
             }
             let mut lookahead = lexer.clone();
-            let definition = is_keyword(sql, &lookahead.next_token().ok()??, "AS")
-                && is_symbol(sql, &lookahead.next_token().ok()??, "(");
+            let next = lookahead.next_token().ok()??;
+            let definition = if is_keyword(sql, &next, "AS") {
+                is_symbol(sql, &lookahead.next_token().ok()??, "(")
+            } else if is_symbol(sql, &next, "(") {
+                let mut depth = 1usize;
+                while let Some(next) = lookahead.next_token().ok()? {
+                    if is_symbol(sql, &next, "(") || is_symbol(sql, &next, "[") {
+                        depth += 1;
+                    } else if is_symbol(sql, &next, ")") || is_symbol(sql, &next, "]") {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                is_keyword(sql, &lookahead.next_token().ok()??, "AS")
+                    && is_symbol(sql, &lookahead.next_token().ok()??, "(")
+            } else {
+                false
+            };
             if definition {
                 let name = if catalog {
                     catalog_identifier(sql, token).ok()?
@@ -89,6 +127,10 @@ impl CteState {
                 if is_keyword(sql, token, "SELECT") {
                     self.clause = WithClause::Outside;
                 }
+            }
+            WithClause::AwaitingAs(_) if is_symbol(sql, token, "(") => {
+                consume_cte_columns(sql, lexer)?;
+                return Some(true);
             }
             WithClause::AwaitingAs(name) if is_keyword(sql, token, "AS") => {
                 self.clause = WithClause::AwaitingOpen(std::mem::take(name));
@@ -252,7 +294,7 @@ fn read_sources_with(
             current = lexer.next_token().ok()?;
             continue;
         }
-        if cte.keyword(sql, &token, group_by, &lexer, catalog)? {
+        if cte.keyword(sql, &token, group_by, &mut lexer, catalog)? {
             current = lexer.next_token().ok()?;
             continue;
         }
@@ -315,38 +357,38 @@ fn read_sources_with(
         .then_some(sources)
 }
 
-const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
-    "arrayMap",
-    "arrayFilter",
-    "arrayCount",
-    "arrayExists",
-    "arrayAll",
-    "arraySort",
-    "arrayReverseSort",
-    "arrayMin",
-    "arrayMax",
-    "arraySum",
-    "arrayAvg",
-    "arrayFirst",
-    "arrayLast",
-    "arrayFirstIndex",
-    "arrayLastIndex",
-    "arrayCumSum",
-    "arrayCumSumNonNegative",
-    "arrayDifference",
-    "arrayDistinct",
-    "arrayEnumerate",
-    "arrayEnumerateUniq",
-    "arrayEnumerateDense",
-    "arrayZip",
-    "arrayFold",
-    "arrayReduceInRanges",
-    "arrayMapFold",
-    "arrayFilterMap",
-    "arrayGroup",
-    "arrayCompact",
-    "arrayScan",
-];
+fn read_bare_function_argument(sql: &str, lexer: &Scanner, catalog: bool) -> Option<String> {
+    let mut lexer = lexer.clone();
+    let mut wrapped = 0usize;
+    loop {
+        let mut lookahead = lexer.clone();
+        if !is_symbol(sql, &lookahead.next_token().ok()??, "(") {
+            break;
+        }
+        wrapped += 1;
+        lexer = lookahead;
+    }
+    let argument = lexer.next_token().ok()??;
+    if !matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+        return None;
+    }
+    let mut next = lexer.next_token().ok()??;
+    for _ in 0..wrapped {
+        if !is_symbol(sql, &next, ")") {
+            return None;
+        }
+        next = lexer.next_token().ok()??;
+    }
+    if !is_symbol(sql, &next, ",") {
+        return None;
+    }
+    let name = if catalog {
+        catalog_identifier(sql, &argument).ok()?
+    } else {
+        identifier(sql, &argument).ok()?
+    };
+    Some(name.into_owned())
+}
 
 pub(in crate::clickhouse) fn read_function_calls(
     sql: &str,
@@ -387,18 +429,8 @@ pub(in crate::clickhouse) fn read_function_calls(
             identifier(sql, &token).ok()?
         }
         .into_owned();
-        if HIGHER_ORDER_FUNCTIONS.contains(&name.as_str()) {
-            let argument = lookahead.next_token().ok()??;
-            if matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
-                && is_symbol(sql, &lookahead.next_token().ok()??, ",")
-            {
-                let argument = if catalog {
-                    catalog_identifier(sql, &argument).ok()?
-                } else {
-                    identifier(sql, &argument).ok()?
-                };
-                names.insert(argument.into_owned());
-            }
+        if let Some(argument) = read_bare_function_argument(sql, &lookahead, catalog) {
+            names.insert(argument);
         }
         names.insert(name);
     }
@@ -463,38 +495,74 @@ fn function_form_in(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) ->
     if is_keyword(sql, &first, "SELECT") || is_keyword(sql, &first, "WITH") {
         return Some(false);
     }
-    let mut expecting_value = true;
-    let mut saw_value = false;
-    let mut signed = false;
-    while let Some(token) = lexer.next_token().ok()? {
-        if is_symbol(sql, &token, ")") {
-            return Some(!saw_value || expecting_value);
-        }
-        if expecting_value {
-            if matches!(token.kind, TokenKind::Number | TokenKind::StringLiteral)
-                || matches!(token.kind, TokenKind::Word)
-                    && ["NULL", "TRUE", "FALSE"]
-                        .iter()
-                        .any(|literal| is_keyword(sql, &token, literal))
-            {
-                saw_value = true;
-                expecting_value = false;
-                signed = false;
-            } else if is_symbol(sql, &token, "-") || is_symbol(sql, &token, "+") {
-                if signed {
-                    return Some(true);
-                }
-                signed = true;
-            } else {
-                return Some(true);
-            }
-        } else if is_symbol(sql, &token, ",") {
-            expecting_value = true;
-        } else {
+    let mut argument = 1usize;
+    loop {
+        let (table, delimiter) = bare_in_operand(sql, &mut lexer, catalog)?;
+        if table && (argument == 2 || (argument == 1 && is_symbol(sql, &delimiter, ")"))) {
             return Some(true);
         }
+        if is_symbol(sql, &delimiter, ")") {
+            return Some(false);
+        }
+        argument += 1;
     }
-    None
+}
+
+fn bare_in_operand(sql: &str, lexer: &mut Scanner, catalog: bool) -> Option<(bool, Token)> {
+    let mut wrapped = 0usize;
+    loop {
+        let mut lookahead = lexer.clone();
+        if !is_symbol(sql, &lookahead.next_token().ok()??, "(") {
+            break;
+        }
+        wrapped += 1;
+        *lexer = lookahead;
+    }
+    let candidate = lexer.next_token().ok()??;
+    let mut bare = matches!(
+        candidate.kind,
+        TokenKind::Word | TokenKind::QuotedIdentifier
+    ) && !["NULL", "TRUE", "FALSE"]
+        .iter()
+        .any(|literal| is_keyword(sql, &candidate, literal));
+    if bare {
+        if catalog {
+            catalog_identifier(sql, &candidate).ok()?
+        } else {
+            identifier(sql, &candidate).ok()?
+        };
+    }
+    let mut next = lexer.next_token().ok()??;
+    while is_symbol(sql, &next, ".") {
+        let name = lexer.next_token().ok()??;
+        if !matches!(name.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            bare = false;
+            break;
+        }
+        next = lexer.next_token().ok()??;
+    }
+    for _ in 0..wrapped {
+        if !is_symbol(sql, &next, ")") {
+            bare = false;
+            break;
+        }
+        next = lexer.next_token().ok()??;
+    }
+    if !is_symbol(sql, &next, ",") && !is_symbol(sql, &next, ")") {
+        bare = false;
+    }
+    let mut depth = 1 + wrapped;
+    loop {
+        if (is_symbol(sql, &next, ",") || is_symbol(sql, &next, ")")) && depth == 1 {
+            return Some((bare, next));
+        }
+        if is_symbol(sql, &next, "(") || is_symbol(sql, &next, "[") {
+            depth += 1;
+        } else if is_symbol(sql, &next, ")") || is_symbol(sql, &next, "]") {
+            depth = depth.checked_sub(1)?;
+        }
+        next = lexer.next_token().ok()??;
+    }
 }
 
 fn finish_tables(sql: &str, token: &Token, join_condition: &mut bool) -> bool {
@@ -652,7 +720,9 @@ mod tests {
             assert!(calls.contains("get_secret"), "{sql}: {calls:?}");
         }
         let calls = read_function_calls(
-            "SELECT arrayMap(protected_udf, [1]), arrayFilter(`protected_udf`, [2]), \
+            "SELECT arrayMap((protected_udf), [1]), arrayFilter(`protected_udf`, [2]), \
+             arrayFill(protected_udf, [1, 2]), arrayReverseFill(protected_udf, [1, 2]), \
+             arraySplit(protected_udf, [1, 2]), arrayReverseSplit(protected_udf, [1, 2]), \
              arrayMap(toUInt64, [3]), arrayMap(x -> x + 1, [4])",
             false,
         )
@@ -661,6 +731,10 @@ mod tests {
         assert!(calls.contains("toUInt64"), "{calls:?}");
         assert!(calls.contains("arrayMap"), "{calls:?}");
         assert!(calls.contains("arrayFilter"), "{calls:?}");
+        assert!(calls.contains("arrayFill"), "{calls:?}");
+        assert!(calls.contains("arrayReverseFill"), "{calls:?}");
+        assert!(calls.contains("arraySplit"), "{calls:?}");
+        assert!(calls.contains("arrayReverseSplit"), "{calls:?}");
         assert!(!calls.contains("x"), "{calls:?}");
     }
 
@@ -707,6 +781,12 @@ mod tests {
     fn cte_bindings_resolve_underlying_reads_in_scope() {
         for (sql, expected) in [
             ("WITH c AS (SELECT 1 AS x) SELECT x FROM c", Vec::new()),
+            ("WITH c(x) AS (SELECT 1) SELECT x FROM c", Vec::new()),
+            (
+                "WITH c(x) AS (SELECT id FROM source) SELECT x FROM c",
+                vec!["source".to_owned()],
+            ),
+            ("WITH c(x, y) AS (SELECT 1, 2) SELECT x FROM c", Vec::new()),
             (
                 "WITH c AS (SELECT arrayJoin([1, 2]) AS x) SELECT x FROM c",
                 Vec::new(),
@@ -947,6 +1027,23 @@ mod tests {
             read_sources("SELECT 1 GLOBAL NOT IN (1, 2)", "default", "history"),
             Some(Vec::new())
         );
+    }
+
+    #[test]
+    fn infix_in_allows_computed_scalars_and_tuples() {
+        for sql in [
+            "SELECT 1 IN (1 + 1, 2)",
+            "SELECT 1 IN (toUInt64(1), 2)",
+            "SELECT (1, 2) IN ((1, 2), (3, 4))",
+            "SELECT 1 IN ((1 + 1), 2)",
+            "SELECT toUInt64(1) IN (toUInt64(1), 2)",
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(Vec::new()),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

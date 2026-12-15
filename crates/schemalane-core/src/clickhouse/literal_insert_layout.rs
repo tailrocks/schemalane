@@ -198,7 +198,7 @@ fn check_index_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
             _ => {}
         }
     }
-    let kind = kind.filter(|index| *index > 2)?;
+    let kind = kind.filter(|index| *index == 3)?;
     let granularity = granularity.filter(|index| *index > kind + 1)?;
     if depth != 0
         || granularity + 2 != declaration.len()
@@ -239,7 +239,35 @@ fn check_projection_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
             _ => {}
         }
     }
-    (depth == 0).then_some(())
+    if depth != 0 {
+        return None;
+    }
+    let mut body = &declaration[4..declaration.len() - 1];
+    if let Some((index, _)) = body
+        .iter()
+        .enumerate()
+        .find(|(_, (kind, text))| *kind == Word && *text == "ORDER")
+    {
+        if index + 3 != body.len()
+            || body[index + 1].1 != "BY"
+            || !matches!(body[index + 2].0, Word | QuotedIdentifier)
+        {
+            return None;
+        }
+        body = &body[..index];
+    }
+    let mut identifier = true;
+    for (kind, text) in body {
+        if identifier {
+            if !matches!(kind, Word | QuotedIdentifier) {
+                return None;
+            }
+        } else if *text != "," {
+            return None;
+        }
+        identifier = !identifier;
+    }
+    (!body.is_empty() && !identifier).then_some(())
 }
 
 fn check_storage_ttl<'a, 'sql>(
@@ -376,6 +404,8 @@ mod tests {
             "(value Int32 COMMENT 'identifier' CODEC(ZSTD(1)) TTL toDateTime(value) + toIntervalYear(100), INDEX value_idx value TYPE minmax GRANULARITY 1, PROJECTION extra (SELECT value)) ENGINE = MergeTree ORDER BY value TTL toDateTime(value) + toIntervalYear(100) SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
         ));
         for unsupported in [
+            "(value Int32, INDEX secret_index dictGetUInt64('outside.secret', 'value', 1) TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY value",
+            "(value Int32, PROJECTION secret_projection (SELECT dictGetUInt64('outside.secret', 'value', 1) AS value)) ENGINE = MergeTree ORDER BY value",
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",
             "(value Int32) ENGINE = MergeTree PARTITION BY value ORDER BY value",
             "(value Int32) ENGINE = MergeTree ORDER BY abs(value)",

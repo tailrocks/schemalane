@@ -1207,13 +1207,22 @@ fn clickhouse_implicit_in_preserves_expression_commas() -> Result {
          INSERT INTO lookup_source VALUES (1); \
          INSERT INTO scalar_source VALUES (1); \
          INSERT INTO in_dest SELECT if(id IN lookup_source, 1, 0) FROM scalar_source; \
-         INSERT INTO in_dest_two SELECT id IN lookup_source, 1 FROM scalar_source;",
+         INSERT INTO in_dest_two SELECT id IN lookup_source, 1 FROM scalar_source; \
+         INSERT INTO in_dest SELECT 1 + 1 IN (1 + 1, 2) FROM scalar_source; \
+         INSERT INTO in_dest_two SELECT toUInt64(1) IN (toUInt64(1), 2), 1 FROM scalar_source; \
+         INSERT INTO in_dest SELECT (1, 2) IN ((1, 2), (3, 4)) FROM scalar_source;",
     )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
-    assert_eq!(fixture.sql("SELECT value FROM in_dest")?, "1");
-    assert_eq!(fixture.sql("SELECT flag, one FROM in_dest_two")?, "1\t1");
+    assert_eq!(
+        fixture.sql("SELECT value FROM in_dest ORDER BY value")?,
+        "1\n1\n1"
+    );
+    assert_eq!(
+        fixture.sql("SELECT flag, one FROM in_dest_two ORDER BY flag")?,
+        "1\t1\n1\t1"
+    );
     Ok(())
 }
 
@@ -1280,13 +1289,17 @@ fn clickhouse_ctes_resolve_underlying_sources() -> Result {
         "V9__scalar_with.sql",
         "INSERT INTO cte_dest WITH 1 AS n SELECT n;",
     )?;
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 2);
+    fixture.write(
+        "V10__cte_columns.sql",
+        "INSERT INTO cte_dest WITH c(x) AS (SELECT 7) SELECT x FROM c;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
     assert_eq!(fixture.sql("SELECT id FROM qualified_dest")?, "42");
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
     assert_eq!(
         fixture.sql("SELECT id FROM cte_dest ORDER BY id")?,
-        "1\n1\n1\n7"
+        "1\n1\n1\n7\n7"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
@@ -1567,11 +1580,24 @@ fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
     fixture.write(
         "V4__higher_order.sql",
         "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
-         INSERT INTO higher_dest SELECT arrayJoin(arrayMap(protected_udf, [1]));",
+         INSERT INTO higher_dest SELECT arrayJoin(arrayMap((protected_udf), [1]));",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
         .expect_err("bare higher-order UDF argument bypassed validation");
+    assert_eq!(fixture.sql("EXISTS TABLE higher_dest")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fixture.write(
+        "V4__higher_order.sql",
+        "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO higher_dest SELECT arrayJoin(arrayFill(protected_udf, [1, 2]));",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("arrayFill bare UDF argument bypassed validation");
     assert_eq!(fixture.sql("EXISTS TABLE higher_dest")?, "0");
     assert_eq!(
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
@@ -1814,6 +1840,67 @@ fn clickhouse_materialized_destination_allows_simple_column_ttl() -> Result {
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT value FROM simple_ttl_dest")?, "42");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_direct_writes_reject_executable_indexes_and_projections() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    for (table, declaration) in [
+        (
+            "bad_index",
+            "INDEX computed_index value + 1 TYPE minmax GRANULARITY 1",
+        ),
+        (
+            "bad_projection",
+            "PROJECTION secret_projection \
+             (SELECT value, dictGetUInt64('outside.secret', 'value', 1) AS secret ORDER BY value)",
+        ),
+    ] {
+        fixture.sql(&format!(
+            "CREATE TABLE {table} (value UInt64, {declaration}) \
+             ENGINE = MergeTree ORDER BY value"
+        ))?;
+        fixture.write(
+            "V4__direct_write.sql",
+            &format!("INSERT INTO {table} VALUES (1);"),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("direct write accepted an executable table declaration");
+        assert_eq!(fixture.sql(&format!("SELECT count() FROM {table}"))?, "0");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3"
+        );
+    }
+    fixture.sql(
+        "CREATE TABLE simple_declarations (value UInt64, \
+         INDEX value_index value TYPE minmax GRANULARITY 1, \
+         PROJECTION value_projection (SELECT value ORDER BY value)) \
+         ENGINE = MergeTree ORDER BY value",
+    )?;
+    fixture.write(
+        "V4__direct_write.sql",
+        "INSERT INTO simple_declarations VALUES (42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM simple_declarations")?, "42");
     Ok(())
 }
 

@@ -352,6 +352,20 @@ impl std::ops::DerefMut for Projection<'_> {
     }
 }
 
+fn apply_projection_to_evidence(
+    projected: &Projection<'_>,
+    name: &str,
+    mut evidence: StorageTargetEvidence,
+) -> StorageTargetEvidence {
+    if let Some(columns) = projected.columns.get(name) {
+        evidence.columns.clone_from(columns);
+    }
+    if let Some(order) = projected.orders.get(name) {
+        evidence.order = Some(order.clone());
+    }
+    evidence
+}
+
 fn created_expectation(projected: &Projection<'_>, name: &str, ordinal: u32) -> TargetExpectation {
     projected
         .columns
@@ -666,11 +680,25 @@ impl HeldMarker<'_> {
                     name: table.into_owned(),
                 });
             }
-            if let ColumnChange::Rename { from, to } = &change
-                && let Some(PlainStorageOrder::Column(key)) = projected.orders.get_mut(&table)
-                && key == from
-            {
-                key.clone_from(to);
+            if let ColumnChange::Rename { from, to } = &change {
+                let order = projected.orders.get(&table).cloned().or_else(|| {
+                    statement
+                        .targets
+                        .first()
+                        .and_then(|target| match &target.expected {
+                            TargetExpectation::Live(evidence) => evidence.order.clone(),
+                            _ => None,
+                        })
+                });
+                if let Some(order) = order {
+                    let order = match order {
+                        PlainStorageOrder::Column(key) if key == *from => {
+                            PlainStorageOrder::Column(to.clone())
+                        }
+                        other => other,
+                    };
+                    projected.orders.insert(table.clone(), order);
+                }
             }
             projected.columns.insert(table, columns);
         }
@@ -742,17 +770,14 @@ impl HeldMarker<'_> {
                 });
             }
             None => {
-                let mut evidence = self
+                let evidence = self
                     .observe_write_target(&name, history, ordinal, privilege, cancel)
                     .await?
                     .ok_or_else(|| StorageWriteError::TargetChanged {
                         ordinal,
                         name: name.to_string(),
                     })?;
-                if let Some(columns) = projected.columns.get(&name) {
-                    evidence.columns.clone_from(columns);
-                }
-                TargetExpectation::Live(evidence)
+                TargetExpectation::Live(apply_projection_to_evidence(projected, &name, evidence))
             }
         };
         Ok(StorageWrite {
@@ -785,12 +810,9 @@ impl HeldMarker<'_> {
                     .observe_write_target(&name, history, ordinal, privilege, cancel)
                     .await?;
                 match observed {
-                    Some(mut evidence) => {
-                        if let Some(columns) = projected.columns.get(&name) {
-                            evidence.columns.clone_from(columns);
-                        }
-                        TargetExpectation::Live(evidence)
-                    }
+                    Some(evidence) => TargetExpectation::Live(apply_projection_to_evidence(
+                        projected, &name, evidence,
+                    )),
                     None => TargetExpectation::Vacant,
                 }
             }
@@ -1088,17 +1110,18 @@ impl HeldMarker<'_> {
                 created_expectation(projected, &comment.table, *ordinal)
             }
             None => {
-                let mut evidence = self
+                let evidence = self
                     .observe_write_target(&comment.table, history, ordinal, privilege, cancel)
                     .await?
                     .ok_or_else(|| StorageWriteError::TargetChanged {
                         ordinal,
                         name: comment.table.to_string(),
                     })?;
-                if let Some(columns) = projected.columns.get(&comment.table) {
-                    evidence.columns.clone_from(columns);
-                }
-                TargetExpectation::Live(evidence)
+                TargetExpectation::Live(apply_projection_to_evidence(
+                    projected,
+                    &comment.table,
+                    evidence,
+                ))
             }
         };
         if matches!(expected, TargetExpectation::Vacant) {
@@ -1189,7 +1212,11 @@ impl HeldMarker<'_> {
                         .validate_column_types(&observed.columns)
                         .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
                 }
-                TargetExpectation::Live(observed)
+                TargetExpectation::Live(apply_projection_to_evidence(
+                    projected,
+                    &insert.table,
+                    observed,
+                ))
             }
         };
         Ok(StorageWrite {
@@ -1226,12 +1253,9 @@ impl HeldMarker<'_> {
                         .observe_write_target(&name, history, ordinal, privilege, cancel)
                         .await?;
                     match observed {
-                        Some(mut evidence) => {
-                            if let Some(columns) = projected.columns.get(&name) {
-                                evidence.columns.clone_from(columns);
-                            }
-                            TargetExpectation::Live(evidence)
-                        }
+                        Some(evidence) => TargetExpectation::Live(apply_projection_to_evidence(
+                            projected, &name, evidence,
+                        )),
                         None => TargetExpectation::Vacant,
                     }
                 }
@@ -1751,7 +1775,10 @@ pub(in crate::clickhouse) enum StorageWriteError {
 mod projection_tests {
     use std::collections::HashMap;
 
-    use super::{ProjectedName, Projection, StorageTargetEvidence, created_expectation};
+    use super::{
+        ProjectedName, Projection, StorageTargetEvidence, apply_projection_to_evidence,
+        created_expectation,
+    };
     use crate::clickhouse::{
         bootstrap::ProtocolUuid, history_definition::LiveHistoryColumn,
         literal_insert_layout::PlainStorageOrder, transport::StoragePrivilege,
@@ -1791,6 +1818,25 @@ mod projection_tests {
             .insert("t".into(), PlainStorageOrder::Column("y".into()));
         let expected = created_expectation(&projected, "t", 1);
         assert!(expected.matches(Some(&observed), &created, StoragePrivilege::Insert));
+    }
+
+    #[test]
+    fn live_evidence_uses_the_projected_sorting_key() {
+        let mut projected = Projection::default();
+        projected
+            .orders
+            .insert("t".into(), PlainStorageOrder::Column("y".into()));
+        let observed = StorageTargetEvidence {
+            uuid: ProtocolUuid::parse("851b95f7-4867-40fc-8108-f8960f468233").unwrap(),
+            engine: "MergeTree".into(),
+            columns: vec![LiveHistoryColumn::new("y".into(), "UInt8".into())],
+            order: Some(PlainStorageOrder::Column("x".into())),
+        };
+        let observed = apply_projection_to_evidence(&projected, "t", observed);
+        let Some(PlainStorageOrder::Column(key)) = observed.order else {
+            panic!("unexpected sorting key");
+        };
+        assert_eq!(key, "y");
     }
 }
 
