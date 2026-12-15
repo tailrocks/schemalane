@@ -199,9 +199,11 @@ on a table that the view or SQL body names, because PostgreSQL resolves
 grouping by a primary key when it creates them. `CREATE OR REPLACE` retains
 pending work only for trigger functions and procedures. Other replacements,
 other languages, a SQL body that cannot be parsed, and a PL/pgSQL body with
-Unicode-escaped identifiers flush pending work. Doubled-quote or backslash
-input escapes in a definition also flush pending work because raw text matching
-cannot decode nested identifier and array input forms. A basic heap table definition can retain pending work when
+Unicode-escaped identifiers flush pending work. A definition containing a type
+cast also flushes all pending work because domain input and user-defined casts
+can execute code. Doubled-quote or backslash input escapes in a definition flush
+pending work because raw text matching cannot decode nested identifier and array
+input forms. A basic heap table definition can retain pending work when
 its names are independent. For a single unnamed
 primary or unique key, Schemalane compares
 the PostgreSQL-generated name with and without the pending reservations and

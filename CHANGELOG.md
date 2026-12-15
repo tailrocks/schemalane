@@ -138,9 +138,10 @@ All notable changes to Schemalane are documented here.
   pending indexes it does not name, while its referenced pending keys always
   flush even if the new constraint falls back to inline execution. Definitions
   with doubled-quote or backslash input escapes flush pending work so quoted
-  `%TYPE` and scalar or array `regclass` references resolve. A heap table with
-  `text` or `timestamptz` columns keeps unrelated pending keys when its
-  generated names do not change.
+  `%TYPE` and scalar or array `regclass` references resolve. Definitions with
+  type casts flush all pending work because domain input and user-defined casts
+  can execute code. A heap table with `text` or `timestamptz` columns keeps
+  unrelated pending keys when its generated names do not change.
 
 ### Fixed
 
