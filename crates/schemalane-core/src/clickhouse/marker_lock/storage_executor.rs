@@ -30,8 +30,8 @@ use crate::clickhouse::{
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
     object_policy::{
-        ObjectChange, ObjectKind, read_dictionary_functions, read_dictionary_source,
-        read_join_functions,
+        ObjectChange, ObjectKind, local_table_name, read_dictionary_functions,
+        read_dictionary_source, read_join_functions,
     },
     rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
@@ -395,9 +395,9 @@ fn static_reads_are_planned_with_visited(
     });
     let dictionaries = read_dictionary_functions(sql).is_some_and(|sources| {
         sources.iter().all(|name| {
-            let name = name
-                .split_once('.')
-                .map_or(name.as_str(), |(_, table)| table);
+            let Some(name) = local_table_name(name, database) else {
+                return false;
+            };
             matches!(
                 projected.get(name),
                 Some(ProjectedName::Created {
@@ -409,9 +409,9 @@ fn static_reads_are_planned_with_visited(
     });
     let joins = read_join_functions(sql).is_some_and(|sources| {
         sources.iter().all(|name| {
-            let name = name
-                .split_once('.')
-                .map_or(name.as_str(), |(_, table)| table);
+            let Some(name) = local_table_name(name, database) else {
+                return false;
+            };
             matches!(
                 projected.get(name),
                 Some(ProjectedName::Created {
@@ -2720,6 +2720,25 @@ mod static_execution_tests {
                 "h",
             );
             assert_eq!(result.is_ok(), merge_tree, "{engine}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn projected_dictionary_reads_use_the_live_database_rule() {
+        let prefix = [
+            "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE DICTIONARY secret (id UInt64, v UInt64) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+            "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v",
+        ];
+        for (qualifier, accepted) in [("", true), ("events.", true), ("outside.", false)] {
+            let mut files = prefix.to_vec();
+            let insert = format!(
+                "INSERT INTO dest SELECT dictGetUInt64('{qualifier}secret', 'v', toUInt64(1))"
+            );
+            files.push(&insert);
+            let result = ensure_static_files(files, "events", "history");
+            assert_eq!(result.is_ok(), accepted, "{insert}: {result:?}");
         }
     }
 

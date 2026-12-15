@@ -20,6 +20,18 @@ use super::{
     sql_name::{LocalTable, is_keyword, is_symbol, read_catalog_table, read_local_table},
 };
 
+/// Resolve a dictionary or Join name from a function argument against the
+/// migration database. A name qualified with another database has no local table.
+pub(in crate::clickhouse) fn local_table_name<'a>(
+    name: &'a str,
+    database: &str,
+) -> Option<&'a str> {
+    match name.split_once('.') {
+        Some((qualified, table)) => (qualified == database).then_some(table),
+        None => Some(name),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObjectKind {
     Table(&'static str),

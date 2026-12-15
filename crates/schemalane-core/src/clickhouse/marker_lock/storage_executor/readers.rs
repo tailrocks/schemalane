@@ -14,9 +14,9 @@ use crate::{
             read_qualified_sources, read_sources,
         },
         object_policy::{
-            DictionarySource, read_catalog_dictionary_functions, read_catalog_dictionary_source,
-            read_catalog_join_functions, read_dictionary_functions, read_dictionary_source,
-            read_join_functions, read_view_destination,
+            DictionarySource, local_table_name, read_catalog_dictionary_functions,
+            read_catalog_dictionary_source, read_catalog_join_functions, read_dictionary_functions,
+            read_dictionary_source, read_join_functions, read_view_destination,
         },
         transport::is_local_storage_engine,
     },
@@ -51,6 +51,13 @@ fn dictionary_credentials_match(
 }
 
 impl HeldMarker<'_> {
+    /// A dictionary may read only its own database, as the migration identity.
+    /// Live reads and fresh preflight both decide through this method.
+    fn dictionary_source_is_allowed(&self, source: &DictionarySource) -> bool {
+        source.database == self.bound.database()
+            && dictionary_credentials_match(source, self.bound.credentials())
+    }
+
     async fn preflight_select_grant(&mut self, source: &ReadSource) -> Result<(), SchemalaneError> {
         let database = source.database.as_deref().unwrap_or(self.bound.database());
         self.check_grant(&format!(
@@ -63,16 +70,9 @@ impl HeldMarker<'_> {
 
     async fn preflight_named_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        let table = if let Some((source_database, table)) = name.split_once('.') {
-            if source_database != database {
-                return Err(unsupported());
-            }
-            table
-        } else {
-            name
-        };
+        let table = local_table_name(name, &database).ok_or_else(unsupported)?;
         self.preflight_select_grant(&ReadSource {
-            database: Some(database),
+            database: Some(database.clone()),
             table: table.to_owned(),
         })
         .await
@@ -80,7 +80,7 @@ impl HeldMarker<'_> {
 
     async fn preflight_dict_get_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        let table = name.split_once('.').map_or(name, |(_, table)| table);
+        let table = local_table_name(name, &database).ok_or_else(unsupported)?;
         self.check_grant(&format!(
             "CHECK GRANT dictGet ON {}.{}",
             backquoted(&database),
@@ -97,6 +97,9 @@ impl HeldMarker<'_> {
         let database = self.bound.database().to_owned();
         self.check_user_functions(sql, false, 0).await?;
         if let Some(source) = read_dictionary_source(sql, &database, history) {
+            if !self.dictionary_source_is_allowed(&source) {
+                return Err(unsupported());
+            }
             return self.preflight_named_grant(&source.table).await;
         }
         let mut work = read_qualified_sources(sql, &database, history).ok_or_else(unsupported)?;
@@ -145,9 +148,7 @@ impl HeldMarker<'_> {
             if !dictionaries.insert(name.clone()) {
                 continue;
             }
-            let table = name
-                .split_once('.')
-                .map_or(name.as_str(), |(_, table)| table);
+            let table = local_table_name(&name, &database).ok_or_else(unsupported)?;
             let Some(object) = catalog.get(table) else {
                 continue;
             };
@@ -297,15 +298,8 @@ impl HeldMarker<'_> {
         history: &str,
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
-        let object = if let Some((database, table)) = name.split_once('.') {
-            if database != self.bound.database() {
-                return Err(unsupported());
-            }
-            self.catalog_object(table).await?
-        } else {
-            self.catalog_object(name).await?
-        };
-        let object = object.ok_or_else(unsupported)?;
+        let table = local_table_name(name, self.bound.database()).ok_or_else(unsupported)?;
+        let object = self.catalog_object(table).await?.ok_or_else(unsupported)?;
         if object.engine != "Dictionary" {
             return Err(unsupported());
         }
@@ -321,15 +315,8 @@ impl HeldMarker<'_> {
         name: &str,
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
-        let object = if let Some((database, table)) = name.split_once('.') {
-            if database != self.bound.database() {
-                return Err(unsupported());
-            }
-            self.catalog_object(table).await?
-        } else {
-            self.catalog_object(name).await?
-        };
-        let object = object.ok_or_else(unsupported)?;
+        let table = local_table_name(name, self.bound.database()).ok_or_else(unsupported)?;
+        let object = self.catalog_object(table).await?.ok_or_else(unsupported)?;
         if object.engine != "Join" {
             return Err(unsupported());
         }
@@ -343,9 +330,7 @@ impl HeldMarker<'_> {
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        if source.database != database
-            || !dictionary_credentials_match(source, self.bound.credentials())
-        {
+        if !self.dictionary_source_is_allowed(source) {
             return Err(unsupported());
         }
         self.check_grant(&format!(

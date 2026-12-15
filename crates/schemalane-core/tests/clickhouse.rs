@@ -1248,6 +1248,55 @@ fn clickhouse_fresh_applies_the_live_engine_policy_before_cleanup() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_applies_the_live_dictionary_policy_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    let dictionary = |credentials: &str| {
+        format!(
+            "CREATE DICTIONARY secret (id UInt64, v UInt64) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(DB 'default' TABLE 'src'{credentials})) \
+             LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());"
+        )
+    };
+    for (credentials, read) in [
+        (" USER 'bob' PASSWORD 'secret'", None),
+        (
+            "",
+            Some("dictGetUInt64('outside.secret', 'v', toUInt64(1))"),
+        ),
+    ] {
+        fixture.write(
+            "V4__src.sql",
+            "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+        )?;
+        fixture.write("V5__dictionary.sql", &dictionary(credentials))?;
+        if let Some(read) = read {
+            fixture.write(
+                "V6__read.sql",
+                &format!(
+                    "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v; \
+                     INSERT INTO dest SELECT {read};"
+                ),
+            )?;
+        }
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a dictionary the live policy rejects");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{credentials}");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{credentials}"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_guarded_create_matches_up_and_fresh_across_files() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(
