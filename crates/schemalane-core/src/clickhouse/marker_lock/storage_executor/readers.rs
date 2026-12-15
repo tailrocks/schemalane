@@ -265,27 +265,40 @@ impl HeldMarker<'_> {
         #[derive(Deserialize)]
         struct Function {
             name: String,
-            origin: String,
         }
 
-        let calls = read_function_calls(sql, catalog).ok_or_else(unsupported)?;
+        let calls: BTreeSet<String> = read_function_calls(sql, catalog)
+            .ok_or_else(unsupported)?
+            .into_iter()
+            .map(|call| call.to_ascii_lowercase())
+            .collect();
         if calls.is_empty() {
             return Ok(());
         }
+        // Everything a migration may not call is derived from the server registry:
+        // user-defined functions, table functions, and the AI functions with their
+        // aliases. The server resolves a few table functions (`filesystem`, `format`,
+        // `values`, ...) without case, and `system.table_functions` does not flag
+        // them, so every name is compared without ASCII case.
         let (response, id) = self
             .bound
             .prepare_checked(RequestClass::Control, ordinal)
             .map_err(failed)?
-            .send("SELECT name, toString(origin) AS origin FROM system.functions WHERE origin != 'System' UNION ALL SELECT name, 'TableFunction' AS origin FROM system.table_functions FORMAT JSON")
+            .send(
+                "SELECT name FROM system.functions WHERE origin != 'System' \
+                 OR categories = 'AI' \
+                 OR alias_to IN (SELECT name FROM system.functions WHERE categories = 'AI') \
+                 UNION ALL SELECT name FROM system.table_functions FORMAT JSON",
+            )
             .await
             .map_err(failed)?;
         let functions = response
             .completed()
-            .read_rows::<Function>(&id, &[("name", "String"), ("origin", "String")])
+            .read_rows::<Function>(&id, &[("name", "String")])
             .map_err(failed)?;
         if functions
             .iter()
-            .any(|function| function.origin != "System" && calls.contains(&function.name))
+            .any(|function| calls.contains(&function.name.to_ascii_lowercase()))
         {
             return Err(unsupported());
         }

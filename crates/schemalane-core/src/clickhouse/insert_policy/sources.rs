@@ -455,7 +455,7 @@ pub(in crate::clickhouse) fn read_function_calls(
                 } else {
                     identifier(sql, &argument).ok()?
                 };
-                names.insert(name.into_owned());
+                collect_call(&mut names, name.into_owned())?;
                 if parenthesized {
                     lexer = lookahead;
                 }
@@ -475,19 +475,27 @@ pub(in crate::clickhouse) fn read_function_calls(
             identifier(sql, &token).ok()?
         }
         .into_owned();
-        if name.eq_ignore_ascii_case("getClientHTTPHeader") {
-            return None;
-        }
         if HIGHER_ORDER_FUNCTIONS
             .iter()
             .any(|function| name.eq_ignore_ascii_case(function))
             && let Some(argument) = read_bare_function_argument(sql, &lookahead, catalog)
         {
-            names.insert(argument);
+            collect_call(&mut names, argument)?;
         }
-        names.insert(name);
+        collect_call(&mut names, name)?;
     }
     Some(names)
+}
+
+/// Every name that can be invoked, as a call, an APPLY target or a bare callback,
+/// enters the set here. `getClientHTTPHeader` can never be registry-checked because
+/// it is an ordinary System function, so it is refused at this one place.
+fn collect_call(names: &mut BTreeSet<String>, name: String) -> Option<()> {
+    if name.eq_ignore_ascii_case("getClientHTTPHeader") {
+        return None;
+    }
+    names.insert(name);
+    Some(())
 }
 
 fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Option<String> {
@@ -930,10 +938,18 @@ mod tests {
         let calls = read_function_calls("SELECT if(flag, 1, 0)", false).unwrap();
         assert!(calls.contains("if"), "{calls:?}");
         assert!(!calls.contains("flag"), "{calls:?}");
-        assert_eq!(
-            read_function_calls("SELECT getClientHTTPHeader('Authorization')", false),
-            None
-        );
+        for sql in [
+            "SELECT getClientHTTPHeader('Authorization')",
+            "SELECT GETCLIENTHTTPHEADER('Authorization')",
+            "SELECT * APPLY getClientHTTPHeader FROM events",
+            "SELECT * APPLY(getClientHTTPHeader) FROM events",
+            "SELECT arrayMap(getClientHTTPHeader, ['Authorization'])",
+            "SELECT arrayMap((`getClientHTTPHeader`), ['Authorization'])",
+            "SELECT mapApply(getClientHTTPHeader, map('a', 'b'))",
+        ] {
+            assert_eq!(read_function_calls(sql, false), None, "{sql}");
+            assert_eq!(read_function_calls(sql, true), None, "{sql}");
+        }
     }
 
     #[test]

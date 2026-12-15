@@ -2762,6 +2762,79 @@ fn clickhouse_client_header_reads_never_disclose_credentials() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_credentialed_and_remote_functions_are_rejected_in_every_form() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    let registry = fixture.sql(
+        "SELECT name FROM system.functions WHERE categories = 'AI' \
+         OR alias_to IN (SELECT name FROM system.functions WHERE categories = 'AI') ORDER BY name",
+    )?;
+    let ai_functions: Vec<&str> = registry.lines().collect();
+    assert!(ai_functions.contains(&"aiGenerate") && ai_functions.contains(&"AIGenerate"));
+    let setup = "CREATE TABLE out (value String) ENGINE = MergeTree ORDER BY value; ";
+    let mut statements: Vec<String> = [
+        "arrayMap(aiGenerate, ['x'])[1]",
+        "arrayMap(getClientHTTPHeader, ['Authorization'])[1]",
+        "toString(in(id, FILESYSTEM())) FROM (SELECT 1 AS id)",
+    ]
+    .into_iter()
+    .map(|select| format!("INSERT INTO out SELECT {select}"))
+    .collect();
+    statements.extend(
+        [
+            "* APPLY aiGenerate FROM (SELECT 'x' AS x)",
+            "* APPLY getClientHTTPHeader FROM (SELECT 'Authorization' AS x)",
+        ]
+        .into_iter()
+        .map(|select| format!("INSERT INTO out SELECT {select}")),
+    );
+    statements.extend(
+        ai_functions
+            .iter()
+            .map(|function| format!("INSERT INTO out SELECT {function}('hello')")),
+    );
+    for statement in &statements {
+        fixture.write("V4__credentialed.sql", &format!("{setup}{statement};"))?;
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a credentialed or remote function");
+        assert_eq!(fixture.sql("SELECT id FROM events")?, "42", "{statement}");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3",
+            "{statement}"
+        );
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("up accepted a credentialed or remote function");
+        // A validation refusal happens before any write; a server error would
+        // have left the CREATE TABLE applied.
+        assert_eq!(fixture.sql("EXISTS TABLE out")?, "0", "{statement}");
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    fixture.write("V4__credentialed.sql", setup)?;
+    fixture.write(
+        "V5__credentialed.sql",
+        "CREATE VIEW out_view AS SELECT aiGenerate('x') AS value;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted a view over an AI function");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("up accepted a view over an AI function");
+    assert_eq!(fixture.sql("EXISTS TABLE out_view")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

@@ -22,6 +22,13 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("wait_end_of_query", "1"),
     ("send_progress_in_http_headers", "0"),
     ("allow_get_client_http_header", "0"),
+    // AI functions are denied by name. These keep the server's default credentials
+    // and quotas out of reach if one is ever reached.
+    ("ai_function_text_default_credentials", ""),
+    ("ai_function_embedding_default_credentials", ""),
+    ("ai_function_max_api_calls_per_query", "1"),
+    ("ai_function_max_input_tokens_per_query", "1"),
+    ("ai_function_max_output_tokens_per_query", "1"),
     ("limit", "0"),
     ("offset", "0"),
     ("page", "0"),
