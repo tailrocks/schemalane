@@ -402,18 +402,24 @@ pub(in crate::clickhouse) fn read_function_calls(
         }
         if is_keyword(sql, &token, "APPLY") {
             let mut lookahead = lexer.clone();
-            if is_symbol(sql, &lookahead.next_token().ok()??, "(") {
-                let argument = lookahead.next_token().ok()??;
-                if matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
-                    let name = if catalog {
-                        catalog_identifier(sql, &argument).ok()?
-                    } else {
-                        identifier(sql, &argument).ok()?
-                    };
-                    names.insert(name.into_owned());
+            let next = lookahead.next_token().ok()??;
+            let parenthesized = is_symbol(sql, &next, "(");
+            let argument = if parenthesized {
+                lookahead.next_token().ok()??
+            } else {
+                next
+            };
+            if matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+                let name = if catalog {
+                    catalog_identifier(sql, &argument).ok()?
+                } else {
+                    identifier(sql, &argument).ok()?
+                };
+                names.insert(name.into_owned());
+                if parenthesized {
                     lexer = lookahead;
-                    continue;
                 }
+                continue;
             }
         }
         let mut lookahead = lexer.clone();
@@ -719,6 +725,9 @@ mod tests {
             let calls = read_function_calls(sql, false).unwrap();
             assert!(calls.contains("get_secret"), "{sql}: {calls:?}");
         }
+        let bare_apply =
+            read_function_calls("SELECT * APPLY protected_udf FROM events", false).unwrap();
+        assert!(bare_apply.contains("protected_udf"), "{bare_apply:?}");
         let calls = read_function_calls(
             "SELECT arrayMap((protected_udf), [1]), arrayFilter(`protected_udf`, [2]), \
              arrayFill(protected_udf, [1, 2]), arrayReverseFill(protected_udf, [1, 2]), \

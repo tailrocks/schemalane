@@ -13,6 +13,7 @@ use crate::{
         failed,
         object_policy::{ObjectChange, read_view_destination},
         reconciliation::{SelectedFile, local_sql_files, select_pending_files},
+        rename_policy::MoveOperation,
         scanner::{Scanner, TokenKind},
         sql_name::identifier,
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
@@ -343,6 +344,9 @@ impl HeldMarker<'_> {
                             .map_err(failed)?;
                     }
                     OperationShape::Move(moves) => {
+                        let exchange = moves
+                            .first()
+                            .is_some_and(|movement| movement.operation == MoveOperation::Exchange);
                         for movement in moves {
                             for (name, privilege) in [
                                 (&movement.source, StoragePrivilege::RenameSource),
@@ -352,6 +356,17 @@ impl HeldMarker<'_> {
                                     .require_storage_write_grant(name, privilege, ordinal)
                                     .await
                                     .map_err(failed)?;
+                            }
+                            if exchange {
+                                for (name, privilege) in [
+                                    (&movement.source, StoragePrivilege::RenameDestination),
+                                    (&movement.destination, StoragePrivilege::RenameSource),
+                                ] {
+                                    self.bound
+                                        .require_storage_write_grant(name, privilege, ordinal)
+                                        .await
+                                        .map_err(failed)?;
+                                }
                             }
                         }
                     }

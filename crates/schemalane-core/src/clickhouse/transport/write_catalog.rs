@@ -312,7 +312,10 @@ impl<'target> BoundTransport<'target> {
 }
 
 fn apply_storage_write_pins(post: &mut CheckedPost<'_, '_>, privilege: StoragePrivilege) {
-    if matches!(privilege, StoragePrivilege::Insert) {
+    if matches!(
+        privilege,
+        StoragePrivilege::Insert | StoragePrivilege::Alter
+    ) {
         post.request.request_target.push_str(concat!(
             "&input_format_values_interpret_expressions=0",
             "&input_format_values_deduce_templates_of_expressions=0",

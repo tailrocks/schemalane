@@ -982,6 +982,60 @@ fn clickhouse_fresh_preflights_history_read_settings_without_history() -> Result
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_preflights_exchange_grants_in_both_directions() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql("CREATE DATABASE freshdb")?;
+    fixture.sql("CREATE USER limited IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO limited")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://limited:secret@localhost:{}/freshdb",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE freshdb.a (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("CREATE TABLE freshdb.b (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("REVOKE INSERT ON freshdb.a FROM limited")?;
+    fixture.write("V4__exchange.sql", "EXCHANGE TABLES a AND b;")?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://limited:secret@localhost:{}/freshdb",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let identity = |table: &str| {
+        fixture.sql(&format!(
+            "SELECT toString(uuid) FROM system.tables WHERE database = 'freshdb' \
+             AND name = '{table}'"
+        ))
+    };
+    let events_identity = identity("events")?;
+    let a_identity = identity("a")?;
+    let b_identity = identity("b")?;
+    let history_identity = identity("flyway_schema_history")?;
+    runtime
+        .block_on(migrator.fresh("yes", &cancel))
+        .expect_err("fresh accepted EXCHANGE without INSERT on the source table");
+    assert_eq!(identity("events")?, events_identity);
+    assert_eq!(identity("a")?, a_identity);
+    assert_eq!(identity("b")?, b_identity);
+    assert_eq!(identity("flyway_schema_history")?, history_identity);
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_preflights_migration_create_grants() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1150,6 +1204,53 @@ fn clickhouse_set_overflow_is_throw_for_insert_select() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history WHERE success")?,
         "3"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_mutation_set_overflow_is_throw() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql(
+        "CREATE USER mutationbreak IDENTIFIED WITH plaintext_password BY 'secret' \
+         SETTINGS max_rows_in_set = 1, set_overflow_mode = 'break'",
+    )?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO mutationbreak")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://mutationbreak:secret@localhost:{}/default",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.write(
+        "V4__mutation_overflow.sql",
+        "ALTER TABLE events ADD COLUMN value UInt64; \
+         ALTER TABLE events UPDATE value = 1 WHERE id IN (1, 2);",
+    )?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://mutationbreak:secret@localhost:{}/default",
+            fixture.port
+        ))?,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    runtime
+        .block_on(migrator.up(&cancel))
+        .expect_err("set_overflow_mode=break allowed a partial DELETE mutation");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history WHERE success")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
     Ok(())
 }
 
@@ -1614,6 +1715,49 @@ fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
         fixture.sql("SELECT value FROM higher_dest ORDER BY value")?,
         "1\n2\n3\n4"
     );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_bare_apply_udf_is_validated() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql("CREATE FUNCTION protected_udf AS () -> dictGet('outside.secret', 'value', 1)")?;
+    fixture.write(
+        "V4__bare_apply.sql",
+        "CREATE TABLE apply_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO apply_dest SELECT * APPLY protected_udf FROM events;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("parenthesis-free APPLY UDF bypassed validation");
+    assert_eq!(fixture.sql("EXISTS TABLE apply_dest")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fixture.write(
+        "V4__bare_apply.sql",
+        "CREATE TABLE apply_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO apply_dest SELECT * APPLY toUInt64 FROM events;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM apply_dest")?, "42");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
