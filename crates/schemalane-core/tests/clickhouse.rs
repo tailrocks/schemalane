@@ -3458,6 +3458,44 @@ fn clickhouse_join_condition_keywords_validate_comma_joins() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_qualified_clause_keywords_do_not_hide_sources() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO outside.secrets VALUES (43)")?;
+    fixture.write(
+        "V4__keyword_source.sql",
+        "CREATE TABLE `FROM` (x UInt64) ENGINE = MergeTree ORDER BY x; \
+         CREATE TABLE leak (x UInt8) ENGINE = MergeTree ORDER BY x;",
+    )?;
+    fixture.write(
+        "V5__keyword_source.sql",
+        "INSERT INTO leak WITH CAST(tuple(1), 'Tuple(FROM UInt8)') AS s \
+         SELECT s.FROM FROM outside.secrets;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("a keyword-named field hid the real source");
+    assert_eq!(fixture.sql("SELECT count() FROM leak")?, "0");
+    let history = fixture.sql("SELECT count() FROM flyway_schema_history")?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted a hidden foreign source");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        history
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_join_get_reads_resolve_local_tables() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

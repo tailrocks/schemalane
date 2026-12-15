@@ -250,6 +250,13 @@ fn read_sources_with(
         let text = &sql[token.range.clone()];
         let open_call = pending_call.take();
         let qualified_keyword = std::mem::take(&mut qualified);
+        if qualified_keyword && matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+        {
+            // A word after `.` is a field name, never a clause keyword.
+            pending_call = starts_call(sql, &token, &lexer, catalog);
+            current = lexer.next_token().ok()?;
+            continue;
+        }
         if is_keyword(sql, &token, "ARRAY")
             && lexer
                 .clone()
@@ -374,8 +381,7 @@ fn read_sources_with(
                     position = Position::InSource;
                 }
             }
-            _ if !qualified_keyword
-                && !join_keyword_operand(sql, &token, &lexer, join_condition)?
+            _ if !join_keyword_operand(sql, &token, &lexer, join_condition)?
                 && ends_tables(sql, &token) =>
             {
                 group_by = finish_tables(sql, &token, &mut join_condition);
@@ -810,8 +816,8 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_sources, read_function_calls,
-        read_qualified_sources, read_sources,
+        HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_qualified_sources, read_catalog_sources,
+        read_function_calls, read_qualified_sources, read_sources,
     };
 
     #[test]
@@ -1048,6 +1054,44 @@ mod tests {
         assert_eq!(
             read_sources(
                 "WITH c AS (SELECT installed_rank FROM history) SELECT * FROM c",
+                "default",
+                "history"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn qualified_clause_keywords_are_field_names_in_every_state() {
+        for keyword in [
+            "FROM", "IN", "ON", "USING", "WITH", "SELECT", "JOIN", "WHERE", "GLOBAL", "NOT",
+        ] {
+            let sql = |source: &str| {
+                format!(
+                    "INSERT INTO d WITH CAST(tuple(1), 'Tuple({keyword} UInt8)') AS s SELECT s.{keyword} FROM {source}"
+                )
+            };
+            for read in [read_qualified_sources, read_catalog_qualified_sources] {
+                let local = read(&sql("local_t"), "default", "history");
+                assert_eq!(
+                    local.map(|sources| sources
+                        .into_iter()
+                        .map(|source| source.table)
+                        .collect::<Vec<_>>()),
+                    Some(vec!["local_t".to_owned()]),
+                    "{keyword}"
+                );
+                assert!(
+                    read(&sql("outside.secrets"), "default", "history").is_none_or(|sources| {
+                        sources.iter().any(|source| source.database.is_some())
+                    }),
+                    "{keyword}"
+                );
+            }
+        }
+        assert_eq!(
+            read_sources(
+                "INSERT INTO d SELECT s.IN FROM outside.secrets AS s",
                 "default",
                 "history"
             ),
