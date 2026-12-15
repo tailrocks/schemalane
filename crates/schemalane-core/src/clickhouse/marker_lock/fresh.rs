@@ -435,6 +435,13 @@ impl HeldMarker<'_> {
                 }
             }
         }
+        // The last statement's grant checks ran after its keepalive, and the
+        // destination checks follow: touch again so the work session never idles
+        // across them.
+        self.bound
+            .keep_work_session_alive(0)
+            .await
+            .map_err(failed)?;
         Ok(())
     }
 
@@ -526,6 +533,11 @@ impl HeldMarker<'_> {
             ))
             .await?;
         }
+        // The first drop is the first work write after this planning.
+        self.bound
+            .keep_work_session_alive(0)
+            .await
+            .map_err(failed)?;
         Ok(plan)
     }
     async fn remove_object(

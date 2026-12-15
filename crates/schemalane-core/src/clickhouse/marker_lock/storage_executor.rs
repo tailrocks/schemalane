@@ -1102,6 +1102,13 @@ impl HeldMarker<'_> {
             }
             statements.push(statement);
         }
+        // The last statement's own checks ran after its keepalive, and the durable
+        // history preflight follows: touch again so the work session never idles
+        // across them.
+        self.bound
+            .keep_work_session_alive(0)
+            .await
+            .map_err(|source| StorageWriteError::Catalog { ordinal: 0, source })?;
         Ok(statements)
     }
 

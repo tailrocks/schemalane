@@ -3661,6 +3661,46 @@ fn clickhouse_fresh_rejects_unqualified_dictionary_names_before_cleanup() -> Res
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_touches_the_work_session_after_its_last_planning_request() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    let since = fixture.sql("SELECT toString(now64(6))")?;
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        3
+    );
+    fixture.sql("SYSTEM FLUSH LOGS")?;
+    let log = fixture.sql(&format!(
+        "SELECT extract(query_id, '-([ckw])[0-9]+$') AS class, query FROM system.query_log \
+         WHERE type = 'QueryFinish' AND query_id LIKE 'schemalane-%' \
+         AND event_time_microseconds > toDateTime64('{since}', 6) \
+         ORDER BY event_time_microseconds, query_start_time_microseconds FORMAT TSV"
+    ))?;
+    let requests: Vec<(&str, &str)> = log
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    let first_drop = requests
+        .iter()
+        .position(|(class, query)| *class == "w" && query.starts_with("DROP "))
+        .ok_or("fresh sent no work-session DROP")?;
+    let before = &requests[..first_drop];
+    let last_touch = before.iter().rposition(|(class, _)| *class == "k");
+    let last_drop_grant = before
+        .iter()
+        .rposition(|(_, query)| query.starts_with("CHECK GRANT DROP TABLE ON `default`.`"));
+    assert!(last_drop_grant.is_some(), "{before:#?}");
+    assert!(
+        last_touch > last_drop_grant,
+        "the last planning grant check ran after the last work-session touch: {before:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_array_join_sources_are_validated() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;

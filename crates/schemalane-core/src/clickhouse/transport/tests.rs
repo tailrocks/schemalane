@@ -4449,6 +4449,7 @@ async fn serve_storage_drop_lifecycle(
     )
     .await;
     serve_storage_target(&listener, &control, 14 + offset, WriteTargetProbe::Local).await;
+    serve_work_keepalive(&listener, &work, if mixed { 3 } else { 2 }).await;
     serve_write_history_observation(&listener, &control, 22 + offset, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 28 + offset).await;
     serve_history_migration_grants(&listener, &control, 31 + offset, true).await;
@@ -4914,6 +4915,7 @@ async fn serve_plain_create_preflight(
             .await;
         serve_work_keepalive(listener, work, 3).await;
         serve_rename_grants(listener, control, 28, "renamed", "changes").await;
+        serve_work_keepalive(listener, work, 4).await;
         return Some(10);
     }
     let projected = matches!(
@@ -4932,8 +4934,10 @@ async fn serve_plain_create_preflight(
             r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":1}]}"#,
         )
         .await;
+        serve_work_keepalive(listener, work, 4).await;
         Some(2)
     } else {
+        serve_work_keepalive(listener, work, 2).await;
         Some(0)
     }
 }
@@ -5116,7 +5120,7 @@ async fn serve_second_storage_file(
 ) {
     let probe = PendingInsertProbe::SecondStorageFile { changed_previous };
     serve_marker_observation(listener, control, MarkerScenario::Owned, 123).await;
-    serve_work_keepalive(listener, work, 2).await;
+    serve_work_keepalive(listener, work, 3).await;
     serve_history_durability_read(
         listener,
         control,
@@ -5126,6 +5130,7 @@ async fn serve_second_storage_file(
     )
     .await;
     serve_storage_target(listener, control, 127, WriteTargetProbe::Local).await;
+    serve_work_keepalive(listener, work, 4).await;
     serve_pending_history_snapshot(listener, control, 135, probe, HistoryFixtureRow::Absent).await;
     if changed_previous {
         return;
@@ -5369,6 +5374,7 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
     .await;
     serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
     serve_literal_insert_definition(&listener, &control, 22, InsertDefinitionProbe::Plain).await;
+    serve_work_keepalive(&listener, &work, 2).await;
     serve_write_history_observation(&listener, &control, 23, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 29).await;
     serve_history_migration_grants(&listener, &control, 32, true).await;
@@ -5678,6 +5684,7 @@ async fn serve_storage_up_first_file_preflight(
         return Some(27);
     }
     serve_storage_target(listener, control, 27, WriteTargetProbe::Vacant).await;
+    serve_work_keepalive(listener, work, 2).await;
     serve_write_history_observation(listener, control, 33, OTHER_MARKER_RUN, true).await;
     serve_marker_observation(listener, control, MarkerScenario::Owned, 39).await;
     let granted = matches!(probe, StorageUpProbe::CancelAfterSuccess);

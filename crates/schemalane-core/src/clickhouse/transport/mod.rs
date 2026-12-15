@@ -1092,7 +1092,8 @@ impl<'target> BoundTransport<'target> {
     /// Touch the work session. Planning sends only control requests, so the work
     /// session would otherwise idle past its server-side timeout before the first
     /// work write and fail that write's session check. Call once per planned
-    /// statement. Keepalives carry their own query IDs, outside the audited work
+    /// statement and once more when planning ends, so that no planning stretch
+    /// outlasts a single statement's. Keepalives carry their own query IDs, outside the audited work
     /// sequence, so they cannot disturb history or ALTER settlement.
     pub(super) async fn keep_work_session_alive(
         &mut self,
