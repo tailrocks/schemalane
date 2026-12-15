@@ -2889,6 +2889,7 @@ fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
         "3"
     );
     for expression in [
+        "arrayMap(protected_udf AS f, [toUInt64(1)])",
         "arrayCompact(protected_udf, [1])",
         "arrayPartialSort(protected_udf, 1, [1])",
         "arrayPartialReverseSort(protected_udf, 1, [1])",

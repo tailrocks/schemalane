@@ -397,31 +397,38 @@ fn read_sources_with(
         .then_some(sources)
 }
 
+/// The leading identifier of a higher-order function's first argument, unless that
+/// argument is a lambda. Whatever follows it is irrelevant: `f`, `(f)`, `f AS g` and
+/// `f, arr` all pass `f` as the callback, so every non-lambda first argument is
+/// treated as a function reference and checked against the registry.
 fn read_bare_function_argument(sql: &str, lexer: &Scanner, catalog: bool) -> Option<String> {
     let mut lexer = lexer.clone();
-    let mut wrapped = 0usize;
-    loop {
-        let mut lookahead = lexer.clone();
-        if !is_symbol(sql, &lookahead.next_token().ok()??, "(") {
-            break;
+    let mut leading = None;
+    let mut depth = 0usize;
+    while let Some(token) = lexer.next_token().ok()? {
+        if leading.is_none() && !is_symbol(sql, &token, "(") {
+            if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+                return None;
+            }
+            leading = Some(token);
+            continue;
         }
-        wrapped += 1;
-        lexer = lookahead;
-    }
-    let argument = lexer.next_token().ok()??;
-    if !matches!(argument.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
-        return None;
-    }
-    let mut next = lexer.next_token().ok()??;
-    for _ in 0..wrapped {
-        if !is_symbol(sql, &next, ")") {
+        if is_symbol(sql, &token, "->") && depth == 0 {
             return None;
         }
-        next = lexer.next_token().ok()??;
+        match sql[token.range.clone()].chars().next() {
+            Some('(' | '[' | '{') if token.kind == TokenKind::Symbol => depth += 1,
+            Some(')' | ']' | '}') if token.kind == TokenKind::Symbol => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Some(',') if token.kind == TokenKind::Symbol && depth == 0 => break,
+            _ => {}
+        }
     }
-    if !is_symbol(sql, &next, ",") {
-        return None;
-    }
+    let argument = leading?;
     let name = if catalog {
         catalog_identifier(sql, &argument).ok()?
     } else {
@@ -959,6 +966,32 @@ mod tests {
                 read_function_calls(&format!("SELECT {function}(protected_udf, [1])"), false)
                     .unwrap();
             assert!(calls.contains("protected_udf"), "{function}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn higher_order_callbacks_are_collected_whatever_follows_them() {
+        for sql in [
+            "SELECT arrayMap(protected_udf AS f, [toUInt64(1)])",
+            "SELECT arrayMap((protected_udf AS f), [toUInt64(1)])",
+            "SELECT arrayMap(protected_udf f, [toUInt64(1)])",
+            "SELECT arrayMap(`protected_udf` AS f, [toUInt64(1)])",
+            "SELECT arrayFilter(protected_udf)",
+            "SELECT arrayMap(protected_udf, [toUInt64(1)])",
+            "SELECT arrayMap((protected_udf), [toUInt64(1)])",
+        ] {
+            for catalog in [false, true] {
+                let calls = read_function_calls(sql, catalog).unwrap();
+                assert!(calls.contains("protected_udf"), "{sql}: {calls:?}");
+            }
+        }
+        for sql in [
+            "SELECT arrayMap(x -> x + 1, [1])",
+            "SELECT arrayMap((x, y) -> x + y, [1], [2])",
+            "SELECT arrayMap((x) -> (x), [1])",
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            assert!(!calls.contains("x"), "{sql}: {calls:?}");
         }
     }
 
