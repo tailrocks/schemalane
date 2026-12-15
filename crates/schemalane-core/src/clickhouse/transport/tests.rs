@@ -336,6 +336,56 @@ fn a_lost_session_stops_work_and_control_without_reconnecting() {
 }
 
 #[test]
+fn work_keepalive_touches_the_work_session_and_surfaces_its_expiry() {
+    run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let transport = HttpTransport::new(
+            &target,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            NonZeroUsize::new(4_096).unwrap(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let [work, _] = serve_bootstrap(&listener, 5).await;
+            serve_work_keepalive(&listener, &work, 1).await;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert_eq!(&parameters["session_id"], &work);
+            assert!(parameters["query_id"].ends_with("-k2"));
+            socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Exception-Code: 372\r\n\r\nA\r\nnot found!\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut bound = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        bound.keep_work_session_alive(1).await.unwrap();
+        assert!(matches!(
+            bound.keep_work_session_alive(2).await,
+            Err(TransportError::SessionLost)
+        ));
+        assert!(matches!(
+            bound.prepare_checked(RequestClass::Work, 3),
+            Err(TransportError::SessionLost)
+        ));
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
 fn https_handshake_failure_never_sends_plaintext_or_retries() {
     run(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4193,6 +4243,7 @@ async fn unsafe_storage_target_never_records_pending_history(probe: WriteTargetP
         .await;
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
         serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+        serve_work_keepalive(&listener, &work, 1).await;
         if insert {
             serve_literal_insert_grant(&listener, &control, 13).await;
         } else {
@@ -4378,11 +4429,13 @@ async fn serve_storage_drop_lifecycle(
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
     let mixed = matches!(fixture, StorageScriptFixture::InsertAndDrop);
+    serve_work_keepalive(&listener, &work, 1).await;
     let offset = if mixed {
         serve_literal_insert_grant(&listener, &control, 13).await;
         serve_storage_target(&listener, &control, 14, WriteTargetProbe::Local).await;
         serve_literal_insert_definition(&listener, &control, 22, InsertDefinitionProbe::Plain)
             .await;
+        serve_work_keepalive(&listener, &work, 2).await;
         10
     } else {
         0
@@ -4656,6 +4709,18 @@ async fn serve_named_insert_definition(
     .await;
 }
 
+async fn serve_work_keepalive(listener: &TcpListener, work: &str, sequence: u32) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, sql) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    let query_id = &parameters["query_id"];
+    assert_eq!(parameters["session_id"], work);
+    assert_eq!(parameters["session_check"], "1");
+    assert!(query_id.ends_with(&format!("-k{sequence}")));
+    assert_eq!(sql, b"SELECT toUInt8(1) AS result FORMAT JSON");
+    send_ok(&mut socket, query_id, &grant_response(1)).await;
+}
+
 async fn serve_literal_insert(listener: &TcpListener, work: &str, sequence: u32) {
     let (mut socket, _) = listener.accept().await.unwrap();
     let (headers, sql) = read_request(&mut socket).await;
@@ -4725,7 +4790,7 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
     )
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
-    let Some(offset) = serve_plain_create_preflight(&listener, &control, probe).await else {
+    let Some(offset) = serve_plain_create_preflight(&listener, &work, &control, probe).await else {
         return;
     };
     serve_write_history_observation(&listener, &control, 20 + offset, OTHER_MARKER_RUN, true).await;
@@ -4811,10 +4876,12 @@ async fn serve_plain_create_lifecycle(listener: TcpListener, probe: PlainCreateP
 
 async fn serve_plain_create_preflight(
     listener: &TcpListener,
+    work: &str,
     control: &str,
     probe: PlainCreateProbe,
 ) -> Option<u32> {
     serve_marker_observation(listener, control, MarkerScenario::Owned, 10).await;
+    serve_work_keepalive(listener, work, 1).await;
     let grant = if matches!(probe, PlainCreateProbe::EngineDenied) {
         r#"{"meta":[{"name":"result","type":"UInt8"}],"rows":1,"data":[{"result":0}]}"#
     } else {
@@ -4841,9 +4908,11 @@ async fn serve_plain_create_preflight(
         probe,
         PlainCreateProbe::RenameRoundTrip | PlainCreateProbe::RenameWrongUuid
     ) {
+        serve_work_keepalive(listener, work, 2).await;
         serve_rename_grants(listener, control, 20, "changes", "renamed").await;
         serve_named_storage_target(listener, control, 22, WriteTargetProbe::Vacant, "renamed")
             .await;
+        serve_work_keepalive(listener, work, 3).await;
         serve_rename_grants(listener, control, 28, "renamed", "changes").await;
         return Some(10);
     }
@@ -4852,7 +4921,9 @@ async fn serve_plain_create_preflight(
         PlainCreateProbe::FileCatalog | PlainCreateProbe::ReplacedBeforeInsert
     );
     if projected {
+        serve_work_keepalive(listener, work, 2).await;
         serve_literal_insert_grant(listener, control, 20).await;
+        serve_work_keepalive(listener, work, 3).await;
         serve_history_durability_read(
             listener,
             control,
@@ -5045,6 +5116,7 @@ async fn serve_second_storage_file(
 ) {
     let probe = PendingInsertProbe::SecondStorageFile { changed_previous };
     serve_marker_observation(listener, control, MarkerScenario::Owned, 123).await;
+    serve_work_keepalive(listener, work, 2).await;
     serve_history_durability_read(
         listener,
         control,
@@ -5286,6 +5358,7 @@ async fn serve_alter_comment_lifecycle(listener: TcpListener, matches: bool) {
     .await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 7).await;
     serve_marker_observation(&listener, &control, MarkerScenario::Owned, 10).await;
+    serve_work_keepalive(&listener, &work, 1).await;
     serve_history_durability_read(
         &listener,
         &control,
@@ -5585,6 +5658,7 @@ async fn serve_storage_up_first_file_preflight(
     cancel: &CancelToken,
 ) -> Option<u32> {
     serve_marker_observation(listener, control, MarkerScenario::Owned, 23).await;
+    serve_work_keepalive(listener, work, 1).await;
     let create_grant =
         "CHECK GRANT CREATE TABLE, SHOW COLUMNS ON `events`.`changes`, TABLE ENGINE ON MergeTree";
     if matches!(probe, StorageUpProbe::CancelDuringPreflight) {

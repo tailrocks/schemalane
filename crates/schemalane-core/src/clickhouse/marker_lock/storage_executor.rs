@@ -983,6 +983,10 @@ impl HeldMarker<'_> {
             if !storage_shape_is_planned(&shape.operation, isolated) {
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
+            self.bound
+                .keep_work_session_alive(ordinal)
+                .await
+                .map_err(|source| StorageWriteError::Catalog { ordinal, source })?;
             let statement = match shape.operation {
                 OperationShape::Object(change) if isolated => {
                     self.plan_object(change, history, ordinal).await?

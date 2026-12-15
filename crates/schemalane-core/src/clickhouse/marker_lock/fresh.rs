@@ -303,6 +303,10 @@ impl HeldMarker<'_> {
                     .map_err(failed)?
             {
                 let ordinal = u32::try_from(shape.ordinal).map_err(failed)?;
+                self.bound
+                    .keep_work_session_alive(ordinal)
+                    .await
+                    .map_err(failed)?;
                 match shape.operation {
                     OperationShape::Create(create) => {
                         self.bound
@@ -510,6 +514,10 @@ impl HeldMarker<'_> {
             .await
             .map_err(failed)?;
         for item in &plan {
+            self.bound
+                .keep_work_session_alive(0)
+                .await
+                .map_err(failed)?;
             self.check_grant(&format!(
                 "CHECK GRANT DROP {} ON {}.{}",
                 item.kind(),

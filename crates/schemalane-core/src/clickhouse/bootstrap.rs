@@ -145,12 +145,16 @@ pub(super) struct VerifiedSessions<'a> {
     sessions: Sessions<'a>,
     work_queries: u64,
     control_queries: u64,
+    keepalive_queries: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum RequestClass {
     Work,
     Control,
+    /// Read-only touches of the work session. They use their own IDs so they never
+    /// enter the audited work sequence that history and ALTER settlement reason about.
+    Keepalive,
 }
 
 impl<'a> Bootstrap<'a> {
@@ -223,6 +227,7 @@ impl<'a> PendingBootstrap<'a> {
             sessions,
             work_queries: 0,
             control_queries: 2,
+            keepalive_queries: 0,
         })
     }
 }
@@ -263,6 +268,7 @@ impl VerifiedSessions<'_> {
         let (session, sequence) = match class {
             RequestClass::Work => (&self.sessions.work, &mut self.work_queries),
             RequestClass::Control => (&self.sessions.control, &mut self.control_queries),
+            RequestClass::Keepalive => (&self.sessions.work, &mut self.keepalive_queries),
         };
         *sequence = sequence
             .checked_add(1)
@@ -307,6 +313,7 @@ impl Sessions<'_> {
         let prefix = match class {
             RequestClass::Work => 'w',
             RequestClass::Control => 'c',
+            RequestClass::Keepalive => 'k',
         };
         format!("schemalane-{}-{prefix}{sequence}", self.run_id.0)
     }
@@ -455,7 +462,9 @@ mod tests {
         for (class, session, suffix, ordinal) in [
             (RequestClass::Work, WORK, "w1", 7),
             (RequestClass::Control, CONTROL, "c3", 7),
+            (RequestClass::Keepalive, WORK, "k1", 7),
             (RequestClass::Work, WORK, "w2", 8),
+            (RequestClass::Keepalive, WORK, "k2", 8),
         ] {
             let request = verified.prepare(class, ordinal).unwrap();
             let pairs = params(&request.request_target);

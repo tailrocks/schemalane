@@ -1089,6 +1089,29 @@ impl<'target> BoundTransport<'target> {
         Ok(parse_process_count(&row.active_work)? == 0)
     }
 
+    /// Touch the work session. Planning sends only control requests, so the work
+    /// session would otherwise idle past its server-side timeout before the first
+    /// work write and fail that write's session check. Call once per planned
+    /// statement. Keepalives carry their own query IDs, outside the audited work
+    /// sequence, so they cannot disturb history or ALTER settlement.
+    pub(super) async fn keep_work_session_alive(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<(), TransportError> {
+        let (response, id) = self
+            .prepare_checked(RequestClass::Keepalive, ordinal)?
+            .send("SELECT toUInt8(1) AS result FORMAT JSON")
+            .await?;
+        match response
+            .completed()
+            .read_rows::<CatalogGrant>(&id, &[("result", "UInt8")])?
+            .as_slice()
+        {
+            [CatalogGrant { result: 1 }] => Ok(()),
+            _ => Err(TransportError::SessionLost),
+        }
+    }
+
     pub(super) fn prepare_checked(
         &mut self,
         class: RequestClass,
