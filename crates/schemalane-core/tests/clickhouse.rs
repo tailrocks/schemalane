@@ -131,6 +131,26 @@ impl Fixture {
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
+    fn sql_migration(&self, query: &str) -> Result<String> {
+        let output = Command::new("docker")
+            .args([
+                "exec",
+                self.node.id(),
+                "clickhouse-client",
+                "--user",
+                "migration",
+                "--password",
+                "secret",
+                "--query",
+                query,
+            ])
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
     fn write(&self, name: &str, sql: &str) -> Result {
         fs::write(self.files.path().join(name), sql)?;
         Ok(())
@@ -510,14 +530,56 @@ fn clickhouse_generic_create_accepts_engine_names_at_eof() -> Result {
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
-    for (version, engine) in [(4, "Null"), (5, "Log"), (6, "TinyLog"), (7, "StripeLog")] {
+    for (version, engine, columns) in [
+        (4, "Null", "id UInt64"),
+        (5, "Log", "id UInt64"),
+        (6, "TinyLog", "id UInt64"),
+        (7, "StripeLog", "id UInt64"),
+        (8, "Memory", "id UInt64"),
+        (9, "ReplacingMergeTree", "id UInt64"),
+        (10, "SummingMergeTree", "id UInt64"),
+        (11, "AggregatingMergeTree", "id UInt64"),
+    ] {
+        let table = format!("eof_{engine}");
+        let order = if engine.ends_with("MergeTree") {
+            " ORDER BY id"
+        } else {
+            ""
+        };
+        fixture.write(
+            &format!("V{version}__eof_engine.sql"),
+            &format!("CREATE TABLE {table} ({columns}) ENGINE = {engine}{order}"),
+        )?;
+        assert_eq!(
+            runtime
+                .block_on(fixture.migrator()?.up(&cancel))
+                .unwrap_or_else(|error| panic!("{engine}: {error:?}")),
+            1
+        );
+        assert_eq!(fixture.sql(&format!("EXISTS TABLE {table}"))?, "1");
+    }
+    for (version, engine, columns) in [
+        (12, "CollapsingMergeTree", "id UInt64, sign Int8"),
+        (
+            13,
+            "VersionedCollapsingMergeTree",
+            "id UInt64, sign Int8, version UInt64",
+        ),
+    ] {
         let table = format!("eof_{engine}");
         fixture.write(
             &format!("V{version}__eof_engine.sql"),
-            &format!("CREATE TABLE {table} (id UInt64) ENGINE = {engine}"),
+            &format!("CREATE TABLE {table} ({columns}) ENGINE = {engine} ORDER BY id"),
         )?;
-        assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
-        assert_eq!(fixture.sql(&format!("EXISTS TABLE {table}"))?, "1");
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("collapsing engine required unsupported engine arguments");
+        assert_eq!(fixture.sql(&format!("EXISTS TABLE {table}"))?, "0");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "11"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     }
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
@@ -1021,6 +1083,45 @@ fn clickhouse_fresh_projects_object_ownership_before_cleanup() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_fresh_requires_rebuilt_targets_and_sources_before_cleanup() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE TABLE existing (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    fixture.sql("CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id")?;
+    let identity = |table: &str| {
+        fixture.sql(&format!(
+            "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() \
+             AND name = '{table}'"
+        ))
+    };
+    let existing_identity = identity("existing")?;
+    let src_identity = identity("src")?;
+    let history_identity = identity("flyway_schema_history")?;
+    for sql in [
+        "INSERT INTO existing VALUES (1);",
+        "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id; \
+         INSERT INTO dest SELECT id FROM src;",
+    ] {
+        fixture.write("V4__missing_projection.sql", sql)?;
+        runtime
+            .block_on(fixture.migrator()?.fresh("yes", &cancel))
+            .expect_err("fresh accepted a target or source outside its rebuilt projection");
+        assert_eq!(identity("existing")?, existing_identity);
+        assert_eq!(identity("src")?, src_identity);
+        assert_eq!(identity("flyway_schema_history")?, history_identity);
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_rejects_writes_to_projected_objects_before_cleanup() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1131,6 +1232,58 @@ fn clickhouse_guarded_objects_match_up_and_fresh_across_files() -> Result {
     assert_eq!(fixture.sql("EXISTS VIEW reused")?, "1");
     assert_eq!(fixture.sql("EXISTS DICTIONARY reused_dict")?, "1");
     assert_eq!(fixture.sql("EXISTS VIEW reused_mv")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_guarded_objects_follow_rename_and_exchange() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write("V4__move_view.sql", "CREATE VIEW reused AS SELECT 1;")?;
+    fixture.write("V5__move_view.sql", "RENAME TABLE reused TO moved;")?;
+    fixture.write(
+        "V6__move_view.sql",
+        "CREATE VIEW IF NOT EXISTS moved AS SELECT 1;",
+    )?;
+    fixture.write("V7__move_view.sql", "CREATE VIEW other AS SELECT 2;")?;
+    fixture.write("V8__move_view.sql", "EXCHANGE TABLES moved AND other;")?;
+    fixture.write(
+        "V9__move_view.sql",
+        "CREATE VIEW IF NOT EXISTS moved AS SELECT 2;",
+    )?;
+    fixture.write(
+        "V10__move_view.sql",
+        "CREATE VIEW IF NOT EXISTS other AS SELECT 1;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 10);
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        10
+    );
+    assert_eq!(fixture.sql("SELECT * FROM moved")?, "2");
+    assert_eq!(fixture.sql("SELECT * FROM other")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_drop_and_truncate_ignore_uncollected_sorting_metadata() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__drop_after_rename.sql",
+        "CREATE TABLE renamed_key (x UInt8, z UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE renamed_key RENAME COLUMN z TO y; \
+         TRUNCATE TABLE renamed_key; \
+         DROP TABLE renamed_key;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(fixture.sql("EXISTS TABLE renamed_key")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
@@ -1448,6 +1601,15 @@ fn clickhouse_fresh_preflights_direct_and_transitive_read_grants() -> Result {
     runtime
         .block_on(migrator.fresh("yes", &cancel))
         .expect_err("fresh accepted a Join read without SELECT privilege");
+    assert_preserved()?;
+    fixture.sql("REVOKE dictGet ON freshdb.lookup FROM limited")?;
+    fixture.write(
+        "V4__read_grant.sql",
+        "INSERT INTO dest SELECT dictGetUInt64('lookup', 'id', 1);",
+    )?;
+    runtime
+        .block_on(migrator.fresh("yes", &cancel))
+        .expect_err("fresh accepted dictionary reads without dictGet privilege");
     assert_preserved()?;
     Ok(())
 }
@@ -2229,6 +2391,60 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("SELECT value FROM redacted_dest")?, "43");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_client_header_reads_never_disclose_credentials() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE USER migration IDENTIFIED WITH plaintext_password BY 'secret' \
+         SETTINGS allow_get_client_http_header = 1",
+    )?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO migration")?;
+    let migrator = || -> Result<ClickHouseMigrator> {
+        Ok(ClickHouseMigrator::new_with_root_certificates(
+            ClickHouseTarget::parse(&format!(
+                "clickhouse+https://migration:secret@localhost:{}/default",
+                fixture.port
+            ))?,
+            &fixture.uuid,
+            SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+            vec![CertificateDer::from(CA)],
+        )?)
+    };
+    for sql in [
+        "CREATE TABLE header_dest (value String) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO header_dest SELECT getClientHTTPHeader('Authorization');",
+        "CREATE TABLE header_dest (value String) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO header_dest SELECT value FROM header_view;",
+    ] {
+        if sql.contains("header_view") {
+            fixture.sql_migration(
+                "CREATE VIEW header_view AS \
+                 SELECT getClientHTTPHeader('Authorization') AS value",
+            )?;
+        }
+        fixture.write("V4__client_header.sql", sql)?;
+        let error = runtime
+            .block_on(migrator()?.up(&cancel))
+            .expect_err("client HTTP header read was accepted");
+        let message = error.to_string();
+        assert!(!message.contains("Authorization"), "{message}");
+        assert!(!message.contains("Basic"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("bWlncmF0aW9u"), "{message}");
+        assert_eq!(fixture.sql("EXISTS TABLE header_dest")?, "0");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3"
+        );
+        assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    }
     Ok(())
 }
 

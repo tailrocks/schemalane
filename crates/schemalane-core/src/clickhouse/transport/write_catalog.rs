@@ -213,6 +213,9 @@ impl<'target> BoundTransport<'target> {
         } else {
             None
         };
+        if row.engine == "Memory" && matches!(privilege, StoragePrivilege::Insert) {
+            return Err(TransportError::WriteCatalogTarget);
+        }
         Ok(StorageObservation::Local {
             uuid,
             engine: row.engine.clone(),

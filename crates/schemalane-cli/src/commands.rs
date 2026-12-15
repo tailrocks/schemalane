@@ -406,15 +406,17 @@ mod validation_tests {
             StatusSummary::new(0, 0, 0, 0, 0, 0),
         );
         let expected_report = serde_json::to_value(&report).expect("serialize report");
-        let value = super::validation_envelope(&report, true);
-        assert_eq!(value["report"], expected_report);
-        assert_eq!(value["validation"], serde_json::json!({ "valid": true }));
-        let keys: Vec<&str> = value
-            .as_object()
-            .expect("validation envelope")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(keys, ["report", "validation"]);
+        for valid in [true, false] {
+            let value = super::validation_envelope(&report, valid);
+            assert_eq!(value["report"], expected_report);
+            assert_eq!(value["validation"], serde_json::json!({ "valid": valid }));
+            let keys: Vec<&str> = value
+                .as_object()
+                .expect("validation envelope")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, ["report", "validation"]);
+        }
     }
 }

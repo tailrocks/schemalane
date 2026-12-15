@@ -101,10 +101,10 @@ pub(super) fn verify_plain_storage(
         .strip_prefix(&[(Symbol, "("), (Symbol, ")")])
         .unwrap_or(storage);
     match engine {
-        "Null" | "Log" | "TinyLog" | "StripeLog" => {
+        "Memory" | "Null" | "Log" | "TinyLog" | "StripeLog" => {
             storage.is_empty().then_some(PlainStorageOrder::NoOrder)
         }
-        "MergeTree" => {
+        engine if engine.ends_with("MergeTree") => {
             let storage = take_optional_simple_key(storage, "PARTITION", "BY", columns)?;
             let storage = take_optional_simple_key(storage, "PRIMARY", "KEY", columns)?;
             let [(Word, "ORDER"), (Word, "BY"), order @ ..] = storage else {
@@ -461,8 +461,18 @@ mod tests {
             assert!(!prove(unsupported), "{unsupported}");
         }
         let memory = format!("{prefix} (value Int32) ENGINE = Memory");
-        assert!(!proves_plain_insert_layout(
+        assert!(proves_plain_insert_layout(
             &memory, "events", "changes", &uuid, "Memory", &columns,
+        ));
+        let replacing =
+            format!("{prefix} (value Int32) ENGINE = ReplacingMergeTree ORDER BY value");
+        assert!(proves_plain_insert_layout(
+            &replacing,
+            "events",
+            "changes",
+            &uuid,
+            "ReplacingMergeTree",
+            &columns,
         ));
         let log = format!("{prefix} (value Int32) ENGINE = Log");
         assert!(proves_plain_insert_layout(

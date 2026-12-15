@@ -54,6 +54,7 @@ pub(super) struct ObjectChange {
     pub(super) source: Option<DictionarySource>,
     pub(super) create: bool,
     pub(super) guarded: bool,
+    pub(super) definition: String,
     pub(super) sql: String,
 }
 
@@ -172,6 +173,7 @@ impl ObjectChange {
             source,
             create: true,
             guarded,
+            definition: format!("{prefix} {suffix}"),
             sql,
         })
     }
@@ -199,12 +201,9 @@ impl ObjectChange {
             source: None,
             create: false,
             guarded: syntax.if_exists,
+            definition: String::new(),
             sql,
         })
-    }
-
-    pub(super) fn definition_sql(&self) -> String {
-        self.sql.replacen("IF NOT EXISTS ", "", 1)
     }
 
     pub(super) fn matches_engine(&self, engine: &str) -> bool {
@@ -484,7 +483,11 @@ impl ObjectChange {
                 if next.kind != TokenKind::Word {
                     return None;
                 }
-                engine = Some(local_engine(&sql[next.range])?);
+                let name = local_engine(&sql[next.range])?;
+                if matches!(name, "CollapsingMergeTree" | "VersionedCollapsingMergeTree") {
+                    return None;
+                }
+                engine = Some(name);
                 engine_arguments_are_empty(sql, &mut lexer)?;
             } else if is_keyword(sql, &token, "SETTINGS") {
                 if depth != 0 || !engine?.ends_with("MergeTree") {
@@ -550,6 +553,7 @@ impl ObjectChange {
             name: object.name.into_owned(),
             create: true,
             guarded,
+            definition: format!("CREATE TABLE {}", &sql[opening.range.start..]),
             sql,
             destination: None,
             source: None,

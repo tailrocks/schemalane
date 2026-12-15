@@ -29,7 +29,10 @@ use crate::clickhouse::{
     },
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
-    object_policy::{ObjectChange, ObjectKind, read_dictionary_source},
+    object_policy::{
+        ObjectChange, ObjectKind, read_dictionary_functions, read_dictionary_source,
+        read_join_functions,
+    },
     rename_catalog::{CatalogMoveName, MoveCatalogError, predict_move_names},
     rename_policy::{MoveOperation, TableMove},
     response::ResponseError,
@@ -67,7 +70,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
             }
             match shape.operation {
                 OperationShape::Object(change) => {
-                    if !static_object_is_planned(&change, &projected, file_index) {
+                    if !static_object_reads_are_planned(&change, database, history, &projected)
+                        || !static_object_is_planned(&change, &projected, file_index)
+                    {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
                     if change.create {
@@ -198,7 +203,7 @@ fn static_guarded_object_matches(
             Some(ProjectedName::Created { file, kind, .. })
                 if *file != file_index && *kind == change.kind
         )
-        && projected.definitions.get(change.name.as_str()) == Some(&change.definition_sql())
+        && projected.definitions.get(change.name.as_str()) == Some(&change.definition)
 }
 
 fn static_object_is_planned(
@@ -214,22 +219,23 @@ fn static_object_is_planned(
             ) && !projected.changed.contains(change.name.as_str()));
     }
     match projected.get(change.name.as_str()) {
-        Some(ProjectedName::Vacant) => change.guarded,
+        Some(ProjectedName::Vacant) | None => change.guarded,
         Some(ProjectedName::Created { kind, .. }) => {
             (change.kind == ObjectKind::Dictionary && *kind == ObjectKind::Dictionary)
                 || (change.kind == ObjectKind::View
                     && matches!(kind, ObjectKind::View | ObjectKind::MaterializedView))
         }
-        None => true,
     }
 }
 
-fn projected_target_is_vacant_or_not_table(name: &str, projected: &Projection<'_>) -> bool {
-    matches!(projected.get(name), Some(ProjectedName::Vacant))
-        || matches!(
-            projected.get(name),
-            Some(ProjectedName::Created { kind, .. }) if !matches!(kind, ObjectKind::Table(_))
-        )
+fn projected_target_is_not_created_table(name: &str, projected: &Projection<'_>) -> bool {
+    !matches!(
+        projected.get(name),
+        Some(ProjectedName::Created {
+            kind: ObjectKind::Table(_),
+            ..
+        })
+    )
 }
 
 fn static_targets_are_planned(
@@ -253,33 +259,36 @@ fn static_targets_are_planned(
     }
     let vacant = match operation {
         OperationShape::Insert(insert) => {
-            projected_target_is_vacant_or_not_table(&insert.table, projected)
+            projected_target_is_not_created_table(&insert.table, projected)
         }
         OperationShape::Alter(alter) => {
-            projected_target_is_vacant_or_not_table(&alter.table, projected)
+            projected_target_is_not_created_table(&alter.table, projected)
         }
         OperationShape::Comment(comment) => {
-            projected_target_is_vacant_or_not_table(&comment.table, projected)
+            projected_target_is_not_created_table(&comment.table, projected)
         }
-        OperationShape::Drop(syntax) if syntax.operation == DropOperation::TruncateTable => {
-            syntax.targets.iter().any(|name| {
-                (matches!(projected.get(name.as_ref()), Some(ProjectedName::Vacant))
-                    && !syntax.if_exists)
-                    || matches!(
-                        projected.get(name.as_ref()),
-                        Some(ProjectedName::Created { kind, .. })
-                            if !matches!(kind, ObjectKind::Table(_))
-                    )
-            })
-        }
-        OperationShape::Drop(syntax)
-            if syntax.operation == DropOperation::Table && !syntax.if_exists =>
-        {
-            syntax
-                .targets
-                .iter()
-                .any(|name| matches!(projected.get(name.as_ref()), Some(ProjectedName::Vacant)))
-        }
+        OperationShape::Drop(syntax) if syntax.operation == DropOperation::TruncateTable => syntax
+            .targets
+            .iter()
+            .any(|name| match projected.get(name.as_ref()) {
+                Some(ProjectedName::Created {
+                    kind: ObjectKind::Table(_),
+                    ..
+                }) => false,
+                Some(ProjectedName::Created { .. }) => true,
+                Some(ProjectedName::Vacant) | None => !syntax.if_exists,
+            }),
+        OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => syntax
+            .targets
+            .iter()
+            .any(|name| match projected.get(name.as_ref()) {
+                Some(ProjectedName::Created {
+                    kind: ObjectKind::Dictionary,
+                    ..
+                }) => true,
+                Some(ProjectedName::Created { .. }) => false,
+                Some(ProjectedName::Vacant) | None => !syntax.if_exists,
+            }),
         _ => false,
     };
     !vacant
@@ -288,7 +297,7 @@ fn static_targets_are_planned(
 fn static_live_move_is_planned(movement: &TableMove<'_>, projected: &Projection<'_>) -> bool {
     if matches!(
         projected.get(movement.source.as_ref()),
-        Some(ProjectedName::Vacant)
+        Some(ProjectedName::Vacant) | None
     ) {
         return movement.operation == MoveOperation::RenameIfExists;
     }
@@ -313,11 +322,65 @@ fn static_reads_are_planned(
     history: &str,
     projected: &Projection<'_>,
 ) -> bool {
-    read_sources(sql, database, history).is_some_and(|sources| {
-        sources
-            .iter()
-            .all(|name| !matches!(projected.get(name.as_str()), Some(ProjectedName::Vacant)))
-    })
+    let tables = read_sources(sql, database, history).is_some_and(|sources| {
+        sources.iter().all(|name| {
+            matches!(
+                projected.get(name.as_str()),
+                Some(ProjectedName::Created { .. })
+            )
+        })
+    });
+    let dictionaries = read_dictionary_functions(sql).is_some_and(|sources| {
+        sources.iter().all(|name| {
+            let name = name
+                .split_once('.')
+                .map_or(name.as_str(), |(_, table)| table);
+            matches!(
+                projected.get(name),
+                Some(ProjectedName::Created {
+                    kind: ObjectKind::Dictionary,
+                    ..
+                })
+            )
+        })
+    });
+    let joins = read_join_functions(sql).is_some_and(|sources| {
+        sources.iter().all(|name| {
+            let name = name
+                .split_once('.')
+                .map_or(name.as_str(), |(_, table)| table);
+            matches!(
+                projected.get(name),
+                Some(ProjectedName::Created {
+                    kind: ObjectKind::Table(_),
+                    ..
+                })
+            )
+        })
+    });
+    tables && dictionaries && joins
+}
+
+fn static_object_reads_are_planned(
+    change: &ObjectChange,
+    database: &str,
+    history: &str,
+    projected: &Projection<'_>,
+) -> bool {
+    if !change.create {
+        return true;
+    }
+    if let Some(source) = read_dictionary_source(&change.sql, database, history) {
+        return matches!(
+            projected.get(source.table.as_str()),
+            Some(ProjectedName::Created {
+                kind: ObjectKind::Table(_),
+                ..
+            })
+        );
+    }
+    !matches!(change.kind, ObjectKind::View | ObjectKind::MaterializedView)
+        || static_reads_are_planned(&change.sql, database, history, projected)
 }
 
 fn planned_read_sources(
@@ -502,7 +565,7 @@ impl<'sql> Projection<'sql> {
 
     fn create_object(&mut self, change: &ObjectChange, file: usize, ordinal: u32) {
         self.definitions
-            .insert(Cow::Owned(change.name.clone()), change.definition_sql());
+            .insert(Cow::Owned(change.name.clone()), change.definition.clone());
         self.insert(
             Cow::Owned(change.name.clone()),
             ProjectedName::Created {
@@ -652,6 +715,16 @@ fn apply_projection_to_evidence(
     if let Some(order) = projected.orders.get(name) {
         evidence.order = Some(order.clone());
     }
+    evidence
+}
+
+fn apply_projection_to_drop_evidence(
+    projected: &Projection<'_>,
+    name: &str,
+    evidence: StorageTargetEvidence,
+) -> StorageTargetEvidence {
+    let mut evidence = apply_projection_to_evidence(projected, name, evidence);
+    evidence.order = None;
     evidence
 }
 
@@ -1088,7 +1161,7 @@ impl HeldMarker<'_> {
                     .observe_write_target(&name, history, ordinal, privilege, cancel)
                     .await?;
                 match observed {
-                    Some(evidence) => TargetExpectation::Live(apply_projection_to_evidence(
+                    Some(evidence) => TargetExpectation::Live(apply_projection_to_drop_evidence(
                         projected, &name, evidence,
                     )),
                     None => TargetExpectation::Vacant,
@@ -1513,9 +1586,9 @@ impl HeldMarker<'_> {
                         .observe_write_target(&name, history, ordinal, privilege, cancel)
                         .await?;
                     match observed {
-                        Some(evidence) => TargetExpectation::Live(apply_projection_to_evidence(
-                            projected, &name, evidence,
-                        )),
+                        Some(evidence) => TargetExpectation::Live(
+                            apply_projection_to_drop_evidence(projected, &name, evidence),
+                        ),
                         None => TargetExpectation::Vacant,
                     }
                 }
@@ -2139,7 +2212,8 @@ mod static_execution_tests {
         }
         assert!(
             ensure_static_storage_execution(
-                "INSERT INTO changes VALUES (-1), (2)",
+                "CREATE TABLE changes (x Int8) ENGINE = MergeTree ORDER BY tuple(); \
+                 INSERT INTO changes VALUES (-1), (2)",
                 "events",
                 "history"
             )
@@ -2147,7 +2221,9 @@ mod static_execution_tests {
         );
         assert!(
             ensure_static_storage_execution(
-                "INSERT INTO changes SELECT value FROM source",
+                "CREATE TABLE source (value Int8) ENGINE = MergeTree ORDER BY tuple(); \
+                 CREATE TABLE changes (value Int8) ENGINE = MergeTree ORDER BY tuple(); \
+                 INSERT INTO changes SELECT value FROM source",
                 "events",
                 "history"
             )
@@ -2393,6 +2469,7 @@ mod static_execution_tests {
 
     #[test]
     fn projected_objects_retain_name_ownership_across_files() {
+        let source = "CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id";
         let table = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x";
         let guarded_table = "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x";
         let view = "CREATE VIEW t AS SELECT 1";
@@ -2423,11 +2500,23 @@ mod static_execution_tests {
         }
         for files in [
             vec![view, guarded_view],
-            vec![dictionary, guarded_dictionary],
+            vec![source, dictionary, guarded_dictionary],
             vec![materialized, guarded_materialized],
+            vec![
+                view,
+                "RENAME TABLE t TO moved",
+                "CREATE VIEW IF NOT EXISTS moved AS SELECT 1",
+            ],
+            vec![
+                view,
+                "CREATE VIEW u AS SELECT 2",
+                "EXCHANGE TABLES t AND u",
+                "CREATE VIEW IF NOT EXISTS u AS SELECT 1",
+                "CREATE VIEW IF NOT EXISTS t AS SELECT 2",
+            ],
             vec![view, "DROP VIEW t", table],
             vec![view, "DROP TABLE t", table],
-            vec![dictionary, "DROP DICTIONARY t", table],
+            vec![source, dictionary, "DROP DICTIONARY t", table],
             vec![view, "DROP VIEW IF EXISTS t", table],
         ] {
             let accepted = ensure_static_files(files, "events", "history");
@@ -2477,6 +2566,33 @@ mod static_execution_tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn fresh_requires_targets_and_sources_in_the_rebuilt_projection() {
+        for files in [
+            vec!["INSERT INTO t VALUES (1)"],
+            vec![
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO dest SELECT id FROM src",
+            ],
+            vec!["ALTER TABLE t ADD COLUMN y UInt16"],
+            vec!["TRUNCATE TABLE t"],
+            vec!["RENAME TABLE t TO moved"],
+        ] {
+            let rejected = ensure_static_files(files.clone(), "events", "history");
+            assert!(rejected.is_err(), "{files:?}: {rejected:?}");
+        }
+        let accepted = ensure_static_files(
+            [
+                "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO dest SELECT id FROM src",
+            ],
+            "events",
+            "history",
+        );
+        assert!(accepted.is_ok(), "{accepted:?}");
     }
 
     #[test]
@@ -2533,7 +2649,16 @@ mod static_execution_tests {
             .is_err()
         );
         assert!(
-            ensure_static_storage_execution("EXCHANGE TABLES a AND b", "events", "history").is_ok()
+            ensure_static_files(
+                [
+                    "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE TABLE b (id UInt64) ENGINE = MergeTree ORDER BY id",
+                    "EXCHANGE TABLES a AND b",
+                ],
+                "events",
+                "history"
+            )
+            .is_ok()
         );
     }
 
@@ -2577,8 +2702,12 @@ mod static_execution_tests {
             "ALTER TABLE changes DELETE WHERE id IN (1, 2)",
             "ALTER TABLE changes DELETE WHERE id = 1",
         ] {
+            let script = format!(
+                "CREATE TABLE changes (id UInt64) ENGINE = MergeTree ORDER BY id; \
+                 CREATE TABLE source (id UInt64) ENGINE = MergeTree ORDER BY id; {sql}"
+            );
             assert!(
-                ensure_static_storage_execution(sql, "events", "history").is_ok(),
+                ensure_static_storage_execution(&script, "events", "history").is_ok(),
                 "{sql}"
             );
         }

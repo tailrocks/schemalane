@@ -21,6 +21,7 @@ const BOOTSTRAP_COLUMNS: &[(&str, &str)] = &[
 const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("wait_end_of_query", "1"),
     ("send_progress_in_http_headers", "0"),
+    ("allow_get_client_http_header", "0"),
     ("limit", "0"),
     ("offset", "0"),
     ("page", "0"),

@@ -78,6 +78,18 @@ impl HeldMarker<'_> {
         .await
     }
 
+    async fn preflight_dict_get_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
+        self.preflight_named_grant(name).await?;
+        let database = self.bound.database().to_owned();
+        let table = name.split_once('.').map_or(name, |(_, table)| table);
+        self.check_grant(&format!(
+            "CHECK GRANT dictGet ON {}.{}",
+            backquoted(&database),
+            backquoted(table)
+        ))
+        .await
+    }
+
     pub(in crate::clickhouse::marker_lock) async fn preflight_read_grants(
         &mut self,
         sql: &str,
@@ -129,7 +141,7 @@ impl HeldMarker<'_> {
         }
         let mut dictionaries = BTreeSet::new();
         while let Some(name) = dictionary_work.pop() {
-            self.preflight_named_grant(&name).await?;
+            self.preflight_dict_get_grant(&name).await?;
             if !dictionaries.insert(name.clone()) {
                 continue;
             }

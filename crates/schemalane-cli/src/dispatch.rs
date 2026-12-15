@@ -168,6 +168,18 @@ async fn run_clickhouse(
     }
 }
 
+fn render_validation_error(
+    report: &schemalane_core::StatusReport,
+    format: crate::args::StatusFormat,
+    error: SchemalaneError,
+) -> Result<(), SchemalaneError> {
+    crate::commands::render_validation(report, format, false)?;
+    if matches!(format, crate::args::StatusFormat::Table) {
+        crate::render::print_error_diagnostics(report, &error);
+    }
+    Err(error)
+}
+
 async fn execute_clickhouse(
     migrator: &schemalane_core::ClickHouseMigrator,
     command: MigrateCommand,
@@ -240,13 +252,20 @@ async fn execute_clickhouse(
         MigrateCommand::Validate {
             format,
             fail_on_pending,
-        } => {
-            let report = migrator.validate(&cancel).await?;
-            crate::commands::render_validation(&report, format, true)?;
-            if fail_on_pending {
-                should_fail_on_pending(&report)?;
+        } => match migrator.validate(&cancel).await {
+            Ok(report) => {
+                crate::commands::render_validation(&report, format, true)?;
+                if fail_on_pending {
+                    should_fail_on_pending(&report)?;
+                }
             }
-        }
+            Err(error) => {
+                if let Ok(status) = migrator.status(&cancel).await {
+                    return render_validation_error(&status.report, format, error);
+                }
+                return Err(error);
+            }
+        },
         MigrateCommand::Repair { confirm, format } => {
             let audit = migrator.repair(confirm.as_deref(), &cancel).await?;
             match format {
@@ -261,4 +280,28 @@ async fn execute_clickhouse(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod validation_error_tests {
+    use schemalane_core::{SchemalaneError, StatusReport, StatusSummary};
+
+    #[test]
+    fn invalid_validation_preserves_the_original_error() {
+        let report = StatusReport::new(
+            "default".into(),
+            "flyway_schema_history".into(),
+            Vec::new(),
+            StatusSummary::new(0, 0, 0, 0, 0, 0),
+        );
+        let error = super::render_validation_error(
+            &report,
+            crate::args::StatusFormat::Json,
+            SchemalaneError::Validation("checksum drift".into()),
+        )
+        .expect_err("validation failure");
+        assert!(
+            matches!(error, SchemalaneError::Validation(message) if message == "checksum drift")
+        );
+    }
 }

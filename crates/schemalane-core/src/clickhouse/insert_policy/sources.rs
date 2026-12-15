@@ -469,6 +469,9 @@ pub(in crate::clickhouse) fn read_function_calls(
             identifier(sql, &token).ok()?
         }
         .into_owned();
+        if name.eq_ignore_ascii_case("getClientHTTPHeader") {
+            return None;
+        }
         if HIGHER_ORDER_FUNCTIONS
             .iter()
             .any(|function| name.eq_ignore_ascii_case(function))
@@ -921,6 +924,10 @@ mod tests {
         let calls = read_function_calls("SELECT if(flag, 1, 0)", false).unwrap();
         assert!(calls.contains("if"), "{calls:?}");
         assert!(!calls.contains("flag"), "{calls:?}");
+        assert_eq!(
+            read_function_calls("SELECT getClientHTTPHeader('Authorization')", false),
+            None
+        );
     }
 
     #[test]
