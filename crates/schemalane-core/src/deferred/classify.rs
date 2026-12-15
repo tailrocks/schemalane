@@ -3,9 +3,9 @@
 
 use pg_query::NodeEnum;
 use pg_query::protobuf::{
-    AlterTableCmd, AlterTableStmt, AlterTableType, ColumnDef, ConstrType, Constraint, CreateStmt,
-    DropBehavior, IndexElem, IndexStmt, Node, ObjectType, RangeVar, SortByDir, SortByNulls,
-    TypeName,
+    AlterTableCmd, AlterTableStmt, AlterTableType, ColumnDef, ConstrType, Constraint,
+    CreateFunctionStmt, CreateStmt, DropBehavior, IndexElem, IndexStmt, Node, ObjectType, RangeVar,
+    SortByDir, SortByNulls, TypeName,
 };
 use std::collections::HashSet;
 
@@ -830,6 +830,60 @@ fn classify_create_table(
     })
 }
 
+pub(super) fn alter_is_deferred_foreign_key_only(alter: &AlterTableStmt) -> bool {
+    let Some(relation) = alter.relation.as_ref() else {
+        return false;
+    };
+    if alter.objtype != ObjectType::ObjectTable as i32
+        || alter.missing_ok
+        || relation.relpersistence == "t"
+        || alter.cmds.is_empty()
+    {
+        return false;
+    }
+    alter.cmds.iter().all(|cmd_node| {
+        let Some(NodeEnum::AlterTableCmd(cmd)) = cmd_node.node.as_ref() else {
+            return false;
+        };
+        !cmd.missing_ok
+            && cmd.subtype == AlterTableType::AtAddConstraint as i32
+            && cmd
+                .def
+                .as_deref()
+                .is_some_and(|def| foreign_key(def).is_some())
+    })
+}
+
+fn named_object_hits<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Vec<&'a DeferredEntry> {
+    let names = idents_in(node);
+    let NodeEnum::AlterTableStmt(alter) = node else {
+        unreachable!("foreign-key-only ALTER is the only caller")
+    };
+    let referenced: Vec<&str> = alter
+        .cmds
+        .iter()
+        .filter_map(|cmd| cmd.node.as_ref())
+        .filter_map(|cmd| match cmd {
+            NodeEnum::AlterTableCmd(cmd) => cmd.def.as_deref().and_then(foreign_key),
+            _ => None,
+        })
+        .filter_map(|constraint| constraint.pktable.as_ref())
+        .map(|table| table.relname.as_str())
+        .collect();
+    pending
+        .iter()
+        .filter(|entry| {
+            entry.kind == DeferredKind::ForeignKey
+                || ((entry.kind == DeferredKind::UniqueIndex || entry.kind.is_key_constraint())
+                    && referenced.contains(&entry.relation_name.as_str()))
+                || match entry.created_name() {
+                    Some(name) => names.iter().any(|candidate| candidate == name),
+                    None => entry.kind.is_index() || entry.kind.is_key_constraint(),
+                }
+        })
+        .collect()
+}
+
 fn is_additive_alter_cmd(subtype: i32) -> bool {
     [
         AlterTableType::AtAddColumn,
@@ -947,6 +1001,17 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
         NodeEnum::IndexStmt(index) if plain_index_build(index) => {
             Observed::Only(index_name_hits(index, pending))
         }
+        NodeEnum::CreateFunctionStmt(_) | NodeEnum::ViewStmt(_) if has_executable_input(node) => {
+            Observed::All
+        }
+        NodeEnum::CreateFunctionStmt(function) => match function_body_names(function) {
+            Some(body) => Observed::Only(definition_observations(node, body, pending)),
+            None => Observed::All,
+        },
+        NodeEnum::ViewStmt(_) => Observed::Only(definition_observations(node, Vec::new(), pending)),
+        NodeEnum::AlterTableStmt(alter) if alter_is_deferred_foreign_key_only(alter) => {
+            Observed::Only(named_object_hits(node, pending))
+        }
         // These shapes do not resolve a pending index or foreign key. See `observes_nothing`.
         node if observes_nothing(node) => Observed::Only(Vec::new()),
         // A comment resolves one named object. PostgreSQL does not read a different pending
@@ -964,6 +1029,198 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
         // Other statements can allocate names or execute SQL that observes pending objects.
         _ => Observed::All,
     }
+}
+
+pub(super) fn function_language(function: &CreateFunctionStmt) -> Option<&'static str> {
+    let named = function
+        .options
+        .iter()
+        .find_map(|option| match option.node.as_ref() {
+            Some(NodeEnum::DefElem(element)) if element.defname == "language" => {
+                element.arg.as_deref().and_then(node_text)
+            }
+            _ => None,
+        });
+    match named {
+        Some("sql") => Some("sql"),
+        Some("plpgsql") => Some("plpgsql"),
+        None if function.sql_body.is_some() => Some("sql"),
+        _ => None,
+    }
+}
+
+fn returns_trigger(function: &CreateFunctionStmt) -> bool {
+    function.return_type.as_ref().is_some_and(|ty| {
+        !ty.setof
+            && !ty.pct_type
+            && ty.array_bounds.is_empty()
+            && matches!(
+                ty.names
+                    .iter()
+                    .map(node_text)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [Some("trigger")] | [Some("pg_catalog"), Some("trigger")]
+            )
+    })
+}
+
+fn has_executable_input(node: &NodeEnum) -> bool {
+    fn is_regclass_input(call: &serde_json::Map<String, serde_json::Value>) -> bool {
+        fn name(value: &serde_json::Value) -> Option<&str> {
+            value
+                .as_object()?
+                .get("node")
+                .unwrap_or(value)
+                .as_object()?
+                .get("String")?
+                .as_object()?
+                .get("sval")?
+                .as_str()
+        }
+
+        call.get("funcname")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| items.iter().map(name).collect::<Option<Vec<_>>>())
+            .is_some_and(|names| {
+                let name = match names.as_slice() {
+                    ["pg_catalog", name] => *name,
+                    _ => return false,
+                };
+                matches!(name, "regclass" | "to_regclass" | "pg_relation_size")
+            })
+    }
+
+    fn has_literal(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.contains_key("AConst") || map.values().any(has_literal)
+            }
+            serde_json::Value::Array(items) => items.iter().any(has_literal),
+            _ => false,
+        }
+    }
+
+    fn is_unknown_literal(value: &serde_json::Value) -> bool {
+        value
+            .as_object()
+            .and_then(|map| map.get("AConst"))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|constant| constant.get("val"))
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|value| value.contains_key("Sval"))
+    }
+
+    fn has_type_modifier(value: &serde_json::Value) -> bool {
+        value
+            .as_object()
+            .and_then(|map| map.get("typmods"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|typmods| !typmods.is_empty())
+    }
+
+    fn walk(value: &serde_json::Value, regclass_literal: bool) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("TypeCast")
+                    || has_type_modifier(value)
+                    || (!regclass_literal && is_unknown_literal(value))
+                {
+                    return true;
+                }
+                if let Some(call) = map.get("FuncCall").and_then(serde_json::Value::as_object) {
+                    if is_regclass_input(call) {
+                        return call.iter().any(|(key, value)| {
+                            match (key.as_str(), value.as_array()) {
+                                ("args", Some(args)) => {
+                                    args.iter().any(|argument| walk(argument, true))
+                                }
+                                _ => walk(value, false),
+                            }
+                        });
+                    }
+                    if call.get("args").is_some_and(has_literal) {
+                        return true;
+                    }
+                }
+                map.iter()
+                    .any(|(key, value)| walk(value, regclass_literal && key == "node"))
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().any(|value| walk(value, regclass_literal))
+            }
+            _ => false,
+        }
+    }
+    serde_json::to_value(node).is_ok_and(|value| walk(&value, false))
+}
+
+fn function_body_names(function: &CreateFunctionStmt) -> Option<Vec<String>> {
+    let language = function_language(function)?;
+    if function.replace && !function.is_procedure && !returns_trigger(function) {
+        return None;
+    }
+    let mut names = Vec::new();
+    for option in &function.options {
+        let Some(NodeEnum::DefElem(element)) = option.node.as_ref() else {
+            continue;
+        };
+        if element.defname != "as" {
+            continue;
+        }
+        let Some(NodeEnum::List(items)) = element.arg.as_ref().and_then(|arg| arg.node.as_ref())
+        else {
+            return None;
+        };
+        for body in items.items.iter().map(node_text) {
+            let body = body?;
+            if language == "plpgsql" {
+                let body = body.to_ascii_lowercase();
+                if body.contains("u&\"") || body.contains("declare") {
+                    return None;
+                }
+                continue;
+            }
+            for statement in pg_query::parse(body, 0).ok()?.protobuf.stmts {
+                if let Some(node) = statement.stmt.and_then(|node| node.node) {
+                    if has_executable_input(&node) {
+                        return None;
+                    }
+                    names.extend(idents_in(&node));
+                }
+            }
+        }
+    }
+    Some(names)
+}
+
+fn definition_observations<'a>(
+    node: &NodeEnum,
+    body: Vec<String>,
+    pending: &'a [DeferredEntry],
+) -> Vec<&'a DeferredEntry> {
+    let idents: Vec<String> = idents_in(node).into_iter().chain(body).collect();
+    let texts: Vec<String> = idents.iter().map(|text| text.to_lowercase()).collect();
+    let escaped_inputs = texts
+        .iter()
+        .any(|text| text.contains("\"\"") || text.contains('\\'));
+    let mentioned = |name: &str| {
+        let name = name.to_lowercase();
+        escaped_inputs || texts.iter().any(|text| text.contains(&name))
+    };
+    pending
+        .iter()
+        .filter(|entry| {
+            let named = entry.created_name().is_none_or(&mentioned);
+            match entry.kind {
+                DeferredKind::Index | DeferredKind::UniqueIndex | DeferredKind::ForeignKey => named,
+                DeferredKind::PrimaryKey | DeferredKind::UniqueConstraint => {
+                    named || idents.contains(&entry.relation_name)
+                }
+                _ => false,
+            }
+        })
+        .collect()
 }
 
 /// Utility statements that cannot resolve or execute pending objects.
@@ -1067,13 +1324,14 @@ fn plain_column(column: &ColumnDef) -> bool {
         return false;
     };
     let names: Vec<_> = ty.names.iter().map(node_text).collect();
-    matches!(
-        names.as_slice(),
-        [
-            Some("pg_catalog"),
-            Some("int2" | "int4" | "int8" | "bool" | "uuid" | "bytea")
-        ]
-    ) && !ty.pct_type
+    let builtin = |name: &str| {
+        matches!(
+            name,
+            "int2" | "int4" | "int8" | "bool" | "uuid" | "bytea" | "text" | "timestamptz"
+        )
+    };
+    matches!(names.as_slice(), [Some("pg_catalog"), Some(name)] | [Some(name)] if builtin(name))
+        && !ty.pct_type
         && ty.typmods.is_empty()
         && ty.array_bounds.is_empty()
         && column.raw_default.is_none()
@@ -1919,22 +2177,89 @@ mod tests {
     }
 
     #[test]
+    fn add_foreign_key_keeps_indexes_it_does_not_name() {
+        let mut note = pending_entry(DeferredKind::Index, "child", Some("child_note_idx"));
+        note.seq = 2;
+        let pending = vec![
+            pending_entry(DeferredKind::Index, "child", Some("child_parent_idx")),
+            note,
+        ];
+        let names = |sql: &str| {
+            entries_to_flush(&node_of(sql), &pending)
+                .into_iter()
+                .filter_map(|entry| entry.created_name().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                "ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id)"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(
+                "ALTER TABLE child ADD CONSTRAINT child_parent_idx FOREIGN KEY (parent_id) REFERENCES parent (id)"
+            ),
+            ["child_parent_idx"]
+        );
+        assert_eq!(names("ALTER TABLE child ADD COLUMN value text").len(), 2);
+        assert_eq!(
+            names("ALTER TABLE IF EXISTS child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id)")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn heap_tables_with_text_and_timestamptz_keep_unrelated_keys() {
+        let pending = vec![pending_entry(
+            DeferredKind::PrimaryKey,
+            "parent",
+            Some("parent_pkey"),
+        )];
+        let child = "CREATE TABLE child (id bigint PRIMARY KEY, parent_id bigint NOT NULL, note bigint, updated_at timestamptz)";
+        let NodeEnum::CreateStmt(create) = node_of(child) else {
+            panic!("create");
+        };
+        assert!(plain_create_table(&create));
+        let NodeEnum::CreateStmt(parent) =
+            node_of("CREATE TABLE parent (id bigint PRIMARY KEY, name text)")
+        else {
+            panic!("create");
+        };
+        assert!(plain_create_table(&parent));
+        assert_eq!(
+            entries_to_flush(&NodeEnum::CreateStmt(create), &pending).len(),
+            0
+        );
+        assert_eq!(
+            entries_to_flush(
+                &node_of("CREATE VIEW parent_names AS SELECT id, name FROM parent GROUP BY id"),
+                &pending
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
     fn sql_standard_bodies_and_reg_literals_flush_pending_objects() {
         let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
         let flush = |sql: &str| entries_to_flush(&node_of(sql), &pending).len();
         for sql in [
-            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
-            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql RETURN 1",
             "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql RETURN 't_idx'::regclass",
-            "CREATE FUNCTION cast_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT CAST('other' AS regclass) $$",
+            "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass('t_idx') $$",
+            "CREATE FUNCTION cast_other() RETURNS regclass LANGUAGE sql AS $$ SELECT CAST('other' AS regclass) $$",
             "CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'other'::pg_catalog.regclass $$",
             "CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass 'other' $$",
             "CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'other' :: regclass $$",
-            "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT regclass('t_idx') $$",
-            "CREATE FUNCTION named_idx() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t_idx $$",
-            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'",
             "CREATE FUNCTION plain_idx() RETURNS int LANGUAGE sql AS $$ SELECT CAST(1 AS int) $$",
-            "CREATE FUNCTION from_table() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t $$",
+            "CREATE FUNCTION named_idx() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t_idx $$",
+            "CREATE FUNCTION escaped_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT E'\\x74_idx'::regclass $$",
+            "CREATE FUNCTION upper_idx() RETURNS regclass LANGUAGE sql AS $$ SELECT 'T_IDX'::regclass $$",
+            "CREATE FUNCTION unparsable() RETURNS int LANGUAGE sql AS $$ SELECT FROM WHERE $$",
+            "CREATE OR REPLACE FUNCTION helper() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION external() RETURNS integer LANGUAGE plpython3u AS 'return 1'",
             "DO $$ BEGIN PERFORM 't_idx'::regclass; END $$",
             "DO $$ BEGIN PERFORM 1; END $$",
             "CREATE INDEX partial_idx ON t (a) WHERE a IS NOT NULL AND 't_idx'::regclass IS NOT NULL",
@@ -1948,9 +2273,24 @@ mod tests {
             "ALTER TABLE t ALTER COLUMN a SET DEFAULT (regclass('t_idx'))::int",
             "CREATE TABLE u (a int DEFAULT (regclass('t_idx'))::int)",
             "CREATE VIEW v AS SELECT 1 FROM t_idx",
+            "CREATE VIEW v AS SELECT 't_idx'::regclass",
+            "CREATE VIEW t_idx AS SELECT 1",
             "LOCK TABLE t_idx IN ACCESS SHARE MODE",
         ] {
             assert_eq!(flush(sql), 1, "{sql}");
+        }
+        for sql in [
+            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+            "CREATE FUNCTION child_noop() RETURNS integer LANGUAGE sql RETURN 1",
+            "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE sql AS 'SELECT NULL'",
+            "CREATE FUNCTION from_table() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM t $$",
+            "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE OR REPLACE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', NEW; RETURN NEW; END $$",
+            "CREATE OR REPLACE PROCEDURE tidy() LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; END $$",
+            "CREATE VIEW v AS SELECT a FROM t",
+            "CREATE OR REPLACE VIEW v AS SELECT count(*) FROM t",
+        ] {
+            assert_eq!(flush(sql), 0, "{sql}");
         }
         for sql in [
             "CREATE FUNCTION idx_oid() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::regclass; END $$",
@@ -1958,11 +2298,150 @@ mod tests {
             "CREATE FUNCTION qualified_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx'::pg_catalog.regclass; END $$",
             "CREATE FUNCTION typed_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass 't_idx'; END $$",
             "CREATE FUNCTION spaced_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 't_idx' :: regclass; END $$",
-            "CREATE FUNCTION child_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
             "CREATE FUNCTION call_idx() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN regclass('t_idx'); END $$",
+            "CREATE FUNCTION row_type() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v T_IDX.a%TYPE; BEGIN RETURN 1; END $$",
+            "CREATE FUNCTION unicode_type() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v U&\"t\\005fidx\".a%TYPE; BEGIN RETURN 1; END $$",
         ] {
             assert_eq!(flush(sql), 1, "{sql}");
         }
+    }
+
+    #[test]
+    fn escaped_identifiers_flush_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("a\"b"))];
+        for sql in [
+            r#"CREATE FUNCTION row_type() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v "a""b".a%TYPE; BEGIN RETURN 1; END $$"#,
+            r#"CREATE VIEW v AS SELECT '"a""b"'::regclass"#,
+            r#"CREATE FUNCTION quoted_oid() RETURNS regclass LANGUAGE sql AS $$ SELECT '"a""b"'::regclass $$"#,
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        let array = node_of(r"CREATE VIEW v AS SELECT '{t\_idx}'::regclass[]");
+        assert_eq!(entries_to_flush(&array, &pending).len(), 1);
+    }
+
+    #[test]
+    fn foreign_key_only_alter_flushes_referenced_keys() {
+        let pending = vec![
+            pending_entry(DeferredKind::PrimaryKey, "parent", Some("parent_pkey")),
+            pending_entry(DeferredKind::Index, "other", Some("other_idx")),
+        ];
+        let alter = node_of("ALTER TABLE b.child ADD FOREIGN KEY(id) REFERENCES a.parent(id)");
+        let due = entries_to_flush(&alter, &pending);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].kind, DeferredKind::PrimaryKey);
+    }
+
+    #[test]
+    fn typecasts_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE VIEW v AS SELECT '{1}'::checked_int[]",
+            "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql AS $$ SELECT '{1}'::checked_int[] $$",
+            "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql RETURN '{1}'::checked_int[]",
+            "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql BEGIN ATOMIC SELECT '{1}'::checked_int[]; END",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn implicit_function_inputs_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE VIEW v AS SELECT accept_checked('{1}')",
+            "CREATE FUNCTION checked() RETURNS int LANGUAGE sql RETURN accept_checked('{1}')",
+            "CREATE FUNCTION checked() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT accept_checked('{1}'); END",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn type_modifiers_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE FUNCTION f(x public.checked_type(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE TABLE holder(x public.checked_type(1))",
+            "CREATE VIEW v AS SELECT '1'::public.checked_type(1)",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x public.checked_type(1); BEGIN RETURN 1; END $$",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn parameter_default_inputs_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        let function = node_of(
+            "CREATE FUNCTION f(x public.checked_int[] DEFAULT '{1}') RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        );
+        assert_eq!(entries_to_flush(&function, &pending).len(), 1);
+    }
+
+    #[test]
+    fn implicit_operator_inputs_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE VIEW v AS SELECT a = '{1}' FROM holder",
+            "CREATE FUNCTION checked() RETURNS boolean LANGUAGE sql RETURN (SELECT a = '{1}' FROM holder)",
+            "CREATE FUNCTION checked() RETURNS boolean LANGUAGE sql BEGIN ATOMIC SELECT a = '{1}' FROM holder; END",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn regclass_function_literals_keep_unrelated_foreign_keys() {
+        let mut foreign_key =
+            pending_entry(DeferredKind::ForeignKey, "child", Some("child_parent_fk"));
+        foreign_key.seq = 2;
+        let pending = vec![
+            pending_entry(DeferredKind::Index, "child", Some("child_note_idx")),
+            foreign_key,
+        ];
+        for sql in [
+            "CREATE FUNCTION note_size() RETURNS bigint LANGUAGE sql AS $$ SELECT pg_catalog.pg_relation_size('child_note_idx') $$",
+            "CREATE VIEW v AS SELECT pg_catalog.to_regclass('child_note_idx')",
+            "CREATE FUNCTION note_oid() RETURNS regclass LANGUAGE sql RETURN pg_catalog.regclass('child_note_idx')",
+        ] {
+            let due = entries_to_flush(&node_of(sql), &pending);
+            assert_eq!(due.len(), 1, "{sql}");
+            assert_eq!(due[0].kind, DeferredKind::Index, "{sql}");
+        }
+    }
+
+    #[test]
+    fn definitions_flush_keys_on_relations_they_read() {
+        let mut key = pending_entry(DeferredKind::PrimaryKey, "t", Some("t_pkey"));
+        key.seq = 1;
+        let mut foreign_key = pending_entry(DeferredKind::ForeignKey, "child", Some("child_fk"));
+        foreign_key.seq = 2;
+        let pending = vec![key, foreign_key];
+        let flushed = |sql: &str| {
+            entries_to_flush(&node_of(sql), &pending)
+                .into_iter()
+                .map(|entry| entry.kind)
+                .collect::<Vec<_>>()
+        };
+        for sql in [
+            "CREATE VIEW v AS SELECT a, b FROM t GROUP BY a",
+            "CREATE FUNCTION grouped() RETURNS SETOF record LANGUAGE sql AS $$ SELECT a, b FROM t GROUP BY a $$",
+            "CREATE FUNCTION upsert() RETURNS void LANGUAGE sql BEGIN ATOMIC INSERT INTO other VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING; END",
+        ] {
+            assert_eq!(flushed(sql), [DeferredKind::PrimaryKey], "{sql}");
+        }
+        for sql in [
+            "CREATE VIEW v AS SELECT * FROM child",
+            "CREATE FUNCTION children() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM child $$",
+        ] {
+            assert!(flushed(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            flushed("CREATE VIEW v AS SELECT 'child_fk'::text"),
+            [DeferredKind::PrimaryKey, DeferredKind::ForeignKey]
+        );
     }
 
     #[test]
@@ -1987,20 +2466,24 @@ mod tests {
             "CREATE TABLE notes (id bigint PRIMARY KEY, body bigint NOT NULL)",
             "CREATE INDEX notes_body ON notes (body)",
             "CREATE TYPE mood AS ENUM ('calm', 'busy')",
+            "CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE VIEW child_counts AS SELECT parent_id, count(*) FROM child GROUP BY parent_id",
         ] {
             assert_eq!(flush(sql), 0, "{sql}");
         }
-        // SQL bodies and predicates are planned or executed at creation. A trigger is
-        // flushed here; the migration runner separately keeps a catalog-checked
-        // BEFORE UPDATE trigger on an ordinary table.
         for sql in [
             "CREATE FUNCTION child_noop() RETURNS regclass LANGUAGE plpgsql AS $$ BEGIN RETURN 'child_parent'::regclass; END $$",
-            "CREATE FUNCTION notes_touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
-            "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE FUNCTION input_type(child_parent.a%TYPE) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN $1; END $$",
+        ] {
+            assert_eq!(flush(sql), 1, "{sql}");
+        }
+        // Predicates are executed at creation. A trigger is flushed here; the migration
+        // runner separately keeps a catalog-checked BEFORE UPDATE trigger on an ordinary table.
+        for sql in [
             "CREATE INDEX child_parent_open ON child (parent_id) WHERE parent_id > 0",
             "CREATE TRIGGER notes_touch BEFORE UPDATE ON notes FOR EACH ROW EXECUTE FUNCTION notes_touch()",
             "LOCK TABLE child IN ACCESS SHARE MODE",
-            "CREATE FUNCTION input_type(child_parent.a%TYPE) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN $1; END $$",
         ] {
             assert_eq!(flush(sql), 4, "{sql}");
         }

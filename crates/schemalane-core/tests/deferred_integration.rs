@@ -3279,7 +3279,7 @@ fn eligible_index_and_foreign_key_stay_pending_until_apply() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
-fn plpgsql_function_flushes_indexes_and_foreign_key_before_later_files() -> TestResult {
+fn plpgsql_function_flushes_the_index_it_names_before_later_files() -> TestResult {
     let node = postgres("11-alpine").start()?;
     let db_url = connection_string(&node)?;
     let (_temp, dir) = migrations(&[
@@ -3296,22 +3296,7 @@ fn plpgsql_function_flushes_indexes_and_foreign_key_before_later_files() -> Test
     tokio::runtime::Runtime::new()?.block_on(async move {
         let pool = create_pool(&db_url, 2)?;
         let kinds = pending_kinds(&pool, "flush_later", &dir).await?;
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == DeferredKind::Index)
-                .count(),
-            0,
-            "{kinds:?}"
-        );
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == DeferredKind::ForeignKey)
-                .count(),
-            0,
-            "{kinds:?}"
-        );
+        assert_eq!(kinds, [DeferredKind::ForeignKey]);
         let present: bool = pool
             .get()
             .await?
@@ -3321,7 +3306,7 @@ fn plpgsql_function_flushes_indexes_and_foreign_key_before_later_files() -> Test
              AND pg_catalog.to_regclass('flush_later.parent_extra') IS NOT NULL \
              AND pg_catalog.to_regclass('flush_later.child_parent_brin') IS NOT NULL \
              AND pg_catalog.to_regprocedure('flush_later.child_noop()') IS NOT NULL \
-             AND EXISTS (SELECT 1 FROM pg_catalog.pg_constraint \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint \
                WHERE conrelid = 'flush_later.child'::regclass AND contype = 'f')",
                 &[],
             )
@@ -3341,8 +3326,8 @@ fn statements_that_can_observe_pending_work_flush_it() -> TestResult {
         let pool = create_pool(&db_url, 2)?;
         for (schema, later) in [
             (
-                "flush_sql",
-                "CREATE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
+                "flush_replaced",
+                "CREATE OR REPLACE FUNCTION child_const() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
             ),
             (
                 "flush_partial",
@@ -3377,6 +3362,199 @@ fn statements_that_can_observe_pending_work_flush_it() -> TestResult {
         }
         Ok(())
     })
+}
+
+const DEFINITION_TABLES: &str = "CREATE TABLE parent (id bigint PRIMARY KEY, name text); \
+     CREATE TABLE child (id bigint PRIMARY KEY, parent_id bigint NOT NULL, note bigint, \
+     updated_at timestamptz);";
+
+const DEFINITION_DEFERRED: &str = "CREATE INDEX child_parent_idx ON child (parent_id); \
+     CREATE INDEX child_note_idx ON child (note); \
+     ALTER TABLE child ADD CONSTRAINT child_parent_fk FOREIGN KEY (parent_id) REFERENCES parent (id); \
+     COMMENT ON INDEX child_parent_idx IS 'parent lookup';";
+
+const DEFINITIONS: &str = "CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS trigger LANGUAGE plpgsql AS \
+     $$ BEGIN NEW.updated_at := pg_catalog.now(); RAISE DEBUG 'touched %', NEW.id; RETURN NEW; END $$; \
+     CREATE TRIGGER child_touch BEFORE UPDATE ON child FOR EACH ROW EXECUTE FUNCTION touch_updated_at(); \
+     CREATE FUNCTION child_count(wanted bigint) RETURNS bigint LANGUAGE sql STABLE AS \
+     $$ SELECT count(*) FROM child WHERE parent_id = wanted $$; \
+     CREATE FUNCTION parent_total() RETURNS bigint LANGUAGE sql STABLE BEGIN ATOMIC SELECT count(*) FROM parent; END; \
+     CREATE VIEW parent_children AS SELECT p.id, p.name, count(c.id) AS children \
+     FROM parent p LEFT JOIN child c ON c.parent_id = p.id GROUP BY p.id; \
+     CREATE OR REPLACE VIEW parent_children AS SELECT p.id, p.name, count(c.id) AS children \
+     FROM parent p LEFT JOIN child c ON c.parent_id = p.id GROUP BY p.id; \
+     CREATE PROCEDURE tidy() LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; END $$;";
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn function_and_view_definitions_keep_pending_work_like_plain_up() -> TestResult {
+    for tag in ["14", "19"] {
+        let node = postgres(tag).start()?;
+        let db_url = connection_string(&node)?;
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let pool = create_pool(&db_url, 2)?;
+            let policy = DeferPolicy::default();
+            compare_definitions(
+                &pool,
+                "kept",
+                &[
+                    ("V1__tables.sql", DEFINITION_TABLES),
+                    ("V2__deferred.sql", DEFINITION_DEFERRED),
+                    ("V3__definitions.sql", DEFINITIONS),
+                ],
+                &policy,
+                &["ForeignKey", "Index", "Index", "IndexComment"],
+            )
+            .await?;
+            compare_definitions(
+                &pool,
+                "regclass",
+                &[
+                    ("V1__tables.sql", DEFINITION_TABLES),
+                    ("V2__deferred.sql", DEFINITION_DEFERRED),
+                    (
+                        "V3__size.sql",
+                        "CREATE FUNCTION note_size() RETURNS bigint LANGUAGE sql AS \
+                         $$ SELECT pg_catalog.pg_relation_size('child_note_idx') $$;",
+                    ),
+                ],
+                &policy,
+                &["ForeignKey"],
+            )
+            .await?;
+            compare_definitions(
+                &pool,
+                "column_type",
+                &[
+                    ("V1__tables.sql", DEFINITION_TABLES),
+                    ("V2__deferred.sql", DEFINITION_DEFERRED),
+                    (
+                        "V3__type.sql",
+                        "CREATE FUNCTION note_value(child_note_idx.note%TYPE) RETURNS bigint \
+                         LANGUAGE plpgsql AS $$ BEGIN RETURN $1; END $$;",
+                    ),
+                ],
+                &policy,
+                &["ForeignKey"],
+            )
+            .await?;
+            compare_definitions(
+                &pool,
+                "grouped_key",
+                &[
+                    ("V1__tables.sql", DEFINITION_TABLES),
+                    (
+                        "V2__grouped.sql",
+                        "CREATE VIEW parent_names AS SELECT id, name FROM parent GROUP BY id;",
+                    ),
+                ],
+                &policy.with_primary_keys(true),
+                &[],
+            )
+            .await?;
+            compare_definitions(
+                &pool,
+                "ungrouped_key",
+                &[
+                    ("V1__tables.sql", DEFINITION_TABLES),
+                    ("V2__view.sql", "CREATE VIEW notes AS SELECT 1 AS one;"),
+                ],
+                &policy.with_primary_keys(true),
+                &["PrimaryKey", "PrimaryKey"],
+            )
+            .await?;
+            Ok::<(), Box<dyn Error + 'static>>(())
+        })?;
+    }
+    Ok(())
+}
+
+async fn compare_definitions(
+    pool: &Pool,
+    name: &str,
+    files: &[(&str, &str)],
+    policy: &DeferPolicy,
+    expected_pending: &[&str],
+) -> TestResult {
+    let (_temp, dir) = migrations(files)?;
+    let plain = format!("{name}_plain");
+    let bulk = format!("{name}_bulk");
+    migrator(&dir, &plain).up(pool).await?;
+    let deferred = migrator(&dir, &bulk);
+    deferred.up_deferred(pool, policy).await?;
+    let mut pending: Vec<String> = deferred
+        .deferred_status(pool)
+        .await?
+        .entries
+        .iter()
+        .filter(|entry| entry.status == DeferredStatus::Pending)
+        .map(|entry| format!("{:?}", entry.kind))
+        .collect();
+    pending.sort();
+    assert_eq!(pending, expected_pending, "{name}");
+    deferred
+        .apply_deferred(pool, &ApplyDeferredOptions::new())
+        .await?;
+    assert!(deferred.verify_deferred(pool).await?.ok, "{name}");
+    assert_eq!(deferred.deferred_status(pool).await?.pending, 0, "{name}");
+    assert_eq!(
+        index_definitions(pool, &bulk).await?,
+        index_definitions(pool, &plain).await?,
+        "{name}"
+    );
+    assert_eq!(
+        constraint_definitions(pool, &bulk).await?,
+        constraint_definitions(pool, &plain).await?,
+        "{name}"
+    );
+    assert_eq!(
+        comment_texts(pool, &bulk).await?,
+        comment_texts(pool, &plain).await?,
+        "{name}"
+    );
+    assert_eq!(
+        history_rows(pool, &bulk).await?,
+        history_rows(pool, &plain).await?,
+        "{name}"
+    );
+    assert_eq!(
+        routine_definitions(pool, &bulk).await?,
+        routine_definitions(pool, &plain).await?,
+        "{name}"
+    );
+    Ok(())
+}
+
+async fn routine_definitions(
+    pool: &Pool,
+    schema: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error + 'static>> {
+    strings(
+        pool,
+        "SELECT replace(pg_catalog.pg_get_functiondef(p.oid), $1 || '.', '') \
+         FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 \
+         UNION ALL \
+         SELECT c.relname || ': ' || replace(pg_catalog.pg_get_viewdef(c.oid), $1 || '.', '') \
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relkind = 'v' \
+         UNION ALL \
+         SELECT replace(pg_catalog.pg_get_triggerdef(t.oid), $1 || '.', '') \
+         FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND NOT t.tgisinternal \
+         UNION ALL \
+         SELECT v.relname || ' depends on ' || k.conname \
+         FROM pg_catalog.pg_depend d \
+         JOIN pg_catalog.pg_rewrite r ON r.oid = d.objid \
+         JOIN pg_catalog.pg_class v ON v.oid = r.ev_class \
+         JOIN pg_catalog.pg_namespace n ON n.oid = v.relnamespace \
+         JOIN pg_catalog.pg_constraint k ON k.oid = d.refobjid \
+         WHERE d.classid = 'pg_catalog.pg_rewrite'::regclass \
+           AND d.refclassid = 'pg_catalog.pg_constraint'::regclass AND n.nspname = $1",
+        &[&schema],
+    )
+    .await
 }
 
 #[test]

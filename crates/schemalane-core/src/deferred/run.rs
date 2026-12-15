@@ -8,9 +8,9 @@ use std::collections::HashSet;
 use tokio_postgres::{GenericClient, Transaction};
 
 use super::classify::{
-    Classified, NewEntry, classify, defers_index, defined_columns, defined_key_column_type,
-    generated_table_key, not_null_columns, plain_create_table, simple_index_syntax,
-    stated_constraint_names,
+    Classified, NewEntry, alter_is_deferred_foreign_key_only, classify, defers_index,
+    defined_columns, defined_key_column_type, function_language, generated_table_key,
+    not_null_columns, plain_create_table, simple_index_syntax, stated_constraint_names,
 };
 use super::comments::{
     Work, attached_comments, classify_comment, finish_work, is_existing_unrelated_constraint,
@@ -316,6 +316,31 @@ async fn stable_not_null_names(
     }))
 }
 
+async fn builtin_language_validator(
+    client: &impl GenericClient,
+    language: Option<&str>,
+) -> Result<bool, SchemalaneError> {
+    let Some(language) = language else {
+        return Ok(false);
+    };
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_language l \
+             JOIN pg_catalog.pg_proc v ON v.oid OPERATOR(pg_catalog.=) l.lanvalidator \
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) v.pronamespace \
+             WHERE l.lanname OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.name \
+               AND n.nspname OPERATOR(pg_catalog.=) 'pg_catalog' \
+               AND ((l.lanname OPERATOR(pg_catalog.=) 'sql' \
+                     AND v.prosrc OPERATOR(pg_catalog.=) 'fmgr_sql_validator') \
+                 OR (l.lanname OPERATOR(pg_catalog.=) 'plpgsql' \
+                     AND v.prosrc OPERATOR(pg_catalog.=) 'plpgsql_validator' \
+                     AND v.probin OPERATOR(pg_catalog.=) '$libdir/plpgsql')))",
+            &[&language],
+        )
+        .await?
+        .get(0))
+}
+
 // A regular BEFORE UPDATE trigger cannot observe an INSERT or constraint installation.
 // Keep every other trigger form on the conservative flush path.
 async fn harmless_update_trigger(
@@ -475,8 +500,17 @@ impl Deferral<'_> {
         } else {
             false
         };
+        let builtin_language = match node {
+            Some(NodeEnum::CreateFunctionStmt(function)) => {
+                builtin_language_validator(client, function_language(function)).await?
+            }
+            _ => true,
+        };
         let selected = match node {
             _ if harmless_trigger || harmless_comment => Vec::new(),
+            Some(NodeEnum::CreateFunctionStmt(_)) if !builtin_language => {
+                self.pending.iter().collect()
+            }
             Some(NodeEnum::IndexStmt(_)) if !safe_index => self.pending.iter().collect(),
             Some(NodeEnum::CreateStmt(_)) if !safe_table => self.pending.iter().collect(),
             Some(NodeEnum::CommentStmt(_) | NodeEnum::DropStmt(_)) if unnamed_index => {
@@ -484,6 +518,11 @@ impl Deferral<'_> {
             }
             Some(NodeEnum::ConstraintsSetStmt(stmt)) if !stmt.deferred => {
                 // IMMEDIATE can execute queued user triggers.
+                self.pending.iter().collect()
+            }
+            Some(NodeEnum::AlterTableStmt(alter))
+                if !self.policy.foreign_keys && alter_is_deferred_foreign_key_only(alter) =>
+            {
                 self.pending.iter().collect()
             }
             Some(node) => entries_to_flush(node, &self.pending),
@@ -503,6 +542,8 @@ impl Deferral<'_> {
                     | NodeEnum::CreateStmt(_)
                     | NodeEnum::CommentStmt(_)
                     | NodeEnum::CreateTrigStmt(_)
+                    | NodeEnum::CreateFunctionStmt(_)
+                    | NodeEnum::ViewStmt(_)
                     | NodeEnum::DropStmt(_)
             )
         ) && has_partitioned_index_target(client, &index_target_names(&self.pending)).await?
@@ -537,6 +578,7 @@ impl Deferral<'_> {
                 NodeEnum::CreateStmt(_)
                     | NodeEnum::CreateEnumStmt(_)
                     | NodeEnum::CreateFunctionStmt(_)
+                    | NodeEnum::ViewStmt(_)
                     | NodeEnum::IndexStmt(_)
                     | NodeEnum::AlterTableStmt(_)
                     | NodeEnum::CommentStmt(_)
@@ -992,8 +1034,7 @@ impl Deferral<'_> {
             if held_here {
                 return Err(interrupted(migration));
             }
-            self.flush_schema(client, target_schema, transaction)
-                .await?;
+            self.flush_inline_fallback(client, transaction).await?;
             return Ok(false);
         }
         let mut namespace =
@@ -1001,18 +1042,11 @@ impl Deferral<'_> {
         for entry in entries.iter_mut() {
             match name_entry(client, &mut namespace, target_schema, entry).await? {
                 NameOutcome::Named => {}
-                NameOutcome::Collision => {
+                NameOutcome::Collision | NameOutcome::Unknown => {
                     if held_here {
                         return Err(interrupted(migration));
                     }
-                    return Ok(false);
-                }
-                NameOutcome::Unknown => {
-                    if held_here {
-                        return Err(interrupted(migration));
-                    }
-                    self.flush_schema(client, target_schema, transaction)
-                        .await?;
+                    self.flush_inline_fallback(client, transaction).await?;
                     return Ok(false);
                 }
             }
@@ -1022,10 +1056,26 @@ impl Deferral<'_> {
                 if held_here {
                     return Err(interrupted(migration));
                 }
+                self.flush_inline_fallback(client, transaction).await?;
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    async fn flush_inline_fallback(
+        &mut self,
+        client: &impl GenericClient,
+        transaction: CallerTransaction,
+    ) -> Result<(), SchemalaneError> {
+        let due = self
+            .pending
+            .iter()
+            .filter(|entry| entry.kind.is_build() || entry.kind == DeferredKind::ForeignKey)
+            .cloned()
+            .collect();
+        self.apply_due_with_transaction(client, due, true, transaction)
+            .await
     }
 
     async fn flush_schema(

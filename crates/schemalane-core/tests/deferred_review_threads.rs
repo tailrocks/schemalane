@@ -313,6 +313,365 @@ fn plpgsql_regclass_body_flushes_pending_index() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn plpgsql_quoted_identifier_type_matches_plain() -> TestResult {
+    same_catalog(
+        "plpgsql_quoted_type",
+        r#"CREATE TABLE t(a int); CREATE INDEX "a""b" ON t(a);
+           CREATE FUNCTION row_type() RETURNS int LANGUAGE plpgsql AS $$
+           DECLARE v "a""b".a%TYPE; BEGIN RETURN 1; END $$;"#,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn quoted_regclass_literal_matches_plain() -> TestResult {
+    same_catalog(
+        "quoted_regclass_literal",
+        r#"CREATE TABLE t(a int); CREATE INDEX "a""b" ON t(a);
+           CREATE VIEW v AS SELECT '"a""b"'::regclass;"#,
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn array_regclass_literal_matches_plain() -> TestResult {
+    same_catalog(
+        "array_regclass_literal",
+        r"CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+           CREATE VIEW v AS SELECT '{t\_idx}'::regclass[];",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn inline_partitioned_foreign_key_flushes_cross_schema_key() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE SCHEMA a; CREATE SCHEMA b;
+                 CREATE TABLE b.child(id int) PARTITION BY RANGE(id);
+                 CREATE TABLE b.child_default PARTITION OF b.child DEFAULT;",
+            )
+            .await?;
+        drop(client);
+        let (_temp, dir) = migrations(&[(
+            "V1__foreign_key.sql",
+            "CREATE TABLE a.parent(id int PRIMARY KEY);
+             ALTER TABLE b.child ADD FOREIGN KEY(id) REFERENCES a.parent(id);",
+        )])?;
+        let runner = migrator(&dir, "bulk");
+        runner
+            .up_deferred(&pool, &DeferPolicy::default().with_primary_keys(true))
+            .await?;
+        runner
+            .apply_deferred(&pool, &ApplyDeferredOptions::new())
+            .await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute("INSERT INTO a.parent VALUES (1); INSERT INTO b.child VALUES (1)")
+            .await?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn inline_partitioned_foreign_key_implicit_cast_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let (_temp, dir) = migrations(&[(
+            "V1__foreign_key.sql",
+            "CREATE TABLE a.probe(x int); CREATE INDEX probe_idx ON a.probe(x);
+             ALTER TABLE b.child ADD FOREIGN KEY(id) REFERENCES public.parent(id);",
+        )])?;
+        let mut plain_definition = None;
+        for defer in [false, true] {
+            let client = pool.get().await?;
+            client
+                .batch_execute(
+                    "DROP SCHEMA IF EXISTS a CASCADE;
+                     DROP SCHEMA IF EXISTS b CASCADE;
+                     DROP TABLE IF EXISTS public.parent CASCADE;
+                     DROP TYPE IF EXISTS public.mood CASCADE;
+                     CREATE SCHEMA a; CREATE SCHEMA b;
+                     CREATE TYPE public.mood AS ENUM ('one');
+                     CREATE FUNCTION public.mood_to_int(public.mood) RETURNS int
+                     LANGUAGE sql IMMUTABLE AS $$
+                     SELECT 1 / (pg_catalog.to_regclass('a.probe_idx') IS NOT NULL)::int
+                     $$;
+                     CREATE CAST (public.mood AS int)
+                     WITH FUNCTION public.mood_to_int(public.mood) AS IMPLICIT;
+                     CREATE TABLE public.parent(id int PRIMARY KEY);
+                     INSERT INTO public.parent VALUES (1);
+                     CREATE TABLE b.child(id public.mood) PARTITION BY RANGE(id);
+                     CREATE TABLE b.child_default PARTITION OF b.child DEFAULT;
+                     INSERT INTO b.child VALUES ('one');",
+                )
+                .await?;
+            drop(client);
+            let runner = migrator(&dir, if defer { "bulk" } else { "plain" });
+            if defer {
+                runner
+                    .up_deferred(&pool, &DeferPolicy::default())
+                    .await
+                    .map_err(|error| format!("deferred: {}", error_sources(&error)))?;
+                assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+                runner
+                    .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                    .await?;
+            } else {
+                runner.up(&pool).await?;
+            }
+            let client = pool.get().await?;
+            let definition: String = client
+                .query_one(
+                    "SELECT pg_catalog.pg_get_constraintdef(k.oid)
+                     FROM pg_catalog.pg_constraint k
+                     WHERE k.conrelid = 'b.child'::pg_catalog.regclass AND k.contype = 'f'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if let Some(plain) = &plain_definition {
+                assert_eq!(&definition, plain);
+            } else {
+                plain_definition = Some(definition);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn domain_array_input_flushes_pending_index() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));",
+            )
+            .await?;
+        drop(client);
+        let (_temp, dir) = migrations(&[(
+            "V1__domain.sql",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+             CREATE VIEW v AS SELECT '{1}'::public.checked_int[];",
+        )])?;
+        let runner = migrator(&dir, "bulk");
+        runner.up_deferred(&pool, &DeferPolicy::default()).await?;
+        assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn sql_standard_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));",
+            )
+            .await?;
+        drop(client);
+        same_catalog_on(
+            &pool,
+            "sql_body_domain",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+             CREATE FUNCTION checked_return() RETURNS public.checked_int[] LANGUAGE sql
+             RETURN '{1}'::public.checked_int[];
+             CREATE FUNCTION checked_atomic() RETURNS public.checked_int[] LANGUAGE sql
+             BEGIN ATOMIC SELECT '{1}'::public.checked_int[]; END;",
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn implicit_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));
+                 CREATE FUNCTION public.accept_checked(public.checked_int[]) RETURNS int
+                 LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;",
+            )
+            .await?;
+        drop(client);
+        for (schema, definition) in [
+            (
+                "implicit_view_domain",
+                "CREATE VIEW v AS SELECT public.accept_checked('{1}')",
+            ),
+            (
+                "implicit_return_domain",
+                "CREATE FUNCTION checked_return() RETURNS int LANGUAGE sql
+                 RETURN public.accept_checked('{1}')",
+            ),
+            (
+                "implicit_atomic_domain",
+                "CREATE FUNCTION checked_atomic() RETURNS int LANGUAGE sql
+                 BEGIN ATOMIC SELECT public.accept_checked('{1}'); END",
+            ),
+        ] {
+            let sql = format!("CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); {definition};");
+            same_catalog_on(&pool, schema, &sql).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn custom_type_modifier_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE TYPE public.checked_type;
+                 CREATE FUNCTION public.checked_type_in(cstring) RETURNS public.checked_type
+                 AS 'int4in' LANGUAGE internal IMMUTABLE STRICT;
+                 CREATE FUNCTION public.checked_type_out(public.checked_type) RETURNS cstring
+                 AS 'int4out' LANGUAGE internal IMMUTABLE STRICT;
+                 CREATE FUNCTION public.checked_type_typmod_in(cstring[]) RETURNS integer
+                 LANGUAGE sql IMMUTABLE AS $$
+                 SELECT 1 / (pg_catalog.to_regclass(current_schema() || '.t_idx') IS NOT NULL)::int
+                 $$;
+                 CREATE TYPE public.checked_type (
+                 INPUT = public.checked_type_in,
+                 OUTPUT = public.checked_type_out,
+                 TYPMOD_IN = public.checked_type_typmod_in,
+                 INTERNALLENGTH = 4,
+                 PASSEDBYVALUE);",
+            )
+            .await?;
+        drop(client);
+        for (schema, definition) in [
+            (
+                "type_modifier_function",
+                "CREATE FUNCTION f(x public.checked_type(1)) RETURNS int
+                 LANGUAGE sql AS 'SELECT 1'",
+            ),
+            (
+                "type_modifier_table",
+                "CREATE TABLE holder(x public.checked_type(1))",
+            ),
+            (
+                "type_modifier_view",
+                "CREATE VIEW v AS SELECT '1'::public.checked_type(1)",
+            ),
+            (
+                "type_modifier_plpgsql",
+                "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+                 DECLARE x public.checked_type(1); BEGIN RETURN 1; END $$",
+            ),
+        ] {
+            let sql = format!("CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); {definition};");
+            same_catalog_on(&pool, schema, &sql)
+                .await
+                .map_err(|error| format!("{schema}: {}", error_sources(error.as_ref())))?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn parameter_default_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));",
+            )
+            .await?;
+        drop(client);
+        same_catalog_on(
+            &pool,
+            "parameter_default_domain",
+            "CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a);
+             CREATE FUNCTION f(x public.checked_int[] DEFAULT '{1}') RETURNS int
+             LANGUAGE sql AS 'SELECT 1';",
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
+fn implicit_operator_domain_array_input_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION public.check_idx(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+                 SELECT pg_catalog.to_regclass('t_idx') IS NOT NULL $$;
+                 CREATE DOMAIN public.checked_int AS int CHECK (public.check_idx(VALUE));
+                 CREATE TABLE public.holder(a public.checked_int[]);",
+            )
+            .await?;
+        drop(client);
+        for (schema, definition) in [
+            (
+                "operator_view_domain",
+                "CREATE VIEW v AS SELECT a = '{1}' FROM public.holder",
+            ),
+            (
+                "operator_return_domain",
+                "CREATE FUNCTION checked_return() RETURNS boolean LANGUAGE sql
+                 RETURN (SELECT a = '{1}' FROM public.holder)",
+            ),
+            (
+                "operator_atomic_domain",
+                "CREATE FUNCTION checked_atomic() RETURNS boolean LANGUAGE sql
+                 BEGIN ATOMIC SELECT a = '{1}' FROM public.holder; END",
+            ),
+        ] {
+            let sql = format!("CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); {definition};");
+            same_catalog_on(&pool, schema, &sql).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn partial_index_regclass_predicate_sees_deferred_index() -> TestResult {
     same_catalog(
         "regclass_predicate",

@@ -129,6 +129,19 @@ All notable changes to Schemalane are documented here.
   the schema.
 - History and deferred catalog SQL that Schemalane sends schema-qualifies its
   operators and functions.
+- `up --defer` keeps pending indexes and foreign keys across `CREATE FUNCTION`
+  and `CREATE PROCEDURE` in `sql` or `plpgsql` and across `CREATE VIEW` (#49).
+  It flushes first only the pending objects such a statement names, and the
+  primary and unique keys of tables a view or SQL body reads. `CREATE OR
+  REPLACE` keeps pending work only for trigger functions and procedures. An
+  `ALTER TABLE` that only adds foreign keys is recorded without flushing
+  pending indexes it does not name, while its referenced pending keys always
+  flush even if the new constraint falls back to inline execution. Definitions
+  with doubled-quote or backslash input escapes flush pending work so quoted
+  `%TYPE` and scalar or array `regclass` references resolve. Definitions with
+  type casts flush all pending work because domain input and user-defined casts
+  can execute code. A heap table with `text` or `timestamptz` columns keeps
+  unrelated pending keys when its generated names do not change.
 
 ### Fixed
 
