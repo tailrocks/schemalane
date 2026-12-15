@@ -3,6 +3,63 @@ use crate::clickhouse::{
     sql_name::{catalog_identifier, identifier, is_keyword, is_symbol},
 };
 
+pub(in crate::clickhouse) fn read_dictionary_functions(sql: &str) -> Option<Vec<String>> {
+    read_dictionary_functions_with(sql, false)
+}
+
+pub(in crate::clickhouse) fn read_catalog_dictionary_functions(sql: &str) -> Option<Vec<String>> {
+    read_dictionary_functions_with(sql, true)
+}
+
+fn read_dictionary_functions_with(sql: &str, catalog: bool) -> Option<Vec<String>> {
+    let mut lexer = Scanner::new(sql);
+    let mut names = Vec::new();
+    while let Some(token) = lexer.next_token().ok()? {
+        if token.kind != TokenKind::Word || !is_dictionary_function(&sql[token.range.clone()]) {
+            continue;
+        }
+        let mut lookahead = lexer.clone();
+        if !is_symbol(sql, &next(&mut lookahead)?, "(") {
+            continue;
+        }
+        lexer = lookahead;
+        let name = next(&mut lexer)?;
+        if name.kind != TokenKind::StringLiteral {
+            return None;
+        }
+        names.push(read_argument(sql, &name, catalog)?);
+    }
+    Some(names)
+}
+
+fn is_dictionary_function(name: &str) -> bool {
+    if [
+        "dictGet",
+        "dictGetOrDefault",
+        "dictGetOrNull",
+        "dictGetDesc",
+        "dictGetHierarchy",
+        "dictGetChildren",
+        "dictGetDescendants",
+        "dictGetAll",
+        "dictGetKeys",
+        "dictGetValues",
+    ]
+    .contains(&name)
+    {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix("dictGet") else {
+        return false;
+    };
+    let type_name = suffix.strip_suffix("OrDefault").unwrap_or(suffix);
+    [
+        "String", "UUID", "Date", "DateTime", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16",
+        "UInt32", "UInt64", "Float32", "Float64", "IPv4", "IPv6",
+    ]
+    .contains(&type_name)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::clickhouse) struct DictionarySource {
     pub(in crate::clickhouse) database: String,
@@ -67,6 +124,15 @@ fn read_clickhouse_source(
         if is_symbol(sql, &argument, ")") {
             break;
         }
+        if catalog && (is_keyword(sql, &argument, "USER") || is_keyword(sql, &argument, "PASSWORD"))
+        {
+            let value = next(lexer)?;
+            if value.kind != TokenKind::StringLiteral {
+                return None;
+            }
+            read_argument(sql, &value, true)?;
+            continue;
+        }
         let database_argument = is_keyword(sql, &argument, "DB");
         if !database_argument && !is_keyword(sql, &argument, "TABLE") {
             return None;
@@ -130,4 +196,34 @@ fn read_argument(sql: &str, token: &Token, catalog: bool) -> Option<String> {
 
 fn next(lexer: &mut Scanner<'_>) -> Option<Token> {
     lexer.next_token().ok()?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_dictionary_functions;
+
+    #[test]
+    fn resolves_only_builtin_dictionary_function_calls() {
+        let sql = "SELECT dictGet('events', 'value', id), \
+                   dictGetUInt64OrDefault('other', 'value', id, 0), \
+                   dictGetOrNull('third', 'value', id), \
+                   dictGetCustom('user_function', 'value', id), \
+                   `dictGet`('quoted_user_function', 'value', id)";
+        assert_eq!(
+            read_dictionary_functions(sql),
+            Some(vec![
+                "events".to_owned(),
+                "other".to_owned(),
+                "third".to_owned()
+            ])
+        );
+        assert_eq!(
+            read_dictionary_functions("SELECT dictGet(name, 'value', id)"),
+            None
+        );
+        assert_eq!(
+            read_dictionary_functions("SELECT 'dictGet(literal)'"),
+            Some(Vec::new())
+        );
+    }
 }

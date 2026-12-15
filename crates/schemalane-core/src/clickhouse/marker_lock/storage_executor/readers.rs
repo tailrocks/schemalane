@@ -10,7 +10,10 @@ use crate::{
         failed,
         history_definition::history_column_names,
         insert_policy::{read_catalog_sources, read_sources},
-        object_policy::{DictionarySource, read_dictionary_source, read_view_destination},
+        object_policy::{
+            DictionarySource, read_catalog_dictionary_functions, read_catalog_dictionary_source,
+            read_dictionary_functions, read_dictionary_source, read_view_destination,
+        },
         transport::is_local_storage_engine,
     },
 };
@@ -38,7 +41,8 @@ impl HeldMarker<'_> {
             |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
         let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
         work.retain(|name| !created.contains(name));
-        if work.is_empty() {
+        let mut dictionary_work = read_dictionary_functions(sql).ok_or_else(unsupported)?;
+        if work.is_empty() && dictionary_work.is_empty() {
             return Ok(());
         }
         self.check_grant(&format!(
@@ -61,19 +65,61 @@ impl HeldMarker<'_> {
             let object = catalog.get(&name).ok_or_else(unsupported)?;
             ProtocolUuid::parse(&object.identity).map_err(failed)?;
             match object.engine.as_str() {
-                "View" => work.extend(sources(&object.definition)?),
+                "View" => {
+                    work.extend(sources(&object.definition)?);
+                    dictionary_work.extend(
+                        read_catalog_dictionary_functions(&object.definition)
+                            .ok_or_else(unsupported)?,
+                    );
+                }
                 "MaterializedView" => {
                     let target = read_view_destination(&object.definition, &database, history)
                         .ok_or_else(unsupported)?;
                     self.check_destinations(&target, history, ordinal).await?;
                     work.extend(sources(&object.definition)?);
+                    dictionary_work.extend(
+                        read_catalog_dictionary_functions(&object.definition)
+                            .ok_or_else(unsupported)?,
+                    );
                 }
                 engine if is_local_storage_engine(engine) => {}
                 _ => return Err(unsupported()),
             }
             self.check_read_columns(&name, ordinal).await?;
         }
+        let mut dictionaries = BTreeSet::new();
+        while let Some(name) = dictionary_work.pop() {
+            if dictionaries.insert(name.clone()) {
+                self.check_dictionary_read(&name, history, ordinal).await?;
+            }
+        }
         Ok(())
+    }
+
+    pub(in crate::clickhouse::marker_lock) async fn check_dictionary_read(
+        &mut self,
+        name: &str,
+        history: &str,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
+        let mut object = self.catalog_object(name).await?;
+        if object.is_none()
+            && let Some((database, table)) = name.split_once('.')
+        {
+            if database != self.bound.database() {
+                return Err(unsupported());
+            }
+            object = self.catalog_object(table).await?;
+        }
+        let object = object.ok_or_else(unsupported)?;
+        if object.engine != "Dictionary" {
+            return Err(unsupported());
+        }
+        ProtocolUuid::parse(&object.identity).map_err(failed)?;
+        let database = self.bound.database().to_owned();
+        let source = read_catalog_dictionary_source(&object.definition, &database, history)
+            .ok_or_else(unsupported)?;
+        self.check_dictionary_source(&source, ordinal).await
     }
 
     pub(in crate::clickhouse::marker_lock) async fn check_dictionary_source(

@@ -4,7 +4,10 @@ use crate::{
     clickhouse::{
         failed,
         insert_policy::read_catalog_sources,
-        object_policy::{ObjectChange, read_catalog_dictionary_source, read_view_destination},
+        object_policy::{
+            ObjectChange, read_catalog_dictionary_functions, read_catalog_dictionary_source,
+            read_view_destination,
+        },
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
 };
@@ -197,6 +200,8 @@ impl HeldMarker<'_> {
         let sources =
             |query: &str| read_catalog_sources(query, database, history).ok_or_else(unsupported);
         let mut work = sources(definition)?;
+        let mut dictionary_work =
+            read_catalog_dictionary_functions(definition).ok_or_else(unsupported)?;
         while let Some(name) = work.pop() {
             if !graph.visited.insert(name.clone()) {
                 continue;
@@ -207,17 +212,33 @@ impl HeldMarker<'_> {
                 .result
                 .insert(name.clone(), identity.as_str().to_owned());
             match object.engine.as_str() {
-                "View" => work.extend(sources(&object.definition)?),
+                "View" => {
+                    work.extend(sources(&object.definition)?);
+                    dictionary_work.extend(
+                        read_catalog_dictionary_functions(&object.definition)
+                            .ok_or_else(unsupported)?,
+                    );
+                }
                 "MaterializedView" => {
                     let target = read_view_destination(&object.definition, database, history)
                         .ok_or_else(unsupported)?;
                     graph.destination_work.push(target);
                     work.extend(sources(&object.definition)?);
+                    dictionary_work.extend(
+                        read_catalog_dictionary_functions(&object.definition)
+                            .ok_or_else(unsupported)?,
+                    );
                 }
                 engine if is_local_storage_engine(engine) => {}
                 _ => return Err(unsupported()),
             }
             self.check_read_columns(&name, ordinal).await?;
+        }
+        let mut dictionaries = BTreeSet::new();
+        while let Some(name) = dictionary_work.pop() {
+            if dictionaries.insert(name.clone()) {
+                self.check_dictionary_read(&name, history, ordinal).await?;
+            }
         }
         Ok(())
     }

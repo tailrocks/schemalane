@@ -280,6 +280,19 @@ fn clickhouse_fresh_rejects_invalid_static_files_before_cleanup() -> Result {
         fixture.sql("SELECT count() FROM flyway_schema_history")?,
         "3"
     );
+    fixture.write(
+        "V4__dynamic.sql",
+        "CREATE TABLE projected_values (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
+         INSERT INTO projected_values VALUES (256);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.fresh("yes", &cancel))
+        .expect_err("fresh accepted an overflowing projected literal");
+    assert_eq!(fixture.sql("SELECT id FROM events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
     Ok(())
 }
 
@@ -340,6 +353,85 @@ fn clickhouse_dictionary_sources_are_validated_before_creation() -> Result {
     write_dictionary("events")?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("EXISTS DICTIONARY event_dictionary")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql(
+        "CREATE DICTIONARY bad_dictionary (installed_rank Int32) PRIMARY KEY installed_rank \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'flyway_schema_history')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(
+        "CREATE TABLE invalid_source (installed_rank Int32, version Nullable(String), \
+         description String, type String, script String, checksum Nullable(Int32), \
+         installed_by String, installed_on DateTime64(3), execution_time Int32, success Bool) \
+         ENGINE = MergeTree ORDER BY installed_rank",
+    )?;
+    fixture.sql(
+        "CREATE DICTIONARY invalid_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'invalid_source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.sql(
+        "CREATE TABLE dictionary_source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO dictionary_source VALUES (42, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY safe_dictionary (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'default' TABLE 'dictionary_source' USER 'default' PASSWORD 'fixture')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    for dictionary in ["bad_dictionary", "invalid_dictionary"] {
+        let attribute = if dictionary == "bad_dictionary" {
+            "installed_rank"
+        } else {
+            "value"
+        };
+        fixture.write(
+            "V4__dictionary_read.sql",
+            &format!(
+                "CREATE TABLE dictionary_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+                 INSERT INTO dictionary_dest SELECT dictGet('{dictionary}', '{attribute}', 42);"
+            ),
+        )?;
+        runtime
+            .block_on(fixture.migrator()?.up(&cancel))
+            .expect_err("scalar dictionary read bypassed source validation");
+        assert_eq!(
+            fixture.sql("SELECT count() FROM flyway_schema_history")?,
+            "3"
+        );
+    }
+    fixture.write(
+        "V4__dictionary_read.sql",
+        "CREATE TABLE dictionary_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO dictionary_dest SELECT dictGet('safe_dictionary', 'value', 42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.write(
+        "V5__dictionary_view.sql",
+        "CREATE VIEW safe_dictionary_view AS \
+         SELECT dictGetUInt64('safe_dictionary', 'value', 42) AS value;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.write(
+        "V6__dictionary_view_read.sql",
+        "INSERT INTO dictionary_dest SELECT value FROM safe_dictionary_view;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(
+        fixture.sql("SELECT value FROM dictionary_dest ORDER BY value")?,
+        "43\n43"
+    );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }

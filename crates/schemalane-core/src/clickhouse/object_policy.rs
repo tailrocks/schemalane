@@ -1,8 +1,10 @@
 mod dictionaries;
 mod views;
 
-pub(in crate::clickhouse) use dictionaries::read_catalog_dictionary_source;
 pub(super) use dictionaries::{DictionarySource, read_dictionary_source};
+pub(in crate::clickhouse) use dictionaries::{
+    read_catalog_dictionary_functions, read_catalog_dictionary_source, read_dictionary_functions,
+};
 pub(super) use views::read_view_destination;
 
 use super::{

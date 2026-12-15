@@ -44,6 +44,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
     let shapes = parse_known_write_shapes(source, database, history)?;
     let isolated = shapes.len() == 1;
     let mut projected = HashMap::new();
+    let mut declarations: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for shape in shapes {
         let ordinal = u32::try_from(shape.ordinal)
             .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
@@ -52,9 +53,18 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
         }
         match shape.operation {
             OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
-                insert
+                let insert = insert
                     .into_literal_values()
                     .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
+                if let Some(columns) = declarations.get(insert.table.as_ref()) {
+                    let columns = columns
+                        .iter()
+                        .map(|(name, type_name)| (name.as_str(), type_name.as_str()))
+                        .collect::<Vec<_>>();
+                    insert
+                        .validate_type_pairs(&columns)
+                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                }
             }
             OperationShape::Insert(insert) => {
                 let sql = insert
@@ -76,17 +86,31 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                 }
             }
             OperationShape::Create(create) => {
-                projected.insert(create.table.into_owned(), true);
+                let columns = create
+                    .column_types()
+                    .into_iter()
+                    .map(|(name, type_name)| (name.to_owned(), type_name.to_owned()))
+                    .collect::<Vec<_>>();
+                let table = create.table.into_owned();
+                declarations.insert(table.clone(), columns);
+                projected.insert(table, true);
             }
             OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
                 for name in syntax.targets {
-                    projected.insert(name.into_owned(), false);
+                    let name = name.into_owned();
+                    declarations.remove(&name);
+                    projected.insert(name, false);
                 }
             }
             OperationShape::Move(moves) => {
                 for movement in moves {
-                    projected.insert(movement.source.into_owned(), false);
-                    projected.insert(movement.destination.into_owned(), true);
+                    let source = movement.source.into_owned();
+                    let destination = movement.destination.into_owned();
+                    if let Some(columns) = declarations.remove(&source) {
+                        declarations.insert(destination.clone(), columns);
+                    }
+                    projected.insert(source, false);
+                    projected.insert(destination, true);
                 }
             }
             _ => {}
@@ -1515,6 +1539,29 @@ mod static_execution_tests {
         assert!(
             ensure_static_storage_execution(
                 "INSERT INTO changes SELECT value FROM source",
+                "events",
+                "history"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn projected_literal_types_are_checked_before_a_fresh_reset() {
+        for insert in [
+            "INSERT INTO t VALUES (256)",
+            "INSERT INTO t VALUES (1, 2)",
+            "INSERT INTO t (missing) VALUES (1)",
+        ] {
+            let script =
+                format!("CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); {insert}");
+            let rejected = ensure_static_storage_execution(&script, "events", "history");
+            assert!(rejected.is_err(), "{insert}: {rejected:?}");
+        }
+        assert!(
+            ensure_static_storage_execution(
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
+                 INSERT INTO t (x) VALUES (255)",
                 "events",
                 "history"
             )
