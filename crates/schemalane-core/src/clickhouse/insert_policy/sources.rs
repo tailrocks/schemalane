@@ -169,8 +169,8 @@ fn read_sources_with(
     let mut sources = Vec::new();
     let mut stack = Vec::new();
     let mut position = Position::Expression;
-    let mut saw_select = false;
-    let mut group_by = false;
+    let (mut saw_select, mut group_by) = (false, false);
+    let (mut function_context, mut pending_call) = (false, false);
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
@@ -179,6 +179,8 @@ fn read_sources_with(
             return None;
         }
         let text = &sql[token.range.clone()];
+        let open_call = pending_call;
+        pending_call = false;
         if is_keyword(sql, &token, "ARRAY")
             && lexer
                 .clone()
@@ -254,29 +256,36 @@ fn read_sources_with(
         match text {
             "(" | "[" => {
                 cte.open();
-                stack.push((text, position, group_by));
+                stack.push((text, position, group_by, function_context));
                 position = Position::Expression;
                 group_by = false;
+                function_context |= open_call;
             }
             ")" | "]" => {
-                let (open, outer, outer_group_by) = stack.pop()?;
+                let (open, outer, outer_group_by, outer_function) = stack.pop()?;
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
                 }
                 cte.close()?;
                 position = outer;
                 group_by = outer_group_by;
+                function_context = outer_function;
             }
             "," if position == Position::Tables => position = Position::Source,
             "{" | "}" => return None,
             _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
-                position = Position::Source;
+                position = if function_context {
+                    Position::Expression
+                } else {
+                    Position::Source
+                };
                 group_by = false;
             }
             _ if is_keyword(sql, &token, "SELECT") => {
                 saw_select = true;
                 position = Position::Expression;
                 group_by = false;
+                function_context = false;
             }
             _ if function_form_in(sql, &token, &lexer, catalog)? => {
                 return None;
@@ -294,6 +303,7 @@ fn read_sources_with(
             }
             _ => {}
         }
+        pending_call = starts_call(sql, &token, &lexer)?;
         current = lexer.next_token().ok()?;
     }
     ((saw_select || has_scalar_reads)
@@ -343,6 +353,19 @@ pub(in crate::clickhouse) fn read_function_calls(
         names.insert(name.into_owned());
     }
     Some(names)
+}
+
+fn starts_call(sql: &str, token: &Token, lexer: &Scanner) -> Option<bool> {
+    Some(
+        matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+            && !is_keyword(sql, token, "SELECT")
+            && !is_keyword(sql, token, "WITH")
+            && lexer
+                .clone()
+                .next_token()
+                .ok()?
+                .is_some_and(|next| is_symbol(sql, &next, "(")),
+    )
 }
 
 const IN_FAMILY: &[&str] = &["IN", "NOTIN", "GLOBALIN", "GLOBALNOTIN"];
@@ -632,6 +655,32 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn expression_from_does_not_introduce_table_sources() {
+        for sql in [
+            "INSERT INTO dest SELECT EXTRACT(YEAR FROM ts) FROM src",
+            "INSERT INTO dest SELECT EXTRACT(YEAR FROM toDate(ts)) FROM src",
+            "SELECT substring(value FROM 2) FROM src",
+            "SELECT trim(BOTH 'x' FROM value) FROM src",
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(vec!["src".to_owned()]),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT func(SELECT x FROM src)",
+            "SELECT toDate((SELECT x FROM src))",
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(vec!["src".to_owned()]),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

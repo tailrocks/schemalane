@@ -11,7 +11,9 @@ pub(in crate::clickhouse) use joins::{read_catalog_join_functions, read_join_fun
 pub(super) use views::read_view_destination;
 
 use super::{
+    alter_policy::simple_ttl_column,
     drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
+    history_definition::{identifier_is, lexemes},
     marker_catalog::backquoted,
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
@@ -218,6 +220,84 @@ impl ObjectChange {
         };
         operation.accepts_catalog_kind(kind)
     }
+}
+
+pub(in crate::clickhouse) fn column_ttls_are_simple(sql: &str, catalog: bool) -> Option<()> {
+    let mut lexer = Scanner::new(sql);
+    let mut depth = 0usize;
+    let mut column_start = false;
+    let mut names = std::collections::HashSet::new();
+    while let Some(token) = lexer.next_token().ok()? {
+        if depth == 1 && column_start {
+            if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+                let name = if catalog {
+                    super::sql_name::catalog_identifier(sql, &token).ok()?
+                } else {
+                    super::sql_name::identifier(sql, &token).ok()?
+                };
+                if !["INDEX", "CONSTRAINT", "PROJECTION"]
+                    .iter()
+                    .any(|word| name.eq_ignore_ascii_case(word))
+                {
+                    names.insert(name.into_owned());
+                }
+            }
+            column_start = false;
+        }
+        if depth == 1 && is_keyword(sql, &token, "TTL") {
+            let start = token.range.end;
+            let mut lookahead = lexer.clone();
+            let mut clause_depth = depth;
+            let mut end = sql.len();
+            while let Some(next) = lookahead.next_token().ok()? {
+                if clause_depth == 1
+                    && (is_keyword(sql, &next, "CODEC")
+                        || is_keyword(sql, &next, "COMMENT")
+                        || super::sql_name::is_symbol(sql, &next, ",")
+                        || super::sql_name::is_symbol(sql, &next, ")"))
+                {
+                    end = next.range.start;
+                    break;
+                }
+                if super::sql_name::is_symbol(sql, &next, "(")
+                    || super::sql_name::is_symbol(sql, &next, "[")
+                {
+                    clause_depth += 1;
+                } else if super::sql_name::is_symbol(sql, &next, ")")
+                    || super::sql_name::is_symbol(sql, &next, "]")
+                {
+                    clause_depth = clause_depth.checked_sub(1)?;
+                }
+            }
+            let lexemes = lexemes(&sql[start..end]).ok()?;
+            let column = simple_ttl_column(&lexemes)?;
+            if !names
+                .iter()
+                .any(|name| identifier_is(column, name.as_str()))
+            {
+                return None;
+            }
+        }
+        if super::sql_name::is_symbol(sql, &token, "(")
+            || super::sql_name::is_symbol(sql, &token, "[")
+        {
+            depth += 1;
+            if depth == 1 {
+                column_start = true;
+            }
+            continue;
+        }
+        if super::sql_name::is_symbol(sql, &token, ")")
+            || super::sql_name::is_symbol(sql, &token, "]")
+        {
+            depth = depth.checked_sub(1)?;
+            continue;
+        }
+        if depth == 1 && super::sql_name::is_symbol(sql, &token, ",") {
+            column_start = true;
+        }
+    }
+    Some(())
 }
 
 pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool) -> Option<()> {
@@ -431,6 +511,7 @@ impl ObjectChange {
             backquoted(&object.name),
             &sql[opening.range.start..]
         );
+        column_ttls_are_simple(&sql, false)?;
         merge_tree_keys_are_simple(&sql, false)?;
         Some(Self {
             kind: ObjectKind::Table(engine.unwrap_or("MergeTree")),
@@ -514,6 +595,19 @@ mod tests {
             assert!(
                 ObjectChange::storage(&sql, "default", "history").is_none(),
                 "{storage}"
+            );
+        }
+        for ttl in [
+            "protected_udf(ts)",
+            "ts + toIntervalDay(dictGet('outside.secret', 'value', 1))",
+        ] {
+            let sql = format!(
+                "CREATE TABLE stored (id UInt64, ts DateTime, value UInt64 TTL {ttl}) \
+                 ENGINE = MergeTree ORDER BY id"
+            );
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_none(),
+                "{ttl}"
             );
         }
         assert!(

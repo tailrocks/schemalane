@@ -626,6 +626,20 @@ fn clickhouse_table_ttl_expressions_are_rejected_before_execution() -> Result {
             "3"
         );
     }
+    fixture.write(
+        "V4__table_ttl.sql",
+        "CREATE TABLE column_ttl_create (ts DateTime, value UInt64 TTL ts + \
+         toIntervalDay(dictGetUInt64('outside.secret', 'value', 1))) \
+         ENGINE = MergeTree ORDER BY ts;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("generic CREATE accepted an executable column TTL");
+    assert_eq!(fixture.sql("EXISTS TABLE column_ttl_create")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
     fixture.sql(
         "CREATE TABLE materialize_ttl (id UInt64, ts DateTime) \
          ENGINE = MergeTree ORDER BY id \
@@ -974,6 +988,28 @@ fn clickhouse_fresh_preflights_migration_create_grants() -> Result {
     assert_eq!(identity("flyway_schema_history")?, history_identity);
     assert_eq!(fixture.sql("EXISTS TABLE freshdb.denied_create")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_extract_from_expressions_execute() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__extract.sql",
+        "CREATE TABLE extract_source (ts DateTime) ENGINE = MergeTree ORDER BY ts; \
+         CREATE TABLE extract_dest (year UInt16) ENGINE = MergeTree ORDER BY year; \
+         INSERT INTO extract_source SELECT 4102444800; \
+         INSERT INTO extract_dest SELECT EXTRACT(YEAR FROM ts) FROM extract_source; \
+         INSERT INTO extract_dest SELECT EXTRACT(YEAR FROM toDate(ts)) FROM extract_source;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(
+        fixture.sql("SELECT DISTINCT year FROM extract_dest")?,
+        "2100"
+    );
     Ok(())
 }
 
@@ -1554,6 +1590,44 @@ fn clickhouse_materialized_destination_rejects_partition_expression() -> Result 
         "(id UInt64, value UInt64, ts DateTime) ENGINE = MergeTree \
          PARTITION BY toYYYYMM(ts) ORDER BY id",
     )
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_materialized_destination_rejects_executable_column_ttl() -> Result {
+    assert_materialized_destination_expression_rejected(
+        "column_ttl_dest",
+        "(ts DateTime, value UInt64 TTL ts + toIntervalDay( \
+         dictGetUInt64('destination_dictionary', 'value', 1))) \
+         ENGINE = MergeTree ORDER BY ts",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_materialized_destination_allows_simple_column_ttl() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.sql(
+        "CREATE TABLE simple_ttl_dest (ts DateTime, value UInt64 TTL ts + INTERVAL 100 YEAR) \
+         ENGINE = MergeTree ORDER BY ts",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.write(
+        "V4__simple_ttl.sql",
+        "CREATE MATERIALIZED VIEW simple_ttl_mv TO simple_ttl_dest AS \
+         SELECT toDateTime(4102444800) AS ts, id AS value FROM events;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.write(
+        "V5__simple_ttl_trigger.sql",
+        "INSERT INTO events VALUES (42);",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM simple_ttl_dest")?, "42");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
 }
 
 #[test]

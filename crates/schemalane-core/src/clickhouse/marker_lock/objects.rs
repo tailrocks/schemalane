@@ -6,8 +6,9 @@ use crate::{
         history_definition::lexemes,
         insert_policy::read_catalog_sources,
         object_policy::{
-            ObjectChange, merge_tree_keys_are_simple, read_catalog_dictionary_functions,
-            read_catalog_dictionary_source, read_catalog_join_functions, read_view_destination,
+            ObjectChange, column_ttls_are_simple, merge_tree_keys_are_simple,
+            read_catalog_dictionary_functions, read_catalog_dictionary_source,
+            read_catalog_join_functions, read_view_destination,
         },
         scanner::TokenKind,
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
@@ -302,6 +303,7 @@ impl HeldMarker<'_> {
                 continue;
             }
             let item = catalog.get(&name).ok_or_else(unsupported)?;
+            column_ttls_are_simple(&item.definition, true).ok_or_else(unsupported)?;
             merge_tree_keys_are_simple(&item.definition, true).ok_or_else(unsupported)?;
             let definition = lexemes(&item.definition).map_err(failed)?;
             let mut depth = 0usize;
