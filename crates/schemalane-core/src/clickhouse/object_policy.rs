@@ -220,6 +220,66 @@ impl ObjectChange {
     }
 }
 
+pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool) -> Option<()> {
+    let mut lexer = Scanner::new(sql);
+    let mut depth = 0usize;
+    while let Some(token) = lexer.next_token().ok()? {
+        if super::sql_name::is_symbol(sql, &token, "(")
+            || super::sql_name::is_symbol(sql, &token, "[")
+        {
+            depth += 1;
+            continue;
+        }
+        if super::sql_name::is_symbol(sql, &token, ")")
+            || super::sql_name::is_symbol(sql, &token, "]")
+        {
+            depth = depth.checked_sub(1)?;
+            continue;
+        }
+        if depth != 0 {
+            continue;
+        }
+        let primary = is_keyword(sql, &token, "PRIMARY");
+        let ordered = is_keyword(sql, &token, "ORDER");
+        if !primary
+            && !ordered
+            && !is_keyword(sql, &token, "PARTITION")
+            && !is_keyword(sql, &token, "SAMPLE")
+        {
+            continue;
+        }
+        let separator = lexer.next_token().ok()??;
+        if (primary && !is_keyword(sql, &separator, "KEY"))
+            || (!primary && !is_keyword(sql, &separator, "BY"))
+        {
+            return None;
+        }
+        let key = lexer.next_token().ok()??;
+        if ordered && is_keyword(sql, &key, "tuple") {
+            if !super::sql_name::is_symbol(sql, &lexer.next_token().ok()??, "(")
+                || !super::sql_name::is_symbol(sql, &lexer.next_token().ok()??, ")")
+            {
+                return None;
+            }
+            continue;
+        }
+        if catalog {
+            super::sql_name::catalog_identifier(sql, &key).ok()?
+        } else {
+            super::sql_name::identifier(sql, &key).ok()?
+        };
+        if lexer
+            .clone()
+            .next_token()
+            .ok()?
+            .is_some_and(|next| super::sql_name::is_symbol(sql, &next, "("))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 const GENERIC_STORAGE_FORBIDDEN: &[&str] = &[
     "CLUSTER",
     "OUTFILE",
@@ -371,6 +431,7 @@ impl ObjectChange {
             backquoted(&object.name),
             &sql[opening.range.start..]
         );
+        merge_tree_keys_are_simple(&sql, false)?;
         Some(Self {
             kind: ObjectKind::Table(engine.unwrap_or("MergeTree")),
             name: object.name.into_owned(),
@@ -401,6 +462,41 @@ mod tests {
             assert!(
                 ObjectChange::storage(&sql, "default", "history").is_none(),
                 "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_storage_create_accepts_only_simple_merge_tree_keys() {
+        assert!(
+            ObjectChange::storage(
+                "CREATE TABLE stored (id UInt64, ts DateTime) ENGINE = MergeTree \
+                 PARTITION BY id ORDER BY id PRIMARY KEY id SAMPLE BY id",
+                "default",
+                "history"
+            )
+            .is_some()
+        );
+        assert!(
+            ObjectChange::storage(
+                "CREATE TABLE stored (id UInt64) ENGINE = MergeTree ORDER BY tuple()",
+                "default",
+                "history"
+            )
+            .is_some()
+        );
+        for storage in [
+            "PARTITION BY dictGetUInt64('outside.secret', 'value', 1) ORDER BY id",
+            "ORDER BY toDate(ts)",
+            "ORDER BY id PRIMARY KEY dictGetUInt64('outside.secret', 'value', 1)",
+            "ORDER BY id SAMPLE BY dictGetUInt64('outside.secret', 'value', 1)",
+        ] {
+            let sql = format!(
+                "CREATE TABLE stored (id UInt64, ts DateTime) ENGINE = MergeTree {storage}"
+            );
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_none(),
+                "{storage}"
             );
         }
     }

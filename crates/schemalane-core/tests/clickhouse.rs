@@ -542,6 +542,48 @@ fn clickhouse_generic_create_rejects_table_expressions_before_write() -> Result 
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_merge_tree_keys_reject_executable_expressions() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture.sql(
+        "CREATE TABLE outside.source (id UInt64, value UInt64) \
+         ENGINE = MergeTree ORDER BY id",
+    )?;
+    fixture.sql("INSERT INTO outside.source VALUES (1, 43)")?;
+    fixture.sql(
+        "CREATE DICTIONARY outside.secret (id UInt64, value UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB 'outside' TABLE 'source')) \
+         LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+    )?;
+    fixture.write(
+        "V4__partition_expression.sql",
+        "CREATE TABLE partitioned (id UInt64, value UInt64) ENGINE = MergeTree \
+         PARTITION BY dictGetUInt64('outside.secret', 'value', 1) ORDER BY id;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("generic CREATE accepted an executable PARTITION BY expression");
+    assert_eq!(fixture.sql("EXISTS TABLE partitioned")?, "0");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fixture.write(
+        "V4__partition_expression.sql",
+        "CREATE TABLE partitioned (id UInt64, value UInt64) ENGINE = MergeTree \
+         PARTITION BY id ORDER BY id PRIMARY KEY id SAMPLE BY id;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("EXISTS TABLE partitioned")?, "1");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_table_ttl_expressions_are_rejected_before_execution() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1426,6 +1468,16 @@ fn clickhouse_materialized_destination_rejects_table_ttl() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_materialized_destination_rejects_partition_expression() -> Result {
+    assert_materialized_destination_expression_rejected(
+        "partitioned_dest",
+        "(id UInt64, value UInt64, ts DateTime) ENGINE = MergeTree \
+         PARTITION BY toYYYYMM(ts) ORDER BY id",
+    )
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_stored_column_expressions_are_rejected() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1614,7 +1666,7 @@ fn clickhouse_function_in_and_keyword_alias_sources_are_validated() -> Result {
     fixture.write(
         "V4__function_in.sql",
         "CREATE TABLE in_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
-         INSERT INTO in_dest WITH globalIn(1, outside.secrets) AS x SELECT x;",
+         INSERT INTO in_dest WITH `globalIn`(1, outside.secrets) AS x SELECT x;",
     )?;
     runtime
         .block_on(fixture.migrator()?.up(&cancel))

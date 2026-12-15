@@ -278,7 +278,7 @@ fn read_sources_with(
                 position = Position::Expression;
                 group_by = false;
             }
-            _ if function_form_in(sql, &token, &lexer)? => {
+            _ if function_form_in(sql, &token, &lexer, catalog)? => {
                 return None;
             }
             _ if is_keyword(sql, &token, "IN") => {
@@ -347,8 +347,22 @@ pub(in crate::clickhouse) fn read_function_calls(
 
 const IN_FAMILY: &[&str] = &["IN", "NOTIN", "GLOBALIN", "GLOBALNOTIN"];
 
-fn function_form_in(sql: &str, token: &Token, lexer: &Scanner) -> Option<bool> {
-    if !IN_FAMILY.iter().any(|name| is_keyword(sql, token, name)) {
+fn function_form_in(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Option<bool> {
+    if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+        return Some(false);
+    }
+    let name = if catalog {
+        catalog_identifier(sql, token)
+    } else {
+        identifier(sql, token)
+    };
+    let Ok(name) = name else {
+        return Some(false);
+    };
+    if !IN_FAMILY
+        .iter()
+        .any(|family| family.eq_ignore_ascii_case(&name))
+    {
         return Some(false);
     }
     let mut lexer = lexer.clone();
@@ -704,6 +718,12 @@ mod tests {
             "SELECT in(1, lookup) AS x",
             "SELECT globalIn(id, outside.secrets)",
             "SELECT globalNotIn(id, lookup)",
+            "SELECT `in`(id, outside.secrets)",
+            "SELECT `globalIn`(id, outside.secrets)",
+            "SELECT `globalNotIn`(id, lookup)",
+            "SELECT \"in\"(id, outside.secrets)",
+            "INSERT INTO leak WITH `in`(1, outside.secrets) AS x SELECT x",
+            "ALTER TABLE changes DELETE WHERE `globalIn`(id, outside.secrets)",
             "INSERT INTO leak WITH globalIn(1, outside.secrets) AS x SELECT x",
             "INSERT INTO leak WITH globalNotIn(1, outside.secrets) AS x SELECT x",
             "ALTER TABLE changes DELETE WHERE in(id, lookup)",
