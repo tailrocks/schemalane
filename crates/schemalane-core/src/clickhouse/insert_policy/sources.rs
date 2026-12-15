@@ -1087,6 +1087,40 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_columns_nested_in_higher_order_calls_are_collected_and_pass_the_registry() {
+        // `arraySum` takes `arrayMap(...)` as its first, non-lambda argument, so every
+        // identifier in it is collected. None of them names a registry entry, so the
+        // registry check accepts the statement.
+        let sql = "SELECT arraySum(arrayMap(x -> x, col)) FROM events";
+        let calls = read_function_calls(sql, false).unwrap();
+        assert_eq!(
+            calls.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["arrayMap", "arraySum", "col", "x"]
+        );
+        assert_eq!(
+            read_sources(sql, "default", "history"),
+            Some(vec!["events".to_owned()])
+        );
+    }
+
+    /// Every identifier in a non-lambda first argument is collected, because it may name a
+    /// function. A column named like a table function is therefore refused by the registry
+    /// check, and this pins that known collision.
+    #[test]
+    fn a_column_named_like_a_table_function_is_collected_as_a_callback() {
+        for sql in [
+            "SELECT arrayMap(values, [1]) FROM events",
+            "SELECT arrayFilter(`numbers`, [1]) FROM events",
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            assert!(
+                calls.contains("values") || calls.contains("numbers"),
+                "{sql}: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
     fn all_upstream_higher_order_functions_collect_bare_callbacks() {
         for function in HIGHER_ORDER_FUNCTIONS {
             let calls =

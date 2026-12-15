@@ -4,7 +4,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -474,6 +474,134 @@ fn control_requests_leave_a_busy_work_session_alone() {
     });
 }
 
+fn keepalive_transport(listener: &Listener) -> HttpTransport<'static> {
+    let target = Box::leak(Box::new(
+        ClickHouseTarget::parse(&format!(
+            "clickhouse+https://localhost:{}/events",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap(),
+    ));
+    HttpTransport::new(
+        target,
+        Duration::from_secs(3),
+        Duration::from_secs(1),
+        NonZeroUsize::new(4_096).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_empty_settlement_poll_frees_the_work_session_for_keepalives_again() {
+    run(async {
+        // The cut-off work request and the settlement requests leave control requests
+        // untouched, which is what this script checks for.
+        let listener = Listener::bind().await.lenient();
+        let transport = keepalive_transport(&listener);
+        let server = tokio::spawn(async move {
+            let [work, control] = serve_bootstrap(&listener, 5).await;
+            let (socket, _) = expect_request(&listener, &work, "-w1", b"SELECT 1").await;
+            drop(socket);
+            // Settlement kills the query and polls its processes.
+            let (mut socket, _) = accept(&listener).await;
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert!(body.starts_with(b"KILL QUERY WHERE query_id = 'schemalane-"));
+            send_ok(&mut socket, &parameters["query_id"], "").await;
+            serve_system_policy_probe(&listener, &control, 4, PolicyProbe::Empty).await;
+            let (mut socket, _) = accept(&listener).await;
+            let (headers, body) = read_request(&mut socket).await;
+            let parameters = request_parameters(&headers);
+            assert!(
+                body.starts_with(b"SELECT toString(count()) AS active_work FROM system.processes ")
+            );
+            let empty = r#"{"meta":[{"name":"active_work","type":"String"}],"rows":1,"data":[{"active_work":"0"}]}"#;
+            send_ok(&mut socket, &parameters["query_id"], empty).await;
+            assert_eq!(
+                listener.keepalives(),
+                0,
+                "a keepalive collided with the possibly running work query"
+            );
+            // The poll found no work, so the next control request is touched again.
+            let (mut socket, id) = expect_request(&listener, &control, "-c6", b"SELECT 1").await;
+            send_ok(&mut socket, &id, "").await;
+            let (mut socket, id) = expect_request(&listener, &work, "-k1", KEEPALIVE_SQL).await;
+            send_ok(&mut socket, &id, &grant_response(1)).await;
+        });
+        let mut bound = transport
+            .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+            .await
+            .unwrap();
+        let work = bound.prepare_checked(RequestClass::Work, 1).unwrap();
+        let work_id = work.query_id().to_owned();
+        assert!(work.send("SELECT 1").await.is_err());
+        bound
+            .cancel_and_observe_empty_work(&work_id, 1)
+            .await
+            .unwrap();
+        let control = bound.prepare_checked(RequestClass::Control, 2).unwrap();
+        control.send("SELECT 1").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_keepalive_failure_other_than_session_loss_fails_the_control_request() {
+    for failure in [
+        // The session is locked by a query that still runs.
+        Some(&b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Exception-Code: 373\r\n\r\nA\r\nlocked it!\r\n0\r\n\r\n"[..]),
+        // The connection drops before any response.
+        None,
+    ] {
+        run(async move {
+            let listener = Listener::bind().await;
+            let transport = keepalive_transport(&listener);
+            let server = tokio::spawn(async move {
+                let [_, control] = serve_bootstrap(&listener, 5).await;
+                let (mut socket, id) =
+                    expect_request(&listener, &control, "-c3", b"SELECT 1").await;
+                send_ok(&mut socket, &id, "").await;
+                let work = expect_request_work(&listener).await;
+                let (mut socket, _) = work;
+                if let Some(response) = failure {
+                    socket.write_all(response).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            });
+            let mut bound = transport
+                .bootstrap(ProtocolUuid::parse(EXPECTED_UUID).unwrap())
+                .await
+                .unwrap();
+            let control = bound.prepare_checked(RequestClass::Control, 1).unwrap();
+            let sent = control.send("SELECT 1").await;
+            assert!(
+                matches!(&sent, Err(error) if !matches!(error, TransportError::SessionLost)),
+                "{:?}",
+                sent.map(|_| ())
+            );
+            // Only a lost session ends the run, so the session stays usable.
+            assert!(bound.prepare_checked(RequestClass::Control, 2).is_ok());
+            tokio::time::timeout(Duration::from_secs(4), server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+}
+
+/// Take the keepalive that follows a completed control request, without answering it.
+async fn expect_request_work(listener: &Listener) -> (tokio::net::TcpStream, String) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (headers, body) = read_request(&mut socket).await;
+    let parameters = request_parameters(&headers);
+    assert!(is_keepalive_id(&parameters["query_id"]));
+    assert_eq!(body, KEEPALIVE_SQL);
+    (socket, parameters["query_id"].to_string())
+}
+
 #[test]
 fn https_handshake_failure_never_sends_plaintext_or_retries() {
     run(async {
@@ -582,7 +710,7 @@ enum WorkEnd {
 }
 
 async fn control_recovers_work(end: WorkEnd) {
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -792,24 +920,83 @@ async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str)
 }
 
 /// A scripted server socket. Its script ends with the last request it describes, but
-/// the client still sends a keepalive after a final control request. Dropping the
-/// listener hands it to a task that answers such stragglers until it stays quiet.
+/// the client still sends one keepalive after a final control request, and no script can
+/// describe it without the control call returning first. Dropping the listener hands it
+/// to a task that answers that straggler and anything after it until it stays quiet.
 struct Listener {
     socket: Option<TcpListener>,
-    keepalives: Arc<AtomicUsize>,
+    tracker: Arc<KeepaliveTracker>,
+}
+
+/// What `accept` expects of the keepalives that scripts do not describe: exactly one
+/// follows each completed control request, and none follows anything else.
+#[derive(Default)]
+struct KeepaliveTracker {
+    answered: AtomicUsize,
+    /// A control request has completed and its keepalive has not arrived yet.
+    owed: AtomicBool,
+    /// Control requests may complete without a keepalive: the script fails or cuts off
+    /// requests, or a work request may still hold the work session.
+    lenient: AtomicBool,
+    /// The client only observes, so no keepalive is ever expected.
+    read_only: AtomicBool,
+}
+
+enum Arrival {
+    Keepalive,
+    Request { control: bool },
+}
+
+impl KeepaliveTracker {
+    fn record(&self, arrival: &Arrival) {
+        match arrival {
+            Arrival::Keepalive => {
+                assert!(
+                    !self.read_only.load(Ordering::SeqCst),
+                    "a read-only observation sent a keepalive"
+                );
+                assert!(
+                    self.owed.swap(false, Ordering::SeqCst),
+                    "unexpected keepalive: no completed control request precedes it"
+                );
+                self.answered.fetch_add(1, Ordering::SeqCst);
+            }
+            Arrival::Request { control } => {
+                assert!(
+                    !self.owed.swap(*control, Ordering::SeqCst)
+                        || self.lenient.load(Ordering::SeqCst)
+                        || self.read_only.load(Ordering::SeqCst),
+                    "a completed control request was not followed by a keepalive"
+                );
+            }
+        }
+    }
 }
 
 impl Listener {
     async fn bind() -> Self {
         Self {
             socket: Some(TcpListener::bind("127.0.0.1:0").await.unwrap()),
-            keepalives: Arc::default(),
+            tracker: Arc::default(),
         }
     }
 
     /// The work-session keepalives that `accept` has answered so far.
     fn keepalives(&self) -> usize {
-        self.keepalives.load(Ordering::SeqCst)
+        self.tracker.answered.load(Ordering::SeqCst)
+    }
+
+    /// Control requests may complete without a keepalive in this script, because it fails
+    /// or cuts off requests. A keepalive must still follow a control request.
+    fn lenient(self) -> Self {
+        self.tracker.lenient.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// The client only observes, so any keepalive fails the script.
+    fn read_only(self) -> Self {
+        self.tracker.read_only.store(true, Ordering::SeqCst);
+        self
     }
 }
 
@@ -826,11 +1013,11 @@ impl Drop for Listener {
         if let (Some(listener), Ok(runtime)) =
             (self.socket.take(), tokio::runtime::Handle::try_current())
         {
-            let keepalives = Arc::clone(&self.keepalives);
+            let tracker = Arc::clone(&self.tracker);
             runtime.spawn(async move {
                 while tokio::time::timeout(
                     Duration::from_millis(500),
-                    accept_counting(&listener, &keepalives),
+                    accept_tracked(&listener, &tracker),
                 )
                 .await
                 .is_ok()
@@ -842,28 +1029,33 @@ impl Drop for Listener {
 
 /// Accept the next scripted request. Every completed control request is followed by
 /// a work-session keepalive, so scripts answer those here and describe only the
-/// requests that carry the migration. Tests of the keepalive itself accept raw.
+/// requests that carry the migration. A keepalive anywhere else, or a missing one,
+/// fails the script. Tests of the keepalive itself accept raw.
 async fn accept(listener: &Listener) -> (tokio::net::TcpStream, std::net::SocketAddr) {
-    accept_counting(listener, &listener.keepalives).await
+    accept_tracked(listener, &listener.tracker).await
 }
 
-async fn accept_counting(
+async fn accept_tracked(
     listener: &TcpListener,
-    keepalives: &AtomicUsize,
+    tracker: &KeepaliveTracker,
 ) -> (tokio::net::TcpStream, std::net::SocketAddr) {
     loop {
         let (socket, peer) = listener.accept().await.unwrap();
         // A script's idle-check deadline may cancel this future. Answer in a task
         // of its own so that a keepalive never loses its reply to that cancellation.
-        if let Some(socket) = tokio::spawn(answer_keepalive(socket)).await.unwrap() {
+        let (socket, arrival) = tokio::spawn(answer_keepalive(socket)).await.unwrap();
+        tracker.record(&arrival);
+        if let Some(socket) = socket {
             return (socket, peer);
         }
-        keepalives.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-/// Answer a keepalive and return `None`, or give back any other connection untouched.
-async fn answer_keepalive(mut socket: tokio::net::TcpStream) -> Option<tokio::net::TcpStream> {
+/// Answer a keepalive and return `None` for its socket, or give back any other
+/// connection untouched.
+async fn answer_keepalive(
+    mut socket: tokio::net::TcpStream,
+) -> (Option<tokio::net::TcpStream>, Arrival) {
     let mut head = [0; 2_048];
     let query_id = loop {
         let read = socket.peek(&mut head).await.unwrap();
@@ -875,24 +1067,29 @@ async fn answer_keepalive(mut socket: tokio::net::TcpStream) -> Option<tokio::ne
             break id.to_owned();
         }
         if read == 0 || text.contains("\r\n") {
-            return Some(socket);
+            return (Some(socket), Arrival::Request { control: false });
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     };
     if !is_keepalive_id(&query_id) {
-        return Some(socket);
+        let control = is_sequence_id(&query_id, "-c");
+        return (Some(socket), Arrival::Request { control });
     }
     let (_, sql) = read_request(&mut socket).await;
     assert_eq!(sql, KEEPALIVE_SQL);
     send_ok(&mut socket, &query_id, &grant_response(1)).await;
-    None
+    (None, Arrival::Keepalive)
 }
 
 const KEEPALIVE_SQL: &[u8] = b"SELECT toUInt8(1) AS result FORMAT JSON";
 
 fn is_keepalive_id(query_id: &str) -> bool {
+    is_sequence_id(query_id, "-k")
+}
+
+fn is_sequence_id(query_id: &str, class: &str) -> bool {
     query_id
-        .rsplit_once("-k")
+        .rsplit_once(class)
         .is_some_and(|(_, sequence)| sequence.parse::<u64>().is_ok())
 }
 
@@ -961,7 +1158,7 @@ async fn serve_system_policy_probe(
 async fn control_with_budget(scenario: ControlScenario) {
     use tokio::time::{Instant, sleep};
 
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -1728,7 +1925,7 @@ async fn serve_marker_acquisition(
 async fn marker_acquisition(scenario: AcquisitionScenario) {
     use crate::clickhouse::marker_lock::{AcquireError, acquire_marker};
 
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -1850,7 +2047,7 @@ fn marker_acquisition_settles_the_exact_query_after_timeout_or_cancellation() {
 #[test]
 fn bootstrap_refuses_a_profile_that_forbids_the_nonnullable_default() {
     run(async {
-        let listener = Listener::bind().await;
+        let listener = Listener::bind().await.lenient();
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
             listener.local_addr().unwrap().port()
@@ -1991,7 +2188,7 @@ async fn serve_marker_release(listener: Listener, scenario: MarkerReleaseScenari
 async fn marker_release(scenario: MarkerReleaseScenario) {
     use crate::clickhouse::marker_lock::{ReleaseError, acquire_marker};
 
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -3162,7 +3359,7 @@ async fn serve_history_durability(listener: Listener, probe: HistoryDurabilityPr
 async fn history_durability(probe: HistoryDurabilityProbe) {
     use crate::clickhouse::marker_lock::{HistoryDurabilityError, acquire_marker};
 
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -4044,7 +4241,7 @@ async fn pending_history_insert(probe: PendingInsertProbe) {
         marker_lock::{RecordPendingError, RecordSuccessError, acquire_marker},
     };
 
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port()
@@ -6444,7 +6641,7 @@ async fn storage_up_history_initialization(probe: HistoryInitProbe) {
         HistoryInitializationError, LockedHistoryError, RecordSuccessError, StorageUpError,
         run_storage_up,
     };
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.lenient();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),
@@ -6653,7 +6850,7 @@ async fn storage_read_only(probe: StorageReadOnlyProbe) {
         discovery::{DiscoveredMigration, MigrationSource, MigrationType},
         filename::ParsedVersion,
     };
-    let listener = Listener::bind().await;
+    let listener = Listener::bind().await.read_only();
     let target = ClickHouseTarget::parse(&format!(
         "clickhouse+https://localhost:{}/events",
         listener.local_addr().unwrap().port(),

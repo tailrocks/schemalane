@@ -3040,16 +3040,30 @@ fn clickhouse_higher_order_functions_validate_bare_arguments() -> Result {
             "{expression}"
         );
     }
+    // Every identifier in a non-lambda first argument is collected, so a column named like
+    // a table function is refused, and an ordinary column is accepted.
+    fixture
+        .sql("CREATE TABLE valued (`values` Array(UInt64)) ENGINE = MergeTree ORDER BY tuple()")?;
+    fixture.write(
+        "V4__higher_order.sql",
+        "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
+         INSERT INTO higher_dest SELECT arraySum(arrayMap(x -> x, `values`)) FROM valued;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("a column named like a table function bypassed the registry check");
+    assert_eq!(fixture.sql("EXISTS TABLE higher_dest")?, "0");
     fixture.write(
         "V4__higher_order.sql",
         "CREATE TABLE higher_dest (value UInt64) ENGINE = MergeTree ORDER BY value; \
          INSERT INTO higher_dest SELECT arrayJoin(arrayMap(toUInt64, ['1', '2'])); \
-         INSERT INTO higher_dest SELECT arrayJoin(arrayMap(x -> x + 1, [2, 3]));",
+         INSERT INTO higher_dest SELECT arrayJoin(arrayMap(x -> x + 1, [2, 3])); \
+         INSERT INTO higher_dest SELECT arraySum(arrayMap(x -> x, [id])) FROM events;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(
         fixture.sql("SELECT value FROM higher_dest ORDER BY value")?,
-        "1\n2\n3\n4"
+        "1\n2\n3\n4\n42"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
