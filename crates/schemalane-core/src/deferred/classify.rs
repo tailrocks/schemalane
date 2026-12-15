@@ -1001,7 +1001,7 @@ fn observed<'a>(node: &NodeEnum, pending: &'a [DeferredEntry]) -> Observed<'a> {
         NodeEnum::IndexStmt(index) if plain_index_build(index) => {
             Observed::Only(index_name_hits(index, pending))
         }
-        NodeEnum::CreateFunctionStmt(_) | NodeEnum::ViewStmt(_) if has_typecast(node) => {
+        NodeEnum::CreateFunctionStmt(_) | NodeEnum::ViewStmt(_) if has_executable_input(node) => {
             Observed::All
         }
         NodeEnum::CreateFunctionStmt(function) => match function_body_names(function) {
@@ -1065,11 +1065,27 @@ fn returns_trigger(function: &CreateFunctionStmt) -> bool {
     })
 }
 
-fn has_typecast(node: &NodeEnum) -> bool {
+fn has_executable_input(node: &NodeEnum) -> bool {
+    fn has_literal(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.contains_key("AConst") || map.values().any(has_literal)
+            }
+            serde_json::Value::Array(items) => items.iter().any(has_literal),
+            _ => false,
+        }
+    }
+
     fn walk(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Object(map) => {
-                map.contains_key("TypeCast") || map.values().any(walk)
+                map.contains_key("TypeCast")
+                    || map
+                        .get("FuncCall")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|call| call.get("args"))
+                        .is_some_and(has_literal)
+                    || map.values().any(walk)
             }
             serde_json::Value::Array(items) => items.iter().any(walk),
             _ => false,
@@ -1105,7 +1121,7 @@ fn function_body_names(function: &CreateFunctionStmt) -> Option<Vec<String>> {
             }
             for statement in pg_query::parse(body, 0).ok()?.protobuf.stmts {
                 if let Some(node) = statement.stmt.and_then(|node| node.node) {
-                    if has_typecast(&node) {
+                    if has_executable_input(&node) {
                         return None;
                     }
                     names.extend(idents_in(&node));
@@ -2263,6 +2279,18 @@ mod tests {
             "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql AS $$ SELECT '{1}'::checked_int[] $$",
             "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql RETURN '{1}'::checked_int[]",
             "CREATE FUNCTION checked() RETURNS checked_int[] LANGUAGE sql BEGIN ATOMIC SELECT '{1}'::checked_int[]; END",
+        ] {
+            assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn implicit_function_inputs_flush_pending_work_conservatively() {
+        let pending = vec![pending_entry(DeferredKind::Index, "t", Some("t_idx"))];
+        for sql in [
+            "CREATE VIEW v AS SELECT accept_checked('{1}')",
+            "CREATE FUNCTION checked() RETURNS int LANGUAGE sql RETURN accept_checked('{1}')",
+            "CREATE FUNCTION checked() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT accept_checked('{1}'); END",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
         }
