@@ -283,6 +283,41 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_column_ttl_can_reference_another_live_column() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__ttl_table.sql",
+        "CREATE TABLE ttl_events (ts DateTime, value UInt64) \
+         ENGINE = MergeTree ORDER BY ts;",
+    )?;
+    fixture.write(
+        "V5__ttl_column.sql",
+        "ALTER TABLE ttl_events MODIFY COLUMN value UInt64 TTL ts + INTERVAL 1 DAY;",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 5);
+    let definition = fixture.sql("SHOW CREATE TABLE ttl_events")?;
+    assert!(
+        definition.contains("TTL ts + toIntervalDay(1)"),
+        "{definition}"
+    );
+    fixture.write(
+        "V6__ttl_insert.sql",
+        "INSERT INTO ttl_events SELECT 4102444800, 7;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    assert_eq!(fixture.sql("SELECT value FROM ttl_events")?, "7");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "6"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
     let fixture = Fixture::new()?;
     fixture.write(

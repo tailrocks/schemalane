@@ -70,7 +70,7 @@ pub(super) fn verify_plain_storage(
         let kind = lexemes(column.type_name()).ok()?;
         tail = remainder.strip_prefix(kind.as_slice())?;
         let (clauses, rest) = take_column_clauses(tail)?;
-        if !check_column_clauses(clauses, Some(column.name())) {
+        if !check_column_clauses(clauses, Some(columns)) {
             return None;
         }
         tail = rest;
@@ -296,6 +296,47 @@ fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::{LiveHistoryColumn, ProtocolUuid, proves_plain_insert_layout};
+
+    #[test]
+    fn column_ttl_references_resolve_against_all_live_columns() {
+        let uuid = ProtocolUuid::parse("851b95f7-4867-40fc-8108-f8960f468233").unwrap();
+        let columns: Vec<LiveHistoryColumn> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "ts", "type": "DateTime", "default_type": "", "default_expression": "",
+                "comment": "", "codec_expression": "", "ttl_expression": "",
+            },
+            {
+                "name": "value", "type": "UInt64", "default_type": "", "default_expression": "",
+                "comment": "", "codec_expression": "", "ttl_expression": "ts + INTERVAL 1 DAY",
+            },
+        ]))
+        .unwrap();
+        for definition in [
+            "(ts DateTime, value UInt64 TTL ts + INTERVAL 1 DAY)",
+            "(ts DateTime, value UInt64 TTL toDateTime(ts) + toIntervalDay(1))",
+            "(`ts` DateTime, `value` UInt64 TTL `ts` + INTERVAL 1 DAY)",
+        ] {
+            let sql = format!(
+                "CREATE TABLE `events`.`changes` UUID '851b95f7-4867-40fc-8108-f8960f468233' \
+                 {definition} ENGINE = MergeTree ORDER BY ts"
+            );
+            assert!(
+                proves_plain_insert_layout(&sql, "events", "changes", &uuid, "MergeTree", &columns,),
+                "{definition}"
+            );
+        }
+        let sql = "CREATE TABLE `events`.`changes` UUID '851b95f7-4867-40fc-8108-f8960f468233' \
+             (ts DateTime, value UInt64 TTL missing + INTERVAL 1 DAY) \
+             ENGINE = MergeTree ORDER BY ts";
+        assert!(!proves_plain_insert_layout(
+            sql,
+            "events",
+            "changes",
+            &uuid,
+            "MergeTree",
+            &columns,
+        ));
+    }
 
     #[test]
     fn verifies_exact_identity_and_refuses_stored_write_expressions() {

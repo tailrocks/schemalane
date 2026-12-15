@@ -143,7 +143,10 @@ impl ColumnChange {
     }
 }
 
-pub(super) fn check_column_clauses(tokens: &[Lexeme<'_>], column: Option<&str>) -> bool {
+pub(super) fn check_column_clauses(
+    tokens: &[Lexeme<'_>],
+    columns: Option<&[LiveHistoryColumn]>,
+) -> bool {
     let mut tokens = tokens;
     let mut has_codec = false;
     let mut has_comment = false;
@@ -170,7 +173,11 @@ pub(super) fn check_column_clauses(tokens: &[Lexeme<'_>], column: Option<&str>) 
             let Some(ttl_column) = simple_ttl_column(&tokens[1..end]) else {
                 return false;
             };
-            if column.is_some_and(|name| !identifier_is(ttl_column, name)) {
+            if columns.is_some_and(|columns| {
+                !columns
+                    .iter()
+                    .any(|column| identifier_is(ttl_column, column.name()))
+            }) {
                 return false;
             }
             tokens = &tokens[end..];
