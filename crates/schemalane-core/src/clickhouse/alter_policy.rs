@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
+use super::scanner::TokenKind::{Number, QuotedIdentifier, Symbol, Word};
 use super::{
+    history_definition::{Lexeme, lexemes},
     marker_catalog::backquoted,
     scanner::{ScanError, Scanner, TokenKind},
     sql_name::{LocalTable, TableTargetError, is_keyword, is_symbol, read_local_table},
@@ -91,6 +93,67 @@ pub(super) struct LocalAlter<'sql> {
     pub(super) reads_sources: bool,
 }
 
+pub(super) fn simple_ttl_column<'sql>(tokens: &[Lexeme<'sql>]) -> Option<Lexeme<'sql>> {
+    let (column, tail) = match tokens {
+        [
+            (Word, function),
+            (Symbol, "("),
+            column,
+            (Symbol, ")"),
+            rest @ ..,
+        ] if function.eq_ignore_ascii_case("toDateTime") => (column, rest),
+        [column, rest @ ..] => (column, rest),
+        _ => return None,
+    };
+    if !matches!(column, (Word | QuotedIdentifier, _)) {
+        return None;
+    }
+    let valid_interval = match tail {
+        [
+            (Symbol, "+"),
+            (Word, interval),
+            (Number, number),
+            (Word, unit),
+        ] => {
+            interval.eq_ignore_ascii_case("INTERVAL")
+                && number.parse::<u64>().is_ok()
+                && valid_ttl_unit(unit)
+        }
+        [
+            (Symbol, "+"),
+            (Word, function),
+            (Symbol, "("),
+            (Number, number),
+            (Symbol, ")"),
+        ] => {
+            number.parse::<u64>().is_ok()
+                && function
+                    .strip_prefix("toInterval")
+                    .is_some_and(valid_ttl_unit)
+        }
+        _ => false,
+    };
+    valid_interval.then_some(*column)
+}
+
+fn valid_ttl_unit(unit: &str) -> bool {
+    [
+        "NANOSECOND",
+        "MICROSECOND",
+        "MILLISECOND",
+        "SECOND",
+        "MINUTE",
+        "HOUR",
+        "DAY",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+    ]
+    .iter()
+    .any(|allowed| unit.eq_ignore_ascii_case(allowed))
+}
+
 pub(super) fn check_local_alter<'sql>(
     sql: &'sql str,
     database: &str,
@@ -134,6 +197,11 @@ pub(super) fn check_local_alter<'sql>(
     }
     let action = &sql[start..];
     let modify = is_keyword(sql, &first, "MODIFY");
+    if modify && is_keyword(sql, &second, "TTL") {
+        let expression = &action[second.range.end - start..];
+        simple_ttl_column(&lexemes(expression)?)
+            .ok_or(TableCommentError::Unsupported(second.range.end))?;
+    }
     if (modify || is_keyword(sql, &first, "RESET")) && is_keyword(sql, &second, "SETTING") {
         check_setting_list(sql, &mut lexer, modify)?;
         return Ok(LocalAlter {
@@ -255,6 +323,29 @@ mod tests {
             "ALTER TABLE changes ADD COLUMN x UInt64 MATERIALIZED 0",
             "ALTER TABLE changes ADD COLUMN x UInt64 ALIAS 0",
             "ALTER TABLE changes ADD COLUMN x UInt64 EPHEMERAL 0",
+        ] {
+            assert!(
+                check_local_alter(sql, "events", "history").is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_ttl_uses_the_persisted_closed_grammar() {
+        for sql in [
+            "ALTER TABLE changes MODIFY TTL ts + INTERVAL 1 DAY",
+            "ALTER TABLE changes MODIFY TTL toDateTime(ts) + interval 100 year",
+            "ALTER TABLE changes MODIFY TTL toDateTime(ts) + toIntervalYear(100)",
+        ] {
+            assert!(check_local_alter(sql, "events", "history").is_ok(), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE changes MODIFY TTL toDate(ts) + INTERVAL 1 DAY",
+            "ALTER TABLE changes MODIFY TTL ts + toIntervalFortnight(1)",
+            "ALTER TABLE changes MODIFY TTL now() + INTERVAL 1 DAY",
+            "ALTER TABLE changes MODIFY TTL ts + INTERVAL 1 DAY DELETE",
+            "ALTER TABLE changes MODIFY TTL ts + INTERVAL 1 DAY, ts + INTERVAL 2 DAY",
         ] {
             assert!(
                 check_local_alter(sql, "events", "history").is_err(),

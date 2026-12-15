@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use super::{
+    alter_policy::simple_ttl_column,
     bootstrap::ProtocolUuid,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
@@ -117,6 +118,7 @@ pub(super) fn verify_plain_storage(
                 }
                 _ => return None,
             };
+            let remaining = check_storage_ttl(remaining, columns)?;
             check_storage_settings(remaining)?;
             Some(key)
         }
@@ -220,6 +222,27 @@ fn check_projection_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
     (depth == 0).then_some(())
 }
 
+fn check_storage_ttl<'a, 'sql>(
+    tokens: &'a [Lexeme<'sql>],
+    columns: &[LiveHistoryColumn],
+) -> Option<&'a [Lexeme<'sql>]> {
+    let Some(tokens) = tokens.strip_prefix(&[(Word, "TTL")]) else {
+        return Some(tokens);
+    };
+    let end = tokens
+        .iter()
+        .position(|(kind, text)| *kind == Word && *text == "SETTINGS")
+        .unwrap_or(tokens.len());
+    let column = simple_ttl_column(&tokens[..end])?;
+    if !columns
+        .iter()
+        .any(|candidate| identifier_is(column, candidate.name()))
+    {
+        return None;
+    }
+    Some(&tokens[end..])
+}
+
 fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
     if tokens.is_empty() {
         return Some(());
@@ -285,12 +308,21 @@ mod tests {
         assert!(prove(
             "(value Int32, INDEX value_idx value TYPE bloom_filter(0.01) GRANULARITY 1, PROJECTION extra (SELECT value ORDER BY value)) ENGINE = MergeTree ORDER BY value"
         ));
+        assert!(prove(
+            "(value Int32) ENGINE = MergeTree ORDER BY value TTL value + INTERVAL 1 DAY"
+        ));
+        assert!(prove(
+            "(value Int32 COMMENT 'identifier', INDEX value_idx value TYPE minmax GRANULARITY 1, PROJECTION extra (SELECT value)) ENGINE = MergeTree ORDER BY value TTL toDateTime(value) + toIntervalYear(100) SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
+        ));
         for unsupported in [
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",
             "(value Int32) ENGINE = MergeTree PARTITION BY value ORDER BY value",
             "(value Int32) ENGINE = MergeTree ORDER BY abs(value)",
             "(value Int32) ENGINE = MergeTree ORDER BY missing",
             "(value Int32) ENGINE = MergeTree ORDER BY value TTL date + INTERVAL 1 DAY",
+            "(value Int32) ENGINE = MergeTree ORDER BY value TTL toDate(value) + INTERVAL 1 DAY",
+            "(value Int32) ENGINE = MergeTree ORDER BY value TTL value + INTERVAL 1 DAY DELETE",
+            "(value Int32) ENGINE = MergeTree ORDER BY value TTL value + INTERVAL 1 DAY, value + INTERVAL 2 DAY",
             "(value Int32 DEFAULT 1) ENGINE = MergeTree ORDER BY value",
             "(value Int64) ENGINE = MergeTree ORDER BY value",
         ] {
