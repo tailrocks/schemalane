@@ -48,6 +48,99 @@ fn dictionary_credentials_match(
 }
 
 impl HeldMarker<'_> {
+    async fn preflight_select_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
+        let database = self.bound.database().to_owned();
+        let table = if let Some((source_database, table)) = name.split_once('.') {
+            if source_database != database {
+                return Err(unsupported());
+            }
+            table
+        } else {
+            name
+        };
+        self.check_grant(&format!(
+            "CHECK GRANT SELECT ON {}.{}",
+            backquoted(&database),
+            backquoted(table)
+        ))
+        .await
+    }
+
+    pub(in crate::clickhouse::marker_lock) async fn preflight_read_grants(
+        &mut self,
+        sql: &str,
+        history: &str,
+    ) -> Result<(), SchemalaneError> {
+        let database = self.bound.database().to_owned();
+        if let Some(source) = read_dictionary_source(sql, &database, history) {
+            return self.preflight_select_grant(&source.table).await;
+        }
+        let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
+        let mut dictionary_work = read_dictionary_functions(sql).ok_or_else(unsupported)?;
+        let mut join_work = read_join_functions(sql).ok_or_else(unsupported)?;
+        if work.is_empty() && dictionary_work.is_empty() && join_work.is_empty() {
+            return Ok(());
+        }
+        let mut catalog = BTreeMap::new();
+        for object in self.fresh_catalog().await? {
+            if object.database == database && catalog.insert(object.name.clone(), object).is_some()
+            {
+                return Err(unsupported());
+            }
+        }
+        let sources =
+            |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
+        let mut visited = BTreeSet::new();
+        while let Some(name) = work.pop() {
+            self.preflight_select_grant(&name).await?;
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let Some(object) = catalog.get(&name) else {
+                continue;
+            };
+            match object.engine.as_str() {
+                "View" | "MaterializedView" => {
+                    work.extend(sources(&object.definition)?);
+                    dictionary_work.extend(
+                        read_catalog_dictionary_functions(&object.definition)
+                            .ok_or_else(unsupported)?,
+                    );
+                    join_work.extend(
+                        read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
+                    );
+                }
+                engine if is_local_storage_engine(engine) || engine == "Join" => {}
+                _ => return Err(unsupported()),
+            }
+        }
+        let mut dictionaries = BTreeSet::new();
+        while let Some(name) = dictionary_work.pop() {
+            self.preflight_select_grant(&name).await?;
+            if !dictionaries.insert(name.clone()) {
+                continue;
+            }
+            let table = name
+                .split_once('.')
+                .map_or(name.as_str(), |(_, table)| table);
+            let Some(object) = catalog.get(table) else {
+                continue;
+            };
+            if object.engine != "Dictionary" {
+                return Err(unsupported());
+            }
+            let source = read_catalog_dictionary_source(&object.definition, &database, history)
+                .ok_or_else(unsupported)?;
+            self.preflight_select_grant(&source.table).await?;
+        }
+        let mut joins = BTreeSet::new();
+        while let Some(name) = join_work.pop() {
+            self.preflight_select_grant(&name).await?;
+            joins.insert(name);
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_read_sources(
         &mut self,
         sql: &str,

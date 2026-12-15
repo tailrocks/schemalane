@@ -26,14 +26,18 @@ fn read_dictionary_functions_with(sql: &str, catalog: bool) -> Option<Vec<String
         let Ok(function) = function else {
             continue;
         };
+        let mut lookahead = lexer.clone();
+        if !lookahead
+            .next_token()
+            .ok()?
+            .is_some_and(|token| is_symbol(sql, &token, "("))
+        {
+            continue;
+        }
         if !is_dictionary_function(&function) {
             if function.starts_with("dictGet") {
                 return None;
             }
-            continue;
-        }
-        let mut lookahead = lexer.clone();
-        if !is_symbol(sql, &next(&mut lookahead)?, "(") {
             continue;
         }
         lexer = lookahead;
@@ -153,13 +157,16 @@ fn read_clickhouse_source(
             if value.kind != TokenKind::StringLiteral {
                 return None;
             }
-            let value = read_argument(sql, &value, catalog)?;
             if is_keyword(sql, &argument, "USER") {
+                let value = read_argument(sql, &value, catalog)?;
                 if user.replace(value).is_some() {
                     return None;
                 }
-            } else if password.replace(value).is_some() {
-                return None;
+            } else {
+                let value = read_argument_impl(sql, &value, catalog, true)?;
+                if password.replace(value).is_some() {
+                    return None;
+                }
             }
             continue;
         }
@@ -191,6 +198,15 @@ pub(in crate::clickhouse) fn read_argument(
     token: &Token,
     catalog: bool,
 ) -> Option<String> {
+    read_argument_impl(sql, token, catalog, false)
+}
+
+fn read_argument_impl(
+    sql: &str,
+    token: &Token,
+    catalog: bool,
+    allow_empty: bool,
+) -> Option<String> {
     match token.kind {
         TokenKind::Word | TokenKind::QuotedIdentifier => {
             let decoded = if catalog {
@@ -203,7 +219,7 @@ pub(in crate::clickhouse) fn read_argument(
         TokenKind::StringLiteral => {
             let raw = &sql[token.range.clone()];
             let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
-            if inner.is_empty()
+            if (!allow_empty && inner.is_empty())
                 || inner.chars().any(char::is_control)
                 || (!catalog && inner.contains('\\'))
             {
@@ -224,7 +240,7 @@ pub(in crate::clickhouse) fn read_argument(
                     decoded.push(character);
                 }
             }
-            (!decoded.is_empty()).then_some(decoded)
+            (allow_empty || !decoded.is_empty()).then_some(decoded)
         }
         _ => None,
     }
@@ -236,7 +252,7 @@ fn next(lexer: &mut Scanner<'_>) -> Option<Token> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_dictionary_functions;
+    use super::{read_dictionary_functions, read_dictionary_source};
 
     #[test]
     fn resolves_only_builtin_dictionary_function_calls() {
@@ -269,6 +285,13 @@ mod tests {
             Some(Vec::new())
         );
         for sql in [
+            "SELECT dictGetVersion FROM events",
+            "SELECT value AS dictGetVersion FROM events",
+            "SELECT dictGetVersion",
+        ] {
+            assert_eq!(read_dictionary_functions(sql), Some(Vec::new()), "{sql}");
+        }
+        for sql in [
             "SELECT dictGetUInt128('outside.secret', 'value', 1)",
             "SELECT dictGetCustom('user_function', 'value', id)",
             "SELECT `dictGetCustom`('user_function', 'value', id)",
@@ -279,5 +302,27 @@ mod tests {
             read_dictionary_functions("SELECT dictGetUInt64('safe_dictionary', 'value', 1)"),
             Some(vec!["safe_dictionary".to_owned()])
         );
+    }
+
+    #[test]
+    fn dictionary_passwords_may_be_empty_but_names_may_not() {
+        let source = |arguments: &str| {
+            let sql = format!(
+                "CREATE DICTIONARY d (id UInt64) PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE({arguments})) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())"
+            );
+            read_dictionary_source(&sql, "default", "history")
+        };
+        let parsed = source("DB 'default' TABLE 'events' USER 'migration' PASSWORD ''")
+            .expect("empty dictionary password");
+        assert_eq!(parsed.user.as_deref(), Some("migration"));
+        assert_eq!(parsed.password.as_deref(), Some(""));
+        for arguments in [
+            "DB '' TABLE 'events'",
+            "DB 'default' TABLE ''",
+            "DB 'default' TABLE 'events' USER '' PASSWORD ''",
+        ] {
+            assert!(source(arguments).is_none(), "{arguments}");
+        }
     }
 }

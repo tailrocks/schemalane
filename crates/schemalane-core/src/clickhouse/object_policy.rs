@@ -468,6 +468,13 @@ impl ObjectChange {
                     return None;
                 }
                 engine = Some(local_engine(&sql[next.range])?);
+                let mut lookahead = lexer.clone();
+                if is_symbol(sql, &lookahead.next_token().ok()??, "(") {
+                    lexer = lookahead;
+                    if !is_symbol(sql, &lexer.next_token().ok()??, ")") {
+                        return None;
+                    }
+                }
             } else if is_keyword(sql, &token, "SETTINGS") {
                 if depth != 0 || !engine?.ends_with("MergeTree") {
                     return None;
@@ -656,6 +663,30 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn generic_storage_create_rejects_deprecated_engine_arguments() {
+        assert!(
+            ObjectChange::storage(
+                "CREATE TABLE stored (id UInt64, ts DateTime) ENGINE = MergeTree() ORDER BY id",
+                "default",
+                "history"
+            )
+            .is_some()
+        );
+        for arguments in [
+            "toDate(ts), id, 8192",
+            "toDate(ts), 1, dictGetUInt64('outside.secret', 'value', 1), 8192",
+        ] {
+            let sql = format!(
+                "CREATE TABLE stored (id UInt64, ts DateTime) ENGINE = MergeTree({arguments})"
+            );
+            assert!(
+                ObjectChange::storage(&sql, "default", "history").is_none(),
+                "{arguments}"
+            );
+        }
     }
 
     #[test]

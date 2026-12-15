@@ -5,6 +5,7 @@ use super::{
     create_policy::read_column_type,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     insert_policy::read_function_calls,
+    literal_insert_layout::{check_index_declaration, check_projection_declaration},
     marker_catalog::backquoted,
     object_policy::{read_dictionary_functions, read_join_functions},
     scanner::{ScanError, Scanner, Token, TokenKind},
@@ -386,6 +387,19 @@ pub(super) fn check_local_alter<'sql>(
         None
     };
     let action = &sql[start..];
+    if is_keyword(sql, &first, "ADD")
+        && (is_keyword(sql, &second, "INDEX") || is_keyword(sql, &second, "PROJECTION"))
+    {
+        let declaration = lexemes(action)?;
+        let valid = if is_keyword(sql, &second, "INDEX") {
+            check_index_declaration(&declaration[1..])
+        } else {
+            check_projection_declaration(&declaration[1..])
+        };
+        if valid.is_none() {
+            return Err(TableCommentError::Unsupported(second.range.end));
+        }
+    }
     let has_scalar_reads = !read_function_calls(action, false)
         .ok_or(TableCommentError::Unsupported(start))?
         .is_empty()
@@ -622,6 +636,27 @@ mod tests {
             "ALTER TABLE changes MODIFY TTL now() + INTERVAL 1 DAY",
             "ALTER TABLE changes MODIFY TTL ts + INTERVAL 1 DAY DELETE",
             "ALTER TABLE changes MODIFY TTL ts + INTERVAL 1 DAY, ts + INTERVAL 2 DAY",
+        ] {
+            assert!(
+                check_local_alter(sql, "events", "history").is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn added_declarations_use_the_persisted_closed_grammar() {
+        for sql in [
+            "ALTER TABLE changes ADD PROJECTION ids (SELECT id ORDER BY id)",
+            "ALTER TABLE changes ADD INDEX id_index id TYPE minmax GRANULARITY 1",
+            "ALTER TABLE changes MATERIALIZE PROJECTION ids",
+        ] {
+            assert!(check_local_alter(sql, "events", "history").is_ok(), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE changes ADD PROJECTION computed (SELECT id + 1)",
+            "ALTER TABLE changes ADD PROJECTION outside (SELECT dictGetUInt64('outside.secret', 'value', 1))",
+            "ALTER TABLE changes ADD INDEX computed id + 1 TYPE minmax GRANULARITY 1",
         ] {
             assert!(
                 check_local_alter(sql, "events", "history").is_err(),

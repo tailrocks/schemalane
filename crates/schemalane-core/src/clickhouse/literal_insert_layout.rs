@@ -105,6 +105,8 @@ pub(super) fn verify_plain_storage(
             storage.is_empty().then_some(PlainStorageOrder::NoOrder)
         }
         "MergeTree" => {
+            let storage = take_optional_simple_key(storage, "PARTITION", "BY", columns)?;
+            let storage = take_optional_simple_key(storage, "PRIMARY", "KEY", columns)?;
             let [(Word, "ORDER"), (Word, "BY"), order @ ..] = storage else {
                 return None;
             };
@@ -120,12 +122,33 @@ pub(super) fn verify_plain_storage(
                 }
                 _ => return None,
             };
+            let remaining = take_optional_simple_key(remaining, "PRIMARY", "KEY", columns)?;
+            let remaining = take_optional_simple_key(remaining, "SAMPLE", "BY", columns)?;
             let remaining = check_storage_ttl(remaining, columns)?;
             check_storage_settings(remaining)?;
             Some(key)
         }
         _ => None,
     }
+}
+
+fn take_optional_simple_key<'a, 'sql>(
+    tokens: &'a [Lexeme<'sql>],
+    clause: &str,
+    separator: &str,
+    columns: &[LiveHistoryColumn],
+) -> Option<&'a [Lexeme<'sql>]> {
+    if tokens.first() != Some(&(Word, clause)) {
+        return Some(tokens);
+    }
+    if tokens.get(1) != Some(&(Word, separator)) {
+        return None;
+    }
+    let key = tokens.get(2)?;
+    columns
+        .iter()
+        .any(|column| identifier_is(*key, column.name()))
+        .then_some(&tokens[3..])
 }
 
 fn take_column_clauses<'a, 'sql>(
@@ -180,7 +203,7 @@ fn take_table_declaration<'a, 'sql>(
     None
 }
 
-fn check_index_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
+pub(super) fn check_index_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
     if !matches!(declaration.get(1), Some((Word | QuotedIdentifier, _))) {
         return None;
     }
@@ -191,8 +214,17 @@ fn check_index_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
         match (*token, *text) {
             (Symbol, "(" | "[") => depth += 1,
             (Symbol, ")" | "]") => depth = depth.checked_sub(1)?,
-            (Word, "TYPE") if depth == 0 && granularity.is_none() => kind = Some(index),
-            (Word, "GRANULARITY") if depth == 0 && kind.is_some() && granularity.is_none() => {
+            (Word, text)
+                if depth == 0 && granularity.is_none() && text.eq_ignore_ascii_case("TYPE") =>
+            {
+                kind = Some(index);
+            }
+            (Word, text)
+                if depth == 0
+                    && kind.is_some()
+                    && granularity.is_none()
+                    && text.eq_ignore_ascii_case("GRANULARITY") =>
+            {
                 granularity = Some(index);
             }
             _ => {}
@@ -222,11 +254,11 @@ fn check_index_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
     (arguments == 0).then_some(())
 }
 
-fn check_projection_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
+pub(super) fn check_projection_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
     if declaration.len() < 6
         || !matches!(declaration.get(1), Some((Word | QuotedIdentifier, _)))
         || declaration.get(2) != Some(&(Symbol, "("))
-        || declaration.get(3) != Some(&(Word, "SELECT"))
+        || !matches!(declaration.get(3), Some((Word, text)) if text.eq_ignore_ascii_case("SELECT"))
         || declaration.last() != Some(&(Symbol, ")"))
     {
         return None;
@@ -246,10 +278,10 @@ fn check_projection_declaration(declaration: &[Lexeme<'_>]) -> Option<()> {
     if let Some((index, _)) = body
         .iter()
         .enumerate()
-        .find(|(_, (kind, text))| *kind == Word && *text == "ORDER")
+        .find(|(_, (kind, text))| *kind == Word && text.eq_ignore_ascii_case("ORDER"))
     {
         if index + 3 != body.len()
-            || body[index + 1].1 != "BY"
+            || !body[index + 1].1.eq_ignore_ascii_case("BY")
             || !matches!(body[index + 2].0, Word | QuotedIdentifier)
         {
             return None;
@@ -389,6 +421,9 @@ mod tests {
             "(value Int32) ENGINE = MergeTree ORDER BY value SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
         ));
         assert!(prove(
+            "(value Int32) ENGINE = MergeTree PARTITION BY value PRIMARY KEY value ORDER BY value SAMPLE BY value"
+        ));
+        assert!(prove(
             "(value Int32 COMMENT 'identifier') ENGINE = MergeTree ORDER BY value"
         ));
         assert!(prove(
@@ -407,7 +442,6 @@ mod tests {
             "(value Int32, INDEX secret_index dictGetUInt64('outside.secret', 'value', 1) TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY value",
             "(value Int32, PROJECTION secret_projection (SELECT dictGetUInt64('outside.secret', 'value', 1) AS value)) ENGINE = MergeTree ORDER BY value",
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",
-            "(value Int32) ENGINE = MergeTree PARTITION BY value ORDER BY value",
             "(value Int32) ENGINE = MergeTree ORDER BY abs(value)",
             "(value Int32) ENGINE = MergeTree ORDER BY missing",
             "(value Int32) ENGINE = MergeTree ORDER BY value TTL date + INTERVAL 1 DAY",

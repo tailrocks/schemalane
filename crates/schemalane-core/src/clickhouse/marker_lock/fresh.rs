@@ -11,7 +11,8 @@ use crate::{
         ClickHouseMigrator,
         execution_policy::{OperationShape, parse_known_write_shapes},
         failed,
-        object_policy::{ObjectChange, read_view_destination},
+        insert_policy::InsertSource,
+        object_policy::{ObjectChange, ObjectKind, read_view_destination},
         reconciliation::{SelectedFile, local_sql_files, select_pending_files},
         rename_policy::MoveOperation,
         scanner::{Scanner, TokenKind},
@@ -322,6 +323,12 @@ impl HeldMarker<'_> {
                             )
                             .await
                             .map_err(failed)?;
+                        if insert.data == InsertSource::Select {
+                            let sql = insert
+                                .select_sql(config.target.database())
+                                .map_err(failed)?;
+                            self.preflight_read_grants(&sql, &config.history).await?;
+                        }
                     }
                     OperationShape::Alter(alter) => {
                         self.bound
@@ -332,6 +339,15 @@ impl HeldMarker<'_> {
                             )
                             .await
                             .map_err(failed)?;
+                        if alter.reads_sources {
+                            let sql = format!(
+                                "ALTER TABLE {}.{} {}",
+                                backquoted(config.target.database()),
+                                backquoted(&alter.table),
+                                alter.action
+                            );
+                            self.preflight_read_grants(&sql, &config.history).await?;
+                        }
                     }
                     OperationShape::Comment(comment) => {
                         self.bound
@@ -372,6 +388,17 @@ impl HeldMarker<'_> {
                     }
                     OperationShape::Object(change) => {
                         self.preflight_object_grant(&change).await?;
+                        if change.create
+                            && matches!(
+                                change.kind,
+                                ObjectKind::View
+                                    | ObjectKind::MaterializedView
+                                    | ObjectKind::Dictionary
+                            )
+                        {
+                            self.preflight_read_grants(&change.sql, &config.history)
+                                .await?;
+                        }
                     }
                     OperationShape::Drop(syntax)
                         if matches!(

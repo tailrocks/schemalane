@@ -442,7 +442,11 @@ pub(in crate::clickhouse) fn read_function_calls(
             identifier(sql, &token).ok()?
         }
         .into_owned();
-        if let Some(argument) = read_bare_function_argument(sql, &lookahead, catalog) {
+        if HIGHER_ORDER_FUNCTIONS
+            .iter()
+            .any(|function| name.eq_ignore_ascii_case(function))
+            && let Some(argument) = read_bare_function_argument(sql, &lookahead, catalog)
+        {
             names.insert(argument);
         }
         names.insert(name);
@@ -472,6 +476,91 @@ fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Opti
     };
     Some(name.into_owned())
 }
+
+const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
+    "arrayAll",
+    "arrayAggregate",
+    "arrayAvg",
+    "arrayCount",
+    "arrayCumSum",
+    "arrayCumSumNonNegative",
+    "arrayDifference",
+    "arrayExists",
+    "arrayFill",
+    "arrayFilter",
+    "arrayFirst",
+    "arrayFirstIndex",
+    "arrayFirstIndexOrNull",
+    "arrayFirstOrNull",
+    "arrayFold",
+    "arrayLast",
+    "arrayLastIndex",
+    "arrayLastIndexOrNull",
+    "arrayLastOrNull",
+    "arrayMap",
+    "arrayMax",
+    "arrayMin",
+    "arrayProduct",
+    "arrayReduce",
+    "arrayReduceInRanges",
+    "arrayReverseFill",
+    "arrayReverseSort",
+    "arrayReverseSplit",
+    "arraySort",
+    "arraySplit",
+    "arraySum",
+    "mapAll",
+    "mapApply",
+    "mapArgMax",
+    "mapArgMin",
+    "mapAvg",
+    "mapExists",
+    "mapFilter",
+    "mapMap",
+    "mapMax",
+    "mapMin",
+    "mapSum",
+];
+
+const TABLE_FUNCTIONS: &[&str] = &[
+    "azureBlobStorage",
+    "cluster",
+    "clusterAllReplicas",
+    "cosn",
+    "deltaLake",
+    "dictionary",
+    "file",
+    "fuzzJSON",
+    "gcs",
+    "generateRandom",
+    "hdfs",
+    "hudi",
+    "iceberg",
+    "input",
+    "jdbc",
+    "join",
+    "kafka",
+    "merge",
+    "mongodb",
+    "mysql",
+    "nats",
+    "numbers",
+    "numbers_mt",
+    "odbc",
+    "oss",
+    "postgresql",
+    "rabbitmq",
+    "redis",
+    "remote",
+    "remoteSecure",
+    "s3",
+    "s3Cluster",
+    "sqlite",
+    "url",
+    "values",
+    "zeros",
+    "zeros_mt",
+];
 
 const IN_FAMILY: &[&str] = &[
     "IN",
@@ -556,6 +645,19 @@ fn bare_in_operand(sql: &str, lexer: &mut Scanner, catalog: bool) -> Option<(boo
         };
     }
     let mut next = lexer.next_token().ok()??;
+    if bare && is_symbol(sql, &next, "(") {
+        let name = if catalog {
+            catalog_identifier(sql, &candidate).ok()?
+        } else {
+            identifier(sql, &candidate).ok()?
+        };
+        if TABLE_FUNCTIONS
+            .iter()
+            .any(|function| name.eq_ignore_ascii_case(function))
+        {
+            return None;
+        }
+    }
     while is_symbol(sql, &next, ".") {
         let name = lexer.next_token().ok()??;
         if !matches!(name.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
@@ -600,7 +702,7 @@ fn from_starts_subquery(sql: &str, lexer: &Scanner) -> Option<bool> {
         if is_symbol(sql, &token, "(") || is_symbol(sql, &token, "[") {
             depth += 1;
         } else if is_symbol(sql, &token, ")") || is_symbol(sql, &token, "]") {
-            if depth == 0 {
+            if depth == 1 {
                 return Some(false);
             }
             depth -= 1;
@@ -780,6 +882,9 @@ mod tests {
         assert!(calls.contains("arraySplit"), "{calls:?}");
         assert!(calls.contains("arrayReverseSplit"), "{calls:?}");
         assert!(!calls.contains("x"), "{calls:?}");
+        let calls = read_function_calls("SELECT if(flag, 1, 0)", false).unwrap();
+        assert!(calls.contains("if"), "{calls:?}");
+        assert!(!calls.contains("flag"), "{calls:?}");
     }
 
     #[test]
@@ -963,6 +1068,26 @@ mod tests {
     }
 
     #[test]
+    fn expression_from_lookahead_stops_at_the_enclosing_close() {
+        assert_eq!(
+            read_sources(
+                "SELECT EXTRACT(YEAR FROM ts) FROM src UNION ALL SELECT 1",
+                "default",
+                "history"
+            ),
+            Some(vec!["src".to_owned()])
+        );
+        assert_eq!(
+            read_sources(
+                "SELECT substring('abcd' FROM 2), (SELECT 1)",
+                "default",
+                "history"
+            ),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
     fn group_by_with_modifiers_are_not_cte_definitions() {
         for modifier in ["ROLLUP", "CUBE", "TOTALS"] {
             let sql = format!("INSERT INTO dest SELECT sum(x) FROM src GROUP BY x WITH {modifier}");
@@ -1063,6 +1188,7 @@ mod tests {
             "INSERT INTO leak WITH globalIn(1, outside.secrets) AS x SELECT x",
             "INSERT INTO leak WITH globalNotIn(1, outside.secrets) AS x SELECT x",
             "ALTER TABLE changes DELETE WHERE in(id, lookup)",
+            "SELECT in(id, merge('outside', '^secrets$')) FROM candidates",
         ] {
             assert_eq!(read_sources(sql, "default", "history"), None, "{sql}");
         }
@@ -1099,6 +1225,14 @@ mod tests {
                 "{sql}"
             );
         }
+        assert_eq!(
+            read_sources(
+                "SELECT in(id, toUInt64(1)) FROM candidates",
+                "default",
+                "history"
+            ),
+            Some(vec!["candidates".to_owned()])
+        );
     }
 
     #[test]

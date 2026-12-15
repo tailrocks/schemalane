@@ -184,6 +184,7 @@ impl<'target> BoundTransport<'target> {
                 privilege,
                 StoragePrivilege::Insert
                     | StoragePrivilege::CreateTable
+                    | StoragePrivilege::Alter
                     | StoragePrivilege::AlterComment
                     | StoragePrivilege::RenameSource
             )

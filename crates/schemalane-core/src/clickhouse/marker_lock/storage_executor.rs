@@ -66,6 +66,16 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
             match shape.operation {
+                OperationShape::Object(change) => {
+                    if !static_object_is_planned(&change, &projected) {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    }
+                    if change.create {
+                        projected.create_object(&change, file_index, ordinal);
+                    } else {
+                        projected.drop_table(Cow::Owned(change.name));
+                    }
+                }
                 OperationShape::Insert(insert) if insert.data == InsertSource::Values => {
                     let insert = insert
                         .into_literal_values()
@@ -106,17 +116,42 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                     }
                 }
                 OperationShape::Create(create) => {
-                    if matches!(
+                    let repeated = matches!(
                         projected.get(create.table.as_ref()),
                         Some(ProjectedName::Created { .. })
-                    ) || projected.changed.contains(create.table.as_ref())
-                    {
+                    ) || projected.changed.contains(create.table.as_ref());
+                    if repeated {
+                        if !create.if_not_exists
+                            || !projected.guarded_table_matches(&create, file_index)
+                        {
+                            return Err(StorageWriteError::Unsupported(shape.ordinal));
+                        }
+                    } else {
+                        projected.create_table(&create, statement_index, file_index, ordinal);
+                    }
+                }
+                OperationShape::Drop(syntax)
+                    if matches!(
+                        syntax.operation,
+                        DropOperation::View | DropOperation::Dictionary
+                    ) =>
+                {
+                    let change = ObjectChange::drop_object(&syntax, database)
+                        .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
+                    if !static_object_is_planned(&change, &projected) {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
-                    projected.create_table(&create, statement_index, file_index, ordinal);
+                    projected.drop_table(Cow::Owned(change.name));
                 }
                 OperationShape::Drop(syntax) if syntax.operation == DropOperation::Table => {
                     for name in syntax.targets {
+                        if matches!(
+                            projected.get(name.as_ref()),
+                            Some(ProjectedName::Created { kind, .. })
+                                if matches!(kind, ObjectKind::Dictionary)
+                        ) {
+                            return Err(StorageWriteError::Unsupported(shape.ordinal));
+                        }
                         projected.drop_table(name);
                     }
                 }
@@ -148,6 +183,24 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
         }
     }
     Ok(())
+}
+
+fn static_object_is_planned(change: &ObjectChange, projected: &Projection<'_>) -> bool {
+    if change.create {
+        return !matches!(
+            projected.get(change.name.as_str()),
+            Some(ProjectedName::Created { .. })
+        ) && !projected.changed.contains(change.name.as_str());
+    }
+    match projected.get(change.name.as_str()) {
+        Some(ProjectedName::Vacant) => change.guarded,
+        Some(ProjectedName::Created { kind, .. }) => {
+            (change.kind == ObjectKind::Dictionary && *kind == ObjectKind::Dictionary)
+                || (change.kind == ObjectKind::View
+                    && matches!(kind, ObjectKind::View | ObjectKind::MaterializedView))
+        }
+        None => true,
+    }
 }
 
 fn static_targets_are_planned(
@@ -376,6 +429,7 @@ enum ProjectedName {
     Created {
         index: usize,
         file: usize,
+        kind: ObjectKind,
         ordinal: u32,
     },
 }
@@ -405,9 +459,38 @@ impl<'sql> Projection<'sql> {
             ProjectedName::Created {
                 index,
                 file,
+                kind: ObjectKind::Table("MergeTree"),
                 ordinal,
             },
         );
+    }
+
+    fn create_object(&mut self, change: &ObjectChange, file: usize, ordinal: u32) {
+        self.insert(
+            Cow::Owned(change.name.clone()),
+            ProjectedName::Created {
+                index: 0,
+                file,
+                kind: change.kind,
+                ordinal,
+            },
+        );
+    }
+
+    fn guarded_table_matches(&self, create: &PlainCreate<'sql>, file: usize) -> bool {
+        let name = create.table.as_ref();
+        matches!(
+            self.get(name),
+            Some(ProjectedName::Created {
+                file: created,
+                kind: ObjectKind::Table(_),
+                ..
+            }) if *created != file
+        ) && self
+            .columns
+            .get(name)
+            .is_some_and(|columns| columns_match(columns, &create.live_columns()))
+            && self.orders.get(name) == Some(&create.storage_order())
     }
 
     fn change_columns(&mut self, table: &str, change: &ColumnChange) -> bool {
@@ -1906,7 +1989,8 @@ mod projection_tests {
     };
     use crate::clickhouse::{
         bootstrap::ProtocolUuid, history_definition::LiveHistoryColumn,
-        literal_insert_layout::PlainStorageOrder, transport::StoragePrivilege,
+        literal_insert_layout::PlainStorageOrder, object_policy::ObjectKind,
+        transport::StoragePrivilege,
     };
 
     #[test]
@@ -1932,6 +2016,7 @@ mod projection_tests {
             ProjectedName::Created {
                 index: 0,
                 file: 0,
+                kind: ObjectKind::Table("MergeTree"),
                 ordinal: 1,
             },
         );
@@ -2211,15 +2296,25 @@ mod static_execution_tests {
             ],
             vec![
                 "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
-                "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
-            ],
-            vec![
-                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
                 "RENAME TABLE t TO moved; INSERT INTO moved VALUES (1)",
             ],
         ] {
             let rejected = ensure_static_files(files, "events", "history");
             assert!(rejected.is_err(), "{rejected:?}");
+        }
+        for files in [
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x",
+            ],
+            vec![
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x",
+                "ALTER TABLE t ADD COLUMN y UInt16",
+                "CREATE TABLE IF NOT EXISTS t (x UInt8, y UInt16) ENGINE = MergeTree ORDER BY x",
+            ],
+        ] {
+            let accepted = ensure_static_files(files, "events", "history");
+            assert!(accepted.is_ok(), "{accepted:?}");
         }
         let accepted = ensure_static_files(
             [
@@ -2244,6 +2339,39 @@ mod static_execution_tests {
             "history",
         );
         assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    #[test]
+    fn projected_objects_retain_name_ownership_across_files() {
+        let table = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x";
+        let guarded_table = "CREATE TABLE IF NOT EXISTS t (x UInt8) ENGINE = MergeTree ORDER BY x";
+        let view = "CREATE VIEW t AS SELECT 1";
+        let guarded_view = "CREATE VIEW IF NOT EXISTS t AS SELECT 1";
+        let dictionary = "CREATE DICTIONARY t (id UInt64) PRIMARY KEY id \
+                          SOURCE(CLICKHOUSE(DB 'events' TABLE 'source')) \
+                          LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())";
+        for files in [
+            vec![view, table],
+            vec![view, guarded_table],
+            vec![table, view],
+            vec![table, guarded_view],
+            vec![dictionary, table],
+            vec![dictionary, "DROP TABLE t"],
+            vec![view, "DROP DICTIONARY t"],
+            vec![table, "DROP VIEW t"],
+        ] {
+            let rejected = ensure_static_files(files.clone(), "events", "history");
+            assert!(rejected.is_err(), "{files:?}: {rejected:?}");
+        }
+        for files in [
+            vec![view, "DROP VIEW t", table],
+            vec![view, "DROP TABLE t", table],
+            vec![dictionary, "DROP DICTIONARY t", table],
+            vec![view, "DROP VIEW IF EXISTS t", table],
+        ] {
+            let accepted = ensure_static_files(files, "events", "history");
+            assert!(accepted.is_ok(), "{accepted:?}");
+        }
     }
 
     #[test]

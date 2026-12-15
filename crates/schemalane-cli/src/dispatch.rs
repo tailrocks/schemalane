@@ -242,10 +242,7 @@ async fn execute_clickhouse(
             fail_on_pending,
         } => {
             let report = migrator.validate(&cancel).await?;
-            match format {
-                StatusFormat::Json => println!("{}", serde_json::json!(report)),
-                StatusFormat::Table => print_status_overview(&report),
-            }
+            crate::commands::render_validation(&report, format, true)?;
             if fail_on_pending {
                 should_fail_on_pending(&report)?;
             }
