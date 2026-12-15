@@ -810,6 +810,34 @@ fn clickhouse_recreate_after_drop_matches_up_and_fresh() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_recreate_after_rename_matches_up_and_fresh() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__rename_recreate.sql",
+        "CREATE TABLE incarnation (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE incarnation ADD COLUMN y UInt16; \
+         RENAME TABLE incarnation TO moved; \
+         CREATE TABLE incarnation (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         INSERT INTO incarnation VALUES (7); \
+         INSERT INTO moved VALUES (8, 9);",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 4);
+    assert_eq!(fixture.sql("SELECT x FROM incarnation")?, "7");
+    assert_eq!(fixture.sql("SELECT x, y FROM moved")?, "8\t9");
+    assert_eq!(
+        runtime.block_on(fixture.migrator()?.fresh("yes", &cancel))?,
+        4
+    );
+    assert_eq!(fixture.sql("SELECT x FROM incarnation")?, "7");
+    assert_eq!(fixture.sql("SELECT x, y FROM moved")?, "8\t9");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_fresh_preflights_detached_targets() -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -837,6 +865,58 @@ fn clickhouse_fresh_preflights_detached_targets() -> Result {
         "1"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_fresh_preflights_repeat_safe_comment_grant() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V3__metadata.sql",
+        "-- schemalane: repeat-safe\nALTER TABLE events MODIFY COMMENT 'event ids';",
+    )?;
+    fixture.sql("CREATE DATABASE freshdb")?;
+    fixture.sql("CREATE USER replay IDENTIFIED WITH plaintext_password BY 'secret'")?;
+    fixture.sql("GRANT CURRENT GRANTS ON *.* TO replay")?;
+    let target = ClickHouseTarget::parse(&format!(
+        "clickhouse+https://replay:secret@localhost:{}/freshdb",
+        fixture.port
+    ))?;
+    let migrator = ClickHouseMigrator::new_with_root_certificates(
+        target,
+        &fixture.uuid,
+        SchemalaneConfig::new().with_migrations_dir(fixture.files.path()),
+        vec![CertificateDer::from(CA)],
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
+    fixture.sql("REVOKE ALTER TABLE ON freshdb.flyway_schema_history FROM replay")?;
+    fixture.sql(
+        "GRANT ALTER SETTINGS, ALTER UPDATE(success, execution_time) \
+         ON freshdb.flyway_schema_history TO replay",
+    )?;
+    fixture.sql("REVOKE ALTER MODIFY COMMENT ON freshdb.flyway_schema_history FROM replay")?;
+    let identity = |table: &str| {
+        fixture.sql(&format!(
+            "SELECT toString(uuid) FROM system.tables WHERE database = 'freshdb' \
+             AND name = '{table}'"
+        ))
+    };
+    let events_identity = identity("events")?;
+    let history_identity = identity("flyway_schema_history")?;
+    runtime
+        .block_on(migrator.fresh("yes", &cancel))
+        .expect_err("fresh accepted repeat-safe SQL without history COMMENT privilege");
+    assert_eq!(fixture.sql("SELECT id FROM freshdb.events")?, "42");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM freshdb.flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(identity("events")?, events_identity);
+    assert_eq!(identity("flyway_schema_history")?, history_identity);
+    assert_eq!(fixture.sql("EXISTS TABLE freshdb.__schemalane_lock")?, "0");
     Ok(())
 }
 

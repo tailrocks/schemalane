@@ -162,6 +162,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                     if let Some(columns) = declarations.remove(&source) {
                         declarations.insert(destination.clone(), columns);
                     }
+                    if changed.remove(&source) {
+                        changed.insert(destination.clone());
+                    }
                     projected.insert(source, false);
                     projected.insert(destination, true);
                 }
@@ -1907,6 +1910,16 @@ mod static_execution_tests {
             let accepted = ensure_static_storage_execution(&script, "events", "history");
             assert!(accepted.is_ok(), "{create}: {accepted:?}");
         }
+    }
+
+    #[test]
+    fn rename_moves_column_change_state_to_the_destination_incarnation() {
+        let script = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                      ALTER TABLE t ADD COLUMN y UInt16; RENAME TABLE t TO u; \
+                      CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY x; \
+                      INSERT INTO t VALUES (1); INSERT INTO u VALUES (1, 2)";
+        let accepted = ensure_static_storage_execution(script, "events", "history");
+        assert!(accepted.is_ok(), "{accepted:?}");
     }
 
     #[test]

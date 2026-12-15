@@ -10,7 +10,7 @@ use crate::{
         execution_policy::{OperationShape, parse_known_write_shapes},
         failed,
         object_policy::{ObjectChange, read_view_destination},
-        reconciliation::{local_sql_files, select_pending_files},
+        reconciliation::{SelectedFile, local_sql_files, select_pending_files},
         scanner::{Scanner, TokenKind},
         sql_name::identifier,
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
@@ -412,6 +412,15 @@ impl HeldMarker<'_> {
             .await?;
         self.require_no_detached_tables().await?;
         self.preflight_migration_grants(config).await?;
+        if local_sql_files(&config.migrations)?
+            .iter()
+            .any(SelectedFile::repeat_safe)
+        {
+            self.bound
+                .require_storage_write_grant(&config.history, StoragePrivilege::AlterComment, 0)
+                .await
+                .map_err(failed)?;
+        }
         let plan = drop_order(
             self.fresh_catalog().await?,
             self.bound.database(),
