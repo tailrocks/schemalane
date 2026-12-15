@@ -2,9 +2,10 @@ use std::borrow::Cow;
 
 use super::scanner::TokenKind::{Number, QuotedIdentifier, Symbol, Word};
 use super::{
-    history_definition::{Lexeme, lexemes},
+    create_policy::read_column_type,
+    history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     marker_catalog::backquoted,
-    scanner::{ScanError, Scanner, TokenKind},
+    scanner::{ScanError, Scanner, Token, TokenKind},
     sql_name::{LocalTable, TableTargetError, is_keyword, is_symbol, read_local_table},
 };
 
@@ -91,6 +92,92 @@ pub(super) struct LocalAlter<'sql> {
     pub(super) action: &'sql str,
     pub(super) requires_merge_tree: bool,
     pub(super) reads_sources: bool,
+    pub(super) column_change: Option<ColumnChange>,
+}
+
+#[derive(Clone)]
+pub(super) enum ColumnChange {
+    Add { name: String, type_name: String },
+    Drop { name: String },
+    Rename { from: String, to: String },
+    Modify { name: String, type_name: String },
+}
+
+impl ColumnChange {
+    pub(super) fn apply(&self, columns: &mut Vec<LiveHistoryColumn>) -> bool {
+        match self {
+            Self::Add { name, type_name } => {
+                if columns.iter().any(|column| column.name() == name) {
+                    return false;
+                }
+                columns.push(LiveHistoryColumn::new(name.clone(), type_name.clone()));
+                true
+            }
+            Self::Drop { name } => {
+                let Some(index) = columns.iter().position(|column| column.name() == name) else {
+                    return false;
+                };
+                columns.remove(index);
+                true
+            }
+            Self::Rename { from, to } => {
+                if columns.iter().any(|column| column.name() == to) {
+                    return false;
+                }
+                let Some(column) = columns.iter_mut().find(|column| column.name() == from) else {
+                    return false;
+                };
+                *column = LiveHistoryColumn::new(to.clone(), column.type_name().to_owned());
+                true
+            }
+            Self::Modify { name, type_name } => {
+                let Some(column) = columns.iter_mut().find(|column| column.name() == name) else {
+                    return false;
+                };
+                *column = LiveHistoryColumn::new(name.clone(), type_name.clone());
+                true
+            }
+        }
+    }
+}
+
+pub(super) fn check_column_clauses(tokens: &[Lexeme<'_>], column: Option<&str>) -> bool {
+    let mut tokens = tokens;
+    let mut has_codec = false;
+    let mut has_comment = false;
+    let mut has_ttl = false;
+    while !tokens.is_empty() {
+        if !has_codec
+            && matches!(tokens.first(), Some((Word, text)) if text.eq_ignore_ascii_case("CODEC"))
+        {
+            let Some(rest) = consume_codec(tokens) else {
+                return false;
+            };
+            tokens = rest;
+            has_codec = true;
+        } else if !has_comment
+            && matches!(tokens, [(Word, comment), (TokenKind::StringLiteral, _), ..] if comment.eq_ignore_ascii_case("COMMENT"))
+        {
+            tokens = &tokens[2..];
+            has_comment = true;
+        } else if !has_ttl && matches!(tokens.first(), Some((Word, "TTL"))) {
+            let end = tokens
+                .iter()
+                .position(|(kind, text)| *kind == Word && matches!(*text, "CODEC" | "COMMENT"))
+                .unwrap_or(tokens.len());
+            let Some(ttl_column) = simple_ttl_column(&tokens[1..end]) else {
+                return false;
+            };
+            if column.is_some_and(|name| !identifier_is(ttl_column, name)) {
+                return false;
+            }
+            tokens = &tokens[end..];
+            has_ttl = true;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn consume_codec<'a, 'sql>(tokens: &'a [Lexeme<'sql>]) -> Option<&'a [Lexeme<'sql>]> {
@@ -174,6 +261,75 @@ fn valid_ttl_unit(unit: &str) -> bool {
     .any(|allowed| unit.eq_ignore_ascii_case(allowed))
 }
 
+fn read_column_change(
+    sql: &str,
+    operation: &Token,
+    lexer: &mut Scanner<'_>,
+) -> Result<Option<ColumnChange>, TableCommentError> {
+    let action = if is_keyword(sql, operation, "ADD") {
+        "ADD"
+    } else if is_keyword(sql, operation, "DROP") {
+        "DROP"
+    } else if is_keyword(sql, operation, "RENAME") {
+        "RENAME"
+    } else if is_keyword(sql, operation, "MODIFY") {
+        "MODIFY"
+    } else {
+        return Ok(None);
+    };
+    let token = next_column_token(sql, lexer)?;
+    let name = super::sql_name::identifier(sql, &token)?;
+    if action == "DROP" {
+        if lexer.next_token()?.is_some() {
+            return Err(TableCommentError::Unsupported(token.range.start));
+        }
+        return Ok(Some(ColumnChange::Drop {
+            name: name.into_owned(),
+        }));
+    }
+    if action == "RENAME" {
+        let to = next_column_token(sql, lexer)?;
+        if !is_keyword(sql, &to, "TO") {
+            return Err(TableCommentError::Unsupported(to.range.start));
+        }
+        let destination = next_column_token(sql, lexer)?;
+        let destination_start = destination.range.start;
+        let destination = super::sql_name::identifier(sql, &destination)?;
+        if lexer.next_token()?.is_some() {
+            return Err(TableCommentError::Unsupported(destination_start));
+        }
+        return Ok(Some(ColumnChange::Rename {
+            from: name.into_owned(),
+            to: destination.into_owned(),
+        }));
+    }
+    let type_start = lexer
+        .clone()
+        .next_token()?
+        .ok_or(TableCommentError::Unsupported(sql.len()))?;
+    let type_name = read_column_type(sql, lexer)
+        .map_err(|_| TableCommentError::Unsupported(type_start.range.start))?;
+    let tail_start = lexer
+        .clone()
+        .next_token()?
+        .map_or(sql.len(), |token| token.range.start);
+    if !check_column_clauses(&lexemes(&sql[tail_start..])?, None) {
+        return Err(TableCommentError::Unsupported(tail_start));
+    }
+    let name = name.into_owned();
+    Ok(Some(if action == "ADD" {
+        ColumnChange::Add { name, type_name }
+    } else {
+        ColumnChange::Modify { name, type_name }
+    }))
+}
+
+fn next_column_token(sql: &str, lexer: &mut Scanner<'_>) -> Result<Token, TableCommentError> {
+    lexer
+        .next_token()?
+        .ok_or(TableCommentError::Unsupported(sql.len()))
+}
+
 pub(super) fn check_local_alter<'sql>(
     sql: &'sql str,
     database: &str,
@@ -215,19 +371,12 @@ pub(super) fn check_local_alter<'sql>(
     {
         return Err(TableCommentError::Unsupported(start));
     }
+    let column_change = if is_keyword(sql, &second, "COLUMN") {
+        read_column_change(sql, &first, &mut lexer)?
+    } else {
+        None
+    };
     let action = &sql[start..];
-    let tokens = lexemes(action)?;
-    if let Some(index) = tokens
-        .iter()
-        .position(|(kind, text)| *kind == TokenKind::Word && text.eq_ignore_ascii_case("CODEC"))
-    {
-        let rest = consume_codec(&tokens[index..]).ok_or(TableCommentError::Unsupported(start))?;
-        if !rest.is_empty()
-            && !matches!(rest, [(Word, comment), (TokenKind::StringLiteral, _)] if comment.eq_ignore_ascii_case("COMMENT"))
-        {
-            return Err(TableCommentError::Unsupported(start));
-        }
-    }
     let modify = is_keyword(sql, &first, "MODIFY");
     if modify && is_keyword(sql, &second, "TTL") {
         let expression = &action[second.range.end - start..];
@@ -241,6 +390,7 @@ pub(super) fn check_local_alter<'sql>(
             action,
             requires_merge_tree: true,
             reads_sources: false,
+            column_change: None,
         });
     }
     let mut lexer = Scanner::new(action);
@@ -294,6 +444,7 @@ pub(super) fn check_local_alter<'sql>(
         action,
         requires_merge_tree: false,
         reads_sources,
+        column_change,
     })
 }
 
@@ -361,6 +512,26 @@ mod tests {
             "ALTER TABLE changes ADD COLUMN x UInt64 MATERIALIZED 0",
             "ALTER TABLE changes ADD COLUMN x UInt64 ALIAS 0",
             "ALTER TABLE changes ADD COLUMN x UInt64 EPHEMERAL 0",
+        ] {
+            assert!(
+                check_local_alter(sql, "events", "history").is_err(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn column_ttl_composes_with_closed_column_clauses() {
+        for sql in [
+            "ALTER TABLE changes MODIFY COLUMN ts DateTime TTL ts + INTERVAL 1 DAY",
+            "ALTER TABLE changes MODIFY COLUMN ts DateTime COMMENT 'timestamp' CODEC(ZSTD) TTL toDateTime(ts) + toIntervalYear(100)",
+        ] {
+            assert!(check_local_alter(sql, "events", "history").is_ok(), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE changes MODIFY COLUMN ts DateTime TTL toDate(ts) + INTERVAL 1 DAY",
+            "ALTER TABLE changes MODIFY COLUMN ts DateTime TTL ts + toIntervalFortnight(1)",
+            "ALTER TABLE changes MODIFY COLUMN ts DateTime TTL ts + INTERVAL 1 DAY TTL ts + INTERVAL 2 DAY",
         ] {
             assert!(
                 check_local_alter(sql, "events", "history").is_err(),

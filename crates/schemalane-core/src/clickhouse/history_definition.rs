@@ -90,7 +90,7 @@ pub(super) struct LiveHistoryTable {
     sampling_key: String,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub(super) struct LiveHistoryColumn {
     name: String,
     #[serde(rename = "type")]
@@ -103,6 +103,18 @@ pub(super) struct LiveHistoryColumn {
 }
 
 impl LiveHistoryColumn {
+    pub(super) fn new(name: String, type_name: String) -> Self {
+        Self {
+            name,
+            type_name,
+            default_type: String::new(),
+            default_expression: String::new(),
+            comment: String::new(),
+            codec_expression: String::new(),
+            ttl_expression: String::new(),
+        }
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.name
     }

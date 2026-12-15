@@ -96,7 +96,7 @@ pub(super) fn parse_known_write_shapes<'sql>(
                     OperationShape::Insert(insert)
                 }
                 StatementFamily::AlterTable
-                    if isolated && let Ok(alter) = check_local_alter(sql, database, history) =>
+                    if let Ok(alter) = check_local_alter(sql, database, history) =>
                 {
                     OperationShape::Alter(alter)
                 }
@@ -208,7 +208,7 @@ mod tests {
             "DROP TABLE events.history",
             "RENAME TABLE new TO external.new",
             "INSERT INTO new SELECT * FROM input('v UInt8') FORMAT JSON",
-            "ALTER TABLE new ADD COLUMN v String",
+            "ALTER TABLE new ADD COLUMN v String DEFAULT 'x'",
         ] {
             let script = format!("{insert}\n{suffix}");
             assert!(matches!(

@@ -154,7 +154,11 @@ fn read_clickhouse_source(
     })
 }
 
-fn read_argument(sql: &str, token: &Token, catalog: bool) -> Option<String> {
+pub(in crate::clickhouse) fn read_argument(
+    sql: &str,
+    token: &Token,
+    catalog: bool,
+) -> Option<String> {
     match token.kind {
         TokenKind::Word | TokenKind::QuotedIdentifier => {
             let decoded = if catalog {

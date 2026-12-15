@@ -18,7 +18,7 @@ use super::{
 };
 use crate::CancelToken;
 use crate::clickhouse::{
-    alter_policy::TableComment,
+    alter_policy::{LocalAlter, TableComment},
     create_policy::PlainCreate,
     drop_policy::{CatalogDropKind, DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
@@ -44,7 +44,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
     let shapes = parse_known_write_shapes(source, database, history)?;
     let isolated = shapes.len() == 1;
     let mut projected = HashMap::new();
-    let mut declarations: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut declarations: HashMap<String, Vec<LiveHistoryColumn>> = HashMap::new();
     for shape in shapes {
         let ordinal = u32::try_from(shape.ordinal)
             .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
@@ -57,12 +57,8 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                     .into_literal_values()
                     .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
                 if let Some(columns) = declarations.get(insert.table.as_ref()) {
-                    let columns = columns
-                        .iter()
-                        .map(|(name, type_name)| (name.as_str(), type_name.as_str()))
-                        .collect::<Vec<_>>();
                     insert
-                        .validate_type_pairs(&columns)
+                        .validate_column_types(columns)
                         .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
                 }
             }
@@ -74,23 +70,30 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution(
                     return Err(StorageWriteError::Unsupported(shape.ordinal));
                 }
             }
-            OperationShape::Alter(alter) if alter.reads_sources => {
-                let sql = format!(
-                    "ALTER TABLE {}.{} {}",
-                    backquoted(database),
-                    backquoted(&alter.table),
-                    alter.action
-                );
-                if !static_reads_are_planned(&sql, database, history, &projected) {
-                    return Err(StorageWriteError::Unsupported(shape.ordinal));
+            OperationShape::Alter(alter) => {
+                if alter.reads_sources {
+                    let sql = format!(
+                        "ALTER TABLE {}.{} {}",
+                        backquoted(database),
+                        backquoted(&alter.table),
+                        alter.action
+                    );
+                    if !static_reads_are_planned(&sql, database, history, &projected) {
+                        return Err(StorageWriteError::Unsupported(shape.ordinal));
+                    }
+                }
+                if let Some(change) = &alter.column_change
+                    && let Some(columns) = declarations.get_mut(alter.table.as_ref())
+                    && !change.apply(columns)
+                {
+                    return Err(StorageWriteError::TargetChanged {
+                        ordinal,
+                        name: alter.table.into_owned(),
+                    });
                 }
             }
             OperationShape::Create(create) => {
-                let columns = create
-                    .column_types()
-                    .into_iter()
-                    .map(|(name, type_name)| (name.to_owned(), type_name.to_owned()))
-                    .collect::<Vec<_>>();
+                let columns = create.live_columns();
                 let table = create.table.into_owned();
                 declarations.insert(table.clone(), columns);
                 projected.insert(table, true);
@@ -275,10 +278,41 @@ enum ProjectedName {
     Created { index: usize, ordinal: u32 },
 }
 
+#[derive(Default)]
+struct Projection<'sql> {
+    names: HashMap<Cow<'sql, str>, ProjectedName>,
+    columns: HashMap<Cow<'sql, str>, Vec<LiveHistoryColumn>>,
+}
+
+impl<'sql> std::ops::Deref for Projection<'sql> {
+    type Target = HashMap<Cow<'sql, str>, ProjectedName>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.names
+    }
+}
+
+impl std::ops::DerefMut for Projection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.names
+    }
+}
+
 enum TargetExpectation {
     Vacant,
     Live(StorageTargetEvidence),
     CreatedBy(u32),
+    CreatedSchema {
+        ordinal: u32,
+        columns: Vec<LiveHistoryColumn>,
+    },
+}
+
+fn columns_match(actual: &[LiveHistoryColumn], expected: &[LiveHistoryColumn]) -> bool {
+    actual.len() == expected.len()
+        && actual.iter().zip(expected).all(|(actual, expected)| {
+            actual.name() == expected.name() && actual.type_name() == expected.type_name()
+        })
 }
 
 impl TargetExpectation {
@@ -289,7 +323,9 @@ impl TargetExpectation {
         match self {
             Self::Vacant => None,
             Self::Live(evidence) => Some(&evidence.uuid),
-            Self::CreatedBy(ordinal) => Some(&created.get(ordinal)?.uuid),
+            Self::CreatedBy(ordinal) | Self::CreatedSchema { ordinal, .. } => {
+                Some(&created.get(ordinal)?.uuid)
+            }
         }
     }
 
@@ -301,19 +337,36 @@ impl TargetExpectation {
     ) -> bool {
         match self {
             Self::Vacant => observed.is_none(),
-            Self::Live(expected) => observed == Some(expected),
+            Self::Live(expected) => observed.is_some_and(|actual| {
+                actual.uuid == expected.uuid
+                    && actual.engine == expected.engine
+                    && actual.order == expected.order
+                    && columns_match(&actual.columns, &expected.columns)
+            }),
             Self::CreatedBy(ordinal) => {
                 observed
                     .zip(created.get(ordinal))
                     .is_some_and(|(actual, expected)| {
                         actual.uuid == expected.uuid
-                            && actual.columns == expected.columns
                             && (matches!(
                                 privilege,
-                                StoragePrivilege::DropTable | StoragePrivilege::Truncate
-                            ) || actual.order == expected.order)
+                                StoragePrivilege::DropTable
+                                    | StoragePrivilege::Truncate
+                                    | StoragePrivilege::Alter
+                            ) || (columns_match(&actual.columns, &expected.columns)
+                                && actual.order == expected.order))
                     })
             }
+            Self::CreatedSchema { ordinal, columns } => observed
+                .zip(created.get(ordinal))
+                .is_some_and(|(actual, expected)| {
+                    actual.uuid == expected.uuid
+                        && columns_match(&actual.columns, columns)
+                        && (matches!(
+                            privilege,
+                            StoragePrivilege::DropTable | StoragePrivilege::Truncate
+                        ) || actual.order == expected.order)
+                }),
         }
     }
 }
@@ -369,7 +422,7 @@ impl HeldMarker<'_> {
         }
         let shapes = parse_known_write_shapes(source, self.bound.database(), history)?;
         let isolated = shapes.len() == 1;
-        let mut projected = HashMap::new();
+        let mut projected = Projection::default();
         let mut statements: Vec<StorageWrite<'sql>> = Vec::with_capacity(shapes.len());
         self.require_storage_write_marker(cancel).await?;
         for shape in shapes {
@@ -414,35 +467,8 @@ impl HeldMarker<'_> {
                         .await?
                 }
                 OperationShape::Alter(alter) => {
-                    let requires_merge_tree = alter.requires_merge_tree;
-                    let reads_sources = alter.reads_sources;
-                    let sql = format!(
-                        "ALTER TABLE {}.{} {}",
-                        backquoted(self.bound.database()),
-                        backquoted(&alter.table),
-                        alter.action
-                    );
-                    let write = ExistingWrite {
-                        name: alter.table,
-                        sql,
-                        effect: StorageEffect::Alter {
-                            requires_merge_tree,
-                            reads_sources,
-                        },
-                    };
-                    let statement = self
-                        .plan_existing(write, &projected, history, ordinal, cancel)
-                        .await?;
-                    if requires_merge_tree {
-                        self.require_planned_merge_tree(
-                            &statement,
-                            &projected,
-                            &statements,
-                            shape.ordinal,
-                        )
-                        .await?;
-                    }
-                    statement
+                    self.plan_alter(alter, &mut projected, &statements, history, ordinal, cancel)
+                        .await?
                 }
                 OperationShape::Insert(insert) if insert.data == InsertSource::Select => {
                     let sql = insert
@@ -473,11 +499,10 @@ impl HeldMarker<'_> {
                     let insert = insert
                         .into_literal_values()
                         .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
-                    let projection = projected.get(&insert.table).copied();
                     self.plan_storage_insert(
                         insert,
-                        projection,
                         &statements,
+                        &projected,
                         history,
                         ordinal,
                         cancel,
@@ -508,6 +533,69 @@ impl HeldMarker<'_> {
             statements.push(statement);
         }
         Ok(statements)
+    }
+
+    async fn plan_alter<'sql>(
+        &mut self,
+        alter: LocalAlter<'sql>,
+        projected: &mut Projection<'sql>,
+        statements: &[StorageWrite<'sql>],
+        history: &str,
+        ordinal: u32,
+        cancel: &CancelToken,
+    ) -> Result<StorageWrite<'sql>, StorageWriteError> {
+        let requires_merge_tree = alter.requires_merge_tree;
+        let reads_sources = alter.reads_sources;
+        let table = alter.table.clone();
+        let column_change = alter.column_change.clone();
+        let sql = format!(
+            "ALTER TABLE {}.{} {}",
+            backquoted(self.bound.database()),
+            backquoted(&alter.table),
+            alter.action
+        );
+        let write = ExistingWrite {
+            name: alter.table,
+            sql,
+            effect: StorageEffect::Alter {
+                requires_merge_tree,
+                reads_sources,
+            },
+        };
+        let statement = self
+            .plan_existing(write, projected, history, ordinal, cancel)
+            .await?;
+        if requires_merge_tree {
+            self.require_planned_merge_tree(&statement, projected, statements, ordinal as usize)
+                .await?;
+        }
+        if let Some(change) = column_change {
+            let mut columns = projected
+                .columns
+                .get(&table)
+                .cloned()
+                .or_else(|| {
+                    statement
+                        .targets
+                        .first()
+                        .and_then(|target| match &target.expected {
+                            TargetExpectation::Live(evidence) => Some(evidence.columns.clone()),
+                            _ => None,
+                        })
+                })
+                .ok_or_else(|| StorageWriteError::TargetChanged {
+                    ordinal,
+                    name: table.to_string(),
+                })?;
+            if !change.apply(&mut columns) {
+                return Err(StorageWriteError::TargetChanged {
+                    ordinal,
+                    name: table.into_owned(),
+                });
+            }
+            projected.columns.insert(table, columns);
+        }
+        Ok(statement)
     }
 
     async fn plan_object<'sql>(
@@ -556,7 +644,7 @@ impl HeldMarker<'_> {
     async fn plan_existing<'sql>(
         &mut self,
         ExistingWrite { name, sql, effect }: ExistingWrite<'sql>,
-        projected: &HashMap<Cow<'sql, str>, ProjectedName>,
+        projected: &Projection<'sql>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
@@ -593,7 +681,7 @@ impl HeldMarker<'_> {
         &mut self,
         name: Cow<'sql, str>,
         if_exists: bool,
-        projected: &HashMap<Cow<'sql, str>, ProjectedName>,
+        projected: &Projection<'sql>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
@@ -631,7 +719,7 @@ impl HeldMarker<'_> {
     async fn plan_plain_create<'sql>(
         &mut self,
         create: PlainCreate<'sql>,
-        projected: &mut HashMap<Cow<'sql, str>, ProjectedName>,
+        projected: &mut Projection<'sql>,
         history: &str,
         ordinal: u32,
         statement_index: usize,
@@ -669,6 +757,9 @@ impl HeldMarker<'_> {
                 }
             },
         };
+        projected
+            .columns
+            .insert(create.table.clone(), create.live_columns());
         projected.insert(
             create.table.clone(),
             ProjectedName::Created {
@@ -795,7 +886,7 @@ impl HeldMarker<'_> {
     async fn plan_created_rename<'sql>(
         &mut self,
         moves: Vec<TableMove<'sql>>,
-        projected: &mut HashMap<Cow<'sql, str>, ProjectedName>,
+        projected: &mut Projection<'sql>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
@@ -844,6 +935,9 @@ impl HeldMarker<'_> {
 
         projected.insert(source.clone(), ProjectedName::Vacant);
         projected.insert(destination.clone(), binding);
+        if let Some(columns) = projected.columns.remove(source) {
+            projected.columns.insert(destination.clone(), columns);
+        }
         let database = backquoted(self.bound.database());
         Ok(StorageWrite {
             ordinal,
@@ -906,8 +1000,8 @@ impl HeldMarker<'_> {
     async fn plan_storage_insert<'sql>(
         &mut self,
         insert: LiteralInsert<'sql>,
-        projection: Option<ProjectedName>,
         statements: &[StorageWrite<'sql>],
+        projected: &Projection<'sql>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
@@ -915,6 +1009,7 @@ impl HeldMarker<'_> {
         let privilege = StoragePrivilege::Insert;
         self.require_storage_write_access(&insert.table, ordinal, privilege, cancel)
             .await?;
+        let projection = projected.get(&insert.table).copied();
         let expected = match projection {
             Some(ProjectedName::Vacant) => {
                 return Err(StorageWriteError::TargetChanged {
@@ -936,13 +1031,23 @@ impl HeldMarker<'_> {
                         ordinal,
                         name: insert.table.to_string(),
                     })?;
-                insert
-                    .validate_type_pairs(&declaration.column_types())
-                    .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
-                TargetExpectation::CreatedBy(creation)
+                if let Some(columns) = projected.columns.get(&insert.table) {
+                    insert
+                        .validate_column_types(columns)
+                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                    TargetExpectation::CreatedSchema {
+                        ordinal: creation,
+                        columns: columns.clone(),
+                    }
+                } else {
+                    insert
+                        .validate_type_pairs(&declaration.column_types())
+                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                    TargetExpectation::CreatedBy(creation)
+                }
             }
             None => {
-                let Some(observed) = self
+                let Some(mut observed) = self
                     .observe_write_target(&insert.table, history, ordinal, privilege, cancel)
                     .await?
                 else {
@@ -951,9 +1056,16 @@ impl HeldMarker<'_> {
                         name: insert.table.into_owned(),
                     });
                 };
-                insert
-                    .validate_column_types(&observed.columns)
-                    .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                if let Some(columns) = projected.columns.get(&insert.table) {
+                    insert
+                        .validate_column_types(columns)
+                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                    observed.columns.clone_from(columns);
+                } else {
+                    insert
+                        .validate_column_types(&observed.columns)
+                        .map_err(|source| StorageWriteError::LiteralTypes { ordinal, source })?;
+                }
                 TargetExpectation::Live(observed)
             }
         };
@@ -971,7 +1083,7 @@ impl HeldMarker<'_> {
     async fn plan_storage_drop<'sql>(
         &mut self,
         syntax: DropSyntax<'sql>,
-        projected: &mut HashMap<Cow<'sql, str>, ProjectedName>,
+        projected: &mut Projection<'sql>,
         history: &str,
         ordinal: u32,
         cancel: &CancelToken,
@@ -998,6 +1110,7 @@ impl HeldMarker<'_> {
                 });
             }
             projected.insert(name.clone(), ProjectedName::Vacant);
+            projected.columns.remove(&name);
             targets.push(ExpectedStorageTarget { name, expected });
         }
         let database = backquoted(self.bound.database());
@@ -1544,6 +1657,32 @@ mod static_execution_tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn projected_column_changes_update_literal_expectations() {
+        for (alter, insert) in [
+            ("ADD COLUMN y UInt16", "INSERT INTO t (x) VALUES (1)"),
+            ("ADD COLUMN y UInt16", "INSERT INTO t VALUES (1, 2)"),
+            (
+                "RENAME COLUMN x TO renamed",
+                "INSERT INTO t (renamed) VALUES (1)",
+            ),
+            ("MODIFY COLUMN x UInt16", "INSERT INTO t VALUES (256)"),
+        ] {
+            let script = format!(
+                "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
+                 ALTER TABLE t {alter}; {insert}"
+            );
+            let result = ensure_static_storage_execution(&script, "events", "history");
+            assert!(result.is_ok(), "{alter}; {insert}: {result:?}");
+        }
+        let dropped = "CREATE TABLE t (x UInt8, y UInt16) ENGINE = MergeTree ORDER BY tuple(); \
+                       ALTER TABLE t DROP COLUMN y; INSERT INTO t VALUES (1)";
+        assert!(ensure_static_storage_execution(dropped, "events", "history").is_ok());
+        let missing = "CREATE TABLE t (x UInt8) ENGINE = MergeTree ORDER BY tuple(); \
+                       ALTER TABLE t ADD COLUMN y UInt16; INSERT INTO t VALUES (1)";
+        assert!(ensure_static_storage_execution(missing, "events", "history").is_err());
     }
 
     #[test]

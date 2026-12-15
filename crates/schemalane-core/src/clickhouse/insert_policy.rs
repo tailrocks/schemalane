@@ -220,7 +220,7 @@ impl LiteralInsert<'_> {
             None => columns.to_vec(),
             Some(names) => {
                 let distinct: HashSet<&str> = names.iter().map(AsRef::as_ref).collect();
-                if distinct.len() != columns.len() || distinct.len() != names.len() {
+                if distinct.len() != names.len() {
                     return Err(LiteralTypeError::Columns);
                 }
                 names
@@ -255,7 +255,7 @@ impl LiteralInsert<'_> {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum LiteralTypeError {
-    #[error("ClickHouse literal VALUES must supply every live column exactly once")]
+    #[error("ClickHouse literal VALUES must name distinct live columns and supply matching rows")]
     Columns,
     #[error(
         "ClickHouse literal VALUES row {row} cannot exactly encode column {column:?} of type {type_name}"
@@ -780,10 +780,7 @@ fn literal_values_are_checked_against_exact_native_column_types() {
         )
         .is_ok()
     );
-    assert!(matches!(
-        check("INSERT INTO metrics (value) VALUES (1)", columns),
-        Err(LiteralTypeError::Columns)
-    ));
+    assert!(check("INSERT INTO metrics (value) VALUES (1)", columns).is_ok());
     assert!(matches!(
         check("INSERT INTO metrics (value, value) VALUES (1, 2)", columns),
         Err(LiteralTypeError::Columns)

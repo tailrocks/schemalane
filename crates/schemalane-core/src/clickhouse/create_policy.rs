@@ -51,6 +51,13 @@ impl PlainCreate<'_> {
             .collect()
     }
 
+    pub(super) fn live_columns(&self) -> Vec<LiveHistoryColumn> {
+        self.columns
+            .iter()
+            .map(|column| LiveHistoryColumn::new(column.name.to_string(), column.type_name.clone()))
+            .collect()
+    }
+
     pub(super) fn confirms_layout(
         &self,
         observed: &[LiveHistoryColumn],
@@ -167,7 +174,7 @@ pub(super) fn check_plain_create<'sql>(
     })
 }
 
-fn read_column_type(sql: &str, lexer: &mut Scanner<'_>) -> Result<String, CreateError> {
+pub(super) fn read_column_type(sql: &str, lexer: &mut Scanner<'_>) -> Result<String, CreateError> {
     let token = next(lexer, sql.len())?;
     let nullable = is_keyword(sql, &token, "Nullable");
     let base = if nullable {

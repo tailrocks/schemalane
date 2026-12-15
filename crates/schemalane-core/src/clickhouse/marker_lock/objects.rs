@@ -6,7 +6,7 @@ use crate::{
         insert_policy::read_catalog_sources,
         object_policy::{
             ObjectChange, read_catalog_dictionary_functions, read_catalog_dictionary_source,
-            read_view_destination,
+            read_catalog_join_functions, read_view_destination,
         },
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
@@ -202,6 +202,7 @@ impl HeldMarker<'_> {
         let mut work = sources(definition)?;
         let mut dictionary_work =
             read_catalog_dictionary_functions(definition).ok_or_else(unsupported)?;
+        let mut join_work = read_catalog_join_functions(definition).ok_or_else(unsupported)?;
         while let Some(name) = work.pop() {
             if !graph.visited.insert(name.clone()) {
                 continue;
@@ -218,6 +219,9 @@ impl HeldMarker<'_> {
                         read_catalog_dictionary_functions(&object.definition)
                             .ok_or_else(unsupported)?,
                     );
+                    join_work.extend(
+                        read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
+                    );
                 }
                 "MaterializedView" => {
                     let target = read_view_destination(&object.definition, database, history)
@@ -227,6 +231,9 @@ impl HeldMarker<'_> {
                     dictionary_work.extend(
                         read_catalog_dictionary_functions(&object.definition)
                             .ok_or_else(unsupported)?,
+                    );
+                    join_work.extend(
+                        read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
                     );
                 }
                 engine if is_local_storage_engine(engine) => {}
@@ -238,6 +245,12 @@ impl HeldMarker<'_> {
         while let Some(name) = dictionary_work.pop() {
             if dictionaries.insert(name.clone()) {
                 self.check_dictionary_read(&name, history, ordinal).await?;
+            }
+        }
+        let mut joins = BTreeSet::new();
+        while let Some(name) = join_work.pop() {
+            if joins.insert(name.clone()) {
+                self.check_join_read(&name, ordinal).await?;
             }
         }
         Ok(())

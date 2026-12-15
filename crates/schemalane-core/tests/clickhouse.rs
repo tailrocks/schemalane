@@ -61,7 +61,7 @@ impl Fixture {
         }
         fixture.write(
             "V1__events.sql",
-            "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id;",
+            "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY tuple();",
         )?;
         fixture.write("V2__seed.sql", "INSERT INTO events VALUES (42);")?;
         fixture.write(
@@ -196,20 +196,24 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
         "V9__ttl.sql",
         "ALTER TABLE events MODIFY TTL toDateTime(id) + INTERVAL 100 YEAR;",
     )?;
-    fixture.write("V10__more.sql", "INSERT INTO events VALUES (43);")?;
     fixture.write(
-        "V11__view.sql",
+        "V10__column_ttl.sql",
+        "ALTER TABLE events MODIFY COLUMN id UInt64 COMMENT 'event identifier' CODEC(ZSTD) TTL toDateTime(id) + INTERVAL 100 YEAR;",
+    )?;
+    fixture.write("V11__more.sql", "INSERT INTO events VALUES (43);")?;
+    fixture.write(
+        "V12__view.sql",
         "CREATE VIEW event_view AS SELECT id FROM events;",
     )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     let migrator = fixture.migrator()?;
-    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 11);
+    assert_eq!(runtime.block_on(migrator.up(&cancel))?, 12);
     let identity = fixture.sql(
         "SELECT toString(uuid) FROM system.tables WHERE database = currentDatabase() AND name = 'event_view'",
     )?;
     fixture.write(
-        "V12__rename.sql",
+        "V13__rename.sql",
         "RENAME TABLE event_view TO renamed_events;",
     )?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
@@ -220,9 +224,53 @@ fn clickhouse_alter_settings_and_view_rename_remain_usable() -> Result {
         identity
     );
     assert_eq!(fixture.sql("SELECT count() FROM renamed_events")?, "2");
-    fixture.write("V13__drop_view.sql", "DROP TABLE renamed_events;")?;
+    fixture.write("V14__drop_view.sql", "DROP TABLE renamed_events;")?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("EXISTS TABLE renamed_events")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_alter_column_changes_project_into_inserts() -> Result {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "V4__schema.sql",
+        "CREATE TABLE schema_events (x UInt8) ENGINE = MergeTree ORDER BY tuple();",
+    )?;
+    fixture.write(
+        "V5__add.sql",
+        "ALTER TABLE schema_events ADD COLUMN y UInt16; INSERT INTO schema_events (x) VALUES (1);",
+    )?;
+    fixture.write(
+        "V6__drop.sql",
+        "ALTER TABLE schema_events DROP COLUMN y; INSERT INTO schema_events VALUES (2);",
+    )?;
+    fixture.write(
+        "V7__rename.sql",
+        "ALTER TABLE schema_events RENAME COLUMN x TO renamed; \
+         INSERT INTO schema_events (renamed) VALUES (3);",
+    )?;
+    fixture.write(
+        "V8__type.sql",
+        "ALTER TABLE schema_events MODIFY COLUMN renamed UInt16; \
+         INSERT INTO schema_events VALUES (256);",
+    )?;
+    fixture.write(
+        "V9__projected.sql",
+        "CREATE TABLE projected_schema (x UInt8) ENGINE = MergeTree ORDER BY x; \
+         ALTER TABLE projected_schema ADD COLUMN y UInt16; \
+         INSERT INTO projected_schema (x) VALUES (9);",
+    )?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 9);
+    assert_eq!(
+        fixture.sql("SELECT renamed FROM schema_events ORDER BY renamed")?,
+        "1\n2\n3\n256"
+    );
+    assert_eq!(fixture.sql("SELECT x, y FROM projected_schema")?, "9\t0");
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
 }
 
@@ -427,6 +475,49 @@ fn clickhouse_scalar_dictionary_reads_validate_sources() -> Result {
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(
         fixture.sql("SELECT value FROM dictionary_dest ORDER BY value")?,
+        "43\n43"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_join_get_reads_resolve_local_tables() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fixture.write(
+        "V4__join_read.sql",
+        "CREATE TABLE join_dest (value Nullable(UInt64)) ENGINE = MergeTree ORDER BY tuple(); \
+         INSERT INTO join_dest SELECT joinGet('outside.secret_join', 'value', 42);",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("joinGet accepted an outside table");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    fixture.sql("CREATE TABLE safe_join (id UInt64, value UInt64) ENGINE = Join(ANY, LEFT, id)")?;
+    fixture.sql("INSERT INTO safe_join VALUES (42, 43)")?;
+    fixture.write(
+        "V4__join_read.sql",
+        "CREATE TABLE join_dest (value Nullable(UInt64)) ENGINE = MergeTree ORDER BY tuple(); \
+         INSERT INTO join_dest SELECT joinGet('safe_join', 'value', toUInt64(42));",
+    )?;
+    fixture.write(
+        "V5__join_view.sql",
+        "CREATE VIEW safe_join_view AS SELECT joinGetOrNull('safe_join', 'value', toUInt64(42)) AS value;",
+    )?;
+    fixture.write(
+        "V6__join_view_read.sql",
+        "INSERT INTO join_dest SELECT value FROM safe_join_view;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    assert_eq!(
+        fixture.sql("SELECT value FROM join_dest ORDER BY value")?,
         "43\n43"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");

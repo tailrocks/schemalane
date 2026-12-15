@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::{
-    alter_policy::{consume_codec, simple_ttl_column},
+    alter_policy::{check_column_clauses, simple_ttl_column},
     bootstrap::ProtocolUuid,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
@@ -69,22 +69,11 @@ pub(super) fn verify_plain_storage(
         }
         let kind = lexemes(column.type_name()).ok()?;
         tail = remainder.strip_prefix(kind.as_slice())?;
-        let mut has_codec = false;
-        let mut has_comment = false;
-        loop {
-            if !has_codec
-                && matches!(tail.first(), Some((Word, text)) if text.eq_ignore_ascii_case("CODEC"))
-            {
-                tail = consume_codec(tail)?;
-                has_codec = true;
-            } else if !has_comment && let [(Word, "COMMENT"), (StringLiteral, _), rest @ ..] = tail
-            {
-                tail = rest;
-                has_comment = true;
-            } else {
-                break;
-            }
+        let (clauses, rest) = take_column_clauses(tail)?;
+        if !check_column_clauses(clauses, Some(column.name())) {
+            return None;
         }
+        tail = rest;
         if declared.peek().is_some() {
             tail = tail.strip_prefix(&[(Symbol, ",")])?;
         }
@@ -137,6 +126,24 @@ pub(super) fn verify_plain_storage(
         }
         _ => None,
     }
+}
+
+fn take_column_clauses<'a, 'sql>(
+    tokens: &'a [Lexeme<'sql>],
+) -> Option<(&'a [Lexeme<'sql>], &'a [Lexeme<'sql>])> {
+    let mut depth = 0usize;
+    for (index, (kind, text)) in tokens.iter().enumerate() {
+        if *kind != Symbol {
+            continue;
+        }
+        match *text {
+            "(" | "[" => depth += 1,
+            ")" | "]" if depth > 0 => depth -= 1,
+            ")" | "," if depth == 0 => return Some((&tokens[..index], &tokens[index..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn check_table_declarations<'a, 'sql>(
@@ -325,7 +332,7 @@ mod tests {
             "(value Int32 CODEC(ZSTD)) ENGINE = MergeTree ORDER BY value TTL value + INTERVAL 1 DAY"
         ));
         assert!(prove(
-            "(value Int32 COMMENT 'identifier' CODEC(ZSTD(1)), INDEX value_idx value TYPE minmax GRANULARITY 1, PROJECTION extra (SELECT value)) ENGINE = MergeTree ORDER BY value TTL toDateTime(value) + toIntervalYear(100) SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
+            "(value Int32 COMMENT 'identifier' CODEC(ZSTD(1)) TTL toDateTime(value) + toIntervalYear(100), INDEX value_idx value TYPE minmax GRANULARITY 1, PROJECTION extra (SELECT value)) ENGINE = MergeTree ORDER BY value TTL toDateTime(value) + toIntervalYear(100) SETTINGS index_granularity = 8192 COMMENT 'Owner''s events'"
         ));
         for unsupported in [
             "(value Int32, CONSTRAINT check_value CHECK value > 0) ENGINE = MergeTree ORDER BY value",
@@ -339,6 +346,8 @@ mod tests {
             "(value Int32 CODEC(LZ4)) ENGINE = MergeTree ORDER BY value",
             "(value Int32 CODEC(ZSTD(level))) ENGINE = MergeTree ORDER BY value",
             "(value Int32 CODEC(ZSTD) CODEC(ZSTD)) ENGINE = MergeTree ORDER BY value",
+            "(value Int32 TTL other + toIntervalDay(1)) ENGINE = MergeTree ORDER BY value",
+            "(value Int32 TTL toDate(value) + toIntervalDay(1)) ENGINE = MergeTree ORDER BY value",
             "(value Int32 COMMENT 'a' COMMENT 'b') ENGINE = MergeTree ORDER BY value",
             "(value Int32 CODEC ZSTD) ENGINE = MergeTree ORDER BY value",
             "(value Int32 DEFAULT 1) ENGINE = MergeTree ORDER BY value",

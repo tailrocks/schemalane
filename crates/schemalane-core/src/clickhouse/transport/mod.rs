@@ -1080,7 +1080,7 @@ impl LiveMutationTable {
         write_catalog::is_local_storage_engine(&self.engine)
             || matches!(
                 self.engine.as_str(),
-                "View" | "MaterializedView" | "Dictionary"
+                "View" | "MaterializedView" | "Dictionary" | "Join"
             )
     }
 }
