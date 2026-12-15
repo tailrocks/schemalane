@@ -17,66 +17,97 @@ enum Position {
 }
 
 #[derive(Default)]
+enum WithClause {
+    #[default]
+    Outside,
+    AwaitingDefinition,
+    AwaitingAs(String),
+    AwaitingOpen(String),
+    Scalar,
+    AfterDefinition,
+}
+
+#[derive(Default)]
 struct CteState {
-    with_list: bool,
-    awaiting_cte: bool,
-    name: Option<String>,
-    seen_as: bool,
+    clause: WithClause,
+    clauses: Vec<WithClause>,
     definitions: Vec<(String, usize)>,
     scopes: Vec<HashSet<String>>,
 }
 
 impl CteState {
-    fn keyword(&mut self, sql: &str, token: &Token, catalog: bool) -> Option<bool> {
+    fn keyword(
+        &mut self,
+        sql: &str,
+        token: &Token,
+        lexer: &Scanner,
+        catalog: bool,
+    ) -> Option<bool> {
         if is_keyword(sql, token, "WITH") {
-            self.with_list = true;
-            self.awaiting_cte = true;
-            self.name = None;
-            self.seen_as = false;
+            self.clause = WithClause::AwaitingDefinition;
             return Some(true);
         }
-        if self.with_list && self.awaiting_cte {
-            if !is_keyword(sql, token, "RECURSIVE") {
-                self.name = Some(
-                    if catalog {
-                        catalog_identifier(sql, token).ok()?
-                    } else {
-                        identifier(sql, token).ok()?
-                    }
-                    .into_owned(),
-                );
-                self.awaiting_cte = false;
-                self.seen_as = false;
+        if matches!(self.clause, WithClause::AwaitingDefinition) {
+            if is_keyword(sql, token, "RECURSIVE") {
+                return Some(true);
             }
-            return Some(true);
+            let mut lookahead = lexer.clone();
+            let definition = is_keyword(sql, &lookahead.next_token().ok()??, "AS")
+                && is_symbol(sql, &lookahead.next_token().ok()??, "(");
+            if definition {
+                let name = if catalog {
+                    catalog_identifier(sql, token).ok()?
+                } else {
+                    identifier(sql, token).ok()?
+                }
+                .into_owned();
+                self.clause = WithClause::AwaitingAs(name);
+                return Some(true);
+            }
+            self.clause = WithClause::Scalar;
         }
-        if self.with_list && is_keyword(sql, token, "AS") && self.name.is_some() {
-            self.seen_as = true;
-            return Some(true);
-        }
-        if self.with_list && !self.awaiting_cte && is_keyword(sql, token, "SELECT") {
-            self.with_list = false;
-        }
-        if self.with_list && &sql[token.range.clone()] == "," && self.definitions.is_empty() {
-            self.awaiting_cte = true;
-            self.name = None;
-            self.seen_as = false;
+        match &mut self.clause {
+            WithClause::Scalar => {
+                if &sql[token.range.clone()] == "," {
+                    self.clause = WithClause::AwaitingDefinition;
+                    return Some(true);
+                }
+                if is_keyword(sql, token, "SELECT") {
+                    self.clause = WithClause::Outside;
+                }
+            }
+            WithClause::AwaitingAs(name) if is_keyword(sql, token, "AS") => {
+                self.clause = WithClause::AwaitingOpen(std::mem::take(name));
+                return Some(true);
+            }
+            WithClause::AfterDefinition => {
+                if is_keyword(sql, token, "SELECT") {
+                    self.clause = WithClause::Outside;
+                } else if &sql[token.range.clone()] == "," {
+                    self.clause = WithClause::AwaitingDefinition;
+                }
+            }
+            _ => {}
         }
         Some(false)
     }
 
-    fn open(&mut self) -> Option<()> {
-        if self.with_list && self.seen_as {
-            self.definitions
-                .push((self.name.take()?, self.scopes.len() - 1));
-            self.seen_as = false;
+    fn open(&mut self) {
+        let definition = match &self.clause {
+            WithClause::AwaitingOpen(name) => Some(name.clone()),
+            _ => None,
+        };
+        let depth = self.scopes.len() - 1;
+        self.clauses.push(std::mem::take(&mut self.clause));
+        if let Some(name) = definition {
+            self.definitions.push((name, depth));
         }
         self.scopes.push(HashSet::new());
-        Some(())
     }
 
     fn close(&mut self) -> Option<()> {
         self.scopes.pop()?;
+        self.clause = self.clauses.pop()?;
         if self
             .definitions
             .last()
@@ -84,10 +115,7 @@ impl CteState {
         {
             let (name, depth) = self.definitions.pop()?;
             self.scopes.get_mut(depth)?.insert(name);
-            self.with_list = true;
-            self.awaiting_cte = false;
-            self.name = None;
-            self.seen_as = false;
+            self.clause = WithClause::AfterDefinition;
         }
         Some(())
     }
@@ -188,23 +216,25 @@ fn read_sources_with(
                 continue;
             }
         }
-        if cte.keyword(sql, &token, catalog)? {
+        if cte.keyword(sql, &token, &lexer, catalog)? {
             current = lexer.next_token().ok()?;
             continue;
         }
         match text {
             "(" | "[" => {
-                cte.open()?;
-                stack.push((text, position));
+                cte.open();
+                stack.push((text, position, array_join));
                 position = Position::Expression;
+                array_join = false;
             }
             ")" | "]" => {
-                let (open, outer) = stack.pop()?;
+                let (open, outer, outer_array_join) = stack.pop()?;
                 if !matches!((open, text), ("(", ")") | ("[", "]")) {
                     return None;
                 }
                 cte.close()?;
                 position = outer;
+                array_join = outer_array_join;
             }
             "," if position == Position::Tables && !array_join => position = Position::Source,
             "{" | "}" => return None,
@@ -330,6 +360,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_array_joins_restore_outer_clause_state() {
+        assert_eq!(
+            read_sources(
+                "INSERT INTO leak SELECT s.secret FROM (SELECT x FROM array_source ARRAY JOIN xs AS x) a JOIN outside.secrets s ON 1",
+                "default",
+                "history"
+            ),
+            None
+        );
+        for (sql, expected) in [
+            (
+                "SELECT s.secret FROM (SELECT x FROM array_source ARRAY JOIN xs AS x) a JOIN secrets s ON 1",
+                vec!["array_source".to_owned(), "secrets".to_owned()],
+            ),
+            (
+                "SELECT x FROM array_source ARRAY JOIN (SELECT j.x FROM joined j) AS x",
+                vec!["array_source".to_owned(), "joined".to_owned()],
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn function_calls_are_collected_for_udf_checks() {
         let calls = read_function_calls(
             "SELECT toUInt64(id), dictGet('d', 'v', id), custom_read(id), `quoted_fn`(id)",
@@ -346,6 +404,45 @@ mod tests {
         ] {
             let calls = read_function_calls(sql, false).unwrap();
             assert!(calls.contains("get_secret"), "{sql}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn scalar_with_expressions_are_not_cte_definitions() {
+        for (sql, expected) in [
+            ("INSERT INTO ticks WITH 1 AS n SELECT n", Vec::new()),
+            ("WITH 1 AS n, 2 AS m SELECT n + m", Vec::new()),
+            (
+                "WITH (SELECT id FROM source) AS n SELECT n",
+                vec!["source".to_owned()],
+            ),
+            (
+                "WITH 1 AS n, c AS (SELECT id FROM source) SELECT id FROM c",
+                vec!["source".to_owned()],
+            ),
+            (
+                "WITH c AS (SELECT 1 AS x), 2 AS n SELECT x FROM c",
+                Vec::new(),
+            ),
+            (
+                "WITH 1 AS source SELECT * FROM source",
+                vec!["source".to_owned()],
+            ),
+            (
+                "WITH source AS n SELECT * FROM source",
+                vec!["source".to_owned()],
+            ),
+            ("WITH 1 AS n SELECT (WITH 2 AS m SELECT n + m)", Vec::new()),
+            (
+                "WITH c AS (WITH 1 AS n SELECT n AS x) SELECT x FROM c",
+                Vec::new(),
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected),
+                "{sql}"
+            );
         }
     }
 
@@ -372,6 +469,14 @@ mod tests {
             (
                 "WITH c AS (WITH d AS (SELECT 1) SELECT * FROM d) SELECT * FROM c",
                 Vec::new(),
+            ),
+            (
+                "WITH c AS (WITH d AS (SELECT 1), e AS (SELECT 2) SELECT * FROM d) SELECT * FROM c",
+                Vec::new(),
+            ),
+            (
+                "WITH c AS (WITH d AS (SELECT 1), e AS (SELECT id FROM source) SELECT * FROM e) SELECT * FROM c",
+                vec!["source".to_owned()],
             ),
             (
                 "WITH c AS (WITH d AS (SELECT id FROM source) SELECT * FROM d) SELECT * FROM c",

@@ -516,13 +516,17 @@ fn clickhouse_ctes_resolve_underlying_sources() -> Result {
          INSERT INTO qualified_dest WITH remote_data AS (SELECT 1) \
          SELECT id FROM default.remote_data;",
     )?;
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
+    fixture.write(
+        "V9__scalar_with.sql",
+        "INSERT INTO cte_dest WITH 1 AS n SELECT n;",
+    )?;
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 2);
     assert_eq!(fixture.sql("SELECT id FROM qualified_dest")?, "42");
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 0);
     assert_eq!(
         fixture.sql("SELECT id FROM cte_dest ORDER BY id")?,
-        "1\n1\n7"
+        "1\n1\n1\n7"
     );
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
     Ok(())
@@ -1043,6 +1047,10 @@ fn clickhouse_array_join_sources_are_validated() -> Result {
          ENGINE = MergeTree ORDER BY id",
     )?;
     fixture.sql("INSERT INTO array_source VALUES (1, [42])")?;
+    fixture.sql("CREATE DATABASE outside")?;
+    fixture
+        .sql("CREATE TABLE outside.secrets (secret UInt64) ENGINE = MergeTree ORDER BY secret")?;
+    fixture.sql("INSERT INTO outside.secrets VALUES (43)")?;
     fixture.write(
         "V4__array_join.sql",
         "CREATE TABLE array_dest (x UInt64) ENGINE = MergeTree ORDER BY x; \
@@ -1051,6 +1059,20 @@ fn clickhouse_array_join_sources_are_validated() -> Result {
     runtime
         .block_on(fixture.migrator()?.up(&cancel))
         .expect_err("ARRAY JOIN subquery bypassed reserved-source validation");
+    fixture.write(
+        "V4__array_join.sql",
+        "CREATE TABLE array_dest (secret UInt64) ENGINE = MergeTree ORDER BY secret; \
+         INSERT INTO array_dest SELECT s.secret FROM \
+         (SELECT x FROM array_source ARRAY JOIN xs AS x) a JOIN outside.secrets s ON 1;",
+    )?;
+    runtime
+        .block_on(fixture.migrator()?.up(&cancel))
+        .expect_err("nested ARRAY JOIN hid an outer JOIN source");
+    assert_eq!(
+        fixture.sql("SELECT count() FROM flyway_schema_history")?,
+        "3"
+    );
+    assert_eq!(fixture.sql("EXISTS TABLE array_dest")?, "0");
     fixture.write(
         "V4__array_join.sql",
         "CREATE TABLE array_dest (x UInt64) ENGINE = MergeTree ORDER BY x; \
