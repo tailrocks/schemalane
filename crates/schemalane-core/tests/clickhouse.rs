@@ -166,6 +166,26 @@ impl Fixture {
         Ok(())
     }
 
+    /// A migrator for `database` over `dir`, optionally as the password-`secret` user `user`.
+    fn migrator_in(
+        &self,
+        user: Option<&str>,
+        database: &str,
+        dir: &std::path::Path,
+    ) -> Result<ClickHouseMigrator> {
+        let credentials = user.map_or_else(String::new, |user| format!("{user}:secret@"));
+        let target = ClickHouseTarget::parse(&format!(
+            "clickhouse+https://{credentials}localhost:{}/{database}",
+            self.port
+        ))?;
+        Ok(ClickHouseMigrator::new_with_root_certificates(
+            target,
+            &self.uuid,
+            SchemalaneConfig::new().with_migrations_dir(dir),
+            vec![CertificateDer::from(CA)],
+        )?)
+    }
+
     fn migrator(&self) -> Result<ClickHouseMigrator> {
         let target = ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/default",
@@ -4393,5 +4413,651 @@ fn clickhouse_repeat_safe_preflights_history_comment_grant() -> Result {
         .expect_err("repeat-safe replay accepted missing history COMMENT privilege");
     assert_eq!(fixture.sql("EXISTS TABLE flyway_schema_history")?, "0");
     assert_eq!(fixture.sql("EXISTS TABLE __schemalane_lock")?, "0");
+    Ok(())
+}
+
+/// One migration set for the differential `up` / `fresh` test. `{db}` in a file or
+/// revoke is replaced with the database the case runs in.
+struct Differential {
+    label: &'static str,
+    /// Whether `up` accepts the files. `fresh` must then accept them too, and
+    /// otherwise reject them before it touches the catalog.
+    valid: bool,
+    files: Vec<(&'static str, &'static str)>,
+    /// Privileges the migrating user loses on this database (`INSERT ON {db}.dest`).
+    revoke: Vec<&'static str>,
+}
+
+fn differential(
+    label: &'static str,
+    valid: bool,
+    files: &[(&'static str, &'static str)],
+) -> Differential {
+    Differential {
+        label,
+        valid,
+        files: files.to_vec(),
+        revoke: Vec::new(),
+    }
+}
+
+const MV_SOURCE: [(&str, &str); 3] = [
+    (
+        "V4__src.sql",
+        "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V5__dest.sql",
+        "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V6__mv.sql",
+        "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src;",
+    ),
+];
+/// Tables `src`, `dim` and `dest`, and a materialized view into `dest` with the given query.
+fn view_over(query: &'static str) -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "V4__src.sql",
+            "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id;",
+        ),
+        (
+            "V5__dim.sql",
+            "CREATE TABLE dim (id UInt64) ENGINE = MergeTree ORDER BY id;",
+        ),
+        (
+            "V6__dest.sql",
+            "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+        ),
+        ("V7__mv.sql", query),
+    ]
+}
+
+const TWO_TABLES: [(&str, &str); 2] = [
+    (
+        "V4__a.sql",
+        "CREATE TABLE a (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V5__b.sql",
+        "CREATE TABLE b (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+];
+const DICTIONARY_OVER_SRC: [(&str, &str); 2] = [
+    (
+        "V4__src.sql",
+        "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+    ),
+    (
+        "V5__d.sql",
+        "CREATE DICTIONARY d (id UInt64, v UInt64) PRIMARY KEY id \
+         SOURCE(CLICKHOUSE(DB '{db}' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+    ),
+];
+
+fn with_last(
+    prefix: &[(&'static str, &'static str)],
+    last: &[(&'static str, &'static str)],
+) -> Vec<(&'static str, &'static str)> {
+    prefix.iter().chain(last).copied().collect()
+}
+
+#[allow(clippy::too_many_lines)]
+fn differential_cases() -> Vec<Differential> {
+    let mut cases = vec![
+        // Writes to the source of a materialized view.
+        differential(
+            "ALTER of a materialized view source",
+            false,
+            &with_last(
+                &MV_SOURCE,
+                &[("V7__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "TRUNCATE of a materialized view source",
+            false,
+            &with_last(&MV_SOURCE, &[("V7__x.sql", "TRUNCATE TABLE src;")]),
+        ),
+        differential(
+            "COMMENT on a materialized view source",
+            false,
+            &with_last(
+                &MV_SOURCE,
+                &[("V7__x.sql", "ALTER TABLE src MODIFY COMMENT 'x';")],
+            ),
+        ),
+        differential(
+            "DROP of a materialized view source",
+            false,
+            &with_last(&MV_SOURCE, &[("V7__x.sql", "DROP TABLE src;")]),
+        ),
+        differential(
+            "RENAME of a materialized view source",
+            false,
+            &with_last(&MV_SOURCE, &[("V7__x.sql", "RENAME TABLE src TO src2;")]),
+        ),
+        differential(
+            "INSERT into a materialized view source",
+            true,
+            &with_last(&MV_SOURCE, &[("V7__x.sql", "INSERT INTO src VALUES (1);")]),
+        ),
+        differential(
+            "ALTER of a materialized view target",
+            true,
+            &with_last(
+                &MV_SOURCE,
+                &[("V7__x.sql", "ALTER TABLE dest ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of a source after its materialized view is dropped",
+            true,
+            &with_last(
+                &MV_SOURCE,
+                &[
+                    ("V7__x.sql", "DROP VIEW mv;"),
+                    ("V8__y.sql", "ALTER TABLE src ADD COLUMN x UInt64;"),
+                ],
+            ),
+        ),
+        differential(
+            "ALTER of the joined side of a materialized view query",
+            true,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT s.id AS id FROM src AS s JOIN dim ON s.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of the first side of a materialized view join",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT s.id AS id FROM src AS s JOIN dim ON s.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of a table read by a materialized view subquery",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM (SELECT id FROM src) WHERE id IN (SELECT id FROM dim);",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of a table a materialized view reads only in a union branch",
+            true,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src UNION ALL SELECT id FROM dim;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of the first table of a materialized view union",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src UNION ALL SELECT id FROM dim;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of a table a materialized view reads through a WITH clause",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS WITH x AS (SELECT id FROM src) SELECT id FROM x;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN x UInt64;")],
+            ),
+        ),
+        // Moves.
+        differential(
+            "guarded RENAME of an absent source, then a recreated destination",
+            false,
+            &[
+                (
+                    "V4__kept.sql",
+                    "CREATE TABLE kept (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                ("V5__r.sql", "RENAME TABLE IF EXISTS missing TO kept;"),
+                (
+                    "V6__again.sql",
+                    "CREATE TABLE kept (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+            ],
+        ),
+        differential(
+            "guarded RENAME of an absent source, then a new destination",
+            true,
+            &[
+                ("V4__r.sql", "RENAME TABLE IF EXISTS missing TO other;"),
+                (
+                    "V5__other.sql",
+                    "CREATE TABLE other (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+            ],
+        ),
+        differential(
+            "EXCHANGE of two tables, then a write to each",
+            true,
+            &with_last(
+                &TWO_TABLES,
+                &[
+                    ("V6__x.sql", "EXCHANGE TABLES a AND b;"),
+                    ("V7__i.sql", "INSERT INTO a VALUES (1);"),
+                    ("V8__j.sql", "INSERT INTO b VALUES (2);"),
+                ],
+            ),
+        ),
+        differential(
+            "RENAME chain through a free name",
+            true,
+            &with_last(
+                &TWO_TABLES,
+                &[("V6__x.sql", "RENAME TABLE a TO tmp, b TO a, tmp TO b;")],
+            ),
+        ),
+        differential(
+            "RENAME onto an occupied name",
+            false,
+            &with_last(&TWO_TABLES, &[("V6__x.sql", "RENAME TABLE a TO b;")]),
+        ),
+        // Read roles.
+        differential(
+            "joinGet on a MergeTree table",
+            false,
+            &[
+                (
+                    "V4__j.sql",
+                    "CREATE TABLE j (id UInt64, value UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__d.sql",
+                    "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v;",
+                ),
+                (
+                    "V6__i.sql",
+                    "INSERT INTO dest SELECT joinGet('j', 'value', toUInt64(1));",
+                ),
+            ],
+        ),
+        differential(
+            "a dictionary as a direct FROM source",
+            false,
+            &with_last(
+                &DICTIONARY_OVER_SRC,
+                &[
+                    (
+                        "V6__dest.sql",
+                        "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                    ),
+                    ("V7__i.sql", "INSERT INTO dest SELECT id FROM d;"),
+                ],
+            ),
+        ),
+        differential(
+            "dictGet over a dictionary",
+            true,
+            &with_last(
+                &DICTIONARY_OVER_SRC,
+                &[
+                    (
+                        "V6__dest.sql",
+                        "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v;",
+                    ),
+                    (
+                        "V7__i.sql",
+                        "INSERT INTO dest SELECT dictGet('{db}.d', 'v', toUInt64(1));",
+                    ),
+                ],
+            ),
+        ),
+        differential(
+            "a dictionary over a table whose name contains a dot",
+            true,
+            &[
+                (
+                    "V4__s.sql",
+                    "CREATE TABLE `source.v1` (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__d.sql",
+                    "CREATE DICTIONARY d (id UInt64, v UInt64) PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(DB '{db}' TABLE 'source.v1')) \
+                     LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+                ),
+            ],
+        ),
+        differential(
+            "INSERT SELECT with a recursive CTE",
+            true,
+            &[
+                (
+                    "V4__d.sql",
+                    "CREATE TABLE dest (n UInt64) ENGINE = MergeTree ORDER BY n;",
+                ),
+                (
+                    "V5__i.sql",
+                    "INSERT INTO dest WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL \
+                     SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c;",
+                ),
+            ],
+        ),
+        differential(
+            "INSERT column list on a table named like a table function",
+            true,
+            &[
+                (
+                    "V4__n.sql",
+                    "CREATE TABLE numbers (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO numbers (id) SELECT 1;"),
+            ],
+        ),
+        // Layouts of generically created tables.
+        differential(
+            "generic CREATE, then an overflowing literal",
+            false,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id \
+                     SETTINGS index_granularity = 8192;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (256);"),
+            ],
+        ),
+        differential(
+            "generic CREATE, then a fitting literal",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id \
+                     SETTINGS index_granularity = 8192;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        differential(
+            "generic CREATE with CODEC(LZ4)",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (id UInt64 CODEC(LZ4)) ENGINE = ReplacingMergeTree ORDER BY id;",
+            )],
+        ),
+        differential(
+            "generic CREATE with CODEC(ZSTD(3)) and a column COMMENT",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt64 CODEC(ZSTD(3)) COMMENT 'key', v String) \
+                     ENGINE = ReplacingMergeTree ORDER BY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (1, 'x');"),
+            ],
+        ),
+        differential(
+            "generic CREATE with lower case keywords",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "create table t (id UInt64 codec(ZSTD(3)) comment 'k') ENGINE = MergeTree \
+                     order by id settings index_granularity = 8192;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (1);"),
+            ],
+        ),
+        differential(
+            "generic CREATE with a lower case codec name",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (id UInt64 CODEC(zstd(3))) ENGINE = MergeTree ORDER BY id;",
+            )],
+        ),
+        differential(
+            "generic CREATE ordered by an upper case tuple()",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY TUPLE() \
+                 SETTINGS index_granularity = 8192;",
+            )],
+        ),
+        differential(
+            "generic CREATE without an ENGINE or an ORDER BY",
+            true,
+            &[
+                ("V4__t.sql", "CREATE TABLE t (id UInt8) COMMENT 'ids';"),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+                ("V6__c.sql", "ALTER TABLE t MODIFY COMMENT 'more ids';"),
+            ],
+        ),
+        differential(
+            "generic CREATE keyed by a PRIMARY KEY alone",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt8) ENGINE = MergeTree PARTITION BY id PRIMARY KEY id;",
+                ),
+                ("V5__i.sql", "INSERT INTO t VALUES (255);"),
+            ],
+        ),
+        differential(
+            "guarded CREATE matching a generic CREATE",
+            true,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id \
+                     SETTINGS index_granularity = 8192;",
+                ),
+                (
+                    "V5__g.sql",
+                    "CREATE TABLE IF NOT EXISTS t (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+            ],
+        ),
+        differential(
+            "guarded CREATE that differs from a generic CREATE",
+            false,
+            &[
+                (
+                    "V4__t.sql",
+                    "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id \
+                     SETTINGS index_granularity = 8192;",
+                ),
+                (
+                    "V5__g.sql",
+                    "CREATE TABLE IF NOT EXISTS t (id UInt32) ENGINE = MergeTree ORDER BY id;",
+                ),
+            ],
+        ),
+        differential(
+            "INSERT into a Memory table",
+            false,
+            &[
+                ("V4__m.sql", "CREATE TABLE m (id UInt64) ENGINE = Memory;"),
+                ("V5__i.sql", "INSERT INTO m VALUES (1);"),
+            ],
+        ),
+        // Grants.
+        differential(
+            "a materialized view into a table the user may use",
+            true,
+            &[
+                (
+                    "V4__dest.sql",
+                    "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__mv.sql",
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM events;",
+                ),
+            ],
+        ),
+    ];
+    for privilege in ["INSERT", "SELECT"] {
+        cases.push(Differential {
+            label: if privilege == "INSERT" {
+                "a materialized view into a table without INSERT"
+            } else {
+                "a materialized view into a table without SELECT"
+            },
+            valid: false,
+            files: vec![
+                (
+                    "V4__dest.sql",
+                    "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__mv.sql",
+                    "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM events;",
+                ),
+            ],
+            revoke: vec![if privilege == "INSERT" {
+                "INSERT ON {db}.dest"
+            } else {
+                "SELECT ON {db}.dest"
+            }],
+        });
+    }
+    cases
+}
+
+fn copy_files(from: &std::path::Path, to: &std::path::Path) -> Result {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        fs::copy(entry.path(), to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// The catalog and history a rejected `fresh` must leave untouched.
+fn catalog_identity(fixture: &Fixture, database: &str) -> Result<String> {
+    Ok(format!(
+        "{}\n{}",
+        fixture.sql(&format!(
+            "SELECT name, toString(uuid), engine FROM system.tables \
+             WHERE database = '{database}' ORDER BY name"
+        ))?,
+        fixture.sql(&format!(
+            "SELECT * FROM {database}.flyway_schema_history ORDER BY installed_rank"
+        ))?
+    ))
+}
+
+/// `fresh` drops the catalog before it rebuilds, so its static preflight has to reject
+/// everything `up` rejects. One table of migration sets runs through both commands: where
+/// `up` accepts, `fresh` must succeed; where `up` rejects, `fresh` must reject before
+/// cleanup, leaving the catalog, the history and the marker as they were.
+#[test]
+#[ignore = "requires Docker"]
+fn clickhouse_fresh_preflight_matches_up() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    let mut failures = Vec::new();
+    for (index, case) in differential_cases().iter().enumerate() {
+        let user = (!case.revoke.is_empty()).then(|| format!("diff_user_{index}"));
+        let user = user.as_deref();
+        let up_db = format!("diff_{index}_up");
+        let fresh_db = format!("diff_{index}_fresh");
+        if let Some(user) = user {
+            fixture.sql(&format!(
+                "CREATE USER {user} IDENTIFIED WITH plaintext_password BY 'secret'"
+            ))?;
+            fixture.sql(&format!("GRANT CURRENT GRANTS ON *.* TO {user}"))?;
+        }
+        for database in [&up_db, &fresh_db] {
+            fixture.sql(&format!("CREATE DATABASE {database}"))?;
+            for revoke in &case.revoke {
+                fixture.sql(&format!(
+                    "REVOKE {} FROM {}",
+                    revoke.replace("{db}", database),
+                    user.unwrap_or("default")
+                ))?;
+            }
+        }
+        let write_case = |dir: &std::path::Path, database: &str| -> Result {
+            for (name, sql) in &case.files {
+                fs::write(dir.join(name), sql.replace("{db}", database))?;
+            }
+            Ok(())
+        };
+
+        let up_dir = tempfile::tempdir()?;
+        copy_files(fixture.files.path(), up_dir.path())?;
+        write_case(up_dir.path(), &up_db)?;
+        let up = runtime.block_on(
+            fixture
+                .migrator_in(user, &up_db, up_dir.path())?
+                .up(&cancel),
+        );
+
+        let fresh_dir = tempfile::tempdir()?;
+        copy_files(fixture.files.path(), fresh_dir.path())?;
+        assert_eq!(
+            runtime.block_on(
+                fixture
+                    .migrator_in(user, &fresh_db, fresh_dir.path())?
+                    .up(&cancel)
+            )?,
+            3,
+            "{}",
+            case.label
+        );
+        fixture.sql(&format!(
+            "CREATE TABLE {fresh_db}.existing (id UInt64) ENGINE = MergeTree ORDER BY id"
+        ))?;
+        write_case(fresh_dir.path(), &fresh_db)?;
+        let before = catalog_identity(&fixture, &fresh_db)?;
+        let fresh = runtime.block_on(
+            fixture
+                .migrator_in(user, &fresh_db, fresh_dir.path())?
+                .fresh("yes", &cancel),
+        );
+        let intact = catalog_identity(&fixture, &fresh_db)? == before
+            && fixture.sql(&format!("EXISTS TABLE {fresh_db}.__schemalane_lock"))? == "0";
+
+        let mut problems = Vec::new();
+        if up.is_ok() != case.valid {
+            problems.push(format!(
+                "up gave {up:?}, the table expects valid={}",
+                case.valid
+            ));
+        }
+        if fresh.is_ok() != up.is_ok() {
+            problems.push(format!("up gave {up:?} but fresh gave {fresh:?}"));
+        }
+        if fresh.is_err() && !intact {
+            problems.push(format!("fresh rejected after cleanup: {fresh:?}"));
+        }
+        if !problems.is_empty() {
+            failures.push(format!("{}: {}", case.label, problems.join("; ")));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "fresh preflight disagrees with up:\n{}",
+        failures.join("\n")
+    );
     Ok(())
 }
