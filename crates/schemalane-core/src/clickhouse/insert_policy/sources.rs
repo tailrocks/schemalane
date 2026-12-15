@@ -397,24 +397,27 @@ fn read_sources_with(
         .then_some(sources)
 }
 
-/// The leading identifier of a higher-order function's first argument, unless that
-/// argument is a lambda. Whatever follows it is irrelevant: `f`, `(f)`, `f AS g` and
-/// `f, arr` all pass `f` as the callback, so every non-lambda first argument is
-/// treated as a function reference and checked against the registry.
-fn read_bare_function_argument(sql: &str, lexer: &Scanner, catalog: bool) -> Option<String> {
+/// Every identifier in a higher-order function's first argument, unless that
+/// argument is a lambda. The callback may sit behind modifiers, parentheses or an
+/// alias (`f`, `(f)`, `f AS g`, `ALL f`), so no single token can be trusted to be
+/// the callback: every name in the argument is checked against the registry, and an
+/// identifier that cannot be decoded refuses the statement.
+fn read_bare_function_arguments(sql: &str, lexer: &Scanner, catalog: bool) -> Option<Vec<String>> {
     let mut lexer = lexer.clone();
-    let mut leading = None;
+    let mut names = Vec::new();
     let mut depth = 0usize;
     while let Some(token) = lexer.next_token().ok()? {
-        if leading.is_none() && !is_symbol(sql, &token, "(") {
-            if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
-                return None;
-            }
-            leading = Some(token);
-            continue;
-        }
         if is_symbol(sql, &token, "->") && depth == 0 {
-            return None;
+            return Some(Vec::new());
+        }
+        if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            let name = if catalog {
+                catalog_identifier(sql, &token).ok()?
+            } else {
+                identifier(sql, &token).ok()?
+            };
+            names.push(name.into_owned());
+            continue;
         }
         match sql[token.range.clone()].chars().next() {
             Some('(' | '[' | '{') if token.kind == TokenKind::Symbol => depth += 1,
@@ -428,13 +431,7 @@ fn read_bare_function_argument(sql: &str, lexer: &Scanner, catalog: bool) -> Opt
             _ => {}
         }
     }
-    let argument = leading?;
-    let name = if catalog {
-        catalog_identifier(sql, &argument).ok()?
-    } else {
-        identifier(sql, &argument).ok()?
-    };
-    Some(name.into_owned())
+    Some(names)
 }
 
 pub(in crate::clickhouse) fn read_function_calls(
@@ -485,9 +482,10 @@ pub(in crate::clickhouse) fn read_function_calls(
         if HIGHER_ORDER_FUNCTIONS
             .iter()
             .any(|function| name.eq_ignore_ascii_case(function))
-            && let Some(argument) = read_bare_function_argument(sql, &lookahead, catalog)
         {
-            collect_call(&mut names, argument)?;
+            for argument in read_bare_function_arguments(sql, &lookahead, catalog)? {
+                collect_call(&mut names, argument)?;
+            }
         }
         collect_call(&mut names, name)?;
     }
@@ -979,6 +977,11 @@ mod tests {
             "SELECT arrayFilter(protected_udf)",
             "SELECT arrayMap(protected_udf, [toUInt64(1)])",
             "SELECT arrayMap((protected_udf), [toUInt64(1)])",
+            "SELECT arrayMap(ALL protected_udf, [toUInt64(1)])",
+            "SELECT arrayMap(all protected_udf, [toUInt64(1)])",
+            "SELECT arrayMap(ALL (protected_udf), [toUInt64(1)])",
+            "SELECT arrayMap(ALL protected_udf AS g, [toUInt64(1)])",
+            "SELECT arrayMap((ALL protected_udf), [toUInt64(1)])",
         ] {
             for catalog in [false, true] {
                 let calls = read_function_calls(sql, catalog).unwrap();
