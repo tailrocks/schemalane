@@ -1,6 +1,6 @@
 mod sources;
 
-pub(super) use sources::read_sources;
+pub(super) use sources::{read_catalog_sources, read_sources};
 
 use std::fmt;
 use std::{borrow::Cow, collections::HashSet};
@@ -8,7 +8,8 @@ use std::{borrow::Cow, collections::HashSet};
 use super::history_definition::LiveHistoryColumn;
 use super::scanner::{ScanError, Scanner, Token, TokenKind};
 use super::sql_name::{
-    LocalTable, TableTargetError, identifier, is_keyword, is_symbol, read_local_table,
+    LocalTable, TableTargetError, identifier, is_keyword, is_symbol, read_catalog_table,
+    read_local_table,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

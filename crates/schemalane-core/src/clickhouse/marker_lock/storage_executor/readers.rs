@@ -6,8 +6,11 @@ use super::{HeldMarker, ProtocolUuid, backquoted};
 use crate::{
     SchemalaneError,
     clickhouse::{
-        bootstrap::RequestClass, failed, history_definition::history_column_names,
-        insert_policy::read_sources, object_policy::read_view_destination,
+        bootstrap::RequestClass,
+        failed,
+        history_definition::history_column_names,
+        insert_policy::{read_catalog_sources, read_sources},
+        object_policy::read_view_destination,
         transport::is_local_storage_engine,
     },
 };
@@ -26,8 +29,9 @@ impl HeldMarker<'_> {
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        let sources = |query: &str| read_sources(query, &database, history).ok_or_else(unsupported);
-        let mut work = sources(sql)?;
+        let sources =
+            |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
+        let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
         if work.is_empty() {
             return Ok(());
         }

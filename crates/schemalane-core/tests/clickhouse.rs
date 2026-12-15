@@ -254,15 +254,32 @@ fn clickhouse_materialized_view_escapes_and_table_drop_survive_verification() ->
         "CREATE TABLE `mv``target` (id UInt64) ENGINE = MergeTree ORDER BY id;",
     )?;
     fixture.write(
-        "V5__escaped_view.sql",
-        "CREATE MATERIALIZED VIEW `mv``tick` TO `mv``target` AS SELECT id FROM events;",
+        "V5__escaped_source.sql",
+        "CREATE TABLE `source``tick` (id UInt64) ENGINE = MergeTree ORDER BY id;",
     )?;
-    fixture.write("V6__more.sql", "INSERT INTO events VALUES (43);")?;
+    fixture.write(
+        "V6__source_view.sql",
+        "CREATE VIEW source_view AS SELECT id FROM `source``tick`;",
+    )?;
+    fixture.write(
+        "V7__escaped_view.sql",
+        "CREATE MATERIALIZED VIEW `mv``tick` TO `mv``target` AS SELECT s.id AS id FROM `source``tick` AS s INNER JOIN source_view AS v ON v.id = s.id;",
+    )?;
+    fixture.write("V8__more.sql", "INSERT INTO `source``tick` VALUES (43);")?;
+    fixture.write(
+        "V9__selected_target.sql",
+        "CREATE TABLE selected_target (id UInt64) ENGINE = MergeTree ORDER BY id;",
+    )?;
+    fixture.write(
+        "V10__recursive_read.sql",
+        "INSERT INTO selected_target SELECT id FROM `mv``tick`;",
+    )?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 6);
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 10);
     assert_eq!(fixture.sql("SELECT count() FROM `mv``target`")?, "1");
-    fixture.write("V7__drop_view.sql", "DROP TABLE `mv``tick`;")?;
+    assert_eq!(fixture.sql("SELECT count() FROM selected_target")?, "1");
+    fixture.write("V11__drop_view.sql", "DROP TABLE `mv``tick`;")?;
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 1);
     assert_eq!(fixture.sql("EXISTS TABLE `mv``tick`")?, "0");
     Ok(())

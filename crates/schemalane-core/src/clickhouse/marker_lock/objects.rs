@@ -3,7 +3,7 @@ use crate::{
     SchemalaneError,
     clickhouse::{
         failed,
-        insert_policy::read_sources,
+        insert_policy::read_catalog_sources,
         object_policy::{ObjectChange, read_view_destination},
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
     },
@@ -174,7 +174,8 @@ impl HeldMarker<'_> {
         ordinal: u32,
         graph: &mut TriggeredReadGraph<'_>,
     ) -> Result<(), SchemalaneError> {
-        let sources = |query: &str| read_sources(query, database, history).ok_or_else(unsupported);
+        let sources =
+            |query: &str| read_catalog_sources(query, database, history).ok_or_else(unsupported);
         let mut work = sources(definition)?;
         while let Some(name) = work.pop() {
             if !graph.visited.insert(name.clone()) {

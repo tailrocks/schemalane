@@ -1,7 +1,7 @@
 use super::{Scanner, TokenKind, is_keyword, read_catalog_create_header, read_local_table};
 use crate::clickhouse::{
     bootstrap::ProtocolUuid,
-    insert_policy::read_sources,
+    insert_policy::{read_catalog_sources, read_sources},
     sql_name::{is_symbol, read_catalog_table},
 };
 
@@ -84,7 +84,11 @@ fn read_after_to_with(
     if !query {
         return None;
     }
-    read_sources(sql, database, history)?;
+    if catalog {
+        read_catalog_sources(sql, database, history)
+    } else {
+        read_sources(sql, database, history)
+    }?;
     Some(local.name.into_owned())
 }
 
@@ -94,7 +98,7 @@ mod tests {
 
     #[test]
     fn persisted_names_decode_canonical_backslash_escapes() {
-        let sql = r"CREATE MATERIALIZED VIEW `default`.`mv\`tick` UUID '851b95f7-4867-40fc-8108-f8960f468233' TO `default`.`dest\\in\`tick` AS SELECT id FROM `default`.`events`";
+        let sql = r"CREATE MATERIALIZED VIEW `default`.`mv\`tick` UUID '851b95f7-4867-40fc-8108-f8960f468233' TO `default`.`dest\\in\`tick` AS SELECT id FROM `default`.`source\`tick`";
         assert_eq!(
             read_view_destination(sql, "default", "flyway_schema_history"),
             Some("dest\\in`tick".to_owned())

@@ -1,4 +1,6 @@
-use super::{Scanner, Token, TokenKind, is_keyword, is_symbol, read_local_table};
+use super::{
+    Scanner, Token, TokenKind, is_keyword, is_symbol, read_catalog_table, read_local_table,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
@@ -12,6 +14,23 @@ pub(in crate::clickhouse) fn read_sources(
     sql: &str,
     database: &str,
     history: &str,
+) -> Option<Vec<String>> {
+    read_sources_with(sql, database, history, false)
+}
+
+pub(in crate::clickhouse) fn read_catalog_sources(
+    sql: &str,
+    database: &str,
+    history: &str,
+) -> Option<Vec<String>> {
+    read_sources_with(sql, database, history, true)
+}
+
+fn read_sources_with(
+    sql: &str,
+    database: &str,
+    history: &str,
+    catalog: bool,
 ) -> Option<Vec<String>> {
     let mut lexer = Scanner::new(sql);
     let mut sources = Vec::new();
@@ -33,7 +52,11 @@ pub(in crate::clickhouse) fn read_sources(
                     return None;
                 }
             } else {
-                let table = read_local_table(sql, &mut lexer, token, database, history).ok()?;
+                let table = if catalog {
+                    read_catalog_table(sql, &mut lexer, token, database, history).ok()?
+                } else {
+                    read_local_table(sql, &mut lexer, token, database, history).ok()?
+                };
                 if table
                     .tail
                     .as_ref()
@@ -104,4 +127,23 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
     ["SETTINGS", "CLUSTER", "FORMAT", "OUTFILE", "INFILE"]
         .iter()
         .any(|word| is_keyword(sql, token, word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_catalog_sources, read_sources};
+
+    #[test]
+    fn catalog_sources_decode_canonical_escapes_without_relaxing_input() {
+        let persisted = r"SELECT s.id FROM `default`.`source\`tick` AS s JOIN `default`.`joined\\path` AS j ON j.id = s.id";
+        assert_eq!(
+            read_catalog_sources(persisted, "default", "history"),
+            Some(vec!["source`tick".to_owned(), "joined\\path".to_owned()])
+        );
+        assert_eq!(read_sources(persisted, "default", "history"), None);
+        assert_eq!(
+            read_sources("SELECT id FROM `source``tick`", "default", "history"),
+            Some(vec!["source`tick".to_owned()])
+        );
+    }
 }
