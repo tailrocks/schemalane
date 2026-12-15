@@ -80,6 +80,15 @@ pub(super) fn is_keyword(sql: &str, token: &Token, keyword: &str) -> bool {
     token.kind == TokenKind::Word && sql[token.range.clone()].eq_ignore_ascii_case(keyword)
 }
 
+/// Whether a `FROM` that follows the tokens `two_back` and `one_back` is the comparison
+/// `IS [NOT] DISTINCT FROM`, which compares values and starts no table expression.
+pub(super) fn follows_is_distinct(two_back: &str, one_back: &str) -> bool {
+    one_back.eq_ignore_ascii_case("DISTINCT")
+        && ["IS", "NOT"]
+            .iter()
+            .any(|keyword| two_back.eq_ignore_ascii_case(keyword))
+}
+
 pub(super) fn is_symbol(sql: &str, token: &Token, symbol: &str) -> bool {
     token.kind == TokenKind::Symbol && &sql[token.range.clone()] == symbol
 }

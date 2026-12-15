@@ -7,7 +7,7 @@ use crate::clickhouse::object_policy::{
     read_catalog_dictionary_functions, read_catalog_join_functions, read_dictionary_functions,
     read_join_functions,
 };
-use crate::clickhouse::sql_name::{catalog_identifier, identifier};
+use crate::clickhouse::sql_name::{catalog_identifier, follows_is_distinct, identifier};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Position {
@@ -252,11 +252,14 @@ fn read_sources_with(
     let mut cte = CteState::default();
     cte.scopes.push(HashSet::new());
     let mut current = lexer.next_token().ok()?;
+    let mut recent = ["", ""];
     while let Some(token) = current {
         if token.kind == TokenKind::Separator || forbidden_clause(sql, &token) {
             return None;
         }
         let text = &sql[token.range.clone()];
+        let before = recent;
+        recent = [recent[1], text];
         let open_call = pending_call.take();
         let qualified_keyword = std::mem::take(&mut qualified);
         if qualified_keyword && matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
@@ -371,6 +374,7 @@ fn read_sources_with(
             _ if is_keyword(sql, &token, "ON") || is_keyword(sql, &token, "USING") => {
                 join_condition = true;
             }
+            _ if is_keyword(sql, &token, "FROM") && follows_is_distinct(before[0], before[1]) => {}
             _ if is_keyword(sql, &token, "FROM") || is_keyword(sql, &token, "JOIN") => {
                 let from_subquery = from_starts_subquery(sql, &lexer)?;
                 (position, group_by, join_condition) =
@@ -883,6 +887,36 @@ mod tests {
         HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_qualified_sources, read_catalog_sources,
         read_function_calls, read_qualified_sources, read_sources,
     };
+
+    #[test]
+    fn is_distinct_from_compares_values_and_reads_no_table() {
+        for (sql, expected) in [
+            (
+                "SELECT id IS NOT DISTINCT FROM dim AS e FROM src",
+                vec!["src"],
+            ),
+            ("SELECT id IS DISTINCT FROM dim AS e FROM src", vec!["src"]),
+            (
+                "SELECT id is not distinct from other_col FROM src",
+                vec!["src"],
+            ),
+            (
+                "SELECT id FROM src WHERE a IS NOT DISTINCT FROM b",
+                vec!["src"],
+            ),
+            ("SELECT DISTINCT id FROM src", vec!["src"]),
+            (
+                "SELECT NOT DISTINCT_flag FROM src JOIN dim ON src.id = dim.id",
+                vec!["src", "dim"],
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected.into_iter().map(str::to_owned).collect()),
+                "{sql}"
+            );
+        }
+    }
 
     #[test]
     fn array_join_expressions_do_not_become_tables() {

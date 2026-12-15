@@ -5,7 +5,7 @@ use crate::clickhouse::{
     bootstrap::ProtocolUuid,
     insert_policy::{read_catalog_sources, read_sources},
     scanner::Token,
-    sql_name::{identifier, is_symbol, read_catalog_table},
+    sql_name::{follows_is_distinct, identifier, is_symbol, read_catalog_table},
 };
 
 /// The tables whose inserts fire a materialized view. The server registers the view on the
@@ -100,7 +100,14 @@ impl Query<'_> {
                     .iter()
                     .any(|keyword| at_top(index, keyword))
             })
-            .find(|&index| at_top(index, "FROM") && !self.is_distinct_from(tokens, index))?;
+            .find(|&index| {
+                at_top(index, "FROM")
+                    && !(index >= 2
+                        && follows_is_distinct(
+                            &sql[tokens[index - 2].range.clone()],
+                            &sql[tokens[index - 1].range.clone()],
+                        ))
+            })?;
         let expression = &tokens[from + 1..];
         let first = expression.first()?;
         if is_symbol(sql, first, "(") {
@@ -124,15 +131,6 @@ impl Query<'_> {
                 names.get(&table).cloned().unwrap_or(Some(table))
             }
         }
-    }
-
-    /// `IS [NOT] DISTINCT FROM` compares values; it does not start a table expression.
-    fn is_distinct_from(&self, tokens: &[Token], index: usize) -> bool {
-        index >= 2
-            && is_keyword(self.sql, &tokens[index - 1], "DISTINCT")
-            && ["IS", "NOT"]
-                .iter()
-                .any(|keyword| is_keyword(self.sql, &tokens[index - 2], keyword))
     }
 }
 
