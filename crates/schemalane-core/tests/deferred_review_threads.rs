@@ -380,6 +380,76 @@ fn inline_partitioned_foreign_key_flushes_cross_schema_key() -> TestResult {
 
 #[test]
 #[ignore = "requires Docker daemon"]
+fn inline_partitioned_foreign_key_implicit_cast_matches_plain() -> TestResult {
+    let node = postgres("18").start()?;
+    let db_url = connection_string(&node)?;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let pool = create_pool(&db_url, 2)?;
+        let (_temp, dir) = migrations(&[(
+            "V1__foreign_key.sql",
+            "CREATE TABLE a.probe(x int); CREATE INDEX probe_idx ON a.probe(x);
+             ALTER TABLE b.child ADD FOREIGN KEY(id) REFERENCES public.parent(id);",
+        )])?;
+        let mut plain_definition = None;
+        for defer in [false, true] {
+            let client = pool.get().await?;
+            client
+                .batch_execute(
+                    "DROP SCHEMA IF EXISTS a CASCADE;
+                     DROP SCHEMA IF EXISTS b CASCADE;
+                     DROP TABLE IF EXISTS public.parent CASCADE;
+                     DROP TYPE IF EXISTS public.mood CASCADE;
+                     CREATE SCHEMA a; CREATE SCHEMA b;
+                     CREATE TYPE public.mood AS ENUM ('one');
+                     CREATE FUNCTION public.mood_to_int(public.mood) RETURNS int
+                     LANGUAGE sql IMMUTABLE AS $$
+                     SELECT 1 / (pg_catalog.to_regclass('a.probe_idx') IS NOT NULL)::int
+                     $$;
+                     CREATE CAST (public.mood AS int)
+                     WITH FUNCTION public.mood_to_int(public.mood) AS IMPLICIT;
+                     CREATE TABLE public.parent(id int PRIMARY KEY);
+                     INSERT INTO public.parent VALUES (1);
+                     CREATE TABLE b.child(id public.mood) PARTITION BY RANGE(id);
+                     CREATE TABLE b.child_default PARTITION OF b.child DEFAULT;
+                     INSERT INTO b.child VALUES ('one');",
+                )
+                .await?;
+            drop(client);
+            let runner = migrator(&dir, if defer { "bulk" } else { "plain" });
+            if defer {
+                runner
+                    .up_deferred(&pool, &DeferPolicy::default())
+                    .await
+                    .map_err(|error| format!("deferred: {}", error_sources(&error)))?;
+                assert_eq!(runner.deferred_status(&pool).await?.pending, 0);
+                runner
+                    .apply_deferred(&pool, &ApplyDeferredOptions::new())
+                    .await?;
+            } else {
+                runner.up(&pool).await?;
+            }
+            let client = pool.get().await?;
+            let definition: String = client
+                .query_one(
+                    "SELECT pg_catalog.pg_get_constraintdef(k.oid)
+                     FROM pg_catalog.pg_constraint k
+                     WHERE k.conrelid = 'b.child'::pg_catalog.regclass AND k.contype = 'f'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if let Some(plain) = &plain_definition {
+                assert_eq!(&definition, plain);
+            } else {
+                plain_definition = Some(definition);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires Docker daemon"]
 fn domain_array_input_flushes_pending_index() -> TestResult {
     let node = postgres("18").start()?;
     let db_url = connection_string(&node)?;
@@ -517,6 +587,11 @@ fn custom_type_modifier_input_matches_plain() -> TestResult {
             (
                 "type_modifier_view",
                 "CREATE VIEW v AS SELECT '1'::public.checked_type(1)",
+            ),
+            (
+                "type_modifier_plpgsql",
+                "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+                 DECLARE x public.checked_type(1); BEGIN RETURN 1; END $$",
             ),
         ] {
             let sql = format!("CREATE TABLE t(a int); CREATE INDEX t_idx ON t(a); {definition};");

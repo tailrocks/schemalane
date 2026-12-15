@@ -1175,7 +1175,8 @@ fn function_body_names(function: &CreateFunctionStmt) -> Option<Vec<String>> {
         for body in items.items.iter().map(node_text) {
             let body = body?;
             if language == "plpgsql" {
-                if body.to_ascii_lowercase().contains("u&\"") {
+                let body = body.to_ascii_lowercase();
+                if body.contains("u&\"") || body.contains("declare") {
                     return None;
                 }
                 continue;
@@ -2364,6 +2365,7 @@ mod tests {
             "CREATE FUNCTION f(x public.checked_type(1)) RETURNS int LANGUAGE sql AS 'SELECT 1'",
             "CREATE TABLE holder(x public.checked_type(1))",
             "CREATE VIEW v AS SELECT '1'::public.checked_type(1)",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x public.checked_type(1); BEGIN RETURN 1; END $$",
         ] {
             assert_eq!(entries_to_flush(&node_of(sql), &pending).len(), 1, "{sql}");
         }

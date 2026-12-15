@@ -1034,8 +1034,7 @@ impl Deferral<'_> {
             if held_here {
                 return Err(interrupted(migration));
             }
-            self.flush_schema(client, target_schema, transaction)
-                .await?;
+            self.flush_inline_fallback(client, transaction).await?;
             return Ok(false);
         }
         let mut namespace =
@@ -1043,18 +1042,11 @@ impl Deferral<'_> {
         for entry in entries.iter_mut() {
             match name_entry(client, &mut namespace, target_schema, entry).await? {
                 NameOutcome::Named => {}
-                NameOutcome::Collision => {
+                NameOutcome::Collision | NameOutcome::Unknown => {
                     if held_here {
                         return Err(interrupted(migration));
                     }
-                    return Ok(false);
-                }
-                NameOutcome::Unknown => {
-                    if held_here {
-                        return Err(interrupted(migration));
-                    }
-                    self.flush_schema(client, target_schema, transaction)
-                        .await?;
+                    self.flush_inline_fallback(client, transaction).await?;
                     return Ok(false);
                 }
             }
@@ -1064,10 +1056,26 @@ impl Deferral<'_> {
                 if held_here {
                     return Err(interrupted(migration));
                 }
+                self.flush_inline_fallback(client, transaction).await?;
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    async fn flush_inline_fallback(
+        &mut self,
+        client: &impl GenericClient,
+        transaction: CallerTransaction,
+    ) -> Result<(), SchemalaneError> {
+        let due = self
+            .pending
+            .iter()
+            .filter(|entry| entry.kind.is_build() || entry.kind == DeferredKind::ForeignKey)
+            .cloned()
+            .collect();
+        self.apply_due_with_transaction(client, due, true, transaction)
+            .await
     }
 
     async fn flush_schema(
