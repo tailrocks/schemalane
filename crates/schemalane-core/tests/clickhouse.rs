@@ -6606,9 +6606,32 @@ fn catalog_identity(fixture: &Fixture, database: &str) -> Result<String> {
 /// everything `up` rejects. One table of migration sets runs through both commands: where
 /// `up` accepts, `fresh` must succeed; where `up` rejects, `fresh` must reject before
 /// cleanup, leaving the catalog, the history and the marker as they were.
-#[test]
-#[ignore = "requires Docker"]
-fn clickhouse_fresh_preflight_matches_up() -> Result {
+/// The differential cases split across this many tests, so each stays inside the CI
+/// per-test limit and the shards run in parallel.
+const DIFFERENTIAL_SHARDS: usize = 8;
+
+macro_rules! differential_shards {
+    ($($name:ident = $shard:literal),* $(,)?) => {$(
+        #[test]
+        #[ignore = "requires Docker"]
+        fn $name() -> Result {
+            fresh_preflight_matches_up($shard)
+        }
+    )*};
+}
+
+differential_shards!(
+    clickhouse_fresh_preflight_matches_up_shard_0 = 0,
+    clickhouse_fresh_preflight_matches_up_shard_1 = 1,
+    clickhouse_fresh_preflight_matches_up_shard_2 = 2,
+    clickhouse_fresh_preflight_matches_up_shard_3 = 3,
+    clickhouse_fresh_preflight_matches_up_shard_4 = 4,
+    clickhouse_fresh_preflight_matches_up_shard_5 = 5,
+    clickhouse_fresh_preflight_matches_up_shard_6 = 6,
+    clickhouse_fresh_preflight_matches_up_shard_7 = 7,
+);
+
+fn fresh_preflight_matches_up(shard: usize) -> Result {
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
@@ -6626,6 +6649,9 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
         cases.retain(|case| only.split('|').any(|text| case.label.contains(text)));
     }
     for (index, case) in cases.iter().enumerate() {
+        if index % DIFFERENTIAL_SHARDS != shard {
+            continue;
+        }
         let named_in_files = case.files.iter().any(|(_, sql)| sql.contains("{user}"));
         let user =
             (!case.revoke.is_empty() || named_in_files).then(|| format!("diff_user_{index}"));
