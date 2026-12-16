@@ -25,6 +25,14 @@ pub(super) enum ResponseError {
 }
 
 impl CompletedResponse<'_> {
+    /// SHOW CREATE can reject a missing definition before echoing its query ID.
+    /// Use this only with corroborating native and catalog checks.
+    pub(super) fn reports_missing_definition(&self, expected_query_id: &str) -> bool {
+        self.status == 500
+            && self.exception_code == Some(b"390".as_slice())
+            && self.query_id.is_none_or(|echo| echo == expected_query_id)
+    }
+
     /// Validate the wire acknowledgement. The caller must establish settlement before releasing the marker.
     /// Callers must set `run_query_in_background=0` and `async_insert=0`, including disabling
     /// asynchronous inserts in the history table settings. Check history mutation settlement

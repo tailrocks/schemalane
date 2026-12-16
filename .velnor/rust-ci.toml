@@ -36,6 +36,22 @@ inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise
 
 [[lint]]
 kind = "mise-task"
+id = "clickhouse-integration"
+name = "ClickHouse integration"
+task = "test-clickhouse-integration"
+timeout_minutes = 30
+inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]
+
+[[lint]]
+kind = "mise-task"
+id = "clickhouse-differential"
+name = "ClickHouse differential"
+task = "test-clickhouse-differential"
+timeout_minutes = 45
+inputs = ["Cargo.toml", "Cargo.lock", "crates/**", ".config/nextest.toml", "mise.toml"]
+
+[[lint]]
+kind = "mise-task"
 id = "trybuild"
 name = "trybuild compile-fail"
 task = "test-trybuild"

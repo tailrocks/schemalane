@@ -9,6 +9,11 @@
           "manifest": "crates/schemalane-core/Cargo.toml",
           "dependencies": [
             {
+              "name": "base64",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
               "name": "crc32fast",
               "kind": "normal",
               "manifest": null
@@ -27,12 +32,49 @@
               ]
             },
             {
+              "name": "getrandom",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "http-body-util",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "httparse",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "hyper",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "client",
+                "http1"
+              ]
+            },
+            {
+              "name": "hyper-util",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "tokio"
+              ]
+            },
+            {
               "name": "percent-encoding",
               "kind": "normal",
               "manifest": null
             },
             {
               "name": "pg_query",
+              "kind": "normal",
+              "manifest": null
+            },
+            {
+              "name": "rustls-platform-verifier",
               "kind": "normal",
               "manifest": null
             },
@@ -71,13 +113,24 @@
               "features": [
                 "rt",
                 "sync",
-                "time"
+                "time",
+                "io-util",
+                "net"
               ]
             },
             {
               "name": "tokio-postgres",
               "kind": "normal",
               "manifest": null
+            },
+            {
+              "name": "tokio-rustls",
+              "kind": "normal",
+              "manifest": null,
+              "features": [
+                "aws_lc_rs",
+                "tls12"
+              ]
             },
             {
               "name": "tokio-util",
@@ -87,48 +140,6 @@
             {
               "name": "url",
               "kind": "normal",
-              "manifest": null
-            },
-            {
-              "name": "base64",
-              "kind": "dev",
-              "manifest": null
-            },
-            {
-              "name": "getrandom",
-              "kind": "dev",
-              "manifest": null
-            },
-            {
-              "name": "http-body-util",
-              "kind": "dev",
-              "manifest": null
-            },
-            {
-              "name": "httparse",
-              "kind": "dev",
-              "manifest": null
-            },
-            {
-              "name": "hyper",
-              "kind": "dev",
-              "manifest": null,
-              "features": [
-                "client",
-                "http1"
-              ]
-            },
-            {
-              "name": "hyper-util",
-              "kind": "dev",
-              "manifest": null,
-              "features": [
-                "tokio"
-              ]
-            },
-            {
-              "name": "rustls-platform-verifier",
-              "kind": "dev",
               "manifest": null
             },
             {
@@ -160,15 +171,6 @@
               "name": "tokio-postgres",
               "kind": "dev",
               "manifest": null
-            },
-            {
-              "name": "tokio-rustls",
-              "kind": "dev",
-              "manifest": null,
-              "features": [
-                "aws_lc_rs",
-                "tls12"
-              ]
             }
           ],
           "targets": [
@@ -180,6 +182,16 @@
               "tests": true,
               "doctest": true,
               "source": "crates/schemalane-core/src/lib.rs",
+              "requires_features": false
+            },
+            {
+              "name": "clickhouse",
+              "kinds": [
+                "test"
+              ],
+              "tests": true,
+              "doctest": false,
+              "source": "crates/schemalane-core/tests/clickhouse.rs",
               "requires_features": false
             },
             {
@@ -497,7 +509,8 @@
               "manifest": null,
               "features": [
                 "macros",
-                "rt-multi-thread"
+                "rt-multi-thread",
+                "signal"
               ]
             },
             {
@@ -613,11 +626,11 @@
   "manifests": {
     "Cargo.toml": "f24dc78358f4dcc4fa390b5182018a11899081a7294ecb90a74625d856e7ae2c",
     "crates/pg_query_fmt/Cargo.toml": "68ce7c6d2924331f475cf591ce9f271bc3f84c234828282b191f42670ebac4ba",
-    "crates/schemalane-cli/Cargo.toml": "84d1a69c104e6d13067c6783dc4ce9aee44fe5e6cd565c2994777404b99f3e63",
-    "crates/schemalane-core/Cargo.toml": "ad59a870ec84a64a53f211320e79aebd73358135ab402d38ce006e99f79d03ed",
+    "crates/schemalane-cli/Cargo.toml": "b30ea6030ca681bc7a77ff7c04128bb86d86692ca7d285086d29058f87fedb3f",
+    "crates/schemalane-core/Cargo.toml": "e7d8c63412061d3685a5f5f540f284de4814c1d44565f0f9d6a8fb28b040c664",
     "crates/schemalane-embed-tests/Cargo.toml": "6e519496b33c76c4945a9e84b34aa6c3b9f0b956343bcbbe7f79f0725b53a373",
     "crates/schemalane-macros/Cargo.toml": "0d8a13817805e7830be273b445eb859ef2bbe886db304b00c807c7f4c540542b",
     "crates/schemalane-version/Cargo.toml": "815f54fdf03dd1130e82c8302a9ecb12c08c9f993397b7b79dfa80a3d8fd2f69"
   },
-  "layout": "38794a203d4d06ab4a89d0e25e15472c323d05773c52c8c0ee18dabf59c74d10"
+  "layout": "6961da9c124ea655ba316e03682939eae369a206e1bd2f75c16b531293f60023"
 }

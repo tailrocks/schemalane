@@ -21,6 +21,15 @@ const BOOTSTRAP_COLUMNS: &[(&str, &str)] = &[
 const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("wait_end_of_query", "1"),
     ("send_progress_in_http_headers", "0"),
+    ("allow_get_client_http_header", "0"),
+    // The registry denial in `check_user_functions` is what stops AI functions. These
+    // pins only narrow a call that slips past it: no default credentials, and the
+    // lowest quotas, which still allow one call.
+    ("ai_function_text_default_credentials", ""),
+    ("ai_function_embedding_default_credentials", ""),
+    ("ai_function_max_api_calls_per_query", "1"),
+    ("ai_function_max_input_tokens_per_query", "1"),
+    ("ai_function_max_output_tokens_per_query", "1"),
     ("limit", "0"),
     ("offset", "0"),
     ("page", "0"),
@@ -29,6 +38,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("sort", ""),
     ("additional_result_filter", ""),
     ("additional_table_filters", "{}"),
+    ("implicit_table_at_top_level", ""),
     ("use_query_cache", "0"),
     ("empty_result_for_aggregation_by_empty_set", "0"),
     ("result_overflow_mode", "throw"),
@@ -36,12 +46,17 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("timeout_overflow_mode", "throw"),
     ("run_query_in_background", "0"),
     ("async_insert", "0"),
+    ("deduplicate_insert", "disable"),
+    ("deduplicate_insert_select", "disable"),
     ("parallel_distributed_insert_select", "0"),
     ("enable_parallel_replicas", "0"),
     ("automatic_parallel_replicas_mode", "0"),
     ("make_distributed_plan", "0"),
     ("materialized_views_ignore_errors", "0"),
     ("mutations_sync", "1"),
+    ("apply_mutations_on_fly", "0"),
+    ("apply_patch_parts", "1"),
+    ("apply_deleted_mask", "1"),
     ("alter_sync", "1"),
     (
         "database_atomic_wait_for_drop_and_detach_synchronously",
@@ -49,6 +64,7 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ),
     ("ignore_drop_queries_probability", "0"),
     ("create_if_not_exists", "0"),
+    ("data_type_default_nullable", "0"),
     ("fsync_metadata", "1"),
     ("log_queries", "1"),
     ("log_queries_min_type", "QUERY_START"),
@@ -58,10 +74,14 @@ const PINNED_SETTINGS: &[(&str, &str)] = &[
     ("alter_update_mode", "heavy"),
 ];
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ProtocolUuid(String);
 
 impl ProtocolUuid {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub(super) fn parse(text: &str) -> Result<Self, BootstrapError> {
         let bytes = text.as_bytes();
         if bytes.len() != 36
@@ -133,12 +153,16 @@ pub(super) struct VerifiedSessions<'a> {
     sessions: Sessions<'a>,
     work_queries: u64,
     control_queries: u64,
+    keepalive_queries: u64,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum RequestClass {
     Work,
     Control,
+    /// Read-only touches of the work session. They use their own IDs so they never
+    /// enter the audited work sequence that history and ALTER settlement reason about.
+    Keepalive,
 }
 
 impl<'a> Bootstrap<'a> {
@@ -167,7 +191,8 @@ impl<'a> Bootstrap<'a> {
         })
     }
 
-    /// Prepare each read-only bootstrap request once, in work-session then control-session order.
+    /// Prepare each read-only bootstrap request once, as work-session then control-session requests.
+    /// The transport posts the control request first, so the work session is the freshest.
     pub(super) fn start(self) -> ([BootstrapRequest; 2], PendingBootstrap<'a>) {
         let requests =
             [(&self.sessions.work, 1), (&self.sessions.control, 2)].map(|(session, sequence)| {
@@ -211,11 +236,16 @@ impl<'a> PendingBootstrap<'a> {
             sessions,
             work_queries: 0,
             control_queries: 2,
+            keepalive_queries: 0,
         })
     }
 }
 
 impl VerifiedSessions<'_> {
+    pub(super) fn has_only_bootstrap_queries(&self) -> bool {
+        self.work_queries == 0 && self.control_queries == 2
+    }
+
     pub(super) fn work_prefix(&self) -> String {
         format!("schemalane-{}-w", self.sessions.run_id.0)
     }
@@ -231,6 +261,10 @@ impl VerifiedSessions<'_> {
             })
     }
 
+    pub(super) fn run_id(&self) -> &ProtocolUuid {
+        &self.sessions.run_id
+    }
+
     pub(super) fn expected_server(&self) -> &ProtocolUuid {
         &self.expected_server
     }
@@ -243,6 +277,7 @@ impl VerifiedSessions<'_> {
         let (session, sequence) = match class {
             RequestClass::Work => (&self.sessions.work, &mut self.work_queries),
             RequestClass::Control => (&self.sessions.control, &mut self.control_queries),
+            RequestClass::Keepalive => (&self.sessions.work, &mut self.keepalive_queries),
         };
         *sequence = sequence
             .checked_add(1)
@@ -287,6 +322,7 @@ impl Sessions<'_> {
         let prefix = match class {
             RequestClass::Work => 'w',
             RequestClass::Control => 'c',
+            RequestClass::Keepalive => 'k',
         };
         format!("schemalane-{}-{prefix}{sequence}", self.run_id.0)
     }
@@ -403,10 +439,8 @@ mod tests {
 
     #[test]
     fn verifies_both_sessions_before_issuing_checked_requests() {
-        let target = ClickHouseTarget::parse(
-            "clickhouse+http://user:the-password@127.0.0.1/events%20%26%20archive",
-        )
-        .unwrap();
+        let target =
+            ClickHouseTarget::parse("clickhouse+https://localhost/events%20%26%20archive").unwrap();
         let ([work, control], pending) = bootstrap(&target).start();
         for (request, session) in [(&work, WORK), (&control, CONTROL)] {
             assert!(request.sql.starts_with("SELECT "));
@@ -437,7 +471,9 @@ mod tests {
         for (class, session, suffix, ordinal) in [
             (RequestClass::Work, WORK, "w1", 7),
             (RequestClass::Control, CONTROL, "c3", 7),
+            (RequestClass::Keepalive, WORK, "k1", 7),
             (RequestClass::Work, WORK, "w2", 8),
+            (RequestClass::Keepalive, WORK, "k2", 8),
         ] {
             let request = verified.prepare(class, ordinal).unwrap();
             let pairs = params(&request.request_target);

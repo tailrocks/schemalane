@@ -50,7 +50,15 @@ run = "cargo nextest run --workspace --all-targets --profile ci --no-tests=fail 
 
 [tasks.test-integration]
 description = "Run the PostgreSQL integration tests (needs a Docker daemon; testcontainers starts a disposable Postgres per test)"
-run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only"
+run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only -E 'not binary(clickhouse)'"
+
+[tasks.test-clickhouse-integration]
+description = "Run the ClickHouse integration tests (needs a Docker daemon; testcontainers starts a disposable ClickHouse per test)"
+run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-core --profile ci --locked --run-ignored ignored-only --test clickhouse -E 'not test(/^clickhouse_fresh_preflight_matches_up_shard_/)' --no-tests=fail"
+
+[tasks.test-clickhouse-differential]
+description = "Run the ClickHouse differential fresh-versus-up shards (needs a Docker daemon; each shard starts one disposable ClickHouse)"
+run = "mise install --locked rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington && mise exec rust aqua:nextest-rs/nextest/cargo-nextest protoc mr-boxington -- cargo nextest run -p schemalane-core --profile ci-differential --locked --run-ignored ignored-only --test clickhouse -E 'test(/^clickhouse_fresh_preflight_matches_up_shard_/)' --no-tests=fail"
 
 [tasks.test-trybuild]
 description = "Run the trybuild compile-fail test (it spawns its own cargo into target/tests/trybuild, so CI runs it outside the audited nextest lane)"

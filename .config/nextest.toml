@@ -34,3 +34,14 @@ final-status-level = "slow"
 # Be more patient than profile.default — testcontainers + first-run image
 # pulls + cold cargo cache can push individual tests above the 60s default.
 slow-timeout = { period = "120s", terminate-after = 3 }
+
+# The ClickHouse differential shards: each starts one container and replays its cases
+# through up, fresh and a second fresh, so a shard runs for minutes, not seconds. They run
+# in their own CI lane, four at a time, with a per-test limit that fits a shard.
+[profile.ci-differential]
+fail-fast = false
+retries = 0
+test-threads = 4
+failure-output = "immediate-final"
+final-status-level = "slow"
+slow-timeout = { period = "120s", terminate-after = 15 }

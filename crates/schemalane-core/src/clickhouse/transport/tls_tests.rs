@@ -21,6 +21,7 @@ use crate::clickhouse::target::ClickHouseTarget;
 const CA: &[u8] = include_bytes!("fixtures/local-test-ca.der");
 const LEAF: &[u8] = include_bytes!("fixtures/localhost.der");
 const LEAF_KEY: &[u8] = include_bytes!("fixtures/localhost-test-key.der");
+const ROGUE: &[u8] = include_bytes!("fixtures/rogue.der");
 
 #[derive(Debug)]
 struct FixtureTime;
@@ -72,11 +73,16 @@ fn https_requires_a_trusted_certificate_matching_the_url_host() {
                 "clickhouse+https://user:password@{host}:{port}/events"
             ))
             .unwrap();
-            let mut transport = HttpTransport::new(
+            let mut transport = HttpTransport::new_with_root_certificates(
                 &target,
                 Duration::from_secs(3),
                 Duration::from_secs(1),
                 NonZeroUsize::new(1_024).unwrap(),
+                &if trust_fixture {
+                    vec![CertificateDer::from(CA)]
+                } else {
+                    vec![CertificateDer::from(ROGUE)]
+                },
             )
             .unwrap();
             if trust_fixture {

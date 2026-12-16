@@ -176,7 +176,7 @@ pub(crate) async fn run_db_command(
                 ));
             }
         }
-        MigrateCommand::Repair { format } => {
+        MigrateCommand::Repair { format, .. } => {
             render_repair(&migrator.repair(pool).await?, format)?;
         }
     }
@@ -210,22 +210,28 @@ fn print_json(encoded: serde_json::Result<String>) -> Result<(), SchemalaneError
     Ok(())
 }
 
+/// Name the applied scripts newer than every local migration, which a run ignores.
+pub(crate) fn warn_about_future_scripts(future: &[String]) {
+    if future.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{}",
+        "Warning: applied migrations newer than the local set were ignored."
+            .if_supports_color(Stream::Stderr, |text| text.bright_yellow())
+    );
+    for script in future {
+        eprintln!("  - {}", sanitize_terminal(script));
+    }
+}
+
 async fn run_dry_run_command(
     migrator: &SchemalaneMigrator,
     pool: &Pool,
     format: StatusFormat,
 ) -> Result<(), SchemalaneError> {
     let plan = migrator.plan_up(pool).await?;
-    if !plan.future.is_empty() {
-        eprintln!(
-            "{}",
-            "Warning: applied migrations newer than the local set were ignored."
-                .if_supports_color(Stream::Stderr, |text| text.bright_yellow())
-        );
-        for script in &plan.future {
-            eprintln!("  - {}", sanitize_terminal(script));
-        }
-    }
+    warn_about_future_scripts(&plan.future);
     match format {
         StatusFormat::Json => print_json(serde_json::to_string_pretty(&plan))?,
         StatusFormat::Table => {
@@ -258,7 +264,14 @@ async fn run_dry_run_command(
     Ok(())
 }
 
-fn render_validation(
+fn validation_envelope(report: &schemalane_core::StatusReport, valid: bool) -> serde_json::Value {
+    serde_json::json!({
+        "report": report,
+        "validation": { "valid": valid }
+    })
+}
+
+pub(crate) fn render_validation(
     report: &schemalane_core::StatusReport,
     format: StatusFormat,
     valid: bool,
@@ -269,10 +282,9 @@ fn render_validation(
             print_status_table(report);
         }
         StatusFormat::Json => {
-            print_json(serde_json::to_string_pretty(&serde_json::json!({
-                "report": report,
-                "validation": { "valid": valid }
-            })))?;
+            print_json(serde_json::to_string_pretty(&validation_envelope(
+                report, valid,
+            )))?;
         }
     }
     Ok(())
@@ -386,3 +398,31 @@ async fn run_fresh_command(
 }
 
 // ── Display helpers ─────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod validation_tests {
+    use schemalane_core::{StatusReport, StatusSummary};
+
+    #[test]
+    fn validation_json_uses_the_shared_envelope() {
+        let report = StatusReport::new(
+            "default".into(),
+            "flyway_schema_history".into(),
+            Vec::new(),
+            StatusSummary::new(0, 0, 0, 0, 0, 0),
+        );
+        let expected_report = serde_json::to_value(&report).expect("serialize report");
+        for valid in [true, false] {
+            let value = super::validation_envelope(&report, valid);
+            assert_eq!(value["report"], expected_report);
+            assert_eq!(value["validation"], serde_json::json!({ "valid": valid }));
+            let keys: Vec<&str> = value
+                .as_object()
+                .expect("validation envelope")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, ["report", "validation"]);
+        }
+    }
+}
