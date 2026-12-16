@@ -22,6 +22,7 @@ mod response;
 mod row_policy_catalog;
 mod scanner;
 mod sql_name;
+mod storage_settings;
 mod target;
 mod transport;
 mod write_policy;

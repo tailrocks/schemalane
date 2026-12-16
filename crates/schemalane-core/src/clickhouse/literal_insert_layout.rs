@@ -5,6 +5,7 @@ use super::{
     bootstrap::ProtocolUuid,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
+    storage_settings::is_storage_setting,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -169,6 +170,14 @@ fn take_optional_simple_key<'a, 'sql>(
         return None;
     }
     let key = tokens.get(2)?;
+    // A primary key may be empty: the table keeps its sorting key and drops the sparse index.
+    if clause == "PRIMARY"
+        && is_word(*key, "tuple")
+        && tokens.get(3) == Some(&(Symbol, "("))
+        && tokens.get(4) == Some(&(Symbol, ")"))
+    {
+        return tokens.get(5..);
+    }
     columns
         .iter()
         .any(|column| identifier_is(*key, column.name()))
@@ -366,17 +375,7 @@ fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
         let [(Word, name), (Symbol, "="), (Number, value), rest @ ..] = tokens else {
             return None;
         };
-        if !matches!(
-            *name,
-            "index_granularity"
-                | "number_of_free_entries_in_pool_to_execute_mutation"
-                | "non_replicated_deduplication_window"
-                | "fsync_after_insert"
-                | "fsync_part_directory"
-                | "min_rows_to_fsync_after_merge"
-        ) || !seen.insert(*name)
-            || value.parse::<u64>().ok().is_none()
-        {
+        if !is_storage_setting(name) || !seen.insert(*name) || value.parse::<u64>().ok().is_none() {
             return None;
         }
         if rest.is_empty() {

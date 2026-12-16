@@ -10,6 +10,7 @@ use super::{
     object_policy::{read_dictionary_functions, read_join_functions},
     scanner::{ScanError, Scanner, Token, TokenKind},
     sql_name::{LocalTable, TableTargetError, is_keyword, is_symbol, read_local_table},
+    storage_settings::{SettingsClause, read_settings_list},
 };
 
 pub(super) struct TableComment<'sql> {
@@ -102,12 +103,13 @@ pub(super) struct LocalAlter<'sql> {
 /// A change to the secondary structures a table carries beyond its columns and key: data
 /// skipping indexes, projections and a table TTL. A materialized view cannot write into a
 /// table that has any of them, so the projection of a migration set follows them by name.
+/// `guarded` is `IF NOT EXISTS` on an add and `IF EXISTS` on a drop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum StructureChange {
-    AddIndex(String),
-    DropIndex(String),
-    AddProjection(String),
-    DropProjection(String),
+    AddIndex { name: String, guarded: bool },
+    DropIndex { name: String, guarded: bool },
+    AddProjection { name: String, guarded: bool },
+    DropProjection { name: String, guarded: bool },
     SetTtl,
     RemoveTtl,
 }
@@ -121,22 +123,35 @@ pub(super) struct TableStructures {
 }
 
 impl TableStructures {
-    pub(super) fn apply(&mut self, change: &StructureChange) {
+    /// Apply `change` and report whether the server accepts it here: it refuses to add a
+    /// structure the table has, or to drop or remove one it lacks, unless the statement is
+    /// guarded.
+    pub(super) fn apply(&mut self, change: &StructureChange) -> bool {
+        let named = |set: &mut std::collections::BTreeSet<String>, name: &String, add: bool| {
+            if add {
+                set.insert(name.clone())
+            } else {
+                set.remove(name)
+            }
+        };
         match change {
-            StructureChange::AddIndex(name) => {
-                self.indexes.insert(name.clone());
+            StructureChange::AddIndex { name, guarded } => {
+                named(&mut self.indexes, name, true) || *guarded
             }
-            StructureChange::DropIndex(name) => {
-                self.indexes.remove(name);
+            StructureChange::DropIndex { name, guarded } => {
+                named(&mut self.indexes, name, false) || *guarded
             }
-            StructureChange::AddProjection(name) => {
-                self.projections.insert(name.clone());
+            StructureChange::AddProjection { name, guarded } => {
+                named(&mut self.projections, name, true) || *guarded
             }
-            StructureChange::DropProjection(name) => {
-                self.projections.remove(name);
+            StructureChange::DropProjection { name, guarded } => {
+                named(&mut self.projections, name, false) || *guarded
             }
-            StructureChange::SetTtl => self.ttl = true,
-            StructureChange::RemoveTtl => self.ttl = false,
+            StructureChange::SetTtl => {
+                self.ttl = true;
+                true
+            }
+            StructureChange::RemoveTtl => std::mem::take(&mut self.ttl),
         }
     }
 
@@ -173,7 +188,8 @@ fn read_structure_change(
         return Ok(None);
     }
     let mut name = lexer.next_token()?.ok_or_else(unsupported)?;
-    if is_keyword(sql, &name, "IF") {
+    let guarded = is_keyword(sql, &name, "IF");
+    if guarded {
         if adding {
             lexer.next_token()?.ok_or_else(unsupported)?;
         }
@@ -184,19 +200,32 @@ fn read_structure_change(
         .map_err(|_| unsupported())?
         .into_owned();
     Ok(Some(match (adding, index) {
-        (true, true) => StructureChange::AddIndex(name),
-        (false, true) => StructureChange::DropIndex(name),
-        (true, false) => StructureChange::AddProjection(name),
-        (false, false) => StructureChange::DropProjection(name),
+        (true, true) => StructureChange::AddIndex { name, guarded },
+        (false, true) => StructureChange::DropIndex { name, guarded },
+        (true, false) => StructureChange::AddProjection { name, guarded },
+        (false, false) => StructureChange::DropProjection { name, guarded },
     }))
 }
 
 #[derive(Clone)]
 pub(super) enum ColumnChange {
-    Add { name: String, type_name: String },
-    Drop { name: String },
-    Rename { from: String, to: String },
-    Modify { name: String, type_name: String },
+    Add {
+        name: String,
+        type_name: String,
+    },
+    Drop {
+        name: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Modify {
+        name: String,
+        type_name: String,
+        /// The new definition carries a column `TTL`, which the server refuses on a key column.
+        ttl: bool,
+    },
 }
 
 impl ColumnChange {
@@ -226,7 +255,9 @@ impl ColumnChange {
                 *column = LiveHistoryColumn::new(to.clone(), column.type_name().to_owned());
                 true
             }
-            Self::Modify { name, type_name } => {
+            Self::Modify {
+                name, type_name, ..
+            } => {
                 let Some(column) = columns.iter_mut().find(|column| column.name() == name) else {
                     return false;
                 };
@@ -423,14 +454,22 @@ fn read_column_change(
         .clone()
         .next_token()?
         .map_or(sql.len(), |token| token.range.start);
-    if !check_column_clauses(&lexemes(&sql[tail_start..])?, None) {
+    let clauses = lexemes(&sql[tail_start..])?;
+    if !check_column_clauses(&clauses, None) {
         return Err(TableCommentError::Unsupported(tail_start));
     }
     let name = name.into_owned();
     Ok(Some(if action == "ADD" {
         ColumnChange::Add { name, type_name }
     } else {
-        ColumnChange::Modify { name, type_name }
+        let ttl = clauses
+            .iter()
+            .any(|(kind, text)| *kind == Word && text.eq_ignore_ascii_case("TTL"));
+        ColumnChange::Modify {
+            name,
+            type_name,
+            ttl,
+        }
     }))
 }
 
@@ -539,7 +578,12 @@ pub(super) fn check_local_alter<'sql>(
             .ok_or(TableCommentError::Unsupported(second.range.end))?;
     }
     if (modify || is_keyword(sql, &first, "RESET")) && is_keyword(sql, &second, "SETTING") {
-        check_setting_list(sql, &mut lexer, modify)?;
+        let clause = if modify {
+            SettingsClause::Modify
+        } else {
+            SettingsClause::Reset
+        };
+        check_setting_list(sql, &mut lexer, clause)?;
         return Ok(LocalAlter {
             table,
             action,
@@ -608,46 +652,9 @@ pub(super) fn check_local_alter<'sql>(
 fn check_setting_list(
     sql: &str,
     lexer: &mut Scanner<'_>,
-    modify: bool,
+    clause: SettingsClause,
 ) -> Result<(), TableCommentError> {
-    loop {
-        let setting = lexer
-            .next_token()?
-            .ok_or(TableCommentError::Unsupported(sql.len()))?;
-        if ![
-            "index_granularity",
-            "number_of_free_entries_in_pool_to_execute_mutation",
-            "non_replicated_deduplication_window",
-            "fsync_after_insert",
-            "fsync_part_directory",
-            "min_rows_to_fsync_after_merge",
-        ]
-        .iter()
-        .any(|word| is_keyword(sql, &setting, word))
-        {
-            return Err(TableCommentError::Unsupported(setting.range.start));
-        }
-        if modify {
-            let equals = lexer
-                .next_token()?
-                .ok_or(TableCommentError::Unsupported(sql.len()))?;
-            if !is_symbol(sql, &equals, "=") {
-                return Err(TableCommentError::Unsupported(equals.range.start));
-            }
-            let value = lexer
-                .next_token()?
-                .ok_or(TableCommentError::Unsupported(sql.len()))?;
-            if value.kind != TokenKind::Number || sql[value.range.clone()].parse::<u64>().is_err() {
-                return Err(TableCommentError::Unsupported(value.range.start));
-            }
-        }
-        let Some(separator) = lexer.next_token()? else {
-            return Ok(());
-        };
-        if !is_symbol(sql, &separator, ",") {
-            return Err(TableCommentError::Unsupported(separator.range.start));
-        }
-    }
+    read_settings_list(sql, lexer, clause).map_err(TableCommentError::Unsupported)
 }
 
 #[cfg(test)]

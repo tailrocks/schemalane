@@ -22,6 +22,7 @@ use super::{
     policy::StatementFamily,
     scanner::{Scanner, TokenKind},
     sql_name::{LocalTable, is_keyword, is_symbol, read_catalog_table, read_local_table},
+    storage_settings::{SettingsClause, read_settings_list},
     write_policy::drop_kind,
 };
 
@@ -431,7 +432,7 @@ pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool
             return None;
         }
         let key = lexer.next_token().ok()??;
-        if ordered && is_keyword(sql, &key, "tuple") {
+        if (ordered || primary) && is_keyword(sql, &key, "tuple") {
             if !super::sql_name::is_symbol(sql, &lexer.next_token().ok()??, "(")
                 || !super::sql_name::is_symbol(sql, &lexer.next_token().ok()??, ")")
             {
@@ -470,50 +471,6 @@ const GENERIC_STORAGE_FORBIDDEN: &[&str] = &[
     "PROJECTION",
     "INDEX",
 ];
-
-/// Consume a closed `SETTINGS name = <number>, ...` list that runs to the end of the statement.
-fn read_storage_settings(sql: &str, lexer: &mut Scanner<'_>) -> Option<()> {
-    loop {
-        let setting = lexer.next_token().ok()??;
-        if ![
-            "index_granularity",
-            "number_of_free_entries_in_pool_to_execute_mutation",
-            "non_replicated_deduplication_window",
-            "fsync_after_insert",
-            "fsync_part_directory",
-            "min_rows_to_fsync_after_merge",
-        ]
-        .iter()
-        .any(|word| is_keyword(sql, &setting, word))
-        {
-            return None;
-        }
-        if !is_symbol(sql, &lexer.next_token().ok()??, "=") {
-            return None;
-        }
-        let value = lexer.next_token().ok()??;
-        let number = (value.kind == TokenKind::Number)
-            .then(|| sql[value.range].parse::<u64>().ok())
-            .flatten()?;
-        // The server refuses a zero granularity and a boolean setting that is not 0 or 1.
-        let admitted = if is_keyword(sql, &setting, "index_granularity") {
-            number > 0
-        } else if is_keyword(sql, &setting, "fsync_after_insert")
-            || is_keyword(sql, &setting, "fsync_part_directory")
-        {
-            number <= 1
-        } else {
-            true
-        };
-        admitted.then_some(())?;
-        let Some(separator) = lexer.next_token().ok()? else {
-            return Some(());
-        };
-        if !is_symbol(sql, &separator, ",") {
-            return None;
-        }
-    }
-}
 
 impl ObjectChange {
     pub(super) fn storage(sql: &str, database: &str, history: &str) -> Option<Self> {
@@ -599,7 +556,7 @@ impl ObjectChange {
                 if depth != 0 || !engine?.ends_with("MergeTree") {
                     return None;
                 }
-                read_storage_settings(sql, &mut lexer)?;
+                read_settings_list(sql, &mut lexer, SettingsClause::Create).ok()?;
                 break;
             } else if depth == 0
                 && ["AS", "SELECT", "EMPTY", "UUID"]

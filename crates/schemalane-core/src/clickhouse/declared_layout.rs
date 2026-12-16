@@ -22,6 +22,9 @@ use super::{
 pub(super) struct DeclaredLayout {
     pub(super) columns: Vec<LiveHistoryColumn>,
     pub(super) order: PlainStorageOrder,
+    /// The columns of every key clause. The server refuses to rename or drop one, and to
+    /// give one a `TTL`.
+    pub(super) key_columns: Vec<String>,
 }
 
 /// One token of a declaration being rewritten. A quoted identifier is already back-quoted
@@ -67,8 +70,12 @@ pub(super) fn declared_layout(declaration: &str, engine: &str) -> Option<Declare
     canonical.extend(storage);
     let lexemes: Vec<Lexeme<'_>> = canonical.iter().map(Tok::lexeme).collect();
     let order = verify_declaration(lexemes.get(1..)?, engine, &columns)?;
-    keys.are_consistent(&columns, &ttl_columns)?;
-    Some(DeclaredLayout { columns, order })
+    let key_columns = keys.checked_columns(&columns, &ttl_columns)?;
+    Some(DeclaredLayout {
+        columns,
+        order,
+        key_columns,
+    })
 }
 
 /// The declaration's tokens with identifiers back-quoted and the `=` after `ENGINE`
@@ -253,6 +260,9 @@ fn canonical_storage(
     let keys = KeyColumns {
         partition: key(KeyClause::Partition),
         primary: key(KeyClause::Primary),
+        empty_primary: clauses
+            .iter()
+            .any(|(clause, tokens)| *clause == KeyClause::Primary && tokens.len() == 5),
         order: key(KeyClause::Order),
         sample: key(KeyClause::Sample),
     };
@@ -267,6 +277,8 @@ fn canonical_storage(
 struct KeyColumns {
     partition: Option<Tok>,
     primary: Option<Tok>,
+    /// The primary key is written `tuple()`: the table has a sorting key but no sparse index.
+    empty_primary: bool,
     order: Option<Tok>,
     sample: Option<Tok>,
 }
@@ -275,20 +287,29 @@ struct KeyColumns {
 const UNKEYABLE: &[&str] = &[
     "Nullable",
     "AggregateFunction",
-    "SimpleAggregateFunction",
     "Variant",
     "Dynamic",
     "JSON",
     "QBit",
 ];
 
+/// The families the server refuses only as the type of a sorting, primary or sampling column.
+/// Nested in an `Array`, `Tuple` or `Map` they are accepted in any key, and a partition key
+/// takes them bare too.
+const UNKEYABLE_BARE: &[&str] = &["SimpleAggregateFunction"];
+
 impl KeyColumns {
     /// The rules the server applies to the keys of a `CREATE TABLE` once the clauses parse,
-    /// each probed on 26.8.58.3: a primary key is the sorting key, a sampling expression
-    /// is in the primary key and an unsigned integer, no key column is `Nullable`, an
-    /// aggregate state or a `Variant`, `Dynamic` or `JSON` value, a partition key is not
-    /// a float, and no key column has a column `TTL`.
-    fn are_consistent(&self, columns: &[LiveHistoryColumn], ttl_columns: &[String]) -> Option<()> {
+    /// each probed on 26.8.58.3: a primary key is the sorting key or empty, a sampling
+    /// expression is in the primary key and an unsigned integer, no key column is `Nullable`,
+    /// an aggregate state or a `Variant`, `Dynamic` or `JSON` value, a sorting, primary or
+    /// sampling column is not a bare `SimpleAggregateFunction`, a partition key is not a
+    /// float, and no key column has a column `TTL`. Returns the key columns' names.
+    fn checked_columns(
+        &self,
+        columns: &[LiveHistoryColumn],
+        ttl_columns: &[String],
+    ) -> Option<Vec<String>> {
         let column = |key: &Tok| {
             columns
                 .iter()
@@ -296,6 +317,7 @@ impl KeyColumns {
         };
         let sorting = self.order.as_ref().map(&column);
         let primary = match &self.primary {
+            _ if self.empty_primary => None,
             Some(primary) => {
                 // The sorting key is a single column or empty, so the primary key must
                 // be that column.
@@ -313,6 +335,7 @@ impl KeyColumns {
             )
             .then_some(())?;
         }
+        let mut names = Vec::new();
         for (key, is_partition) in [
             (&self.order, false),
             (&self.primary, false),
@@ -330,14 +353,25 @@ impl KeyColumns {
                 return None;
             }
             let words = lexemes(column.type_name()).ok()?;
+            let is_listed = |list: &[&str], text: &str| list.contains(&text);
             if words
                 .iter()
-                .any(|(kind, text)| *kind == Word && UNKEYABLE.contains(text))
+                .any(|(kind, text)| *kind == Word && is_listed(UNKEYABLE, text))
             {
                 return None;
             }
+            if !is_partition
+                && words
+                    .first()
+                    .is_some_and(|(kind, text)| *kind == Word && is_listed(UNKEYABLE_BARE, text))
+            {
+                return None;
+            }
+            if !names.iter().any(|name| name == column.name()) {
+                names.push(column.name().to_owned());
+            }
         }
-        Some(())
+        Some(names)
     }
 }
 
@@ -478,6 +512,52 @@ mod tests {
                 true,
             ),
             ("(a SimpleAggregateFunction(sum, UInt64)) ORDER BY a", false),
+            (
+                "(a SimpleAggregateFunction(sum, UInt64), o UInt8) ORDER BY o PRIMARY KEY a",
+                false,
+            ),
+            (
+                "(a SimpleAggregateFunction(max, UInt64)) ORDER BY a SAMPLE BY a",
+                false,
+            ),
+            (
+                "(a SimpleAggregateFunction(sum, UInt64), o UInt8) ORDER BY o PARTITION BY a",
+                true,
+            ),
+            (
+                "(a SimpleAggregateFunction(sum, UInt64)) ORDER BY tuple() PARTITION BY a",
+                true,
+            ),
+            (
+                "(a Array(SimpleAggregateFunction(sum, UInt64))) ORDER BY a",
+                true,
+            ),
+            (
+                "(a Tuple(SimpleAggregateFunction(sum, UInt64), UInt8)) ORDER BY a",
+                true,
+            ),
+            (
+                "(a Map(String, SimpleAggregateFunction(sum, UInt64))) ORDER BY a",
+                true,
+            ),
+            (
+                "(a Array(SimpleAggregateFunction(sum, UInt64)), o UInt8) \
+                 ORDER BY o PARTITION BY a",
+                true,
+            ),
+            // An empty primary key keeps the sorting key and drops the sparse index.
+            ("(a UInt8) ORDER BY a PRIMARY KEY tuple()", true),
+            ("(a UInt8) PRIMARY KEY tuple()", true),
+            ("(a UInt8) ORDER BY tuple() PRIMARY KEY tuple()", true),
+            (
+                "(a UInt8, b UInt8) ORDER BY a PRIMARY KEY tuple() PARTITION BY b",
+                true,
+            ),
+            (
+                "(a UInt8) ORDER BY a PRIMARY KEY tuple() SAMPLE BY a",
+                false,
+            ),
+            ("(a UInt8) ORDER BY a PRIMARY KEY tuple", false),
             ("(a Tuple(Variant(UInt8, String))) ORDER BY a", false),
             ("(a Float64) ORDER BY a", true),
             ("(a Float64) ORDER BY tuple() PARTITION BY a", false),
@@ -522,5 +602,18 @@ mod tests {
             [("a", "Int32"), ("b", "String"), ("c", "Nullable(DateTime)")]
         );
         assert!(matches!(layout.order, PlainStorageOrder::Column(column) if column == "a"));
+        assert_eq!(layout.key_columns, ["a"]);
+    }
+
+    #[test]
+    fn the_layout_names_every_key_column_once() {
+        let layout = declared_layout(
+            "(a UInt8, b UInt8, c UInt8, d UInt8) PARTITION BY b ORDER BY a PRIMARY KEY a SAMPLE BY a",
+            "MergeTree",
+        )
+        .unwrap();
+        assert_eq!(layout.key_columns, ["a", "b"]);
+        let layout = declared_layout("(a UInt8) ORDER BY tuple()", "MergeTree").unwrap();
+        assert_eq!(layout.key_columns, Vec::<String>::new());
     }
 }

@@ -70,7 +70,13 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
             if !storage_shape_is_planned(&shape.operation, isolated) {
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
-            if !static_targets_are_planned(&shape.operation, &projected, isolated, file_index) {
+            if !static_targets_are_planned(
+                &shape.operation,
+                &projected,
+                (database, history),
+                isolated,
+                file_index,
+            ) {
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
             match shape.operation {
@@ -125,39 +131,13 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                     }
                 }
                 OperationShape::Alter(alter) => {
-                    if alter.reads_sources {
-                        let sql = format!(
-                            "ALTER TABLE {}.{} {}",
-                            backquoted(database),
-                            backquoted(&alter.table),
-                            alter.action
-                        );
-                        ensure_dictionary_names_qualified(&sql, database)?;
-                        if !static_reads_are_planned(
-                            &sql,
-                            database,
-                            history,
-                            &projected,
-                            &mut grants,
-                        ) {
-                            return Err(StorageWriteError::Unsupported(shape.ordinal));
-                        }
-                    }
-                    if let Some(change) = &alter.structure {
-                        projected
-                            .structures
-                            .entry(Cow::Owned(alter.table.to_string()))
-                            .or_default()
-                            .apply(change);
-                    }
-                    if let Some(change) = &alter.column_change
-                        && !projected.change_columns(alter.table.as_ref(), change)
-                    {
-                        return Err(StorageWriteError::TargetChanged {
-                            ordinal,
-                            name: alter.table.into_owned(),
-                        });
-                    }
+                    static_alter_is_planned(
+                        alter,
+                        (shape.ordinal, ordinal),
+                        (database, history),
+                        &mut projected,
+                        &mut grants,
+                    )?;
                 }
                 OperationShape::Create(create) => {
                     let repeated = matches!(
@@ -207,6 +187,48 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
         }
     }
     Ok(grants)
+}
+
+/// Plan one `ALTER TABLE` against the projection: the reads its action makes, then the
+/// secondary structure and the column it changes, each as the server would accept it.
+fn static_alter_is_planned(
+    alter: LocalAlter<'_>,
+    (statement, ordinal): (usize, u32),
+    (database, history): (&str, &str),
+    projected: &mut Projection<'_>,
+    grants: &mut BTreeSet<ReadGrant>,
+) -> Result<(), StorageWriteError> {
+    if alter.reads_sources {
+        let sql = format!(
+            "ALTER TABLE {}.{} {}",
+            backquoted(database),
+            backquoted(&alter.table),
+            alter.action
+        );
+        ensure_dictionary_names_qualified(&sql, database)?;
+        if !static_reads_are_planned(&sql, database, history, projected, grants) {
+            return Err(StorageWriteError::Unsupported(statement));
+        }
+    }
+    let target_changed = |name: Cow<'_, str>| StorageWriteError::TargetChanged {
+        ordinal,
+        name: name.into_owned(),
+    };
+    if let Some(change) = &alter.structure
+        && !projected
+            .structures
+            .entry(Cow::Owned(alter.table.to_string()))
+            .or_default()
+            .apply(change)
+    {
+        return Err(target_changed(alter.table));
+    }
+    if let Some(change) = &alter.column_change
+        && !projected.change_columns(alter.table.as_ref(), change)
+    {
+        return Err(target_changed(alter.table));
+    }
+    Ok(())
 }
 
 /// Whether a guarded CREATE repeats an object an earlier file created, as live planning
@@ -281,6 +303,7 @@ fn static_write_is_admitted(
 fn static_targets_are_planned(
     operation: &OperationShape<'_>,
     projected: &Projection<'_>,
+    (database, history): (&str, &str),
     isolated: bool,
     file_index: usize,
 ) -> bool {
@@ -288,7 +311,13 @@ fn static_targets_are_planned(
         OperationShape::Insert(insert) => {
             static_write_is_admitted(projected, &insert.table, StoragePrivilege::Insert, false)
                 && (!projected.feeds_view(&insert.table)
-                    || static_destinations_admit(projected, &insert.table))
+                    || static_destinations_admit(
+                        projected,
+                        &insert.table,
+                        database,
+                        history,
+                        &mut ReadWalk::default(),
+                    ))
         }
         OperationShape::Alter(alter) => {
             static_write_is_admitted(projected, &alter.table, StoragePrivilege::Alter, false)
@@ -348,6 +377,8 @@ fn static_dictionary_source_is_planned(table: &str, projected: &Projection<'_>) 
 #[derive(Default)]
 struct ReadWalk {
     visited: BTreeSet<String>,
+    /// The views whose reads a write has already revalidated.
+    triggered: BTreeSet<String>,
     grants: BTreeSet<ReadGrant>,
 }
 
@@ -389,10 +420,15 @@ fn static_read_name_is_planned(
                 return false;
             };
             if *kind == ObjectKind::MaterializedView
-                && !projected
-                    .wiring
-                    .get(name)
-                    .is_some_and(|wiring| static_destinations_admit(projected, &wiring.destination))
+                && !projected.wiring.get(name).is_some_and(|wiring| {
+                    static_destinations_admit(
+                        projected,
+                        &wiring.destination,
+                        database,
+                        history,
+                        walk,
+                    )
+                })
             {
                 return false;
             }
@@ -403,8 +439,16 @@ fn static_read_name_is_planned(
 
 /// Whether a write into `target`, or a view created over it, reaches only tables that may
 /// receive it: `target` and every table the materialized views reading it feed, in turn.
-/// Live planning walks the catalog the same way and asks the same policy question.
-fn static_destinations_admit(projected: &Projection<'_>, target: &str) -> bool {
+/// Each such view runs its query on the write, so its reads must still resolve against the
+/// projection. Live planning walks the catalog the same way and asks the same policy
+/// questions.
+fn static_destinations_admit(
+    projected: &Projection<'_>,
+    target: &str,
+    database: &str,
+    history: &str,
+    walk: &mut ReadWalk,
+) -> bool {
     let mut work = vec![target.to_owned()];
     let mut visited = BTreeSet::new();
     while let Some(name) = work.pop() {
@@ -421,13 +465,22 @@ fn static_destinations_admit(projected: &Projection<'_>, target: &str) -> bool {
         {
             return false;
         }
-        work.extend(
-            projected
-                .wiring
-                .values()
-                .filter(|wiring| wiring.sources.contains(&name))
-                .map(|wiring| wiring.destination.clone()),
-        );
+        for (view, wiring) in &projected.wiring {
+            if !wiring.sources.contains(&name) {
+                continue;
+            }
+            if walk.triggered.insert(view.to_string()) {
+                let Some(definition) = projected.definitions.get(view) else {
+                    return false;
+                };
+                if !static_reads_are_planned_with_walk(
+                    definition, database, history, projected, walk,
+                ) {
+                    return false;
+                }
+            }
+            work.push(wiring.destination.clone());
+        }
     }
     true
 }
@@ -510,12 +563,14 @@ fn static_object_reads_are_planned(
     if !change.create {
         return true;
     }
-    if change
-        .destination
-        .as_ref()
-        .is_some_and(|name| !static_destinations_admit(projected, name))
-    {
-        return false;
+    if let Some(destination) = &change.destination {
+        let mut walk = ReadWalk::default();
+        let admitted =
+            static_destinations_admit(projected, destination, database, history, &mut walk);
+        grants.extend(walk.grants);
+        if !admitted {
+            return false;
+        }
     }
     if let Some(source) = read_dictionary_source(&change.sql, database, history) {
         grants.insert(ReadGrant::Select(source.table.clone()));
@@ -698,6 +753,7 @@ struct Projection<'sql> {
     definitions: HashMap<Cow<'sql, str>, String>,
     wiring: HashMap<Cow<'sql, str>, ViewWiring>,
     structures: HashMap<Cow<'sql, str>, TableStructures>,
+    keys: HashMap<Cow<'sql, str>, Vec<String>>,
     changed: HashSet<String>,
 }
 
@@ -738,6 +794,9 @@ impl<'sql> Projection<'sql> {
             .insert(create.table.clone(), create.live_columns());
         self.orders
             .insert(create.table.clone(), create.storage_order());
+        if let PlainStorageOrder::Column(column) = create.storage_order() {
+            self.keys.insert(create.table.clone(), vec![column]);
+        }
         self.insert(
             create.table.clone(),
             ProjectedName::Created {
@@ -763,6 +822,7 @@ impl<'sql> Projection<'sql> {
         if let Some(layout) = &change.layout {
             self.columns.insert(name.clone(), layout.columns.clone());
             self.orders.insert(name.clone(), layout.order.clone());
+            self.keys.insert(name.clone(), layout.key_columns.clone());
         }
         if let Some(destination) = &change.destination {
             self.wiring.insert(
@@ -893,6 +953,7 @@ impl<'sql> Projection<'sql> {
         rebind_entries(&mut self.definitions, moved);
         rebind_entries(&mut self.wiring, moved);
         rebind_entries(&mut self.structures, moved);
+        rebind_entries(&mut self.keys, moved);
         for (name, flagged) in changed {
             if flagged {
                 self.changed.insert(name);
@@ -904,6 +965,20 @@ impl<'sql> Projection<'sql> {
 
     fn change_columns(&mut self, table: &str, change: &ColumnChange) -> bool {
         self.changed.insert(table.to_owned());
+        // The server refuses to rename or drop a key column, and to give one a TTL.
+        let key_column = match change {
+            ColumnChange::Rename { from: name, .. }
+            | ColumnChange::Drop { name }
+            | ColumnChange::Modify {
+                name, ttl: true, ..
+            } => Some(name),
+            _ => None,
+        };
+        if key_column
+            .is_some_and(|name| self.keys.get(table).is_some_and(|keys| keys.contains(name)))
+        {
+            return false;
+        }
         if !self
             .columns
             .get_mut(table)
@@ -926,6 +1001,7 @@ impl<'sql> Projection<'sql> {
         self.definitions.remove(&name);
         self.wiring.remove(&name);
         self.structures.remove(&name);
+        self.keys.remove(&name);
         self.changed.remove(name.as_ref());
         self.insert(name, ProjectedName::Vacant);
     }
@@ -2499,6 +2575,182 @@ mod static_execution_tests {
     }
 
     #[test]
+    fn secondary_structures_are_added_and_dropped_as_the_server_requires() {
+        let table = "CREATE TABLE t (id UInt64, d DateTime) ENGINE = MergeTree ORDER BY id";
+        let add = "ALTER TABLE t ADD INDEX i id TYPE minmax GRANULARITY 1";
+        let add_guarded = "ALTER TABLE t ADD INDEX IF NOT EXISTS i id TYPE minmax GRANULARITY 1";
+        let drop = "ALTER TABLE t DROP INDEX i";
+        let projection = "ALTER TABLE t ADD PROJECTION p (SELECT id ORDER BY id)";
+        let projection_guarded =
+            "ALTER TABLE t ADD PROJECTION IF NOT EXISTS p (SELECT id ORDER BY id)";
+        let drop_projection = "ALTER TABLE t DROP PROJECTION p";
+        let ttl = "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY";
+        let longer_ttl = "ALTER TABLE t MODIFY TTL d + INTERVAL 2 DAY";
+        let remove_ttl = "ALTER TABLE t REMOVE TTL";
+        for (steps, accepted) in [
+            (vec![add], true),
+            (vec![add, add], false),
+            (vec![add, add_guarded], true),
+            (vec![add_guarded], true),
+            (vec![add, drop], true),
+            (vec![drop], false),
+            (vec!["ALTER TABLE t DROP INDEX IF EXISTS i"], true),
+            (vec![add, drop, drop], false),
+            (vec![add, "ALTER TABLE t DROP INDEX `i`"], true),
+            (vec![add, "ALTER TABLE t DROP INDEX I"], false),
+            // Indexes and projections are separate namespaces.
+            (vec![add, "ALTER TABLE t DROP PROJECTION i"], false),
+            (
+                vec![
+                    projection,
+                    "ALTER TABLE t ADD INDEX p id TYPE minmax GRANULARITY 1",
+                ],
+                true,
+            ),
+            (vec![projection, projection], false),
+            (vec![projection, projection_guarded], true),
+            (vec![drop_projection], false),
+            (vec!["ALTER TABLE t DROP PROJECTION IF EXISTS p"], true),
+            (vec![projection, drop_projection], true),
+            (vec![remove_ttl], false),
+            (vec![ttl, remove_ttl], true),
+            (vec![ttl, longer_ttl], true),
+            (vec![ttl, remove_ttl, remove_ttl], false),
+        ] {
+            let files: Vec<&str> = std::iter::once(table)
+                .chain(steps.iter().copied())
+                .collect();
+            let result = ensure_static_files(files, "e", "h");
+            assert_eq!(result.is_ok(), accepted, "{steps:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn alter_settings_follow_the_rules_of_the_create_settings() {
+        let table = "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id";
+        for (alter, accepted) in [
+            ("MODIFY SETTING fsync_after_insert = 1", true),
+            ("MODIFY SETTING fsync_after_insert = 5", false),
+            ("MODIFY SETTING fsync_part_directory = 2", false),
+            (
+                "MODIFY SETTING non_replicated_deduplication_window = 100",
+                true,
+            ),
+            ("MODIFY SETTING min_rows_to_fsync_after_merge = 100", true),
+            ("MODIFY SETTING index_granularity = 4096", false),
+            (
+                "MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 0",
+                true,
+            ),
+            (
+                "MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 5",
+                false,
+            ),
+            ("MODIFY SETTING max_parts_in_total = 5", false),
+            ("RESET SETTING fsync_after_insert", true),
+            ("RESET SETTING index_granularity", false),
+            ("RESET SETTING max_parts_in_total", false),
+        ] {
+            let alter = format!("ALTER TABLE t {alter}");
+            let result = ensure_static_files([table, alter.as_str()], "e", "h");
+            assert_eq!(result.is_ok(), accepted, "{alter}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn key_columns_cannot_be_renamed_dropped_or_given_a_ttl() {
+        let ttl = "TTL d + INTERVAL 1 DAY";
+        for (keys, alter, accepted) in [
+            ("ORDER BY a", "RENAME COLUMN a TO b".to_owned(), false),
+            ("ORDER BY a", "RENAME COLUMN d TO e".to_owned(), true),
+            ("ORDER BY a", "DROP COLUMN a".to_owned(), false),
+            ("ORDER BY a", "DROP COLUMN d".to_owned(), true),
+            ("ORDER BY a", format!("MODIFY COLUMN a UInt8 {ttl}"), false),
+            (
+                "ORDER BY a",
+                format!("MODIFY COLUMN d DateTime {ttl}"),
+                true,
+            ),
+            (
+                "ORDER BY a",
+                "MODIFY COLUMN a UInt8 COMMENT 'x'".to_owned(),
+                true,
+            ),
+            (
+                "ORDER BY tuple()",
+                format!("MODIFY COLUMN a UInt8 {ttl}"),
+                true,
+            ),
+            (
+                "ORDER BY a PARTITION BY d",
+                format!("MODIFY COLUMN d DateTime {ttl}"),
+                false,
+            ),
+            (
+                "ORDER BY a PARTITION BY d",
+                "RENAME COLUMN d TO e".to_owned(),
+                false,
+            ),
+            (
+                "ORDER BY a PARTITION BY d",
+                "DROP COLUMN d".to_owned(),
+                false,
+            ),
+        ] {
+            // The plain form, and the generic form a codec makes the table.
+            for columns in ["a UInt8, d DateTime", "a UInt8 CODEC(ZSTD(3)), d DateTime"] {
+                let create = format!("CREATE TABLE t ({columns}) ENGINE = MergeTree {keys}");
+                let alter = format!("ALTER TABLE t {alter}");
+                let result = ensure_static_files([create.as_str(), alter.as_str()], "e", "h");
+                assert_eq!(result.is_ok(), accepted, "{create}; {alter}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_revalidates_the_reads_of_the_views_it_triggers() {
+        let steps = [
+            "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE dim (id UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW mv TO dest AS SELECT src.id AS id FROM src \
+             JOIN dim ON src.id = dim.id",
+        ];
+        let write = "INSERT INTO src VALUES (1)";
+        for (more, accepted) in [
+            (vec![write], true),
+            (vec!["DROP TABLE dim"], true),
+            (vec!["DROP TABLE dim", write], false),
+            // The view is dropped first, so nothing runs on the write.
+            (vec!["DROP TABLE dim", "DROP VIEW mv", write], true),
+            // A table of the name comes back.
+            (
+                vec![
+                    "DROP TABLE dim",
+                    "CREATE TABLE dim (id UInt64) ENGINE = MergeTree ORDER BY id",
+                    write,
+                ],
+                true,
+            ),
+            // The same reads through the destination of another view.
+            (
+                vec![
+                    "CREATE TABLE out (id UInt64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE MATERIALIZED VIEW mv2 TO out AS SELECT dest.id AS id FROM dest \
+                     JOIN dim ON dest.id = dim.id",
+                    "DROP TABLE dim",
+                    write,
+                ],
+                false,
+            ),
+        ] {
+            let files: Vec<&str> = steps.iter().copied().chain(more.iter().copied()).collect();
+            let result = ensure_static_files(files, "e", "h");
+            assert_eq!(result.is_ok(), accepted, "{more:?}: {result:?}");
+        }
+    }
+
+    #[test]
     fn a_renamed_table_keeps_its_secondary_structure() {
         let result = ensure_static_files(
             [
@@ -2964,7 +3216,7 @@ mod static_execution_tests {
             let result = ensure_static_files(
                 [
                     create(engine).as_str(),
-                    "ALTER TABLE t MODIFY SETTING index_granularity = 4096",
+                    "ALTER TABLE t MODIFY SETTING fsync_after_insert = 1",
                 ],
                 "e",
                 "h",
