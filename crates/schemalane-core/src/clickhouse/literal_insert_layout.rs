@@ -133,9 +133,15 @@ pub(super) fn verify_declaration(
                 return None;
             }
             let (key, remaining) = match order {
-                [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..] => {
-                    (PlainStorageOrder::Empty, rest)
-                }
+                [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..]
+                | [
+                    (Symbol, "("),
+                    (Word, "tuple"),
+                    (Symbol, "("),
+                    (Symbol, ")"),
+                    (Symbol, ")"),
+                    rest @ ..,
+                ] => (PlainStorageOrder::Empty, rest),
                 [key, rest @ ..] => {
                     let column = columns
                         .iter()
@@ -171,12 +177,21 @@ fn take_optional_simple_key<'a, 'sql>(
     }
     let key = tokens.get(2)?;
     // A primary key may be empty: the table keeps its sorting key and drops the sparse index.
+    // The server prints `PRIMARY KEY ()` as `tuple()`, and `PRIMARY KEY (tuple())` as written.
     if clause == "PRIMARY"
-        && is_word(*key, "tuple")
-        && tokens.get(3) == Some(&(Symbol, "("))
-        && tokens.get(4) == Some(&(Symbol, ")"))
+        && let Some(
+            [(Word, "tuple"), (Symbol, "("), (Symbol, ")"), rest @ ..]
+            | [
+                (Symbol, "("),
+                (Word, "tuple"),
+                (Symbol, "("),
+                (Symbol, ")"),
+                (Symbol, ")"),
+                rest @ ..,
+            ],
+        ) = tokens.get(2..)
     {
-        return tokens.get(5..);
+        return Some(rest);
     }
     columns
         .iter()
@@ -388,7 +403,41 @@ fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveHistoryColumn, ProtocolUuid, proves_plain_insert_layout};
+    use super::{
+        LiveHistoryColumn, PlainStorageOrder, ProtocolUuid, proves_plain_insert_layout,
+        verify_declaration,
+    };
+    use crate::clickhouse::history_definition::lexemes;
+
+    /// The server prints each of these as shown (probed on 26.8.58.3).
+    #[test]
+    fn the_verifier_reads_the_empty_keys_the_server_persists() {
+        let columns: Vec<LiveHistoryColumn> = serde_json::from_value(serde_json::json!([{
+            "name": "a", "type": "UInt8", "default_type": "", "default_expression": "",
+            "comment": "", "codec_expression": "", "ttl_expression": "",
+        }]))
+        .unwrap();
+        for (keys, accepted) in [
+            ("ORDER BY tuple()", true),
+            ("ORDER BY (tuple())", true),
+            ("PRIMARY KEY tuple() ORDER BY tuple()", true),
+            ("PRIMARY KEY (tuple()) ORDER BY (tuple())", true),
+            ("PRIMARY KEY (tuple()) ORDER BY `a`", true),
+            ("PRIMARY KEY tuple() ORDER BY `a`", true),
+            ("ORDER BY ()", false),
+            ("PRIMARY KEY () ORDER BY tuple()", false),
+            ("PRIMARY KEY (tuple() ORDER BY tuple()", false),
+            ("ORDER BY (tuple(a))", false),
+        ] {
+            let text =
+                format!("`a` UInt8) ENGINE = MergeTree {keys} SETTINGS index_granularity = 8192");
+            let order = verify_declaration(&lexemes(&text).unwrap(), "MergeTree", &columns);
+            assert_eq!(order.is_some(), accepted, "{keys}");
+            if keys == "ORDER BY (tuple())" {
+                assert!(order == Some(PlainStorageOrder::Empty));
+            }
+        }
+    }
 
     #[test]
     fn column_ttl_references_resolve_against_all_live_columns() {

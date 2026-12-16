@@ -293,7 +293,7 @@ fn canonical_storage(
         primary: key(KeyClause::Primary),
         empty_primary: clauses
             .iter()
-            .any(|(clause, tokens)| *clause == KeyClause::Primary && tokens.len() == 5),
+            .any(|(clause, tokens)| *clause == KeyClause::Primary && tokens.len() > 3),
         order: key(KeyClause::Order),
         sample: key(KeyClause::Sample),
     };
@@ -303,32 +303,27 @@ fn canonical_storage(
     Some((canonical, keys))
 }
 
-/// `PRIMARY KEY ()` and `PRIMARY KEY (tuple())` mean `PRIMARY KEY tuple()`, and so do the same
-/// forms of `ORDER BY`: the server prints all of them as `tuple()`.
+/// The server persists `PRIMARY KEY ()` and `ORDER BY ()` as `tuple()`, and `(tuple())` as it
+/// was written.
 fn empty_keys_as_tuple(storage: &[Tok]) -> Vec<Tok> {
     let mut rewritten = Vec::with_capacity(storage.len());
     let mut index = 0;
     while index < storage.len() {
-        let key = index >= 2
+        let after_key = index >= 2
             && (storage[index - 2].is_word("PRIMARY") && storage[index - 1].is_word("KEY")
                 || storage[index - 2].is_word("ORDER") && storage[index - 1].is_word("BY"));
-        let window: Vec<&Tok> = storage[index..].iter().take(6).collect();
-        let empty = |tokens: &[&Tok], shape: &[&str]| {
-            tokens.len() >= shape.len()
-                && shape.iter().zip(tokens).all(|(text, token)| {
-                    token.kind != TokenKind::QuotedIdentifier && token.text == *text
-                })
-        };
-        if key && empty(&window, &["(", ")"]) {
+        if after_key
+            && storage[index].is_symbol("(")
+            && storage
+                .get(index + 1)
+                .is_some_and(|token| token.is_symbol(")"))
+        {
             rewritten.extend([
                 Tok::new(Word, "tuple"),
                 Tok::new(Symbol, "("),
                 Tok::new(Symbol, ")"),
             ]);
             index += 2;
-        } else if key && empty(&window, &["(", "tuple", "(", ")", ")"]) {
-            rewritten.extend(storage[index + 1..index + 4].iter().cloned());
-            index += 5;
         } else {
             rewritten.push(storage[index].clone());
             index += 1;
@@ -457,10 +452,24 @@ fn key_clause(tokens: &[Tok]) -> Option<(KeyClause, usize)> {
     })?;
     tokens.get(1)?.is_word(separator).then_some(())?;
     let key = tokens.get(2)?;
-    let empty = key.text == "tuple"
-        && tokens.get(3).is_some_and(|token| token.is_symbol("("))
-        && tokens.get(4).is_some_and(|token| token.is_symbol(")"));
-    Some((clause, if empty { 5 } else { 3 }))
+    let symbols = |from: usize, texts: &[&str]| {
+        texts.iter().enumerate().all(|(offset, text)| {
+            tokens
+                .get(from + offset)
+                .is_some_and(|token| token.kind == Symbol && token.text == *text)
+        })
+    };
+    let length = if key.is_word("tuple") && symbols(3, &["(", ")"]) {
+        5
+    } else if key.is_symbol("(")
+        && tokens.get(3).is_some_and(|token| token.is_word("tuple"))
+        && symbols(4, &["(", ")", ")"])
+    {
+        7
+    } else {
+        3
+    };
+    Some((clause, length))
 }
 
 /// Write a type the way the server prints it: no space before `(`, `)` or `,`,
