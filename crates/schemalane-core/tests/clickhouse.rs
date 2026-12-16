@@ -6608,7 +6608,7 @@ fn catalog_identity(fixture: &Fixture, database: &str) -> Result<String> {
 /// cleanup, leaving the catalog, the history and the marker as they were.
 /// The differential cases split across this many tests, so each stays inside the CI
 /// per-test limit and the shards run in parallel.
-const DIFFERENTIAL_SHARDS: usize = 8;
+const DIFFERENTIAL_SHARDS: usize = 16;
 
 macro_rules! differential_shards {
     ($($name:ident = $shard:literal),* $(,)?) => {$(
@@ -6629,6 +6629,14 @@ differential_shards!(
     clickhouse_fresh_preflight_matches_up_shard_5 = 5,
     clickhouse_fresh_preflight_matches_up_shard_6 = 6,
     clickhouse_fresh_preflight_matches_up_shard_7 = 7,
+    clickhouse_fresh_preflight_matches_up_shard_8 = 8,
+    clickhouse_fresh_preflight_matches_up_shard_9 = 9,
+    clickhouse_fresh_preflight_matches_up_shard_10 = 10,
+    clickhouse_fresh_preflight_matches_up_shard_11 = 11,
+    clickhouse_fresh_preflight_matches_up_shard_12 = 12,
+    clickhouse_fresh_preflight_matches_up_shard_13 = 13,
+    clickhouse_fresh_preflight_matches_up_shard_14 = 14,
+    clickhouse_fresh_preflight_matches_up_shard_15 = 15,
 );
 
 fn fresh_preflight_matches_up(shard: usize) -> Result {
