@@ -4892,6 +4892,300 @@ fn key_and_setting_cases() -> Vec<Differential> {
     cases
 }
 
+/// A table from `create`, then one `ALTER` file per statement of `alters`.
+fn altered_from(
+    create: &'static str,
+    alters: &[&'static str],
+) -> Vec<(&'static str, &'static str)> {
+    let mut files = vec![("V4__t.sql", create)];
+    for (index, alter) in alters.iter().enumerate() {
+        let name: &'static str =
+            Box::leak(format!("V{}__a{index}.sql", 5 + index).into_boxed_str());
+        files.push((name, alter));
+    }
+    files
+}
+
+/// Setting names, the mutation pool limit, key types, the columns a structure reads, empty
+/// keys and the default engine. Each row was probed on the pinned server.
+#[allow(clippy::too_many_lines)]
+fn layout_and_limit_cases() -> Vec<Differential> {
+    let pool = "number_of_free_entries_in_pool_to_execute_mutation";
+    let leak = |sql: String| -> &'static str { Box::leak(sql.into_boxed_str()) };
+    let plain = "CREATE TABLE t (a UInt8, b UInt8, d DateTime) ENGINE = MergeTree ORDER BY a;";
+    let index = "ALTER TABLE t ADD INDEX i b TYPE minmax GRANULARITY 1;";
+    let projection = "ALTER TABLE t ADD PROJECTION p (SELECT b ORDER BY b);";
+    let ttl_column = "CREATE TABLE t (a UInt8, d DateTime, v UInt8 TTL d + INTERVAL 1 DAY) \
+                      ENGINE = MergeTree ORDER BY a;";
+    let mut cases = Vec::new();
+    for (label, valid, create) in [
+        (
+            "CREATE SETTINGS with a name in capitals",
+            false,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS INDEX_GRANULARITY = 4096;",
+        ),
+        (
+            "CREATE SETTINGS with the default engine",
+            true,
+            "CREATE TABLE t (a UInt8) ORDER BY a SETTINGS index_granularity = 4096;",
+        ),
+        (
+            "CREATE SETTINGS mutation pool entries within the limit",
+            true,
+            leak(format!(
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = 32;"
+            )),
+        ),
+        (
+            "CREATE SETTINGS mutation pool entries above the limit",
+            false,
+            leak(format!(
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = 33;"
+            )),
+        ),
+        (
+            "empty PRIMARY KEY written ()",
+            true,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a PRIMARY KEY ();",
+        ),
+        (
+            "empty PRIMARY KEY written (tuple())",
+            true,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree PRIMARY KEY (tuple());",
+        ),
+        (
+            "empty ORDER BY written ()",
+            true,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY ();",
+        ),
+        (
+            "empty ORDER BY written (tuple())",
+            true,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY (tuple());",
+        ),
+        (
+            "empty PRIMARY KEY written () alone",
+            true,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree PRIMARY KEY ();",
+        ),
+        (
+            "empty PRIMARY KEY (tuple()) beside ORDER BY (tuple())",
+            true,
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY (tuple()) PRIMARY KEY (tuple());",
+        ),
+        (
+            "a column named tuple as the PRIMARY KEY",
+            true,
+            "CREATE TABLE t (tuple UInt64) ENGINE = MergeTree PRIMARY KEY tuple;",
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_from(create, &[])));
+    }
+    for (label, valid, alter) in [
+        (
+            "MODIFY SETTING with a name in capitals",
+            false,
+            "ALTER TABLE t MODIFY SETTING FSYNC_AFTER_INSERT = 1;",
+        ),
+        (
+            "MODIFY SETTING mutation pool entries within the limit",
+            true,
+            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 5;")),
+        ),
+        (
+            "MODIFY SETTING mutation pool entries at the limit",
+            true,
+            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 32;")),
+        ),
+        (
+            "MODIFY SETTING mutation pool entries above the limit",
+            false,
+            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 33;")),
+        ),
+        (
+            "RESET SETTING of mutation pool entries",
+            true,
+            leak(format!("ALTER TABLE t RESET SETTING {pool};")),
+        ),
+        (
+            "MODIFY COLUMN of a key column to a wider type",
+            false,
+            "ALTER TABLE t MODIFY COLUMN a UInt16;",
+        ),
+        (
+            "MODIFY COLUMN of a key column to Bool",
+            true,
+            "ALTER TABLE t MODIFY COLUMN a Bool;",
+        ),
+        (
+            "MODIFY COLUMN of a key column to a nullable type",
+            false,
+            "ALTER TABLE t MODIFY COLUMN a Nullable(UInt8);",
+        ),
+        (
+            "MODIFY COLUMN of a column outside the keys to a wider type",
+            true,
+            "ALTER TABLE t MODIFY COLUMN b UInt16;",
+        ),
+        (
+            "DROP COLUMN of a column a TTL does not read",
+            true,
+            "ALTER TABLE t DROP COLUMN b;",
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_from(plain, &[alter])));
+    }
+    for (label, valid, alters) in [
+        (
+            "DROP COLUMN read by an index",
+            false,
+            vec![index, "ALTER TABLE t DROP COLUMN b;"],
+        ),
+        (
+            "RENAME COLUMN read by an index",
+            true,
+            vec![index, "ALTER TABLE t RENAME COLUMN b TO c;"],
+        ),
+        (
+            "DROP COLUMN under its old name after an index followed a rename",
+            false,
+            vec![
+                index,
+                "ALTER TABLE t RENAME COLUMN b TO c;",
+                "ALTER TABLE t DROP COLUMN c;",
+            ],
+        ),
+        (
+            "DROP COLUMN once its index was dropped",
+            true,
+            vec![
+                index,
+                "ALTER TABLE t DROP INDEX i;",
+                "ALTER TABLE t DROP COLUMN b;",
+            ],
+        ),
+        (
+            "DROP COLUMN read by a projection",
+            false,
+            vec![projection, "ALTER TABLE t DROP COLUMN b;"],
+        ),
+        (
+            "RENAME COLUMN read by a projection",
+            false,
+            vec![projection, "ALTER TABLE t RENAME COLUMN b TO c;"],
+        ),
+        (
+            "DROP COLUMN once its projection was dropped",
+            true,
+            vec![
+                projection,
+                "ALTER TABLE t DROP PROJECTION p;",
+                "ALTER TABLE t DROP COLUMN b;",
+            ],
+        ),
+        (
+            "DROP COLUMN read by the table TTL",
+            false,
+            vec![
+                "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY;",
+                "ALTER TABLE t DROP COLUMN d;",
+            ],
+        ),
+        (
+            "DROP COLUMN once the table TTL was removed",
+            true,
+            vec![
+                "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY;",
+                "ALTER TABLE t REMOVE TTL;",
+                "ALTER TABLE t DROP COLUMN d;",
+            ],
+        ),
+        (
+            "DROP COLUMN read by a TTL added to another column",
+            false,
+            vec![
+                "ALTER TABLE t ADD COLUMN w UInt8 TTL d + INTERVAL 1 DAY;",
+                "ALTER TABLE t DROP COLUMN d;",
+            ],
+        ),
+        (
+            "DROP COLUMN once the TTL of another column read another",
+            true,
+            vec![
+                "ALTER TABLE t ADD COLUMN w UInt8 TTL d + INTERVAL 1 DAY;",
+                "ALTER TABLE t ADD COLUMN e DateTime;",
+                "ALTER TABLE t MODIFY COLUMN w UInt8 TTL e + INTERVAL 1 DAY;",
+                "ALTER TABLE t DROP COLUMN d;",
+            ],
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_from(plain, &alters)));
+    }
+    for (label, valid, alter) in [
+        (
+            "DROP COLUMN read by a column TTL of the CREATE",
+            false,
+            "ALTER TABLE t DROP COLUMN d;",
+        ),
+        (
+            "DROP COLUMN that carries a column TTL of the CREATE",
+            true,
+            "ALTER TABLE t DROP COLUMN v;",
+        ),
+        (
+            "MODIFY COLUMN keeps the TTL another column reads",
+            false,
+            "ALTER TABLE t MODIFY COLUMN v UInt8 COMMENT 'x';",
+        ),
+    ] {
+        let files = if label.starts_with("MODIFY") {
+            altered_from(ttl_column, &[alter, "ALTER TABLE t DROP COLUMN d;"])
+        } else {
+            altered_from(ttl_column, &[alter])
+        };
+        cases.push(differential(label, valid, &files));
+    }
+    cases.push(differential(
+        "MODIFY COLUMN of an Enum key column to its integer",
+        true,
+        &altered_from(
+            "CREATE TABLE t (a Enum8('x' = 1)) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192;",
+            &["ALTER TABLE t MODIFY COLUMN a Int8;"],
+        ),
+    ));
+    cases.push(differential(
+        "MODIFY COLUMN of an Enum key column to another integer",
+        false,
+        &altered_from(
+            "CREATE TABLE t (a Enum8('x' = 1)) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192;",
+            &["ALTER TABLE t MODIFY COLUMN a UInt8;"],
+        ),
+    ));
+    cases.push(differential(
+        "MODIFY COLUMN of a LowCardinality key column to its nested type",
+        true,
+        &altered_from(
+            "CREATE TABLE t (a LowCardinality(String)) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192;",
+            &["ALTER TABLE t MODIFY COLUMN a String;"],
+        ),
+    ));
+    cases.push(differential(
+        "an infix IN over a tuple of aliases",
+        true,
+        &[
+            (
+                "V4__dest.sql",
+                "CREATE TABLE dest (v UInt8) ENGINE = MergeTree ORDER BY v;",
+            ),
+            (
+                "V5__i.sql",
+                "INSERT INTO dest WITH 1 AS a, 2 AS b SELECT 1 IN (a, b) AS v;",
+            ),
+        ],
+    ));
+    cases
+}
+
 /// What a write reads through the views it triggers, and what a view's query reads.
 fn view_read_cases() -> Vec<Differential> {
     let joined = "CREATE MATERIALIZED VIEW mv TO dest AS SELECT src.id AS id FROM src \
@@ -5983,6 +6277,7 @@ fn differential_cases() -> Vec<Differential> {
     ];
     cases.extend(key_and_setting_cases());
     cases.extend(view_read_cases());
+    cases.extend(layout_and_limit_cases());
     for privilege in ["INSERT", "SELECT"] {
         cases.push(Differential {
             label: if privilege == "INSERT" {
@@ -6108,6 +6403,10 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
     let mut failures = Vec::new();
     let mut cases = differential_cases();
     cases.push(alias_case(&fixture)?);
+    // `SCHEMALANE_DIFFERENTIAL_ONLY=<text>|<text>` runs the cases whose label contains a text.
+    if let Ok(only) = std::env::var("SCHEMALANE_DIFFERENTIAL_ONLY") {
+        cases.retain(|case| only.split('|').any(|text| case.label.contains(text)));
+    }
     for (index, case) in cases.iter().enumerate() {
         let named_in_files = case.files.iter().any(|(_, sql)| sql.contains("{user}"));
         let user =
