@@ -450,44 +450,38 @@ fn read_bare_function_arguments(sql: &str, lexer: &Scanner, catalog: bool) -> Op
 }
 
 /// Every name a statement can invoke, over the statement as written. A name that a
-/// declaration introduces (a table, view, dictionary, index, projection or engine)
-/// is not a call even when a parenthesis follows it.
+/// declaration introduces (a table, view, dictionary, index, projection or engine) is not a
+/// call even when a parenthesis follows it. A declaration keyword declares only where the
+/// grammar puts one (`CREATE TABLE`, `ADD INDEX`, `INSERT INTO`), so the same word used as a
+/// function or a column name anywhere else stays an ordinary name and its calls are collected.
 pub(in crate::clickhouse) fn read_function_calls(
     sql: &str,
     catalog: bool,
 ) -> Option<BTreeSet<String>> {
     let mut lexer = Scanner::new(sql);
     let mut names = BTreeSet::new();
-    let mut declaring = false;
+    let mut previous: Option<&str> = None;
+    let (mut depth, mut in_query) = (0usize, false);
     while let Some(token) = lexer.next_token().ok()? {
+        let before = previous.take();
         let word = matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier);
-        if declaring {
-            // `TABLE` after `INTO`, `IF NOT EXISTS`, a `db.` qualifier and the `=` of `ENGINE =` precede the name.
-            let qualifier = word
-                && lexer
-                    .clone()
-                    .next_token()
-                    .ok()?
-                    .is_some_and(|next| is_symbol(sql, &next, "."));
-            let optional = ["TABLE", "IF", "NOT", "EXISTS"]
-                .iter()
-                .any(|keyword| is_keyword(sql, &token, keyword));
-            if is_symbol(sql, &token, ".") || is_symbol(sql, &token, "=") || qualifier || optional {
-                continue;
-            }
-            declaring = false;
-            if word {
-                continue;
-            }
+        if is_symbol(sql, &token, "(") {
+            depth += 1;
+        } else if is_symbol(sql, &token, ")") {
+            depth = depth.saturating_sub(1);
+        }
+        if token.kind == TokenKind::Word {
+            previous = Some(&sql[token.range.clone()]);
         }
         if !word {
             continue;
         }
-        if DECLARATION_KEYWORDS
-            .iter()
-            .any(|keyword| is_keyword(sql, &token, keyword))
+        in_query |= is_keyword(sql, &token, "SELECT");
+        if declares(sql, &token, before, depth, in_query)
+            && let Some(after) = skip_declared_name(sql, &token, &lexer)
         {
-            declaring = true;
+            lexer = after;
+            previous = None;
             continue;
         }
         if is_keyword(sql, &token, "APPLY") {
@@ -572,16 +566,63 @@ fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Opti
     Some(name.into_owned())
 }
 
-/// Keywords after which a name is declared, not invoked.
-const DECLARATION_KEYWORDS: &[&str] = &[
-    "TABLE",
-    "VIEW",
-    "DICTIONARY",
-    "INTO",
-    "INDEX",
-    "PROJECTION",
-    "ENGINE",
-];
+/// Whether `token` is a keyword that declares the name after it in this place of the
+/// statement, given the word `before` it. The same words are also functions and columns
+/// (`SELECT projection(1)`, `WHERE index = f(1)`), so a keyword outside the grammar of a
+/// declaration declares nothing.
+fn declares(sql: &str, token: &Token, before: Option<&str>, depth: usize, in_query: bool) -> bool {
+    let after = |words: &[&str]| {
+        before.is_some_and(|before| words.iter().any(|word| before.eq_ignore_ascii_case(word)))
+    };
+    let is = |keyword: &str| is_keyword(sql, token, keyword);
+    if is("TABLE") {
+        after(&["CREATE", "ALTER", "INTO", "DROP", "TRUNCATE"])
+    } else if is("VIEW") {
+        after(&["CREATE", "MATERIALIZED", "REPLACE", "DROP"])
+    } else if is("DICTIONARY") {
+        after(&["CREATE", "DROP"])
+    } else if is("INTO") {
+        after(&["INSERT"])
+    } else if is("INDEX") || is("PROJECTION") {
+        after(&["ADD", "DROP", "CLEAR", "MATERIALIZE"])
+    } else if is("ENGINE") {
+        depth == 0 && !in_query
+    } else {
+        false
+    }
+}
+
+/// The lexer past the name that the declaration keyword `keyword` introduces, or `None` when
+/// no name follows it. `TABLE` after `INTO`, `IF [NOT] EXISTS`, the `=` of `ENGINE =` and a
+/// `db.` qualifier come first. `FUNCTION` after `INTO` is a table function, not a name.
+fn skip_declared_name<'a>(sql: &str, keyword: &Token, lexer: &Scanner<'a>) -> Option<Scanner<'a>> {
+    let mut lookahead = lexer.clone();
+    let engine = is_keyword(sql, keyword, "ENGINE");
+    let mut token = lookahead.next_token().ok()??;
+    while ["TABLE", "IF", "NOT", "EXISTS"]
+        .iter()
+        .any(|filler| is_keyword(sql, &token, filler))
+        || (engine && is_symbol(sql, &token, "="))
+    {
+        token = lookahead.next_token().ok()??;
+    }
+    loop {
+        let word = matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier);
+        if !word || is_keyword(sql, &token, "FUNCTION") {
+            return None;
+        }
+        let mut after = lookahead.clone();
+        if !after
+            .next_token()
+            .ok()?
+            .is_some_and(|dot| is_symbol(sql, &dot, "."))
+        {
+            return Some(lookahead);
+        }
+        lookahead = after;
+        token = lookahead.next_token().ok()??;
+    }
+}
 
 // ClickHouse FunctionArrayMapped registrations and the map adapter's lambda functions.
 const HIGHER_ORDER_FUNCTIONS: &[&str] = &[
@@ -1118,6 +1159,70 @@ mod tests {
         ] {
             let calls = read_function_calls(sql, false).unwrap();
             assert!(calls.contains(name), "{sql}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn declaration_keywords_used_as_names_do_not_hide_a_call() {
+        // The server runs a user function named like a declaration keyword, and a column may
+        // carry such a name too (probed on 26.8.58.3), so a keyword outside the place its
+        // declaration stands declares nothing.
+        for sql in [
+            "INSERT INTO out SELECT projection(1)",
+            "SELECT index(1)",
+            "SELECT table(1)",
+            "SELECT view(SELECT 1)",
+            "SELECT engine(1)",
+            "SELECT into(1)",
+            "SELECT dictionary(1)",
+            "SELECT * FROM t WHERE index = protected_udf(1)",
+            "SELECT * FROM t WHERE engine = protected_udf(1)",
+            "SELECT * FROM t WHERE table = protected_udf(1)",
+            "SELECT * FROM t WHERE view = protected_udf(1)",
+            "SELECT 1 AS projection, protected_udf(1)",
+            "SELECT * FROM (SELECT 1 AS table) WHERE table = protected_udf(1)",
+            "INSERT INTO t SELECT 1 WHERE index = protected_udf(1)",
+            "INSERT INTO t (a) SELECT index = protected_udf(1)",
+            "INSERT INTO TABLE FUNCTION remote('x') SELECT 1",
+            "CREATE VIEW v AS SELECT index = protected_udf(1)",
+            "CREATE MATERIALIZED VIEW mv TO dest AS SELECT engine = protected_udf(1) FROM src",
+            "ALTER TABLE t DELETE WHERE index = protected_udf(1)",
+            "ALTER TABLE t UPDATE a = protected_udf(1) WHERE table = 1",
+        ] {
+            let calls = read_function_calls(sql, false).unwrap();
+            let expected = [
+                "projection",
+                "index",
+                "table",
+                "view",
+                "engine",
+                "into",
+                "dictionary",
+                "protected_udf",
+                "remote",
+            ];
+            assert!(
+                expected.iter().any(|name| calls.contains(*name)),
+                "{sql}: {calls:?}"
+            );
+        }
+        // The word that is a call is the word itself, where it is one.
+        for (sql, name) in [
+            ("SELECT projection(1)", "projection"),
+            ("SELECT view(SELECT 1)", "view"),
+            (
+                "SELECT * FROM t WHERE index = protected_udf(1)",
+                "protected_udf",
+            ),
+            (
+                "INSERT INTO t SELECT 1 WHERE engine = protected_udf(1)",
+                "protected_udf",
+            ),
+        ] {
+            assert!(
+                read_function_calls(sql, false).unwrap().contains(name),
+                "{sql}"
+            );
         }
     }
 
@@ -1696,6 +1801,27 @@ mod tests {
             "ALTER TABLE changes DELETE WHERE id IN outside.lookup",
         ] {
             assert_eq!(read_sources(sql, "default", "history"), None);
+        }
+    }
+
+    #[test]
+    fn a_with_name_with_a_column_list_is_not_a_table() {
+        for (sql, expected) in [
+            (
+                "INSERT INTO d WITH c(x) AS (SELECT id FROM src) SELECT x FROM c",
+                vec!["src"],
+            ),
+            (
+                "INSERT INTO d WITH c(x, y) AS (SELECT id, id FROM src), e(z) AS (SELECT x FROM c) \
+                 SELECT z FROM e JOIN dim ON e.z = dim.id",
+                vec!["src", "dim"],
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected.into_iter().map(str::to_owned).collect()),
+                "{sql}"
+            );
         }
     }
 

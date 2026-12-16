@@ -55,6 +55,21 @@ fn paren_levels(sql: &str, tokens: &[Token]) -> Vec<usize> {
         .collect()
 }
 
+/// The tokens of a `WITH` entry after its name and the optional column list, as in
+/// `WITH c(x) AS (SELECT id FROM src)`.
+fn skip_column_list<'t>(sql: &str, tokens: &'t [Token]) -> &'t [Token] {
+    if !tokens
+        .first()
+        .is_some_and(|token| is_symbol(sql, token, "("))
+    {
+        return tokens;
+    }
+    let levels = paren_levels(sql, tokens);
+    (1..tokens.len())
+        .find(|&index| levels[index] == 0)
+        .map_or(tokens, |close| &tokens[close + 1..])
+}
+
 /// What each `WITH` name resolves to: its first table, or `None` when that is not provable.
 type CommonTables = HashMap<String, Option<String>>;
 
@@ -79,7 +94,8 @@ impl Query<'_> {
                 if end != select && !(levels[end] == 0 && is_symbol(sql, &tokens[end], ",")) {
                     continue;
                 }
-                if let [name, keyword, open, body @ .., close] = &tokens[start..end]
+                if let Some((name, rest)) = tokens[start..end].split_first()
+                    && let [keyword, open, body @ .., close] = skip_column_list(sql, rest)
                     && is_keyword(sql, keyword, "AS")
                     && is_symbol(sql, open, "(")
                     && is_symbol(sql, close, ")")
@@ -281,6 +297,20 @@ mod tests {
             (
                 "WITH x AS (SELECT id FROM a) SELECT id FROM (SELECT id FROM x)",
                 vec!["a"],
+            ),
+            // A column list renames the columns of a `WITH` name and binds it all the same.
+            (
+                "WITH c(x) AS (SELECT id FROM a) SELECT id AS x FROM c",
+                vec!["a"],
+            ),
+            (
+                "WITH c(x, y) AS (SELECT id, id FROM a), d(z) AS (SELECT x FROM c) \
+                 SELECT z FROM d JOIN b ON d.z = b.id",
+                vec!["a"],
+            ),
+            (
+                "WITH c(x) AS (SELECT id FROM c0) SELECT id FROM b JOIN c ON b.id = c.x",
+                vec!["b"],
             ),
             // A query whose first expression is not a table fires on every table it reads.
             ("SELECT 1 AS id UNION ALL SELECT id FROM b", vec!["b"]),
