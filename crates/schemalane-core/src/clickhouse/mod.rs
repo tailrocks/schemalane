@@ -69,6 +69,7 @@ pub struct ClickHouseMigrator {
 
 /// What `up` would apply, without writing anything.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct ClickHouseDryRun {
     /// The pending files in the order they would run.
     pub migrations: Vec<ClickHouseDryRunFile>,
@@ -78,13 +79,14 @@ pub struct ClickHouseDryRun {
 
 /// One pending file of a dry run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct ClickHouseDryRunFile {
     /// The script name.
     pub script: String,
     /// The file's SQL text.
     pub sql: String,
-    /// The number of statements the file holds.
-    pub statements: usize,
+    /// How many statements the file holds. The statements themselves are not listed.
+    pub statement_count: usize,
 }
 
 /// A history snapshot with optional active marker details.
@@ -255,7 +257,7 @@ impl ClickHouseMigrator {
                 .map(|file| ClickHouseDryRunFile {
                     script: file.script.to_owned(),
                     sql: file.sql.to_owned(),
-                    statements: file.statements.len(),
+                    statement_count: file.statements.len(),
                 })
                 .collect(),
             future: plan.future,

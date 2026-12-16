@@ -223,7 +223,7 @@ async fn execute_clickhouse(
                             println!(
                                 "{} ({} statements)",
                                 sanitize_terminal(&file.script),
-                                file.statements
+                                file.statement_count
                             );
                         }
                     }
