@@ -4544,6 +4544,20 @@ const DICTIONARY_OVER_SRC: [(&str, &str); 2] = [
     ),
 ];
 
+/// A table `t` filled from `events` under the given `WHERE` condition.
+fn in_operand(condition: &'static str) -> Vec<(&'static str, &'static str)> {
+    let sql: &'static str = Box::leak(
+        format!("INSERT INTO t SELECT id FROM events WHERE {condition};").into_boxed_str(),
+    );
+    vec![
+        (
+            "V4__t.sql",
+            "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id;",
+        ),
+        ("V5__i.sql", sql),
+    ]
+}
+
 fn with_last(
     prefix: &[(&'static str, &'static str)],
     last: &[(&'static str, &'static str)],
@@ -5369,6 +5383,74 @@ fn differential_cases() -> Vec<Differential> {
                 &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
             ),
         ),
+        differential(
+            "COMMENT on a Log table",
+            false,
+            &[
+                ("V4__l.sql", "CREATE TABLE l (id UInt64) ENGINE = Log;"),
+                ("V5__c.sql", "ALTER TABLE l MODIFY COMMENT 'x';"),
+            ],
+        ),
+        // The server prints `[HIDDEN]` for every dictionary password. That is not a password
+        // an author can write.
+        differential(
+            "dictionary whose author PASSWORD is the redaction sentinel",
+            false,
+            &[
+                (
+                    "V4__src.sql",
+                    "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__d.sql",
+                    "CREATE DICTIONARY d (id UInt64, v UInt64) PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(DB '{db}' TABLE 'src' USER '{user}' PASSWORD '[HIDDEN]')) \
+                     LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+                ),
+            ],
+        ),
+        differential(
+            "dictionary whose author PASSWORD is the migration user's password",
+            true,
+            &[
+                (
+                    "V4__src.sql",
+                    "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__d.sql",
+                    "CREATE DICTIONARY d (id UInt64, v UInt64) PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(DB '{db}' TABLE 'src' USER '{user}' PASSWORD 'secret')) \
+                     LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+                ),
+            ],
+        ),
+        // IN reads a table only when its operand names one.
+        differential(
+            "INSERT SELECT with IN tuple(..)",
+            true,
+            &in_operand("id IN tuple(1, 2)"),
+        ),
+        differential(
+            "INSERT SELECT with NOT IN tuple(..)",
+            true,
+            &in_operand("id NOT IN tuple(1, 2)"),
+        ),
+        differential(
+            "INSERT SELECT with IN [..]",
+            true,
+            &in_operand("id IN [1, 2]"),
+        ),
+        differential(
+            "INSERT SELECT with IN array(..)",
+            true,
+            &in_operand("id IN array(1, 2)"),
+        ),
+        differential(
+            "INSERT SELECT with IN merge(..)",
+            false,
+            &in_operand("id IN merge('{db}', '^events$')"),
+        ),
         // Grants.
         differential(
             "a materialized view into a table the user may use",
@@ -5511,7 +5593,9 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
     let mut cases = differential_cases();
     cases.push(alias_case(&fixture)?);
     for (index, case) in cases.iter().enumerate() {
-        let user = (!case.revoke.is_empty()).then(|| format!("diff_user_{index}"));
+        let named_in_files = case.files.iter().any(|(_, sql)| sql.contains("{user}"));
+        let user =
+            (!case.revoke.is_empty() || named_in_files).then(|| format!("diff_user_{index}"));
         let user = user.as_deref();
         let up_db = format!("diff_{index}_up");
         let fresh_db = format!("diff_{index}_fresh");
@@ -5533,7 +5617,11 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
         }
         let write_case = |dir: &std::path::Path, database: &str| -> Result {
             for (name, sql) in &case.files {
-                fs::write(dir.join(name), sql.replace("{db}", database))?;
+                fs::write(
+                    dir.join(name),
+                    sql.replace("{db}", database)
+                        .replace("{user}", user.unwrap_or("default")),
+                )?;
             }
             Ok(())
         };

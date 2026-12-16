@@ -2772,6 +2772,12 @@ mod static_execution_tests {
                 "h",
             );
             assert_eq!(result.is_ok(), merge_tree, "{engine}: {result:?}");
+            let result = ensure_static_files(
+                [create(engine).as_str(), "ALTER TABLE t MODIFY COMMENT 'x'"],
+                "e",
+                "h",
+            );
+            assert_eq!(result.is_ok(), merge_tree, "{engine} comment: {result:?}");
         }
     }
 
