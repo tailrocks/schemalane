@@ -357,7 +357,7 @@ fn read_sources_with(
                 saw_select = true;
                 (position, group_by, function_context, join_condition) = select_clause();
             }
-            _ if function_form_in(sql, &token, &lexer, catalog)? => {
+            _ if function_form_in(sql, &token, &lexer, catalog, before)? => {
                 return None;
             }
             _ if is_keyword(sql, &token, "IN") => {
@@ -449,41 +449,43 @@ fn read_bare_function_arguments(sql: &str, lexer: &Scanner, catalog: bool) -> Op
     Some(names)
 }
 
-/// Every name a statement can invoke, over the statement as written. A name that a
-/// declaration introduces (a table, view, dictionary, index, projection or engine) is not a
-/// call even when a parenthesis follows it. A declaration keyword declares only where the
-/// grammar puts one (`CREATE TABLE`, `ADD INDEX`, `INSERT INTO`), so the same word used as a
-/// function or a column name anywhere else stays an ordinary name and its calls are collected.
+/// Every name a statement can invoke, over the statement as written. The name a statement
+/// declares, a table, view, dictionary, index, projection or engine, is not a call even when
+/// a parenthesis follows it. A declaration stands in one place of a statement kind: after
+/// `CREATE TABLE`, `INSERT INTO` or `ALTER TABLE ... ADD INDEX`, and `ENGINE` once in a
+/// `CREATE TABLE`. The same words are ordinary names elsewhere, where a user function or a
+/// column may carry them (`SELECT projection(1)`, `WHERE engine = udf(1)`), so there their
+/// calls are collected.
 pub(in crate::clickhouse) fn read_function_calls(
     sql: &str,
     catalog: bool,
 ) -> Option<BTreeSet<String>> {
     let mut lexer = Scanner::new(sql);
     let mut names = BTreeSet::new();
-    let mut previous: Option<&str> = None;
-    let (mut depth, mut in_query) = (0usize, false);
+    let mut statement: Option<Statement> = None;
     while let Some(token) = lexer.next_token().ok()? {
-        let before = previous.take();
+        if token.kind == TokenKind::Separator {
+            statement = None;
+            continue;
+        }
+        let statement = statement.get_or_insert_with(|| Statement::read(sql, &token, &lexer));
         let word = matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier);
         if is_symbol(sql, &token, "(") {
-            depth += 1;
+            statement.depth += 1;
         } else if is_symbol(sql, &token, ")") {
-            depth = depth.saturating_sub(1);
-        }
-        if token.kind == TokenKind::Word {
-            previous = Some(&sql[token.range.clone()]);
+            statement.depth = statement.depth.saturating_sub(1);
+        } else if is_symbol(sql, &token, ",") && statement.depth == 0 {
+            statement.start_action();
         }
         if !word {
             continue;
         }
-        in_query |= is_keyword(sql, &token, "SELECT");
-        if declares(sql, &token, before, depth, in_query)
-            && let Some(after) = skip_declared_name(sql, &token, &lexer)
-        {
-            lexer = after;
-            previous = None;
+        if statement.declared.contains(&token.range.start) {
+            // The first action of an `ALTER TABLE` follows the table it names.
+            statement.start_action();
             continue;
         }
+        statement.declare_after(sql, &token, &lexer);
         if is_keyword(sql, &token, "APPLY") {
             let mut lookahead = lexer.clone();
             let next = lookahead.next_token().ok()??;
@@ -566,62 +568,177 @@ fn starts_call(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Opti
     Some(name.into_owned())
 }
 
-/// Whether `token` is a keyword that declares the name after it in this place of the
-/// statement, given the word `before` it. The same words are also functions and columns
-/// (`SELECT projection(1)`, `WHERE index = f(1)`), so a keyword outside the grammar of a
-/// declaration declares nothing.
-fn declares(sql: &str, token: &Token, before: Option<&str>, depth: usize, in_query: bool) -> bool {
-    let after = |words: &[&str]| {
-        before.is_some_and(|before| words.iter().any(|word| before.eq_ignore_ascii_case(word)))
-    };
-    let is = |keyword: &str| is_keyword(sql, token, keyword);
-    if is("TABLE") {
-        after(&["CREATE", "ALTER", "INTO", "DROP", "TRUNCATE"])
-    } else if is("VIEW") {
-        after(&["CREATE", "MATERIALIZED", "REPLACE", "DROP"])
-    } else if is("DICTIONARY") {
-        after(&["CREATE", "DROP"])
-    } else if is("INTO") {
-        after(&["INSERT"])
-    } else if is("INDEX") || is("PROJECTION") {
-        after(&["ADD", "DROP", "CLEAR", "MATERIALIZE"])
-    } else if is("ENGINE") {
-        depth == 0 && !in_query
-    } else {
-        false
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Other,
+    CreateTable,
+    AlterTable,
+}
+
+/// What `read_function_calls` knows about the statement it is in: its kind, the byte offsets
+/// of the names it declares, and where it is in the statement.
+#[derive(Default)]
+struct Statement {
+    kind: Kind,
+    declared: HashSet<usize>,
+    depth: usize,
+    in_query: bool,
+    engine_seen: bool,
+    action: Action,
+}
+
+/// Where the word being read stands in an `ALTER TABLE` action.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Action {
+    #[default]
+    Inside,
+    /// An action starts at this word.
+    Start,
+    /// The previous word was `ADD`, `DROP`, `CLEAR` or `MATERIALIZE` at the start of an action.
+    AfterVerb,
+}
+
+impl Statement {
+    /// The statement `first` starts: the object it creates, the table it inserts into, or the
+    /// table it alters is declared by the words that follow the opening ones.
+    fn read(sql: &str, first: &Token, lexer: &Scanner<'_>) -> Self {
+        Self::read_head(sql, first, lexer).unwrap_or_default()
+    }
+
+    fn read_head(sql: &str, first: &Token, lexer: &Scanner<'_>) -> Option<Self> {
+        let mut lookahead = lexer.clone();
+        let mut statement = Self::default();
+        let mut token = lookahead.next_token().ok()??;
+        let is = |token: &Token, keyword: &str| is_keyword(sql, token, keyword);
+        if is(first, "CREATE") {
+            while [
+                "OR",
+                "REPLACE",
+                "TEMPORARY",
+                "MATERIALIZED",
+                "LIVE",
+                "WINDOW",
+            ]
+            .iter()
+            .any(|word| is(&token, word))
+            {
+                token = lookahead.next_token().ok()??;
+            }
+            if is(&token, "TABLE") {
+                statement.kind = Kind::CreateTable;
+            } else if !is(&token, "VIEW") && !is(&token, "DICTIONARY") {
+                return None;
+            }
+            token = lookahead.next_token().ok()??;
+        } else if is(first, "INSERT") {
+            if !is(&token, "INTO") {
+                return None;
+            }
+            token = lookahead.next_token().ok()??;
+            if is(&token, "TABLE") {
+                token = lookahead.next_token().ok()??;
+            }
+        } else if is(first, "ALTER") {
+            if !is(&token, "TABLE") {
+                return None;
+            }
+            statement.kind = Kind::AlterTable;
+            token = lookahead.next_token().ok()??;
+        } else {
+            return None;
+        }
+        token = skip_guard(sql, &mut lookahead, token)?;
+        statement.declare_name(sql, &mut lookahead, token);
+        Some(statement)
+    }
+
+    /// Declare the name that starts at `token`, with its `db.` qualifiers. `FUNCTION` after
+    /// `INSERT INTO` starts a table function call, which declares nothing.
+    fn declare_name(&mut self, sql: &str, lexer: &mut Scanner<'_>, mut token: Token) {
+        loop {
+            if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                || is_keyword(sql, &token, "FUNCTION")
+            {
+                return;
+            }
+            self.declared.insert(token.range.start);
+            let mut after = lexer.clone();
+            match after.next_token() {
+                Ok(Some(dot)) if is_symbol(sql, &dot, ".") => {}
+                _ => return,
+            }
+            let Ok(Some(next)) = after.next_token() else {
+                return;
+            };
+            (*lexer, token) = (after, next);
+        }
+    }
+
+    /// The next word starts an `ALTER TABLE` action.
+    fn start_action(&mut self) {
+        if self.kind == Kind::AlterTable {
+            self.action = Action::Start;
+        }
+    }
+
+    /// Update the state for the word `token`, and declare the names that its place in the
+    /// statement makes declared: the index or projection after an action verb, and the engine
+    /// of a `CREATE TABLE`.
+    fn declare_after(&mut self, sql: &str, token: &Token, lexer: &Scanner<'_>) {
+        let is = |keyword: &str| is_keyword(sql, token, keyword);
+        let action = std::mem::take(&mut self.action);
+        self.in_query |= is("SELECT");
+        if self.depth != 0 {
+            return;
+        }
+        if action == Action::Start
+            && ["ADD", "DROP", "CLEAR", "MATERIALIZE"]
+                .iter()
+                .any(|word| is(word))
+        {
+            self.action = Action::AfterVerb;
+        } else if action == Action::AfterVerb && (is("INDEX") || is("PROJECTION")) {
+            let mut lookahead = lexer.clone();
+            if let Ok(Some(next)) = lookahead.next_token()
+                && let Some(name) = skip_guard(sql, &mut lookahead, next)
+            {
+                self.declare_name(sql, &mut lookahead, name);
+            }
+        } else if self.kind == Kind::CreateTable
+            && !self.in_query
+            && !self.engine_seen
+            && is("ENGINE")
+        {
+            self.engine_seen = true;
+            let mut lookahead = lexer.clone();
+            if let Ok(Some(mut next)) = lookahead.next_token() {
+                if is_symbol(sql, &next, "=")
+                    && let Ok(Some(after)) = lookahead.next_token()
+                {
+                    next = after;
+                }
+                if matches!(next.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+                    self.declared.insert(next.range.start);
+                }
+            }
+        }
     }
 }
 
-/// The lexer past the name that the declaration keyword `keyword` introduces, or `None` when
-/// no name follows it. `TABLE` after `INTO`, `IF [NOT] EXISTS`, the `=` of `ENGINE =` and a
-/// `db.` qualifier come first. `FUNCTION` after `INTO` is a table function, not a name.
-fn skip_declared_name<'a>(sql: &str, keyword: &Token, lexer: &Scanner<'a>) -> Option<Scanner<'a>> {
-    let mut lookahead = lexer.clone();
-    let engine = is_keyword(sql, keyword, "ENGINE");
-    let mut token = lookahead.next_token().ok()??;
-    while ["TABLE", "IF", "NOT", "EXISTS"]
-        .iter()
-        .any(|filler| is_keyword(sql, &token, filler))
-        || (engine && is_symbol(sql, &token, "="))
-    {
-        token = lookahead.next_token().ok()??;
+/// `token`, or the first token after an `IF [NOT] EXISTS` guard that starts at `token`.
+fn skip_guard(sql: &str, lexer: &mut Scanner<'_>, token: Token) -> Option<Token> {
+    if !is_keyword(sql, &token, "IF") {
+        return Some(token);
     }
-    loop {
-        let word = matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier);
-        if !word || is_keyword(sql, &token, "FUNCTION") {
-            return None;
-        }
-        let mut after = lookahead.clone();
-        if !after
-            .next_token()
-            .ok()?
-            .is_some_and(|dot| is_symbol(sql, &dot, "."))
-        {
-            return Some(lookahead);
-        }
-        lookahead = after;
-        token = lookahead.next_token().ok()??;
+    let mut token = lexer.next_token().ok()??;
+    if is_keyword(sql, &token, "NOT") {
+        token = lexer.next_token().ok()??;
     }
+    if !is_keyword(sql, &token, "EXISTS") {
+        return None;
+    }
+    lexer.next_token().ok()?
 }
 
 // ClickHouse FunctionArrayMapped registrations and the map adapter's lambda functions.
@@ -734,8 +851,99 @@ const IN_FAMILY: &[&str] = &[
     "GLOBALNOTNULLINIGNORESET",
 ];
 
-fn function_form_in(sql: &str, token: &Token, lexer: &Scanner, catalog: bool) -> Option<bool> {
-    if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+/// The words after which an expression starts. A word that is not one of them, and ends an
+/// expression, makes a following `IN` the infix operator.
+const EXPRESSION_STARTERS: &[&str] = &[
+    "SELECT",
+    "DISTINCT",
+    "ALL",
+    "ANY",
+    "SOME",
+    "WHERE",
+    "PREWHERE",
+    "HAVING",
+    "QUALIFY",
+    "ON",
+    "USING",
+    "AND",
+    "OR",
+    "XOR",
+    "NOT",
+    "BY",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CASE",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "REGEXP",
+    "IN",
+    "IS",
+    "INTERVAL",
+    "LIMIT",
+    "OFFSET",
+    "WITH",
+    "SET",
+    "AS",
+    "DIV",
+    "MOD",
+    "FROM",
+    "TO",
+    "STEP",
+    "EXISTS",
+    "UPDATE",
+    "DELETE",
+    "JOIN",
+    "OVER",
+    "RANGE",
+    "ROWS",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "TOP",
+    "IF",
+    "TTL",
+    "MODIFY",
+    "ADD",
+    "RETURN",
+    "FILL",
+];
+
+/// Whether the plain word `IN` after `before` is the infix operator of a value, as in
+/// `x IN (a, b)`, and not the function `in(a, b)`. `GLOBAL IN` is always infix, and `NOT IN`
+/// is when a value precedes the `NOT`.
+fn is_infix_in(sql: &str, token: &Token, before: [&str; 2]) -> bool {
+    if !is_keyword(sql, token, "IN") {
+        return false;
+    }
+    let ends_value = |text: &str| match text.chars().next() {
+        Some(c) if c.is_ascii_digit() || matches!(c, '\'' | '"' | '`') => true,
+        Some(')' | ']') => true,
+        Some(c) if c.is_alphabetic() || c == '_' => !EXPRESSION_STARTERS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(text)),
+        _ => false,
+    };
+    if before[1].eq_ignore_ascii_case("GLOBAL") {
+        true
+    } else if before[1].eq_ignore_ascii_case("NOT") {
+        ends_value(before[0])
+    } else {
+        ends_value(before[1])
+    }
+}
+
+fn function_form_in(
+    sql: &str,
+    token: &Token,
+    lexer: &Scanner,
+    catalog: bool,
+    before: [&str; 2],
+) -> Option<bool> {
+    if !matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+        || is_infix_in(sql, token, before)
+    {
         return Some(false);
     }
     let name = if catalog {
@@ -1188,6 +1396,29 @@ mod tests {
             "CREATE MATERIALIZED VIEW mv TO dest AS SELECT engine = protected_udf(1) FROM src",
             "ALTER TABLE t DELETE WHERE index = protected_udf(1)",
             "ALTER TABLE t UPDATE a = protected_udf(1) WHERE table = 1",
+            // `engine` is a column here, and no `CREATE TABLE` declares an engine.
+            "ALTER TABLE t DELETE WHERE engine = protected_udf(1)",
+            "ALTER TABLE t UPDATE engine = protected_udf(1) WHERE 1",
+            "INSERT INTO d WITH engine = protected_udf(1) AS x SELECT x",
+            "INSERT INTO d SELECT engine = protected_udf(1) FROM t",
+            // The word before `index` or `projection` is a column or an alias.
+            "SELECT add, index(1)",
+            "SELECT drop, projection(1)",
+            "SELECT clear, index(1)",
+            "SELECT materialize, projection(1)",
+            "ALTER TABLE t UPDATE add = 1 WHERE index(1)",
+            "ALTER TABLE t UPDATE a = 1, drop = projection(1) WHERE 1",
+            "ALTER TABLE t DELETE WHERE drop AND index(1)",
+            "SELECT create, table(1)",
+            "SELECT insert, into(1)",
+            "SELECT 1 AS replace, view(SELECT 1)",
+            "SELECT truncate, table(1)",
+            "SELECT materialized, view(SELECT 1)",
+            // An engine word after the engine clause, or in the query, is no declaration.
+            "CREATE TABLE t (a UInt8) ENGINE = Null AS SELECT engine = protected_udf(1)",
+            "CREATE TABLE t AS SELECT engine = protected_udf(1)",
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a PARTITION BY engine = protected_udf(1)",
+            "CREATE TABLE t (engine UInt8, b UInt8 TTL engine = protected_udf(1)) ENGINE = Null",
         ] {
             let calls = read_function_calls(sql, false).unwrap();
             let expected = [
@@ -1757,6 +1988,36 @@ mod tests {
                 Some(Vec::new()),
                 "{sql}"
             );
+        }
+        for sql in [
+            "INSERT INTO dest WITH 1 AS a, 2 AS b SELECT 1 IN (a, b)",
+            "SELECT x IN (a, b) FROM t",
+            "SELECT x NOT IN (a, b) FROM t",
+            "SELECT x GLOBAL IN (a, b) FROM t",
+            "SELECT x GLOBAL NOT IN (a, b) FROM t",
+            "SELECT (x) IN (a, b) FROM t",
+            "SELECT f(x) IN (a, b) FROM t",
+            "SELECT 'a' IN (a, b) FROM t",
+            "SELECT `x` IN (a, b) FROM t",
+            "SELECT x FROM t WHERE y AND x IN (a, b)",
+            "SELECT x FROM t WHERE x IN (a, b) AND y NOT IN (c, d)",
+        ] {
+            assert!(read_sources(sql, "default", "history").is_some(), "{sql}");
+        }
+        // After a word that starts an expression, `in` is the function.
+        for sql in [
+            "SELECT in(a, lookup)",
+            "SELECT 1 AND in(a, lookup)",
+            "SELECT NOT in(a, lookup)",
+            "SELECT 1 OR NOT in(a, lookup)",
+            "SELECT x FROM t WHERE in(a, lookup)",
+            "SELECT x FROM t QUALIFY in(a, lookup)",
+            "SELECT x, in(a, lookup) FROM t",
+            "SELECT (in(a, lookup))",
+            "SELECT x = in(a, lookup)",
+            "SELECT CASE WHEN in(a, lookup) THEN 1 END",
+        ] {
+            assert_eq!(read_sources(sql, "default", "history"), None, "{sql}");
         }
         assert_eq!(
             read_sources(
