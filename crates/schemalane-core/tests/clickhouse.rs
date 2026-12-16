@@ -258,6 +258,17 @@ fn clickhouse_dry_run_reports_applied_scripts_newer_than_the_local_set() -> Resu
     let fixture = Fixture::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
+    // The JSON shape: a count of statements per file, and the future list.
+    let pending = serde_json::to_value(runtime.block_on(fixture.migrator()?.dry_run(&cancel))?)?;
+    assert_eq!(pending["future"], serde_json::json!([]));
+    assert_eq!(
+        pending["migrations"][0],
+        serde_json::json!({
+            "script": "V1__events.sql",
+            "sql": "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY tuple();",
+            "statement_count": 1,
+        })
+    );
     assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
     fs::remove_file(fixture.files.path().join("V2__seed.sql"))?;
     fs::remove_file(fixture.files.path().join("V3__metadata.sql"))?;
@@ -4588,6 +4599,337 @@ fn with_last(
     prefix.iter().chain(last).copied().collect()
 }
 
+/// A table `t` with the columns `a UInt8` and `d DateTime`, then one `ALTER TABLE t`.
+fn altered_table(keys: &'static str, alter: &'static str) -> Vec<(&'static str, &'static str)> {
+    let create: &'static str = Box::leak(
+        format!("CREATE TABLE t (a UInt8, d DateTime) ENGINE = MergeTree {keys};").into_boxed_str(),
+    );
+    let alter: &'static str = Box::leak(format!("ALTER TABLE t {alter};").into_boxed_str());
+    vec![("V4__t.sql", create), ("V5__a.sql", alter)]
+}
+
+/// Key clauses, storage settings and secondary structures. Each row was probed on the
+/// pinned server; `up` and `fresh` must agree with it.
+#[allow(clippy::too_many_lines)]
+fn key_and_setting_cases() -> Vec<Differential> {
+    let mut cases = vec![
+        differential(
+            "SimpleAggregateFunction in PARTITION BY",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a SimpleAggregateFunction(sum, UInt64), o UInt8) \
+                 ENGINE = MergeTree ORDER BY o PARTITION BY a;",
+            )],
+        ),
+        differential(
+            "SimpleAggregateFunction nested in the ORDER BY key",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a Tuple(SimpleAggregateFunction(sum, UInt64), UInt8)) \
+                 ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "SimpleAggregateFunction as the bare ORDER BY key",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a SimpleAggregateFunction(sum, UInt64)) \
+                 ENGINE = MergeTree ORDER BY a;",
+            )],
+        ),
+        differential(
+            "empty PRIMARY KEY beside an ORDER BY",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a PRIMARY KEY tuple();",
+            )],
+        ),
+        differential(
+            "empty PRIMARY KEY alone",
+            true,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree PRIMARY KEY tuple();",
+            )],
+        ),
+        differential(
+            "SAMPLE BY with an empty PRIMARY KEY",
+            false,
+            &[(
+                "V4__t.sql",
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a PRIMARY KEY tuple() \
+                 SAMPLE BY a;",
+            )],
+        ),
+    ];
+    for (label, valid, keys, alter) in [
+        (
+            "MODIFY SETTING of a boolean setting",
+            true,
+            "ORDER BY a",
+            "MODIFY SETTING fsync_after_insert = 1",
+        ),
+        (
+            "MODIFY SETTING of a boolean setting beyond 1",
+            false,
+            "ORDER BY a",
+            "MODIFY SETTING fsync_after_insert = 5",
+        ),
+        (
+            "MODIFY SETTING of index_granularity",
+            false,
+            "ORDER BY a",
+            "MODIFY SETTING index_granularity = 4096",
+        ),
+        (
+            "RESET SETTING of a modifiable setting",
+            true,
+            "ORDER BY a",
+            "RESET SETTING fsync_after_insert",
+        ),
+        (
+            "RESET SETTING of index_granularity",
+            false,
+            "ORDER BY a",
+            "RESET SETTING index_granularity",
+        ),
+        (
+            "MODIFY SETTING of the mutation pool limit above the server's",
+            false,
+            "ORDER BY a",
+            "MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 100",
+        ),
+        (
+            "column TTL on the ORDER BY key",
+            false,
+            "ORDER BY a",
+            "MODIFY COLUMN a UInt8 TTL d + INTERVAL 1 DAY",
+        ),
+        (
+            "column TTL on the PARTITION BY key",
+            false,
+            "ORDER BY a PARTITION BY d",
+            "MODIFY COLUMN d DateTime TTL d + INTERVAL 1 DAY",
+        ),
+        (
+            "column TTL on a column outside the keys",
+            true,
+            "ORDER BY a",
+            "MODIFY COLUMN d DateTime TTL d + INTERVAL 1 DAY",
+        ),
+        (
+            "RENAME of a key column",
+            false,
+            "ORDER BY a",
+            "RENAME COLUMN a TO b",
+        ),
+        ("DROP of a key column", false, "ORDER BY a", "DROP COLUMN a"),
+        (
+            "RENAME of a partition key column",
+            false,
+            "ORDER BY a PARTITION BY d",
+            "RENAME COLUMN d TO e",
+        ),
+        (
+            "RENAME of a column outside the keys",
+            true,
+            "ORDER BY a",
+            "RENAME COLUMN d TO e",
+        ),
+        (
+            "DROP of an INDEX that does not exist",
+            false,
+            "ORDER BY a",
+            "DROP INDEX i",
+        ),
+        (
+            "DROP INDEX IF EXISTS of a missing index",
+            true,
+            "ORDER BY a",
+            "DROP INDEX IF EXISTS i",
+        ),
+        (
+            "DROP of a PROJECTION that does not exist",
+            false,
+            "ORDER BY a",
+            "DROP PROJECTION p",
+        ),
+        (
+            "DROP PROJECTION IF EXISTS of a missing projection",
+            true,
+            "ORDER BY a",
+            "DROP PROJECTION IF EXISTS p",
+        ),
+        (
+            "REMOVE TTL of a table without one",
+            false,
+            "ORDER BY a",
+            "REMOVE TTL",
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_table(keys, alter)));
+    }
+    let table = (
+        "V4__t.sql",
+        "CREATE TABLE t (a UInt8, d DateTime) ENGINE = MergeTree ORDER BY a;",
+    );
+    let index = (
+        "V5__i.sql",
+        "ALTER TABLE t ADD INDEX i a TYPE minmax GRANULARITY 1;",
+    );
+    let projection = (
+        "V5__p.sql",
+        "ALTER TABLE t ADD PROJECTION p (SELECT a ORDER BY a);",
+    );
+    for (label, valid, files) in [
+        (
+            "a duplicate ADD INDEX",
+            false,
+            vec![
+                table,
+                index,
+                (
+                    "V6__j.sql",
+                    "ALTER TABLE t ADD INDEX i a TYPE minmax GRANULARITY 1;",
+                ),
+            ],
+        ),
+        (
+            "a duplicate ADD INDEX IF NOT EXISTS",
+            true,
+            vec![
+                table,
+                index,
+                (
+                    "V6__j.sql",
+                    "ALTER TABLE t ADD INDEX IF NOT EXISTS i a TYPE minmax GRANULARITY 1;",
+                ),
+            ],
+        ),
+        (
+            "DROP INDEX twice",
+            false,
+            vec![
+                table,
+                index,
+                ("V6__j.sql", "ALTER TABLE t DROP INDEX i;"),
+                ("V7__k.sql", "ALTER TABLE t DROP INDEX i;"),
+            ],
+        ),
+        (
+            "DROP INDEX of an existing index",
+            true,
+            vec![table, index, ("V6__j.sql", "ALTER TABLE t DROP INDEX i;")],
+        ),
+        (
+            "a duplicate ADD PROJECTION",
+            false,
+            vec![
+                table,
+                projection,
+                (
+                    "V6__q.sql",
+                    "ALTER TABLE t ADD PROJECTION p (SELECT a ORDER BY a);",
+                ),
+            ],
+        ),
+        (
+            "a duplicate ADD PROJECTION IF NOT EXISTS",
+            true,
+            vec![
+                table,
+                projection,
+                (
+                    "V6__q.sql",
+                    "ALTER TABLE t ADD PROJECTION IF NOT EXISTS p (SELECT a ORDER BY a);",
+                ),
+            ],
+        ),
+        (
+            "DROP PROJECTION of an existing projection",
+            true,
+            vec![
+                table,
+                projection,
+                ("V6__q.sql", "ALTER TABLE t DROP PROJECTION p;"),
+            ],
+        ),
+        (
+            "DROP PROJECTION of the name of an index",
+            false,
+            vec![
+                table,
+                index,
+                ("V6__q.sql", "ALTER TABLE t DROP PROJECTION i;"),
+            ],
+        ),
+        (
+            "REMOVE TTL after MODIFY TTL",
+            true,
+            vec![
+                table,
+                ("V5__t.sql", "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY;"),
+                ("V6__r.sql", "ALTER TABLE t REMOVE TTL;"),
+            ],
+        ),
+        (
+            "REMOVE TTL twice",
+            false,
+            vec![
+                table,
+                ("V5__t.sql", "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY;"),
+                ("V6__r.sql", "ALTER TABLE t REMOVE TTL;"),
+                ("V7__s.sql", "ALTER TABLE t REMOVE TTL;"),
+            ],
+        ),
+    ] {
+        cases.push(differential(label, valid, &files));
+    }
+    cases
+}
+
+/// What a write reads through the views it triggers, and what a view's query reads.
+fn view_read_cases() -> Vec<Differential> {
+    let joined = "CREATE MATERIALIZED VIEW mv TO dest AS SELECT src.id AS id FROM src \
+                  JOIN dim ON src.id = dim.id;";
+    vec![
+        differential(
+            "INSERT into a view source whose joined table was dropped",
+            false,
+            &with_last(
+                &view_over(joined),
+                &[
+                    ("V8__drop.sql", "DROP TABLE dim;"),
+                    ("V9__w.sql", "INSERT INTO src VALUES (1);"),
+                ],
+            ),
+        ),
+        differential(
+            "INSERT into a view source whose joined table is intact",
+            true,
+            &with_last(
+                &view_over(joined),
+                &[("V8__w.sql", "INSERT INTO src VALUES (1);")],
+            ),
+        ),
+        differential(
+            "ALTER of the source of a view over a WITH name with a column list",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS \
+                     WITH c(x) AS (SELECT id FROM src) SELECT id AS x FROM c;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN y UInt64;")],
+            ),
+        ),
+    ]
+}
+
 #[allow(clippy::too_many_lines)]
 fn differential_cases() -> Vec<Differential> {
     let mut cases = vec![
@@ -5639,6 +5981,8 @@ fn differential_cases() -> Vec<Differential> {
             ],
         ),
     ];
+    cases.extend(key_and_setting_cases());
+    cases.extend(view_read_cases());
     for privilege in ["INSERT", "SELECT"] {
         cases.push(Differential {
             label: if privilege == "INSERT" {
