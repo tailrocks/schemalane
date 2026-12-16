@@ -63,7 +63,7 @@ mod framing;
 mod write_catalog;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::clickhouse) mod tests;
 #[cfg(all(test, not(target_os = "android")))]
 mod tls_tests;
 

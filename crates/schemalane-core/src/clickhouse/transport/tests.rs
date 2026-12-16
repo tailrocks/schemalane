@@ -24,9 +24,9 @@ use crate::clickhouse::{
 use tokio_rustls::rustls::pki_types::CertificateDer;
 
 const BOOTSTRAP_PATH: &str = "/?database=events&query_id=test";
-const EXPECTED_UUID: &str = "d4ce9cb6-988a-4771-82d0-df1d0fa7b59f";
+pub(in crate::clickhouse) const EXPECTED_UUID: &str = "d4ce9cb6-988a-4771-82d0-df1d0fa7b59f";
 
-pub(super) fn run(test: impl Future<Output = ()>) {
+pub(in crate::clickhouse) fn run(test: impl Future<Output = ()>) {
     Builder::new_current_thread()
         .enable_all()
         .build()
@@ -34,7 +34,9 @@ pub(super) fn run(test: impl Future<Output = ()>) {
         .block_on(test);
 }
 
-pub(super) async fn read_request(socket: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>) {
+pub(in crate::clickhouse) async fn read_request(
+    socket: &mut (impl AsyncRead + Unpin),
+) -> (String, Vec<u8>) {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         assert!(headers.len() < 4_096);
@@ -173,13 +175,18 @@ fn grant_response(result: u8) -> String {
     .to_string()
 }
 
-fn request_parameters(headers: &str) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
+pub(in crate::clickhouse) fn request_parameters(
+    headers: &str,
+) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
     let target = headers.lines().next().unwrap().split(' ').nth(1).unwrap();
     let query = target.strip_prefix("/?").unwrap();
     url::form_urlencoded::parse(query.as_bytes()).collect()
 }
 
-async fn serve_bootstrap(listener: &Listener, idle_seconds: u32) -> [String; 2] {
+pub(in crate::clickhouse) async fn serve_bootstrap(
+    listener: &Listener,
+    idle_seconds: u32,
+) -> [String; 2] {
     serve_bootstrap_in_database(listener, idle_seconds, "events").await
 }
 
@@ -474,7 +481,7 @@ fn control_requests_leave_a_busy_work_session_alone() {
     });
 }
 
-fn keepalive_transport(listener: &Listener) -> HttpTransport<'static> {
+pub(in crate::clickhouse) fn keepalive_transport(listener: &Listener) -> HttpTransport<'static> {
     let target = Box::leak(Box::new(
         ClickHouseTarget::parse(&format!(
             "clickhouse+https://localhost:{}/events",
@@ -905,7 +912,11 @@ enum ControlScenario {
     SlowKill,
 }
 
-async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str) {
+pub(in crate::clickhouse) async fn send_ok(
+    socket: &mut tokio::net::TcpStream,
+    query_id: &str,
+    body: &str,
+) {
     socket
         .write_all(
             format!(
@@ -923,7 +934,7 @@ async fn send_ok(socket: &mut tokio::net::TcpStream, query_id: &str, body: &str)
 /// the client still sends one keepalive after a final control request, and no script can
 /// describe it without the control call returning first. Dropping the listener hands it
 /// to a task that answers that straggler and anything after it until it stays quiet.
-struct Listener {
+pub(in crate::clickhouse) struct Listener {
     socket: Option<TcpListener>,
     tracker: Arc<KeepaliveTracker>,
 }
@@ -974,7 +985,7 @@ impl KeepaliveTracker {
 }
 
 impl Listener {
-    async fn bind() -> Self {
+    pub(in crate::clickhouse) async fn bind() -> Self {
         Self {
             socket: Some(TcpListener::bind("127.0.0.1:0").await.unwrap()),
             tracker: Arc::default(),
@@ -1031,7 +1042,9 @@ impl Drop for Listener {
 /// a work-session keepalive, so scripts answer those here and describe only the
 /// requests that carry the migration. A keepalive anywhere else, or a missing one,
 /// fails the script. Tests of the keepalive itself accept raw.
-async fn accept(listener: &Listener) -> (tokio::net::TcpStream, std::net::SocketAddr) {
+pub(in crate::clickhouse) async fn accept(
+    listener: &Listener,
+) -> (tokio::net::TcpStream, std::net::SocketAddr) {
     accept_tracked(listener, &listener.tracker).await
 }
 
