@@ -940,8 +940,6 @@ impl<'sql> Projection<'sql> {
         }
     }
 
-    /// Whether a guarded CREATE repeats a table an earlier file created. The live
-    /// planner confirms the same layout against the table it observes.
     /// Whether a dictionary the migrations created reads `table`. The server refuses to drop
     /// a table a dictionary loads from (code 630).
     fn is_dictionary_source(&self, table: &str, database: &str, history: &str) -> bool {
@@ -960,6 +958,8 @@ impl<'sql> Projection<'sql> {
         })
     }
 
+    /// Whether a guarded CREATE repeats a table an earlier file created. The live
+    /// planner confirms the same layout against the table it observes.
     fn guarded_table_matches(&self, create: &PlainCreate<'sql>, file: usize) -> bool {
         let name = create.table.as_ref();
         matches!(

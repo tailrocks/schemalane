@@ -45,9 +45,9 @@ fn is_storage_setting(name: &str) -> bool {
 /// - `index_granularity` is fixed when the table is created: it must be positive there, and
 ///   the server refuses to modify or reset it (code 472).
 /// - `fsync_after_insert` and `fsync_part_directory` are booleans.
-/// - `number_of_free_entries_in_pool_to_execute_mutation` is refused above
-///   `background_pool_size * background_merges_mutations_concurrency_ratio` (code 36), a
-///   limit that depends on the server's configuration. It is judged against the server, where
+/// - `number_of_free_entries_in_pool_to_execute_mutation` is refused above the server's
+///   effective merge and mutation pool size, the `BackgroundMergesAndMutationsPoolSize`
+///   metric (code 36), a limit that depends on the server's configuration and memory. It is judged against the server, where
 ///   a statement runs, and not here: this accepts any value, and `check_mutation_pool` holds
 ///   the limit.
 pub(super) fn setting_is_admitted(name: &str, value: Option<u64>, clause: SettingsClause) -> bool {
