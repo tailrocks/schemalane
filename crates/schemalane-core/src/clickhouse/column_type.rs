@@ -249,6 +249,20 @@ fn enum_type(size: Option<&str>, arguments: &[Lexeme<'_>]) -> Option<Vec<(TokenK
             [(StringLiteral, literal), (Symbol, "="), (Number, number)] => {
                 (*literal, number.parse().ok()?)
             }
+            [
+                (StringLiteral, literal),
+                (Symbol, "="),
+                (Symbol, sign @ ("+" | "-")),
+                (Number, number),
+            ] => {
+                let magnitude: i64 = number.parse().ok()?;
+                let value = if *sign == "-" {
+                    magnitude.checked_neg()?
+                } else {
+                    magnitude
+                };
+                (*literal, value)
+            }
             _ => return None,
         };
         let inner = literal.strip_prefix('\'')?.strip_suffix('\'')?;
@@ -258,13 +272,17 @@ fn enum_type(size: Option<&str>, arguments: &[Lexeme<'_>]) -> Option<Vec<(TokenK
         previous = value;
         values.push((literal, value));
     }
-    let name = size.unwrap_or_else(|| {
-        if values.iter().all(|(_, value)| (-128..=127).contains(value)) {
-            "Enum8"
-        } else {
-            "Enum16"
-        }
-    });
+    let fits_i8 = values.iter().all(|(_, value)| i8::try_from(*value).is_ok());
+    let fits_i16 = values
+        .iter()
+        .all(|(_, value)| i16::try_from(*value).is_ok());
+    let name = match size {
+        Some("Enum8") => fits_i8.then_some("Enum8")?,
+        Some("Enum16") => fits_i16.then_some("Enum16")?,
+        None if fits_i8 => "Enum8",
+        None if fits_i16 => "Enum16",
+        Some(_) | None => return None,
+    };
     let mut tokens = vec![(Word, name.to_owned()), (Symbol, "(".to_owned())];
     for (position, (literal, value)) in values.into_iter().enumerate() {
         if position > 0 {
@@ -273,8 +291,11 @@ fn enum_type(size: Option<&str>, arguments: &[Lexeme<'_>]) -> Option<Vec<(TokenK
         tokens.extend([
             (StringLiteral, literal.to_owned()),
             (Symbol, "=".to_owned()),
-            (Number, value.to_string()),
         ]);
+        if value < 0 {
+            tokens.push((Symbol, "-".to_owned()));
+        }
+        tokens.push((Number, value.unsigned_abs().to_string()));
     }
     tokens.push((Symbol, ")".to_owned()));
     Some(tokens)
@@ -342,6 +363,44 @@ mod tests {
             assert_eq!(canonical(written).as_deref(), Some(expected), "{written}");
         }
         for unsupported in ["Enum8('it''s')", "Enum8(a)", "Nested(a INT)", "INT(a)"] {
+            assert_eq!(canonical(unsupported), None, "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn signed_enum_values_are_preserved_and_validated() {
+        for (written, expected) in [
+            (
+                "Enum8('error' = -1, 'ok' = 0)",
+                "Enum8 ( 'error' = - 1 , 'ok' = 0 )",
+            ),
+            (
+                "Enum8('error' = -128, 'ok' = +127)",
+                "Enum8 ( 'error' = - 128 , 'ok' = 127 )",
+            ),
+            ("Enum('a' = -2, 'b')", "Enum8 ( 'a' = - 2 , 'b' = - 1 )"),
+            (
+                "Enum('a' = -200, 'b')",
+                "Enum16 ( 'a' = - 200 , 'b' = - 199 )",
+            ),
+            (
+                "Enum16('a' = -32768, 'b' = +32767)",
+                "Enum16 ( 'a' = - 32768 , 'b' = 32767 )",
+            ),
+            (
+                "Nullable(Enum8('error' = -1, 'ok' = 0))",
+                "Nullable ( Enum8 ( 'error' = - 1 , 'ok' = 0 ) )",
+            ),
+        ] {
+            assert_eq!(canonical(written).as_deref(), Some(expected), "{written}");
+        }
+        for unsupported in [
+            "Enum8('a' = -129)",
+            "Enum8('a' = 128)",
+            "Enum16('a' = -32769)",
+            "Enum16('a' = 32768)",
+            "Enum('a' = 40000)",
+        ] {
             assert_eq!(canonical(unsupported), None, "{unsupported}");
         }
     }

@@ -1,9 +1,9 @@
 //! The preflight reads that only the Docker suite reached before, run against the scripted
 //! mock server of the transport tests.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
-use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle};
+use tokio::{io::AsyncWriteExt, net::TcpStream, sync::oneshot, task::JoinHandle};
 
 use super::{HeldMarker, ProtocolUuid};
 use crate::{
@@ -211,6 +211,159 @@ fn a_zero_or_absent_mutation_pool_setting_sends_no_request() {
             })
             .await;
             marker.check_mutation_pool(entries, 1).await.unwrap();
+            finish(server).await;
+        }
+    });
+}
+
+fn catalog_rows(objects: &[(&str, &str, &str)]) -> String {
+    let data: Vec<_> = objects
+        .iter()
+        .map(|(name, engine, definition)| {
+            serde_json::json!({
+                "database": "events",
+                "name": name,
+                "engine": engine,
+                "identity": EXPECTED_UUID,
+                "definition": definition,
+                "dependencies_database": [],
+                "dependencies_table": [],
+                "loading_dependencies_database": [],
+                "loading_dependencies_table": [],
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "meta": [
+            {"name": "database", "type": "String"},
+            {"name": "name", "type": "String"},
+            {"name": "engine", "type": "String"},
+            {"name": "identity", "type": "String"},
+            {"name": "definition", "type": "String"},
+            {"name": "dependencies_database", "type": "Array(String)"},
+            {"name": "dependencies_table", "type": "Array(String)"},
+            {"name": "loading_dependencies_database", "type": "Array(String)"},
+            {"name": "loading_dependencies_table", "type": "Array(String)"},
+        ],
+        "rows": data.len(),
+        "data": data,
+    })
+    .to_string()
+}
+
+async fn serve_read_source_queries(
+    listener: Listener,
+    control: String,
+    objects: Vec<(&'static str, &'static str, &'static str)>,
+    mut done: oneshot::Receiver<()>,
+) {
+    let grant_ok = serde_json::json!({
+        "meta": [{"name": "result", "type": "UInt8"}],
+        "rows": 1,
+        "data": [{"result": 1}],
+    })
+    .to_string();
+    let empty_policies = serde_json::json!({
+        "meta": [{"name": "CREATE ROW POLICIES ON system.*", "type": "String"}],
+        "rows": 0,
+        "data": [],
+    })
+    .to_string();
+    let columns_ok = serde_json::json!({
+        "meta": [
+            {"name": "name", "type": "String"},
+            {"name": "default_kind", "type": "String"},
+            {"name": "default_expression", "type": "String"},
+        ],
+        "rows": 2,
+        "data": [
+            {"name": "id", "default_kind": "", "default_expression": ""},
+            {"name": "v", "default_kind": "", "default_expression": ""},
+        ],
+    })
+    .to_string();
+    let tables = catalog_rows(&objects);
+
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut done => break,
+            accepted = accept(&listener) => accepted,
+        };
+        let (mut socket, _) = accepted;
+        let (headers, body) = read_request(&mut socket).await;
+        let parameters = request_parameters(&headers);
+        assert_eq!(parameters["session_id"], control);
+        assert_eq!(parameters["session_check"], "1");
+        let query_id = parameters["query_id"].to_string();
+        let sql = std::str::from_utf8(&body).unwrap();
+        let response = if sql.starts_with("CHECK GRANT ") {
+            &grant_ok
+        } else if sql == "SHOW CREATE ROW POLICIES ON system.*" {
+            &empty_policies
+        } else if sql.contains("FROM system.tables") {
+            &tables
+        } else if sql.contains("FROM system.columns") {
+            &columns_ok
+        } else {
+            panic!("unexpected query {sql}");
+        };
+        send_ok(&mut socket, &query_id, response).await;
+    }
+}
+
+#[test]
+fn dictionary_attribute_defaults_validate_dictionary_and_join_reads() {
+    run(async {
+        let local_dict_def = "CREATE DICTIONARY `events`.`local_dict` (id UInt64, v UInt64) \
+                              PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) \
+                              LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())";
+        let catalog = vec![
+            (
+                "src",
+                "MergeTree",
+                "CREATE TABLE `events`.`src` (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id",
+            ),
+            ("local_dict", "Dictionary", local_dict_def),
+        ];
+
+        for (sql, expected) in [
+            (
+                "CREATE DICTIONARY `events`.`d` (id UInt64, v String DEFAULT 'x') PRIMARY KEY id \
+                 SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                Outcome::Admitted,
+            ),
+            (
+                "CREATE DICTIONARY `events`.`d` (id UInt64, v UInt64 DEFAULT dictGetUInt64('outside.secret', 'v', id)) \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                Outcome::Refused,
+            ),
+            (
+                "CREATE DICTIONARY `events`.`d` (id UInt64, v UInt64 DEFAULT dictGetUInt64('secret', 'v', id)) \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                Outcome::Refused,
+            ),
+            (
+                "CREATE DICTIONARY `events`.`d` (id UInt64, v UInt64 DEFAULT joinGet('outside.j', 'v', id)) \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                Outcome::Refused,
+            ),
+            (
+                "CREATE DICTIONARY `events`.`d` (id UInt64, v UInt64 DEFAULT dictGetUInt64('events.local_dict', 'v', id)) \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                Outcome::Admitted,
+            ),
+        ] {
+            let (done_tx, done_rx) = oneshot::channel();
+            let objects = catalog.clone();
+            let (mut marker, server) = held_marker(move |listener, control| {
+                serve_read_source_queries(listener, control, objects, done_rx)
+            })
+            .await;
+            let result = marker
+                .check_read_sources(sql, "history", 1, &BTreeSet::new())
+                .await;
+            let _ = done_tx.send(());
+            assert_eq!(outcome(result), expected, "{sql}");
             finish(server).await;
         }
     });

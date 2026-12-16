@@ -86,14 +86,16 @@ impl HeldMarker<'_> {
         created: &BTreeSet<String>,
     ) -> Result<(), SchemalaneError> {
         let database = self.bound.database().to_owned();
-        if let Some(source) = read_dictionary_source(sql, &database, history) {
-            self.check_dictionary_source(&source, ordinal).await?;
-            return Ok(());
-        }
         let sources =
             |query: &str| read_catalog_sources(query, &database, history).ok_or_else(unsupported);
-        let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
-        work.retain(|name| !created.contains(name));
+        let mut work = if let Some(source) = read_dictionary_source(sql, &database, history) {
+            self.check_dictionary_source(&source, ordinal).await?;
+            Vec::new()
+        } else {
+            let mut work = read_sources(sql, &database, history).ok_or_else(unsupported)?;
+            work.retain(|name| !created.contains(name));
+            work
+        };
         let mut dictionary_work = read_dictionary_functions(sql).ok_or_else(unsupported)?;
         let mut join_work = read_join_functions(sql).ok_or_else(unsupported)?;
         if work.is_empty() && dictionary_work.is_empty() && join_work.is_empty() {

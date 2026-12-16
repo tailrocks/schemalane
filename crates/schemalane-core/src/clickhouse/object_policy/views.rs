@@ -89,8 +89,16 @@ impl Query<'_> {
         if is_keyword(sql, tokens.first()?, "WITH") {
             let select = (1..tokens.len()).find(|&index| at_top(index, "SELECT"))?;
             let mut names = names.clone();
-            let mut start = 1;
-            for end in 1..=select {
+            let is_recursive = tokens
+                .get(1)
+                .is_some_and(|token| is_keyword(sql, token, "RECURSIVE"))
+                && tokens.get(2).is_some_and(|token| {
+                    matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                        && !is_keyword(sql, token, "AS")
+                });
+            let first = if is_recursive { 2 } else { 1 };
+            let mut start = first;
+            for end in first..=select {
                 if end != select && !(levels[end] == 0 && is_symbol(sql, &tokens[end], ",")) {
                     continue;
                 }
@@ -100,8 +108,15 @@ impl Query<'_> {
                     && is_symbol(sql, open, "(")
                     && is_symbol(sql, close, ")")
                 {
-                    let resolved = self.first_table(body, &names);
-                    names.insert(identifier(sql, name).ok()?.into_owned(), resolved);
+                    let cte_name = identifier(sql, name).ok()?.into_owned();
+                    let resolved = if is_recursive {
+                        let mut body_names = names.clone();
+                        body_names.insert(cte_name.clone(), None);
+                        self.first_table(body, &body_names)
+                    } else {
+                        self.first_table(body, &names)
+                    };
+                    names.insert(cte_name, resolved);
                 }
                 start = end + 1;
             }
@@ -326,5 +341,56 @@ mod tests {
             read_view_destination(sql, "default", "flyway_schema_history"),
             Some("dest\\in`tick".to_owned())
         );
+    }
+
+    #[test]
+    fn recursive_ctes_and_ctes_named_recursive_resolve_trigger_tables() {
+        let triggers = |query: &str| {
+            let sql = format!("CREATE MATERIALIZED VIEW `db`.`mv` TO dest AS {query}");
+            read_view_triggers(&sql, "db", "history")
+                .expect(query)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        for (query, expected) in [
+            (
+                "WITH RECURSIVE c AS (SELECT id FROM src) SELECT id FROM c",
+                vec!["src"],
+            ),
+            (
+                "WITH RECURSIVE c AS (SELECT id FROM src UNION ALL SELECT id FROM c) SELECT id FROM c",
+                vec!["src"],
+            ),
+            (
+                "WITH RECURSIVE c(x) AS (SELECT id FROM src UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c",
+                vec!["src"],
+            ),
+            (
+                "WITH RECURSIVE a AS (SELECT id FROM src), b AS (SELECT id FROM a) SELECT id FROM b",
+                vec!["src"],
+            ),
+            (
+                "WITH RECURSIVE c AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM c WHERE id < 3) SELECT id FROM c",
+                Vec::<&str>::new(),
+            ),
+            (
+                "WITH RECURSIVE c AS (SELECT id FROM src) SELECT x.id FROM c AS x JOIN b ON x.id = b.id",
+                vec!["src"],
+            ),
+            (
+                "WITH recursive AS (SELECT id FROM src) SELECT id FROM recursive",
+                vec!["src"],
+            ),
+            (
+                "WITH recursive(x) AS (SELECT id FROM src) SELECT x FROM recursive",
+                vec!["src"],
+            ),
+            (
+                "WITH RECURSIVE recursive AS (SELECT id FROM src) SELECT id FROM recursive",
+                vec!["src"],
+            ),
+        ] {
+            assert_eq!(triggers(query), expected, "{query}");
+        }
     }
 }
