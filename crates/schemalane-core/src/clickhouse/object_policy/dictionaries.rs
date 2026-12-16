@@ -87,7 +87,14 @@ pub(in crate::clickhouse) struct DictionarySource {
     pub(in crate::clickhouse) table: String,
     pub(in crate::clickhouse) user: Option<String>,
     pub(in crate::clickhouse) password: Option<String>,
+    /// The server printed `[HIDDEN]` for the password, as it does for every dictionary in
+    /// the catalog. Only the catalog parser sets it: in a statement a migration writes,
+    /// `[HIDDEN]` is a literal password like any other.
+    pub(in crate::clickhouse) redacted: bool,
 }
+
+/// What the server prints in place of a dictionary password.
+const REDACTED_PASSWORD: &str = "[HIDDEN]";
 
 pub(in crate::clickhouse) fn read_dictionary_source(
     sql: &str,
@@ -147,6 +154,7 @@ fn read_clickhouse_source(
     let mut table = None;
     let mut user = None;
     let mut password = None;
+    let mut redacted = false;
     loop {
         let argument = next(lexer)?;
         if is_symbol(sql, &argument, ")") {
@@ -164,9 +172,11 @@ fn read_clickhouse_source(
                 }
             } else {
                 let value = read_argument_impl(sql, &value, catalog, true)?;
+                let hidden = catalog && value == REDACTED_PASSWORD;
                 if password.replace(value).is_some() {
                     return None;
                 }
+                redacted = hidden;
             }
             continue;
         }
@@ -189,7 +199,8 @@ fn read_clickhouse_source(
         database: source_database?,
         table: table?,
         user,
-        password,
+        password: if redacted { None } else { password },
+        redacted,
     })
 }
 

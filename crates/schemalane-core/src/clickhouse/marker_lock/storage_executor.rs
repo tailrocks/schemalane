@@ -558,7 +558,7 @@ enum StorageEffect<'sql> {
     Create(PlainCreate<'sql>),
     Comment(String),
     Rename,
-    Object(ObjectChange, super::objects::ObjectEvidence),
+    Object(Box<ObjectChange>, super::objects::ObjectEvidence),
     LiveMove(HashMap<String, Option<ProtocolUuid>>),
 }
 
@@ -574,24 +574,21 @@ impl StorageWrite<'_> {
 
 impl StorageEffect<'_> {
     fn reads_sources(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Insert(InsertSource::Select)
-                | Self::Alter {
-                    reads_sources: true,
-                    ..
-                }
-                | Self::Object(
-                    ObjectChange {
-                        create: true,
-                        kind: ObjectKind::View
-                            | ObjectKind::MaterializedView
-                            | ObjectKind::Dictionary,
-                        ..
-                    },
-                    _
-                )
-        )
+            | Self::Alter {
+                reads_sources: true,
+                ..
+            } => true,
+            Self::Object(change, _) => {
+                change.create
+                    && matches!(
+                        change.kind,
+                        ObjectKind::View | ObjectKind::MaterializedView | ObjectKind::Dictionary
+                    )
+            }
+            _ => false,
+        }
     }
 
     fn privilege(&self) -> StoragePrivilege {
@@ -1246,7 +1243,7 @@ impl HeldMarker<'_> {
             ordinal,
             sql: change.sql.clone(),
             targets: Vec::new(),
-            effect: StorageEffect::Object(change, evidence),
+            effect: StorageEffect::Object(Box::new(change), evidence),
         })
     }
 

@@ -34,6 +34,9 @@ fn has_stored_expression(default_type: &str, default_expression: &str) -> bool {
     !default_type.is_empty() || !default_expression.is_empty()
 }
 
+/// Whether a dictionary source reads as the migration identity. A catalog source is
+/// redacted, so only its user can be checked; a source a migration writes carries its
+/// password, and `[HIDDEN]` there is a wrong one.
 fn dictionary_credentials_match(
     source: &DictionarySource,
     migration: Option<&(String, String)>,
@@ -41,13 +44,11 @@ fn dictionary_credentials_match(
     match migration {
         Some((user, password)) => {
             source.user.as_deref() == Some(user.as_str())
-                && (source.password.as_deref() == Some("[HIDDEN]")
-                    || source.password.as_deref() == Some(password.as_str()))
+                && (source.redacted || source.password.as_deref() == Some(password.as_str()))
         }
         None => {
-            (source.user.is_none() && source.password.is_none())
-                || (source.user.as_deref() == Some("default")
-                    && source.password.as_deref() == Some("[HIDDEN]"))
+            (source.user.is_none() && source.password.is_none() && !source.redacted)
+                || (source.user.as_deref() == Some("default") && source.redacted)
         }
     }
 }
@@ -446,6 +447,11 @@ mod tests {
             table: "events".to_owned(),
             user: user.map(str::to_owned),
             password: password.map(str::to_owned),
+            redacted: false,
+        };
+        let catalog = |user: &str| DictionarySource {
+            redacted: true,
+            ..source(Some(user), None)
         };
         assert!(dictionary_credentials_match(&source(None, None), None));
         assert!(!dictionary_credentials_match(
@@ -469,17 +475,25 @@ mod tests {
             &source(Some("migration"), Some("other")),
             Some(&identity)
         ));
+        // The server redacts every password in the catalog, so a catalog source matches on
+        // its user alone.
         assert!(dictionary_credentials_match(
+            &catalog("migration"),
+            Some(&identity)
+        ));
+        assert!(dictionary_credentials_match(&catalog("default"), None));
+        assert!(!dictionary_credentials_match(
+            &catalog("other"),
+            Some(&identity)
+        ));
+        // In a migration's own statement the sentinel is just a wrong password.
+        assert!(!dictionary_credentials_match(
             &source(Some("migration"), Some("[HIDDEN]")),
             Some(&identity)
         ));
-        assert!(dictionary_credentials_match(
+        assert!(!dictionary_credentials_match(
             &source(Some("default"), Some("[HIDDEN]")),
             None
-        ));
-        assert!(!dictionary_credentials_match(
-            &source(Some("other"), Some("[HIDDEN]")),
-            Some(&identity)
         ));
     }
 

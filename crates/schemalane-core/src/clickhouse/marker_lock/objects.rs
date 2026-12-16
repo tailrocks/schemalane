@@ -128,10 +128,11 @@ impl HeldMarker<'_> {
                     .ok_or_else(unsupported)?;
                 let mut comparison = source.clone();
                 if change.create
-                    && comparison.password.as_deref() == Some("[HIDDEN]")
+                    && comparison.redacted
                     && let Some(expected) = &change.source
                 {
                     comparison.password.clone_from(&expected.password);
+                    comparison.redacted = false;
                 }
                 if change
                     .source
