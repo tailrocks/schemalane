@@ -512,7 +512,7 @@ pub(in crate::clickhouse) fn read_function_calls(
         if statement.declared.contains(&token.range.start) {
             statement.start_action();
             statement.clear_select_head_at_depth();
-            statement.clear_transformer_at_depth();
+            statement.end_transformer_at_depth();
             continue;
         }
         statement.declare_after(sql, &token, &lexer);
@@ -645,10 +645,74 @@ fn next_is_keyword(sql: &str, lexer: &Scanner<'_>, keyword: &str) -> bool {
     next.kind == TokenKind::Word && is_keyword(sql, &next, keyword)
 }
 
+fn next_is_symbol(sql: &str, lexer: &Scanner<'_>, symbol: &str) -> bool {
+    let mut lookahead = lexer.clone();
+    let Ok(Some(next)) = lookahead.next_token() else {
+        return false;
+    };
+    is_symbol(sql, &next, symbol)
+}
+
+fn ends_lambda_clause(sql: &str, token: &Token, lexer: &Scanner<'_>) -> bool {
+    if is_keyword(sql, token, "FORMAT") && next_is_symbol(sql, lexer, "(") {
+        return false;
+    }
+    [
+        "FROM",
+        "PREWHERE",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "WINDOW",
+        "QUALIFY",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "SETTINGS",
+        "FORMAT",
+        "UNION",
+        "INTERSECT",
+        "INTO",
+    ]
+    .iter()
+    .any(|keyword| is_keyword(sql, token, keyword))
+}
+
+fn advance_distinct_from(
+    sql: &str,
+    token: &Token,
+    was_after_dot: bool,
+    current: DistinctFrom,
+) -> DistinctFrom {
+    if was_after_dot {
+        return DistinctFrom::None;
+    }
+    if is_keyword(sql, token, "IS") {
+        DistinctFrom::Is
+    } else if current == DistinctFrom::Is && is_keyword(sql, token, "NOT") {
+        DistinctFrom::IsNot
+    } else if matches!(current, DistinctFrom::Is | DistinctFrom::IsNot)
+        && is_keyword(sql, token, "DISTINCT")
+    {
+        DistinctFrom::Ready
+    } else {
+        DistinctFrom::None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DistinctFrom {
+    None,
+    Is,
+    IsNot,
+    Ready,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transformer {
     Ready(usize),
     InParens(usize),
+    LambdaBody(usize, DistinctFrom),
     ExceptOperand(usize),
     ReplaceOperand(usize),
 }
@@ -658,6 +722,7 @@ impl Transformer {
         match self {
             Self::Ready(depth)
             | Self::InParens(depth)
+            | Self::LambdaBody(depth, _)
             | Self::ExceptOperand(depth)
             | Self::ReplaceOperand(depth) => depth,
         }
@@ -716,10 +781,29 @@ impl Statement {
         }
     }
 
+    fn reset_lambda_distinct_from(&mut self) {
+        if let Some(Transformer::LambdaBody(d, df)) = self.transformers.last_mut()
+            && *d == self.depth
+        {
+            *df = DistinctFrom::None;
+        }
+    }
+
+    fn end_transformer_at_depth(&mut self) {
+        if self.transformers.last().is_some_and(|transformer| {
+            transformer.depth() == self.depth && !matches!(transformer, Transformer::InParens(_))
+        }) {
+            self.transformers.pop();
+        }
+    }
+
     fn clear_transformer_at_depth(&mut self) {
         if self.transformers.last().is_some_and(|transformer| {
             transformer.depth() == self.depth
-                && !matches!(transformer, Transformer::InParens(d) if *d == self.depth)
+                && !matches!(
+                    transformer,
+                    Transformer::InParens(_) | Transformer::LambdaBody(..)
+                )
         }) {
             self.transformers.pop();
         }
@@ -740,6 +824,9 @@ impl Statement {
                 if top.depth() == self.depth =>
             {
                 *top = Transformer::InParens(self.depth);
+            }
+            Some(Transformer::LambdaBody(d, df)) if *d == self.depth => {
+                *df = DistinctFrom::None;
             }
             Some(top @ Transformer::Ready(_)) if top.depth() == self.depth => {
                 self.transformers.pop();
@@ -784,6 +871,9 @@ impl Statement {
             Some(top @ Transformer::InParens(_)) if top.depth() == self.depth => {
                 *top = Transformer::Ready(self.depth);
             }
+            Some(Transformer::LambdaBody(d, df)) if *d == self.depth => {
+                *df = DistinctFrom::None;
+            }
             Some(top) if top.depth() == self.depth => {
                 self.transformers.pop();
             }
@@ -793,6 +883,7 @@ impl Statement {
 
     fn open_bracket(&mut self) {
         self.clear_select_head_at_depth();
+        self.reset_lambda_distinct_from();
         self.clear_transformer_at_depth();
         self.depth += 1;
         self.preceding = Preceding::WildcardReady;
@@ -810,12 +901,13 @@ impl Statement {
             .transformers
             .last()
             .is_some_and(|transformer| match transformer {
-                Transformer::InParens(d) => *d > self.depth,
+                Transformer::InParens(d) | Transformer::LambdaBody(d, _) => *d > self.depth,
                 _ => transformer.depth() >= self.depth,
             })
         {
             self.transformers.pop();
         }
+        self.reset_lambda_distinct_from();
     }
 
     fn comma(&mut self) {
@@ -823,13 +915,14 @@ impl Statement {
             self.start_action();
         }
         self.clear_select_head_at_depth();
-        self.clear_transformer_at_depth();
+        self.end_transformer_at_depth();
         self.preceding = Preceding::WildcardReady;
     }
 
     fn dot(&mut self) {
         self.preceding = Preceding::Dot;
         self.clear_select_head_at_depth();
+        self.reset_lambda_distinct_from();
     }
 
     fn asterisk(&mut self, was_wildcard_ready: bool) {
@@ -844,6 +937,7 @@ impl Statement {
             }
             self.transformers.push(Transformer::Ready(self.depth));
         } else {
+            self.reset_lambda_distinct_from();
             self.clear_transformer_at_depth();
         }
     }
@@ -862,6 +956,7 @@ impl Statement {
         {
             self.replace_top_transformer(Transformer::Ready(self.depth));
         } else {
+            self.reset_lambda_distinct_from();
             self.clear_transformer_at_depth();
         }
     }
@@ -954,6 +1049,90 @@ impl Statement {
         }
     }
 
+    fn try_consume_transformer_keyword(
+        &mut self,
+        sql: &str,
+        token: &Token,
+        was_after_dot: bool,
+        lexer: &mut Scanner<'_>,
+        catalog: bool,
+        names: &mut BTreeSet<String>,
+    ) -> Option<bool> {
+        if was_after_dot {
+            return Some(false);
+        }
+        if is_keyword(sql, token, "EXCEPT") {
+            self.replace_top_transformer(Transformer::ExceptOperand(self.depth));
+            return Some(true);
+        }
+        if is_keyword(sql, token, "REPLACE") {
+            self.replace_top_transformer(Transformer::ReplaceOperand(self.depth));
+            return Some(true);
+        }
+        if !is_keyword(sql, token, "APPLY") {
+            return Some(false);
+        }
+        let mut lookahead = lexer.clone();
+        let next = lookahead.next_token().ok()??;
+        if is_symbol(sql, &next, "(") {
+            let mut inner = lookahead.clone();
+            let arg = inner.next_token().ok()??;
+            let after_arg = inner.next_token().ok()?;
+            let arrow = inner.clone().next_token().ok().flatten();
+            if matches!(arg.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                && after_arg
+                    .as_ref()
+                    .is_some_and(|after| is_symbol(sql, after, ")"))
+            {
+                if arrow.as_ref().is_some_and(|tok| is_symbol(sql, tok, "->")) {
+                    inner.next_token().ok()??;
+                    *lexer = inner;
+                    self.replace_top_transformer(Transformer::LambdaBody(
+                        self.depth,
+                        DistinctFrom::None,
+                    ));
+                } else {
+                    let name = if catalog {
+                        catalog_identifier(sql, &arg).ok()?
+                    } else {
+                        identifier(sql, &arg).ok()?
+                    };
+                    collect_call(names, name.into_owned())?;
+                    *lexer = inner;
+                    self.replace_top_transformer(Transformer::Ready(self.depth));
+                }
+            } else {
+                self.replace_top_transformer(Transformer::InParens(self.depth));
+            }
+            return Some(true);
+        }
+        if matches!(next.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
+            let mut after_arrow = lookahead.clone();
+            let is_lambda = after_arrow
+                .next_token()
+                .ok()?
+                .is_some_and(|after| is_symbol(sql, &after, "->"));
+            if is_lambda {
+                *lexer = after_arrow;
+                self.replace_top_transformer(Transformer::LambdaBody(
+                    self.depth,
+                    DistinctFrom::None,
+                ));
+            } else {
+                let name = if catalog {
+                    catalog_identifier(sql, &next).ok()?
+                } else {
+                    identifier(sql, &next).ok()?
+                };
+                collect_call(names, name.into_owned())?;
+                *lexer = lookahead;
+                self.replace_top_transformer(Transformer::Ready(self.depth));
+            }
+            return Some(true);
+        }
+        None
+    }
+
     fn consume_transformer(
         &mut self,
         sql: &str,
@@ -986,63 +1165,45 @@ impl Statement {
                 self.transformers.pop();
                 Some(false)
             }
-            Transformer::Ready(d) => {
-                if !was_after_dot && is_keyword(sql, token, "EXCEPT") {
-                    self.replace_top_transformer(Transformer::ExceptOperand(d));
+            Transformer::Ready(_) => {
+                if self.try_consume_transformer_keyword(
+                    sql,
+                    token,
+                    was_after_dot,
+                    lexer,
+                    catalog,
+                    names,
+                )? {
                     return Some(true);
-                }
-                if !was_after_dot && is_keyword(sql, token, "REPLACE") {
-                    self.replace_top_transformer(Transformer::ReplaceOperand(d));
-                    return Some(true);
-                }
-                if !was_after_dot && is_keyword(sql, token, "APPLY") {
-                    let mut lookahead = lexer.clone();
-                    let next = lookahead.next_token().ok()??;
-                    if is_symbol(sql, &next, "(") {
-                        let mut inner = lookahead.clone();
-                        let arg = inner.next_token().ok()??;
-                        let after_arg = inner.next_token().ok()?;
-                        if matches!(arg.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
-                            && after_arg
-                                .as_ref()
-                                .is_some_and(|after| is_symbol(sql, after, ")"))
-                        {
-                            let name = if catalog {
-                                catalog_identifier(sql, &arg).ok()?
-                            } else {
-                                identifier(sql, &arg).ok()?
-                            };
-                            collect_call(names, name.into_owned())?;
-                            *lexer = inner;
-                            self.replace_top_transformer(Transformer::Ready(d));
-                        } else {
-                            self.replace_top_transformer(Transformer::InParens(d));
-                        }
-                        return Some(true);
-                    }
-                    if matches!(next.kind, TokenKind::Word | TokenKind::QuotedIdentifier) {
-                        let is_lambda = lookahead
-                            .clone()
-                            .next_token()
-                            .ok()?
-                            .is_some_and(|after| is_symbol(sql, &after, "->"));
-                        if is_lambda {
-                            self.transformers.pop();
-                        } else {
-                            let name = if catalog {
-                                catalog_identifier(sql, &next).ok()?
-                            } else {
-                                identifier(sql, &next).ok()?
-                            };
-                            collect_call(names, name.into_owned())?;
-                            *lexer = lookahead;
-                            self.replace_top_transformer(Transformer::Ready(d));
-                        }
-                        return Some(true);
-                    }
-                    return None;
                 }
                 self.transformers.pop();
+                Some(false)
+            }
+            Transformer::LambdaBody(d, distinct_from) => {
+                if self.try_consume_transformer_keyword(
+                    sql,
+                    token,
+                    was_after_dot,
+                    lexer,
+                    catalog,
+                    names,
+                )? {
+                    return Some(true);
+                }
+                if !was_after_dot
+                    && distinct_from == DistinctFrom::Ready
+                    && is_keyword(sql, token, "FROM")
+                {
+                    self.replace_top_transformer(Transformer::LambdaBody(d, DistinctFrom::None));
+                    return Some(false);
+                }
+                if !was_after_dot && ends_lambda_clause(sql, token, lexer) {
+                    self.transformers.pop();
+                    return Some(false);
+                }
+                let next_distinct_from =
+                    advance_distinct_from(sql, token, was_after_dot, distinct_from);
+                self.replace_top_transformer(Transformer::LambdaBody(d, next_distinct_from));
                 Some(false)
             }
             Transformer::InParens(_) => Some(false),
@@ -2592,6 +2753,8 @@ mod tests {
             "SELECT *, 1 AS apply FROM t",
             "SELECT t.apply FROM t",
             "SELECT top * apply FROM t",
+            "SELECT * APPLY x -> x, 1 AS apply FROM t",
+            "SELECT * APPLY x -> x FROM t WHERE apply = 1",
         ] {
             assert_eq!(
                 read_function_calls(sql, false),
@@ -2612,6 +2775,17 @@ mod tests {
             read_function_calls("SELECT * APPLY(url -> toString(url)) FROM t", false).unwrap();
         assert!(lambda.contains("toString"), "{lambda:?}");
         assert!(!lambda.contains("url"), "{lambda:?}");
+
+        let chained_bare_lambda =
+            read_function_calls("SELECT * APPLY x -> x APPLY toString FROM t", false).unwrap();
+        assert!(
+            chained_bare_lambda.contains("toString"),
+            "{chained_bare_lambda:?}"
+        );
+        assert!(
+            !chained_bare_lambda.contains("x"),
+            "{chained_bare_lambda:?}"
+        );
 
         for sql in [
             "SELECT * APPLY protected_udf FROM t",
@@ -2635,6 +2809,11 @@ mod tests {
             "SELECT tuple(* APPLY protected_udf) FROM t",
             "SELECT * APPLY(x -> protected_udf(x)) FROM t",
             "SELECT * APPLY(x -> x) APPLY(protected_udf) FROM t",
+            "SELECT * APPLY x -> x APPLY protected_udf FROM t",
+            "SELECT * APPLY x -> x + 1 APPLY protected_udf FROM t",
+            "SELECT * APPLY x -> format('{}', x) APPLY protected_udf FROM t",
+            "SELECT * APPLY x -> x APPLY y -> y APPLY protected_udf FROM t",
+            "SELECT * APPLY x -> x IS DISTINCT FROM 1 APPLY protected_udf FROM t",
         ] {
             let calls = read_function_calls(sql, false).unwrap();
             assert!(calls.contains("protected_udf"), "{sql}: {calls:?}");
@@ -2653,6 +2832,12 @@ mod tests {
             "INSERT INTO dest SELECT TOP (1) * APPLY getClientHTTPHeader FROM t",
             "INSERT INTO dest SELECT TOP 1 WITH TIES * APPLY getClientHTTPHeader FROM t ORDER BY a",
             "INSERT INTO dest SELECT DISTINCT ON (a) TOP 1 WITH TIES * APPLY getClientHTTPHeader FROM t ORDER BY a",
+            "INSERT INTO dest SELECT * APPLY x -> x APPLY getClientHTTPHeader FROM t",
+            "INSERT INTO dest SELECT * APPLY x -> x + 1 APPLY getClientHTTPHeader FROM t",
+            "INSERT INTO dest SELECT * APPLY x -> x APPLY y -> y APPLY getClientHTTPHeader FROM t",
+            "INSERT INTO dest SELECT * APPLY x -> format('{}', x) APPLY getClientHTTPHeader FROM t",
+            "INSERT INTO dest SELECT * APPLY(x) -> x APPLY getClientHTTPHeader FROM t",
+            "INSERT INTO dest SELECT * APPLY x -> x IS DISTINCT FROM 1 APPLY getClientHTTPHeader FROM t",
         ] {
             assert_eq!(read_function_calls(sql, false), None, "{sql}");
         }
