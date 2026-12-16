@@ -4907,9 +4907,11 @@ fn altered_from(
 }
 
 /// Setting names, the mutation pool limit, key types, the columns a structure reads, empty
-/// keys and the default engine. Each row was probed on the pinned server.
+/// keys and the default engine. Each row was probed on the pinned server. `pool_limit` is the
+/// limit the server enforces on `number_of_free_entries_in_pool_to_execute_mutation`, which
+/// it reports as the `BackgroundMergesAndMutationsPoolSize` metric.
 #[allow(clippy::too_many_lines)]
-fn layout_and_limit_cases() -> Vec<Differential> {
+fn layout_and_limit_cases(pool_limit: u64) -> Vec<Differential> {
     let pool = "number_of_free_entries_in_pool_to_execute_mutation";
     let leak = |sql: String| -> &'static str { Box::leak(sql.into_boxed_str()) };
     let plain = "CREATE TABLE t (a UInt8, b UInt8, d DateTime) ENGINE = MergeTree ORDER BY a;";
@@ -4933,14 +4935,15 @@ fn layout_and_limit_cases() -> Vec<Differential> {
             "CREATE SETTINGS mutation pool entries within the limit",
             true,
             leak(format!(
-                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = 32;"
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = {pool_limit};"
             )),
         ),
         (
             "CREATE SETTINGS mutation pool entries above the limit",
             false,
             leak(format!(
-                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = 33;"
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = {};",
+                pool_limit + 1
             )),
         ),
         (
@@ -4990,17 +4993,22 @@ fn layout_and_limit_cases() -> Vec<Differential> {
         (
             "MODIFY SETTING mutation pool entries within the limit",
             true,
-            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 5;")),
+            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 1;")),
         ),
         (
             "MODIFY SETTING mutation pool entries at the limit",
             true,
-            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 32;")),
+            leak(format!(
+                "ALTER TABLE t MODIFY SETTING {pool} = {pool_limit};"
+            )),
         ),
         (
             "MODIFY SETTING mutation pool entries above the limit",
             false,
-            leak(format!("ALTER TABLE t MODIFY SETTING {pool} = 33;")),
+            leak(format!(
+                "ALTER TABLE t MODIFY SETTING {pool} = {};",
+                pool_limit + 1
+            )),
         ),
         (
             "RESET SETTING of mutation pool entries",
@@ -5034,6 +5042,64 @@ fn layout_and_limit_cases() -> Vec<Differential> {
         ),
     ] {
         cases.push(differential(label, valid, &altered_from(plain, &[alter])));
+    }
+    for (label, valid, create, alter) in [
+        (
+            "MODIFY COLUMN of a DateTime key column to UInt32",
+            true,
+            "CREATE TABLE t (a DateTime, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a UInt32;",
+        ),
+        (
+            "MODIFY COLUMN of a UInt32 key column to DateTime",
+            true,
+            "CREATE TABLE t (a UInt32, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a DateTime;",
+        ),
+        (
+            "MODIFY COLUMN of a Date key column to UInt16",
+            true,
+            "CREATE TABLE t (a Date, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a UInt16;",
+        ),
+        (
+            "MODIFY COLUMN of a UInt16 key column to Date",
+            true,
+            "CREATE TABLE t (a UInt16, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a Date;",
+        ),
+        (
+            "MODIFY COLUMN of a UInt16 partition key column to Date",
+            true,
+            "CREATE TABLE t (a UInt16, b UInt8) ENGINE = MergeTree PARTITION BY a ORDER BY b;",
+            "ALTER TABLE t MODIFY COLUMN a Date;",
+        ),
+        (
+            "MODIFY COLUMN of a DateTime partition key column to UInt32",
+            true,
+            "CREATE TABLE t (a DateTime, b UInt8) ENGINE = MergeTree PARTITION BY a ORDER BY b;",
+            "ALTER TABLE t MODIFY COLUMN a UInt32;",
+        ),
+        (
+            "MODIFY COLUMN of an IPv4 key column to UInt32",
+            false,
+            "CREATE TABLE t (a IPv4, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a UInt32;",
+        ),
+        (
+            "MODIFY COLUMN of a UInt16 key column to Date32",
+            false,
+            "CREATE TABLE t (a UInt16, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a Date32;",
+        ),
+        (
+            "MODIFY COLUMN of a Date32 key column to Int32",
+            false,
+            "CREATE TABLE t (a Date32, b UInt8) ENGINE = MergeTree ORDER BY a;",
+            "ALTER TABLE t MODIFY COLUMN a Int32;",
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_from(create, &[alter])));
     }
     for (label, valid, alters) in [
         (
@@ -5183,6 +5249,18 @@ fn layout_and_limit_cases() -> Vec<Differential> {
             ),
         ],
     ));
+    // The limit is read from `system.metrics`; a user who cannot read it gets no nonzero value.
+    cases.push(Differential {
+        label: "CREATE SETTINGS mutation pool entries for a user who cannot read the limit",
+        valid: false,
+        files: vec![(
+            "V4__t.sql",
+            leak(format!(
+                "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS {pool} = 1;"
+            )),
+        )],
+        revoke: vec!["SELECT ON system.metrics"],
+    });
     cases
 }
 
@@ -5225,7 +5303,7 @@ fn view_read_cases() -> Vec<Differential> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn differential_cases() -> Vec<Differential> {
+fn differential_cases(pool_limit: u64) -> Vec<Differential> {
     let mut cases = vec![
         // Writes to the source of a materialized view.
         differential(
@@ -6277,7 +6355,8 @@ fn differential_cases() -> Vec<Differential> {
     ];
     cases.extend(key_and_setting_cases());
     cases.extend(view_read_cases());
-    cases.extend(layout_and_limit_cases());
+    cases.extend(layout_and_limit_cases(pool_limit));
+    cases.extend(syntax_and_reuse_cases());
     for privilege in ["INSERT", "SELECT"] {
         cases.push(Differential {
             label: if privilege == "INSERT" {
@@ -6319,6 +6398,139 @@ fn differential_cases() -> Vec<Differential> {
         ],
         revoke: vec!["INSERT ON {db}.unrelated"],
     });
+    cases
+}
+
+/// Statements the server cannot parse, guarded reuse within a file, and `DROP` of an object
+/// whose destination or source no longer admits it. Live planning refuses each of these, and
+/// `fresh` has to refuse it before cleanup.
+#[allow(clippy::too_many_lines)]
+fn syntax_and_reuse_cases() -> Vec<Differential> {
+    let plain = "CREATE TABLE t (a UInt8, b UInt8, d DateTime) ENGINE = MergeTree ORDER BY a;";
+    let index = "ALTER TABLE t ADD INDEX i b TYPE minmax GRANULARITY 1;";
+    let mut cases = Vec::new();
+    for (label, valid, alters) in [
+        (
+            "ALTER DELETE with a predicate",
+            true,
+            vec!["ALTER TABLE t DELETE WHERE b = 1;"],
+        ),
+        (
+            "ALTER UPDATE with a predicate",
+            true,
+            vec!["ALTER TABLE t UPDATE b = 1 WHERE a = 1;"],
+        ),
+        (
+            "ALTER DELETE without a predicate",
+            false,
+            vec!["ALTER TABLE t DELETE WHERE;"],
+        ),
+        (
+            "ALTER DELETE with an unfinished predicate",
+            false,
+            vec!["ALTER TABLE t DELETE WHERE b =;"],
+        ),
+        (
+            "ALTER UPDATE without WHERE",
+            false,
+            vec!["ALTER TABLE t UPDATE b = 1;"],
+        ),
+        (
+            "ALTER MATERIALIZE INDEX without a name",
+            false,
+            vec![index, "ALTER TABLE t MATERIALIZE INDEX;"],
+        ),
+        (
+            "ALTER DROP INDEX with trailing words",
+            false,
+            vec![index, "ALTER TABLE t DROP INDEX i extra;"],
+        ),
+        (
+            "CREATE VIEW with an unfinished query",
+            false,
+            vec!["CREATE VIEW v AS SELECT a FROM t WHERE;"],
+        ),
+        (
+            "INSERT SELECT with an unfinished query",
+            false,
+            vec!["INSERT INTO t SELECT a, b, d FROM t WHERE;"],
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_from(plain, &alters)));
+    }
+    let guarded = "CREATE TABLE IF NOT EXISTS t (a UInt8, b UInt8, d DateTime) \
+                   ENGINE = MergeTree ORDER BY a;";
+    let twice: &'static str = Box::leak(format!("{guarded}\n{guarded}").into_boxed_str());
+    for (label, valid, alters) in [
+        (
+            "guarded CREATE of an existing table once in a file",
+            true,
+            vec![guarded],
+        ),
+        (
+            "guarded CREATE of an existing table twice in a file",
+            false,
+            vec![twice],
+        ),
+        (
+            "guarded CREATE of an existing table once in each of two files",
+            true,
+            vec![guarded, guarded],
+        ),
+    ] {
+        cases.push(differential(label, valid, &altered_from(plain, &alters)));
+    }
+    cases.push(differential(
+        "DROP VIEW of a materialized view over a destination without structures",
+        true,
+        &with_last(&MV_SOURCE, &[("V7__x.sql", "DROP VIEW mv;")]),
+    ));
+    cases.push(differential(
+        "DROP VIEW of a materialized view whose destination gained an index",
+        false,
+        &with_last(
+            &MV_SOURCE,
+            &[
+                (
+                    "V7__x.sql",
+                    "ALTER TABLE dest ADD INDEX p id TYPE minmax GRANULARITY 1;",
+                ),
+                ("V8__y.sql", "DROP VIEW mv;"),
+            ],
+        ),
+    ));
+    cases.push(differential(
+        "DROP DICTIONARY over its source table",
+        true,
+        &with_last(&DICTIONARY_OVER_SRC, &[("V6__x.sql", "DROP DICTIONARY d;")]),
+    ));
+    cases.push(differential(
+        "DROP TABLE of the source table of a dictionary",
+        false,
+        &with_last(&DICTIONARY_OVER_SRC, &[("V6__x.sql", "DROP TABLE src;")]),
+    ));
+    cases.push(differential(
+        "DROP TABLE of the source table after its dictionary was dropped",
+        true,
+        &with_last(
+            &DICTIONARY_OVER_SRC,
+            &[
+                ("V6__x.sql", "DROP DICTIONARY d;"),
+                ("V7__y.sql", "DROP TABLE src;"),
+            ],
+        ),
+    ));
+    cases.push(differential(
+        "DROP DICTIONARY after its source table was dropped",
+        false,
+        &with_last(
+            &DICTIONARY_OVER_SRC,
+            &[
+                ("V6__x.sql", "DROP TABLE src;"),
+                ("V7__y.sql", "DROP DICTIONARY d;"),
+            ],
+        ),
+    ));
     cases
 }
 
@@ -6401,7 +6613,13 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
     let mut failures = Vec::new();
-    let mut cases = differential_cases();
+    let pool_limit = fixture
+        .sql(
+            "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'",
+        )?
+        .trim()
+        .parse()?;
+    let mut cases = differential_cases(pool_limit);
     cases.push(alias_case(&fixture)?);
     // `SCHEMALANE_DIFFERENTIAL_ONLY=<text>|<text>` runs the cases whose label contains a text.
     if let Ok(only) = std::env::var("SCHEMALANE_DIFFERENTIAL_ONLY") {
