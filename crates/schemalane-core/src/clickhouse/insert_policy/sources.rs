@@ -186,20 +186,13 @@ impl CteState {
     }
 }
 
-#[derive(Debug)]
-pub(in crate::clickhouse) struct ReadSource {
-    pub(in crate::clickhouse) database: Option<String>,
-    pub(in crate::clickhouse) table: String,
-}
-
 /// Collect direct reads in statement order. Catalog resolution follows stored views separately.
 pub(in crate::clickhouse) fn read_sources(
     sql: &str,
     database: &str,
     history: &str,
 ) -> Option<Vec<String>> {
-    read_qualified_sources(sql, database, history)
-        .map(|sources| sources.into_iter().map(|source| source.table).collect())
+    read_sources_with(sql, database, history, false)
 }
 
 pub(in crate::clickhouse) fn read_catalog_sources(
@@ -207,23 +200,6 @@ pub(in crate::clickhouse) fn read_catalog_sources(
     database: &str,
     history: &str,
 ) -> Option<Vec<String>> {
-    read_catalog_qualified_sources(sql, database, history)
-        .map(|sources| sources.into_iter().map(|source| source.table).collect())
-}
-
-pub(in crate::clickhouse) fn read_qualified_sources(
-    sql: &str,
-    database: &str,
-    history: &str,
-) -> Option<Vec<ReadSource>> {
-    read_sources_with(sql, database, history, false)
-}
-
-pub(in crate::clickhouse) fn read_catalog_qualified_sources(
-    sql: &str,
-    database: &str,
-    history: &str,
-) -> Option<Vec<ReadSource>> {
     read_sources_with(sql, database, history, true)
 }
 
@@ -233,7 +209,7 @@ fn read_sources_with(
     database: &str,
     history: &str,
     catalog: bool,
-) -> Option<Vec<ReadSource>> {
+) -> Option<Vec<String>> {
     let has_scalar_reads = !read_function_calls(sql, catalog)?.is_empty()
         || if catalog {
             !read_catalog_dictionary_functions(sql)?.is_empty()
@@ -321,10 +297,7 @@ fn read_sources_with(
                         .rev()
                         .any(|scope| scope.contains(table.name.as_ref()))
                 {
-                    sources.push(ReadSource {
-                        database: qualified.then(|| database.to_owned()),
-                        table: table.name.into_owned(),
-                    });
+                    sources.push(table.name.into_owned());
                 }
                 current = table.tail;
                 continue;
@@ -913,8 +886,7 @@ pub(super) fn forbidden_clause(sql: &str, token: &Token) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_qualified_sources, read_catalog_sources,
-        read_function_calls, read_qualified_sources, read_sources,
+        HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_sources, read_function_calls, read_sources,
     };
 
     #[test]
@@ -1435,20 +1407,15 @@ mod tests {
                     "INSERT INTO d WITH CAST(tuple(1), 'Tuple({keyword} UInt8)') AS s SELECT s.{keyword} FROM {source}"
                 )
             };
-            for read in [read_qualified_sources, read_catalog_qualified_sources] {
-                let local = read(&sql("local_t"), "default", "history");
+            for read in [read_sources, read_catalog_sources] {
                 assert_eq!(
-                    local.map(|sources| sources
-                        .into_iter()
-                        .map(|source| source.table)
-                        .collect::<Vec<_>>()),
+                    read(&sql("local_t"), "default", "history"),
                     Some(vec!["local_t".to_owned()]),
                     "{keyword}"
                 );
-                assert!(
-                    read(&sql("outside.secrets"), "default", "history").is_none_or(|sources| {
-                        sources.iter().any(|source| source.database.is_some())
-                    }),
+                assert_eq!(
+                    read(&sql("outside.secrets"), "default", "history"),
+                    None,
                     "{keyword}"
                 );
             }
@@ -1733,17 +1700,15 @@ mod tests {
     }
 
     #[test]
-    fn source_qualification_is_preserved_separately_from_decoded_dots() {
-        let local = read_qualified_sources("SELECT id FROM `source.v1`", "default", "history")
-            .expect("quoted local source");
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0].database, None);
-        assert_eq!(local[0].table, "source.v1");
-        let qualified =
-            read_qualified_sources("SELECT id FROM default.`source.v1`", "default", "history")
-                .expect("qualified local source");
-        assert_eq!(qualified[0].database.as_deref(), Some("default"));
-        assert_eq!(qualified[0].table, "source.v1");
+    fn a_dot_inside_a_quoted_name_is_not_a_qualifier() {
+        assert_eq!(
+            read_sources("SELECT id FROM `source.v1`", "default", "history"),
+            Some(vec!["source.v1".to_owned()])
+        );
+        assert_eq!(
+            read_sources("SELECT id FROM default.`source.v1`", "default", "history"),
+            Some(vec!["source.v1".to_owned()])
+        );
     }
 
     #[test]

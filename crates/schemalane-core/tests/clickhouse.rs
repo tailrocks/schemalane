@@ -4544,6 +4544,29 @@ const DICTIONARY_OVER_SRC: [(&str, &str); 2] = [
     ),
 ];
 
+/// Tables `src` and `dest` with the same columns, then `steps` (versions 6 and 7), then a
+/// materialized view from `src` into `dest` (version 20).
+fn structured_destination(
+    steps: &[(&'static str, &'static str)],
+) -> Vec<(&'static str, &'static str)> {
+    let mut files = vec![
+        (
+            "V4__src.sql",
+            "CREATE TABLE src (id UInt64, d DateTime) ENGINE = MergeTree ORDER BY id;",
+        ),
+        (
+            "V5__dest.sql",
+            "CREATE TABLE dest (id UInt64, d DateTime) ENGINE = MergeTree ORDER BY id;",
+        ),
+    ];
+    files.extend_from_slice(steps);
+    files.push((
+        "V20__mv.sql",
+        "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id, d FROM src;",
+    ));
+    files
+}
+
 /// A table `t` filled from `events` under the given `WHERE` condition.
 fn in_operand(condition: &'static str) -> Vec<(&'static str, &'static str)> {
     let sql: &'static str = Box::leak(
@@ -5383,6 +5406,56 @@ fn differential_cases() -> Vec<Differential> {
                 &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN x UInt64;")],
             ),
         ),
+        // Read grants follow the projected objects, which a second fresh over the rebuilt
+        // database tells apart from the catalog the first one left.
+        differential(
+            "dictGet over a dictionary dropped and replaced by a table of the same name",
+            true,
+            &with_last(
+                &DICTIONARY_OVER_SRC,
+                &[
+                    (
+                        "V6__dest.sql",
+                        "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v;",
+                    ),
+                    (
+                        "V7__i.sql",
+                        "INSERT INTO dest SELECT dictGet('{db}.d', 'v', toUInt64(1));",
+                    ),
+                    ("V8__drop.sql", "DROP DICTIONARY d;"),
+                    (
+                        "V9__table.sql",
+                        "CREATE TABLE d (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                    ),
+                ],
+            ),
+        ),
+        differential(
+            "FROM a table dropped and replaced by a dictionary of the same name",
+            true,
+            &[
+                (
+                    "V4__src.sql",
+                    "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V5__x.sql",
+                    "CREATE TABLE x (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                (
+                    "V6__dest.sql",
+                    "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+                ("V7__i.sql", "INSERT INTO dest SELECT id FROM x;"),
+                ("V8__drop.sql", "DROP TABLE x;"),
+                (
+                    "V9__dictionary.sql",
+                    "CREATE DICTIONARY x (id UInt64, v UInt64) PRIMARY KEY id \
+                     SOURCE(CLICKHOUSE(DB '{db}' TABLE 'src')) \
+                     LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+                ),
+            ],
+        ),
         differential(
             "COMMENT on a Log table",
             false,
@@ -5424,6 +5497,105 @@ fn differential_cases() -> Vec<Differential> {
                      LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
                 ),
             ],
+        ),
+        // A materialized view cannot write into a table with an index, a projection or a
+        // table TTL.
+        differential(
+            "a materialized view into a table with an added INDEX",
+            false,
+            &structured_destination(&[(
+                "V6__x.sql",
+                "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1;",
+            )]),
+        ),
+        differential(
+            "a materialized view into a table with an added PROJECTION",
+            false,
+            &structured_destination(&[(
+                "V6__x.sql",
+                "ALTER TABLE dest ADD PROJECTION p (SELECT id ORDER BY id);",
+            )]),
+        ),
+        differential(
+            "a materialized view into a table with an added TTL",
+            false,
+            &structured_destination(&[(
+                "V6__x.sql",
+                "ALTER TABLE dest MODIFY TTL d + INTERVAL 1 DAY;",
+            )]),
+        ),
+        differential(
+            "a materialized view into a table whose INDEX was dropped",
+            true,
+            &structured_destination(&[
+                (
+                    "V6__x.sql",
+                    "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1;",
+                ),
+                ("V7__y.sql", "ALTER TABLE dest DROP INDEX i;"),
+            ]),
+        ),
+        differential(
+            "a materialized view into a table whose PROJECTION was dropped",
+            true,
+            &structured_destination(&[
+                (
+                    "V6__x.sql",
+                    "ALTER TABLE dest ADD PROJECTION p (SELECT id ORDER BY id);",
+                ),
+                ("V7__y.sql", "ALTER TABLE dest DROP PROJECTION p;"),
+            ]),
+        ),
+        differential(
+            "a materialized view into a table whose TTL was removed",
+            true,
+            &structured_destination(&[
+                (
+                    "V6__x.sql",
+                    "ALTER TABLE dest MODIFY TTL d + INTERVAL 1 DAY;",
+                ),
+                ("V7__y.sql", "ALTER TABLE dest REMOVE TTL;"),
+            ]),
+        ),
+        differential(
+            "an INDEX added to the destination after its materialized view",
+            true,
+            &with_last(
+                &structured_destination(&[]),
+                &[(
+                    "V30__x.sql",
+                    "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1;",
+                )],
+            ),
+        ),
+        differential(
+            "an INSERT into the source after the destination gained an INDEX",
+            false,
+            &with_last(
+                &structured_destination(&[]),
+                &[
+                    (
+                        "V30__x.sql",
+                        "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1;",
+                    ),
+                    ("V32__i.sql", "INSERT INTO src (id) VALUES (1);"),
+                ],
+            ),
+        ),
+        differential(
+            "an INSERT into the source after the destination's INDEX was dropped",
+            true,
+            &with_last(
+                &structured_destination(&[]),
+                &[
+                    (
+                        "V30__x.sql",
+                        "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1;",
+                    ),
+                    ("V31__y.sql", "ALTER TABLE dest DROP INDEX i;"),
+                    ("V32__i.sql", "INSERT INTO src (id) VALUES (1);"),
+                ],
+            ),
         ),
         // IN reads a table only when its operand names one.
         differential(
@@ -5659,6 +5831,13 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
         );
         let intact = catalog_identity(&fixture, &fresh_db)? == before
             && fixture.sql(&format!("EXISTS TABLE {fresh_db}.__schemalane_lock"))? == "0";
+        // The rebuilt database is itself a fresh start: a second fresh over it must agree.
+        let again = if fresh.is_ok() {
+            let migrator = fixture.migrator_in(user, &fresh_db, fresh_dir.path())?;
+            Some(runtime.block_on(migrator.fresh("yes", &cancel)))
+        } else {
+            None
+        };
 
         let mut problems = Vec::new();
         if up.is_ok() != case.valid {
@@ -5672,6 +5851,11 @@ fn clickhouse_fresh_preflight_matches_up() -> Result {
         }
         if fresh.is_err() && !intact {
             problems.push(format!("fresh rejected after cleanup: {fresh:?}"));
+        }
+        if let Some(Err(error)) = &again {
+            problems.push(format!(
+                "a second fresh over the rebuilt database gave {error:?}"
+            ));
         }
         if !problems.is_empty() {
             failures.push(format!("{}: {}", case.label, problems.join("; ")));

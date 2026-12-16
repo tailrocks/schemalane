@@ -18,7 +18,7 @@ use super::{
 };
 use crate::CancelToken;
 use crate::clickhouse::{
-    alter_policy::{ColumnChange, LocalAlter, TableComment},
+    alter_policy::{ColumnChange, LocalAlter, TableComment, TableStructures},
     create_policy::PlainCreate,
     drop_policy::{DropOperation, DropSyntax},
     execution_policy::{OperationShape, ShapeError, parse_known_write_shapes},
@@ -38,8 +38,8 @@ use crate::clickhouse::{
     response::ResponseError,
     transport::{StorageObservation, StoragePrivilege, TransportError, is_merge_tree_engine},
     write_policy::{
-        Admission, ReadRole, admit_write_target, layout_is_observed, move_state,
-        read_role_accepts_engine,
+        Admission, ReadGrant, ReadRole, admit_write_target, destination_admits, layout_is_observed,
+        move_state, read_role_accepts_engine,
     },
 };
 
@@ -57,8 +57,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
     sources: impl IntoIterator<Item = &'sql str>,
     database: &str,
     history: &str,
-) -> Result<(), StorageWriteError> {
+) -> Result<BTreeSet<ReadGrant>, StorageWriteError> {
     let mut projected = Projection::default();
+    let mut grants = BTreeSet::new();
     let mut statement_index = 0;
     for (file_index, source) in sources.into_iter().enumerate() {
         let shapes = parse_known_write_shapes(source, database, history)?;
@@ -75,11 +76,15 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
             match shape.operation {
                 OperationShape::Object(change) => {
                     ensure_dictionary_names_qualified(&change.sql, database)?;
-                    if !static_object_reads_are_planned(&change, database, history, &projected)
-                        || !static_object_is_planned(
-                            &change, database, history, &projected, file_index,
-                        )
-                    {
+                    if !static_object_reads_are_planned(
+                        &change,
+                        database,
+                        history,
+                        &projected,
+                        &mut grants,
+                    ) || !static_object_is_planned(
+                        &change, database, history, &projected, file_index,
+                    ) {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
                     if change.create {
@@ -115,7 +120,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                         .select_sql(database)
                         .map_err(|source| StorageWriteError::LiteralValues { ordinal, source })?;
                     ensure_dictionary_names_qualified(&sql, database)?;
-                    if !static_reads_are_planned(&sql, database, history, &projected) {
+                    if !static_reads_are_planned(&sql, database, history, &projected, &mut grants) {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
                 }
@@ -128,9 +133,22 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                             alter.action
                         );
                         ensure_dictionary_names_qualified(&sql, database)?;
-                        if !static_reads_are_planned(&sql, database, history, &projected) {
+                        if !static_reads_are_planned(
+                            &sql,
+                            database,
+                            history,
+                            &projected,
+                            &mut grants,
+                        ) {
                             return Err(StorageWriteError::Unsupported(shape.ordinal));
                         }
+                    }
+                    if let Some(change) = &alter.structure {
+                        projected
+                            .structures
+                            .entry(Cow::Owned(alter.table.to_string()))
+                            .or_default()
+                            .apply(change);
                     }
                     if let Some(change) = &alter.column_change
                         && !projected.change_columns(alter.table.as_ref(), change)
@@ -188,7 +206,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
             statement_index += 1;
         }
     }
-    Ok(())
+    Ok(grants)
 }
 
 /// Whether a guarded CREATE repeats an object an earlier file created, as live planning
@@ -269,6 +287,8 @@ fn static_targets_are_planned(
     match operation {
         OperationShape::Insert(insert) => {
             static_write_is_admitted(projected, &insert.table, StoragePrivilege::Insert, false)
+                && (!projected.feeds_view(&insert.table)
+                    || static_destinations_admit(projected, &insert.table))
         }
         OperationShape::Alter(alter) => {
             static_write_is_admitted(projected, &alter.table, StoragePrivilege::Alter, false)
@@ -322,13 +342,22 @@ fn static_dictionary_source_is_planned(table: &str, projected: &Projection<'_>) 
     )
 }
 
+/// The objects a statement's reads have visited, and the privileges they need. Fresh
+/// preflight checks those privileges, so they come from the projected objects a read reaches
+/// and not from the catalog the cleanup is about to drop.
+#[derive(Default)]
+struct ReadWalk {
+    visited: BTreeSet<String>,
+    grants: BTreeSet<ReadGrant>,
+}
+
 fn static_read_name_is_planned(
     role: ReadRole,
     name: &str,
     database: &str,
     history: &str,
     projected: &Projection<'_>,
-    visited: &mut BTreeSet<String>,
+    walk: &mut ReadWalk,
 ) -> bool {
     let Some(ProjectedName::Created { kind, .. }) = projected.get(name) else {
         return false;
@@ -336,7 +365,13 @@ fn static_read_name_is_planned(
     if !read_role_accepts_engine(role, kind.engine()) {
         return false;
     }
-    if !visited.insert(name.to_owned()) {
+    walk.grants.insert(match role {
+        ReadRole::DictionaryFunction => ReadGrant::DictGet(name.to_owned()),
+        ReadRole::Source | ReadRole::DictionarySource | ReadRole::JoinFunction => {
+            ReadGrant::Select(name.to_owned())
+        }
+    });
+    if !walk.visited.insert(name.to_owned()) {
         return true;
     }
     match kind {
@@ -345,27 +380,56 @@ fn static_read_name_is_planned(
             .definitions
             .get(name)
             .and_then(|definition| read_dictionary_source(definition, database, history))
-            .is_some_and(|source| static_dictionary_source_is_planned(&source.table, projected)),
+            .is_some_and(|source| {
+                walk.grants.insert(ReadGrant::Select(source.table.clone()));
+                static_dictionary_source_is_planned(&source.table, projected)
+            }),
         ObjectKind::View | ObjectKind::MaterializedView => {
             let Some(definition) = projected.definitions.get(name) else {
                 return false;
             };
             if *kind == ObjectKind::MaterializedView
-                && !projected.wiring.get(name).is_some_and(|wiring| {
-                    matches!(
-                        projected.get(wiring.destination.as_str()),
-                        Some(ProjectedName::Created {
-                            kind: ObjectKind::Table(_),
-                            ..
-                        })
-                    )
-                })
+                && !projected
+                    .wiring
+                    .get(name)
+                    .is_some_and(|wiring| static_destinations_admit(projected, &wiring.destination))
             {
                 return false;
             }
-            static_reads_are_planned_with_visited(definition, database, history, projected, visited)
+            static_reads_are_planned_with_walk(definition, database, history, projected, walk)
         }
     }
+}
+
+/// Whether a write into `target`, or a view created over it, reaches only tables that may
+/// receive it: `target` and every table the materialized views reading it feed, in turn.
+/// Live planning walks the catalog the same way and asks the same policy question.
+fn static_destinations_admit(projected: &Projection<'_>, target: &str) -> bool {
+    let mut work = vec![target.to_owned()];
+    let mut visited = BTreeSet::new();
+    while let Some(name) = work.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if !matches!(
+            projected.get(name.as_str()),
+            Some(ProjectedName::Created {
+                kind: ObjectKind::Table(_),
+                ..
+            })
+        ) || !destination_admits(projected.has_secondary_structure(&name))
+        {
+            return false;
+        }
+        work.extend(
+            projected
+                .wiring
+                .values()
+                .filter(|wiring| wiring.sources.contains(&name))
+                .map(|wiring| wiring.destination.clone()),
+        );
+    }
+    true
 }
 
 /// Name the unqualified dictionary reference, which the planned-read checks
@@ -380,23 +444,16 @@ fn ensure_dictionary_names_qualified(
     Ok(())
 }
 
-fn static_reads_are_planned_with_visited(
+fn static_reads_are_planned_with_walk(
     sql: &str,
     database: &str,
     history: &str,
     projected: &Projection<'_>,
-    visited: &mut BTreeSet<String>,
+    walk: &mut ReadWalk,
 ) -> bool {
     let tables = read_sources(sql, database, history).is_some_and(|sources| {
         sources.iter().all(|name| {
-            static_read_name_is_planned(
-                ReadRole::Source,
-                name,
-                database,
-                history,
-                projected,
-                visited,
-            )
+            static_read_name_is_planned(ReadRole::Source, name, database, history, projected, walk)
         })
     });
     let dictionaries = read_dictionary_functions(sql).is_some_and(|sources| {
@@ -408,7 +465,7 @@ fn static_reads_are_planned_with_visited(
                     database,
                     history,
                     projected,
-                    visited,
+                    walk,
                 )
             })
         })
@@ -422,7 +479,7 @@ fn static_reads_are_planned_with_visited(
                     database,
                     history,
                     projected,
-                    visited,
+                    walk,
                 )
             })
         })
@@ -435,8 +492,12 @@ fn static_reads_are_planned(
     database: &str,
     history: &str,
     projected: &Projection<'_>,
+    grants: &mut BTreeSet<ReadGrant>,
 ) -> bool {
-    static_reads_are_planned_with_visited(sql, database, history, projected, &mut BTreeSet::new())
+    let mut walk = ReadWalk::default();
+    let planned = static_reads_are_planned_with_walk(sql, database, history, projected, &mut walk);
+    grants.extend(walk.grants);
+    planned
 }
 
 fn static_object_reads_are_planned(
@@ -444,26 +505,24 @@ fn static_object_reads_are_planned(
     database: &str,
     history: &str,
     projected: &Projection<'_>,
+    grants: &mut BTreeSet<ReadGrant>,
 ) -> bool {
     if !change.create {
         return true;
     }
-    if change.destination.as_ref().is_some_and(|name| {
-        !matches!(
-            projected.get(name.as_str()),
-            Some(ProjectedName::Created {
-                kind: ObjectKind::Table(_),
-                ..
-            })
-        )
-    }) {
+    if change
+        .destination
+        .as_ref()
+        .is_some_and(|name| !static_destinations_admit(projected, name))
+    {
         return false;
     }
     if let Some(source) = read_dictionary_source(&change.sql, database, history) {
+        grants.insert(ReadGrant::Select(source.table.clone()));
         return static_dictionary_source_is_planned(&source.table, projected);
     }
     !matches!(change.kind, ObjectKind::View | ObjectKind::MaterializedView)
-        || static_reads_are_planned(&change.sql, database, history, projected)
+        || static_reads_are_planned(&change.sql, database, history, projected, grants)
 }
 
 fn planned_read_sources(
@@ -638,6 +697,7 @@ struct Projection<'sql> {
     orders: HashMap<Cow<'sql, str>, PlainStorageOrder>,
     definitions: HashMap<Cow<'sql, str>, String>,
     wiring: HashMap<Cow<'sql, str>, ViewWiring>,
+    structures: HashMap<Cow<'sql, str>, TableStructures>,
     changed: HashSet<String>,
 }
 
@@ -722,6 +782,13 @@ impl<'sql> Projection<'sql> {
                 ordinal,
             },
         );
+    }
+
+    /// Whether `name` carries an index, a projection or a table TTL.
+    fn has_secondary_structure(&self, name: &str) -> bool {
+        self.structures
+            .get(name)
+            .is_some_and(|structures| !structures.is_empty())
     }
 
     /// Whether inserts into `name` fire a created materialized view.
@@ -825,6 +892,7 @@ impl<'sql> Projection<'sql> {
         rebind_entries(&mut self.orders, moved);
         rebind_entries(&mut self.definitions, moved);
         rebind_entries(&mut self.wiring, moved);
+        rebind_entries(&mut self.structures, moved);
         for (name, flagged) in changed {
             if flagged {
                 self.changed.insert(name);
@@ -857,6 +925,7 @@ impl<'sql> Projection<'sql> {
         self.orders.remove(&name);
         self.definitions.remove(&name);
         self.wiring.remove(&name);
+        self.structures.remove(&name);
         self.changed.remove(name.as_ref());
         self.insert(name, ProjectedName::Vacant);
     }
@@ -2333,7 +2402,7 @@ mod static_execution_tests {
         database: &str,
         history: &str,
     ) -> Result<(), StorageWriteError> {
-        ensure_static_files([source], database, history)
+        ensure_static_files([source], database, history).map(drop)
     }
 
     #[test]
@@ -2378,6 +2447,135 @@ mod static_execution_tests {
                 "history"
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_materialized_view_destination_admits_no_secondary_structure() {
+        let prefix = [
+            "CREATE TABLE src (id UInt64, d DateTime) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE dest (id UInt64, d DateTime) ENGINE = MergeTree ORDER BY id",
+        ];
+        let view = "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id, d FROM src";
+        let index = "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1";
+        let drop_index = "ALTER TABLE dest DROP INDEX i";
+        let projection = "ALTER TABLE dest ADD PROJECTION p (SELECT id ORDER BY id)";
+        let drop_projection = "ALTER TABLE dest DROP PROJECTION p";
+        let ttl = "ALTER TABLE dest MODIFY TTL d + INTERVAL 1 DAY";
+        let remove_ttl = "ALTER TABLE dest REMOVE TTL";
+        let write = "INSERT INTO src (id) VALUES (1)";
+        for (steps, accepted) in [
+            (vec![index, view], false),
+            (vec![projection, view], false),
+            (vec![ttl, view], false),
+            (vec![index, drop_index, view], true),
+            (vec![projection, drop_projection, view], true),
+            (vec![ttl, remove_ttl, view], true),
+            (
+                vec![
+                    index,
+                    "ALTER TABLE dest ADD INDEX j id TYPE minmax GRANULARITY 1",
+                    drop_index,
+                    view,
+                ],
+                false,
+            ),
+            // The structure arrives after the view, which writes nothing yet.
+            (vec![view, index], true),
+            // A write into the source now reaches the destination.
+            (vec![view, index, write], false),
+            (vec![view, index, drop_index, write], true),
+            (vec![view, ttl, write], false),
+            (vec![view, ttl, remove_ttl, write], true),
+        ] {
+            let files: Vec<&str> = prefix
+                .iter()
+                .copied()
+                .chain(steps.iter().copied())
+                .collect();
+            let result = ensure_static_files(files, "e", "h");
+            assert_eq!(result.is_ok(), accepted, "{steps:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_table_keeps_its_secondary_structure() {
+        let result = ensure_static_files(
+            [
+                "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1",
+                "RENAME TABLE dest TO moved",
+                "CREATE MATERIALIZED VIEW mv TO moved AS SELECT id FROM src",
+            ],
+            "e",
+            "h",
+        );
+        assert!(result.is_err(), "{result:?}");
+        let result = ensure_static_files(
+            [
+                "CREATE TABLE src (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "ALTER TABLE dest ADD INDEX i id TYPE minmax GRANULARITY 1",
+                "DROP TABLE dest",
+                "CREATE TABLE dest (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id FROM src",
+            ],
+            "e",
+            "h",
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn read_grants_follow_the_projected_objects() {
+        use crate::clickhouse::write_policy::ReadGrant;
+        let src = "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id";
+        let dictionary = "CREATE DICTIONARY d (id UInt64, v UInt64) PRIMARY KEY id \
+             SOURCE(CLICKHOUSE(DB 'e' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())";
+        let dest = "CREATE TABLE dest (v UInt64) ENGINE = MergeTree ORDER BY v";
+        let read = "INSERT INTO dest SELECT dictGetUInt64('e.d', 'v', toUInt64(1))";
+        // The dictionary is gone when the table of its name arrives: the grants name the
+        // projected objects, whatever the catalog held before.
+        let grants = ensure_static_files(
+            [
+                src,
+                dictionary,
+                dest,
+                read,
+                "DROP DICTIONARY d",
+                "CREATE TABLE d (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO dest SELECT id FROM d",
+            ],
+            "e",
+            "h",
+        )
+        .expect("dictionary replaced by a table");
+        assert_eq!(
+            grants.into_iter().collect::<Vec<_>>(),
+            [
+                ReadGrant::Select("d".into()),
+                ReadGrant::Select("src".into()),
+                ReadGrant::DictGet("d".into()),
+            ]
+        );
+        let grants = ensure_static_files(
+            [
+                src,
+                "CREATE VIEW v AS SELECT id FROM src",
+                "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO t SELECT id FROM v",
+            ],
+            "e",
+            "h",
+        )
+        .expect("view over a table");
+        assert_eq!(
+            grants.into_iter().collect::<Vec<_>>(),
+            [
+                ReadGrant::Select("src".into()),
+                ReadGrant::Select("v".into())
+            ]
         );
     }
 

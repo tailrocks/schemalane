@@ -7,6 +7,7 @@
 use super::{
     drop_policy::{CatalogDropKind, DropOperation},
     literal_insert_layout::PlainStorageOrder,
+    marker_catalog::backquoted,
     rename_catalog::CatalogMoveName,
     transport::{
         StorageObservation, StoragePrivilege, engine_accepts_insert, is_local_storage_engine,
@@ -133,6 +134,38 @@ pub(super) fn move_state(engine: &str, order: Option<&PlainStorageOrder>) -> Cat
     }
 }
 
+/// Whether a table may receive the rows of a materialized view, or be written while a view
+/// reads it. Secondary structures (data skipping indexes, projections, a table TTL) make the
+/// insert run expressions the scanner has not judged, so a table that has any is refused.
+/// Live planning asks this of the catalog definition, fresh preflight of the projection.
+pub(super) const fn destination_admits(has_secondary_structure: bool) -> bool {
+    !has_secondary_structure
+}
+
+/// A privilege a read needs, always on an object of the migration database. Fresh
+/// preflight collects them from the projected reads and checks each once.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ReadGrant {
+    /// `SELECT` on a table, view or dictionary source table.
+    Select(String),
+    /// `dictGet` on a dictionary.
+    DictGet(String),
+}
+
+impl ReadGrant {
+    pub(super) fn check_statement(&self, database: &str) -> String {
+        let (privilege, name) = match self {
+            Self::Select(name) => ("SELECT", name),
+            Self::DictGet(name) => ("dictGet", name),
+        };
+        format!(
+            "CHECK GRANT {privilege} ON {}.{}",
+            backquoted(database),
+            backquoted(name)
+        )
+    }
+}
+
 /// The part a name plays in a read. Each role accepts different engines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadRole {
@@ -160,7 +193,8 @@ pub(super) fn read_role_accepts_engine(role: ReadRole, engine: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Admission, ReadRole, Rejected, admit_write_target, move_state, read_role_accepts_engine,
+        Admission, ReadGrant, ReadRole, Rejected, admit_write_target, destination_admits,
+        move_state, read_role_accepts_engine,
     };
     use crate::clickhouse::{
         literal_insert_layout::PlainStorageOrder,
@@ -319,6 +353,24 @@ mod tests {
         assert_eq!(move_state("View", None), CatalogMoveName::Eligible);
         assert_eq!(move_state("Dictionary", None), CatalogMoveName::Eligible);
         assert_eq!(move_state("MergeTree", None), CatalogMoveName::Blocked);
+    }
+
+    #[test]
+    fn a_destination_admits_no_secondary_structure() {
+        assert!(destination_admits(false));
+        assert!(!destination_admits(true));
+    }
+
+    #[test]
+    fn read_grants_name_their_privilege_and_object() {
+        assert_eq!(
+            ReadGrant::Select("t`x".into()).check_statement("db"),
+            "CHECK GRANT SELECT ON `db`.`t\\`x`"
+        );
+        assert_eq!(
+            ReadGrant::DictGet("d".into()).check_statement("db"),
+            "CHECK GRANT dictGet ON `db`.`d`"
+        );
     }
 
     #[test]

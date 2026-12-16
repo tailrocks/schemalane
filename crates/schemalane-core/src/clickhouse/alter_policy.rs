@@ -96,6 +96,99 @@ pub(super) struct LocalAlter<'sql> {
     pub(super) requires_merge_tree: bool,
     pub(super) reads_sources: bool,
     pub(super) column_change: Option<ColumnChange>,
+    pub(super) structure: Option<StructureChange>,
+}
+
+/// A change to the secondary structures a table carries beyond its columns and key: data
+/// skipping indexes, projections and a table TTL. A materialized view cannot write into a
+/// table that has any of them, so the projection of a migration set follows them by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StructureChange {
+    AddIndex(String),
+    DropIndex(String),
+    AddProjection(String),
+    DropProjection(String),
+    SetTtl,
+    RemoveTtl,
+}
+
+/// The secondary structures a table carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TableStructures {
+    indexes: std::collections::BTreeSet<String>,
+    projections: std::collections::BTreeSet<String>,
+    ttl: bool,
+}
+
+impl TableStructures {
+    pub(super) fn apply(&mut self, change: &StructureChange) {
+        match change {
+            StructureChange::AddIndex(name) => {
+                self.indexes.insert(name.clone());
+            }
+            StructureChange::DropIndex(name) => {
+                self.indexes.remove(name);
+            }
+            StructureChange::AddProjection(name) => {
+                self.projections.insert(name.clone());
+            }
+            StructureChange::DropProjection(name) => {
+                self.projections.remove(name);
+            }
+            StructureChange::SetTtl => self.ttl = true,
+            StructureChange::RemoveTtl => self.ttl = false,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.indexes.is_empty() && self.projections.is_empty() && !self.ttl
+    }
+}
+
+/// The structure change an `ALTER TABLE` action makes, read from its first two words and the
+/// name after them.
+fn read_structure_change(
+    sql: &str,
+    first: &Token,
+    second: &Token,
+    lexer: &mut Scanner<'_>,
+    start: usize,
+) -> Result<Option<StructureChange>, TableCommentError> {
+    let unsupported = || TableCommentError::Unsupported(start);
+    if is_keyword(sql, second, "TTL") {
+        return Ok(if is_keyword(sql, first, "MODIFY") {
+            Some(StructureChange::SetTtl)
+        } else if is_keyword(sql, first, "REMOVE") {
+            Some(StructureChange::RemoveTtl)
+        } else {
+            None
+        });
+    }
+    let index = is_keyword(sql, second, "INDEX");
+    if !(index || is_keyword(sql, second, "PROJECTION")) {
+        return Ok(None);
+    }
+    let adding = is_keyword(sql, first, "ADD");
+    if !(adding || is_keyword(sql, first, "DROP")) {
+        return Ok(None);
+    }
+    let mut name = lexer.next_token()?.ok_or_else(unsupported)?;
+    if is_keyword(sql, &name, "IF") {
+        if adding {
+            lexer.next_token()?.ok_or_else(unsupported)?;
+        }
+        lexer.next_token()?.ok_or_else(unsupported)?;
+        name = lexer.next_token()?.ok_or_else(unsupported)?;
+    }
+    let name = super::sql_name::identifier(sql, &name)
+        .map_err(|_| unsupported())?
+        .into_owned();
+    Ok(Some(match (adding, index) {
+        (true, true) => StructureChange::AddIndex(name),
+        (false, true) => StructureChange::DropIndex(name),
+        (true, false) => StructureChange::AddProjection(name),
+        (false, false) => StructureChange::DropProjection(name),
+    }))
 }
 
 #[derive(Clone)]
@@ -416,6 +509,7 @@ pub(super) fn check_local_alter<'sql>(
         None
     };
     let action = &sql[start..];
+    let structure = read_structure_change(sql, &first, &second, &mut lexer.clone(), start)?;
     if is_keyword(sql, &first, "ADD")
         && (is_keyword(sql, &second, "INDEX") || is_keyword(sql, &second, "PROJECTION"))
     {
@@ -452,6 +546,7 @@ pub(super) fn check_local_alter<'sql>(
             requires_merge_tree: true,
             reads_sources: false,
             column_change: None,
+            structure: None,
         });
     }
     let mut lexer = Scanner::new(action);
@@ -506,6 +601,7 @@ pub(super) fn check_local_alter<'sql>(
         requires_merge_tree: false,
         reads_sources,
         column_change,
+        structure,
     })
 }
 

@@ -12,7 +12,7 @@ use crate::{
         },
         scanner::TokenKind,
         transport::{StorageObservation, StoragePrivilege, is_merge_tree_engine},
-        write_policy::{ReadRole, read_role_accepts_engine},
+        write_policy::{ReadRole, destination_admits, read_role_accepts_engine},
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -311,16 +311,16 @@ impl HeldMarker<'_> {
             let item = catalog.get(&name).ok_or_else(unsupported)?;
             column_ttls_are_simple(&item.definition, true).ok_or_else(unsupported)?;
             merge_tree_keys_are_simple(&item.definition, true).ok_or_else(unsupported)?;
-            let definition = lexemes(&item.definition).map_err(failed)?;
+            let mut has_secondary_structure = false;
             let mut depth = 0usize;
-            for (kind, text) in definition {
+            for (kind, text) in lexemes(&item.definition).map_err(failed)? {
                 if kind == TokenKind::Word
                     && (matches!(
                         text.to_ascii_uppercase().as_str(),
                         "CONSTRAINT" | "PROJECTION" | "INDEX"
                     ) || depth == 0 && text.eq_ignore_ascii_case("TTL"))
                 {
-                    return Err(unsupported());
+                    has_secondary_structure = true;
                 }
                 if kind == TokenKind::Symbol {
                     match text {
@@ -329,6 +329,9 @@ impl HeldMarker<'_> {
                         _ => {}
                     }
                 }
+            }
+            if !destination_admits(has_secondary_structure) {
+                return Err(unsupported());
             }
             let StorageObservation::Local { uuid, .. } = self
                 .bound

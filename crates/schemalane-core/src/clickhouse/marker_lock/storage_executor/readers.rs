@@ -9,17 +9,13 @@ use crate::{
         bootstrap::RequestClass,
         failed,
         history_definition::history_column_names,
-        insert_policy::{
-            ReadSource, read_catalog_qualified_sources, read_catalog_sources, read_function_calls,
-            read_qualified_sources, read_sources,
-        },
+        insert_policy::{read_catalog_sources, read_function_calls, read_sources},
         object_policy::{
-            DictionarySource, local_table_name, qualified_dictionary_name,
-            read_catalog_dictionary_functions, read_catalog_dictionary_source,
-            read_catalog_join_functions, read_dictionary_functions, read_dictionary_source,
-            read_join_functions, read_view_destination,
+            DictionarySource, ObjectChange, ObjectKind, local_table_name,
+            qualified_dictionary_name, read_catalog_dictionary_functions,
+            read_catalog_dictionary_source, read_catalog_join_functions, read_dictionary_functions,
+            read_dictionary_source, read_join_functions, read_view_destination,
         },
-        transport::is_local_storage_engine,
         write_policy::{ReadRole, read_role_accepts_engine},
     },
 };
@@ -61,125 +57,19 @@ impl HeldMarker<'_> {
             && dictionary_credentials_match(source, self.bound.credentials())
     }
 
-    async fn preflight_select_grant(&mut self, source: &ReadSource) -> Result<(), SchemalaneError> {
-        let database = source.database.as_deref().unwrap_or(self.bound.database());
-        self.check_grant(&format!(
-            "CHECK GRANT SELECT ON {}.{}",
-            backquoted(database),
-            backquoted(&source.table)
-        ))
-        .await
-    }
-
-    /// A dictionary source is already decoded into its table name: the name is a
-    /// table, never a `database.table` function argument.
-    async fn preflight_dictionary_source_grant(
-        &mut self,
-        table: String,
+    /// A dictionary a migration creates may read only its own database, as the migration
+    /// identity. The author's text is judged, so a redaction sentinel there is a wrong password.
+    pub(in crate::clickhouse::marker_lock) fn preflight_dictionary_credentials(
+        &self,
+        change: &ObjectChange,
     ) -> Result<(), SchemalaneError> {
-        let database = self.bound.database().to_owned();
-        self.preflight_select_grant(&ReadSource {
-            database: Some(database),
-            table,
-        })
-        .await
-    }
-
-    /// A `joinGet` argument is text the server resolves: split it like the server does.
-    async fn preflight_join_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
-        let database = self.bound.database().to_owned();
-        let table = local_table_name(name, &database).ok_or_else(unsupported)?;
-        self.preflight_select_grant(&ReadSource {
-            database: Some(database.clone()),
-            table: table.to_owned(),
-        })
-        .await
-    }
-
-    async fn preflight_dict_get_grant(&mut self, name: &str) -> Result<(), SchemalaneError> {
-        let database = self.bound.database().to_owned();
-        let table = qualified_dictionary_name(name, &database)?;
-        self.check_grant(&format!(
-            "CHECK GRANT dictGet ON {}.{}",
-            backquoted(&database),
-            backquoted(table)
-        ))
-        .await
-    }
-
-    pub(in crate::clickhouse::marker_lock) async fn preflight_read_grants(
-        &mut self,
-        sql: &str,
-        history: &str,
-    ) -> Result<(), SchemalaneError> {
-        let database = self.bound.database().to_owned();
-        if let Some(source) = read_dictionary_source(sql, &database, history) {
-            if !self.dictionary_source_is_allowed(&source) {
-                return Err(unsupported());
-            }
-            return self.preflight_dictionary_source_grant(source.table).await;
-        }
-        let mut work = read_qualified_sources(sql, &database, history).ok_or_else(unsupported)?;
-        let mut dictionary_work = read_dictionary_functions(sql).ok_or_else(unsupported)?;
-        let mut join_work = read_join_functions(sql).ok_or_else(unsupported)?;
-        if work.is_empty() && dictionary_work.is_empty() && join_work.is_empty() {
-            return Ok(());
-        }
-        let mut catalog = BTreeMap::new();
-        for object in self.fresh_catalog().await? {
-            if object.database == database && catalog.insert(object.name.clone(), object).is_some()
-            {
-                return Err(unsupported());
-            }
-        }
-        let sources = |query: &str| {
-            read_catalog_qualified_sources(query, &database, history).ok_or_else(unsupported)
-        };
-        let mut visited = BTreeSet::new();
-        while let Some(name) = work.pop() {
-            self.preflight_select_grant(&name).await?;
-            if !visited.insert(name.table.clone()) {
-                continue;
-            }
-            let Some(object) = catalog.get(&name.table) else {
-                continue;
-            };
-            match object.engine.as_str() {
-                "View" | "MaterializedView" => {
-                    work.extend(sources(&object.definition)?);
-                    dictionary_work.extend(
-                        read_catalog_dictionary_functions(&object.definition)
-                            .ok_or_else(unsupported)?,
-                    );
-                    join_work.extend(
-                        read_catalog_join_functions(&object.definition).ok_or_else(unsupported)?,
-                    );
-                }
-                engine if is_local_storage_engine(engine) || engine == "Join" => {}
-                _ => return Err(unsupported()),
-            }
-        }
-        let mut dictionaries = BTreeSet::new();
-        while let Some(name) = dictionary_work.pop() {
-            self.preflight_dict_get_grant(&name).await?;
-            if !dictionaries.insert(name.clone()) {
-                continue;
-            }
-            let table = qualified_dictionary_name(&name, &database)?;
-            let Some(object) = catalog.get(table) else {
-                continue;
-            };
-            if !read_role_accepts_engine(ReadRole::DictionaryFunction, &object.engine) {
-                return Err(unsupported());
-            }
-            let source = read_catalog_dictionary_source(&object.definition, &database, history)
-                .ok_or_else(unsupported)?;
-            self.preflight_dictionary_source_grant(source.table).await?;
-        }
-        let mut joins = BTreeSet::new();
-        while let Some(name) = join_work.pop() {
-            self.preflight_join_grant(&name).await?;
-            joins.insert(name);
+        if change.kind == ObjectKind::Dictionary
+            && !change
+                .source
+                .as_ref()
+                .is_some_and(|source| self.dictionary_source_is_allowed(source))
+        {
+            return Err(unsupported());
         }
         Ok(())
     }

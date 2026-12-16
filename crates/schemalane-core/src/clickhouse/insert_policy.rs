@@ -1,9 +1,6 @@
 mod sources;
 
-pub(super) use sources::{
-    ReadSource, read_catalog_qualified_sources, read_catalog_sources, read_function_calls,
-    read_qualified_sources, read_sources,
-};
+pub(super) use sources::{read_catalog_sources, read_function_calls, read_sources};
 
 use std::fmt;
 use std::{borrow::Cow, collections::HashSet};

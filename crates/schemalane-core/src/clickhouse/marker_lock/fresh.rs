@@ -11,13 +11,13 @@ use crate::{
         ClickHouseMigrator,
         execution_policy::{OperationShape, parse_known_write_shapes},
         failed,
-        insert_policy::InsertSource,
-        object_policy::{ObjectChange, ObjectKind, read_view_destination},
+        object_policy::{ObjectChange, read_view_destination},
         reconciliation::{SelectedFile, local_sql_files, select_pending_files},
         rename_policy::MoveOperation,
         scanner::{Scanner, TokenKind},
         sql_name::identifier,
         transport::{StorageObservation, StoragePrivilege, is_local_storage_engine},
+        write_policy::ReadGrant,
     },
 };
 use serde::Deserialize;
@@ -278,7 +278,12 @@ impl HeldMarker<'_> {
     async fn preflight_migration_grants(
         &mut self,
         config: &ClickHouseMigrator,
+        read_grants: &BTreeSet<ReadGrant>,
     ) -> Result<(), SchemalaneError> {
+        for grant in read_grants {
+            self.check_grant(&grant.check_statement(self.bound.database()))
+                .await?;
+        }
         for file in local_sql_files(&config.migrations)? {
             for shape in
                 parse_known_write_shapes(file.source, config.target.database(), &config.history)
@@ -307,12 +312,6 @@ impl HeldMarker<'_> {
                             )
                             .await
                             .map_err(failed)?;
-                        if insert.data == InsertSource::Select {
-                            let sql = insert
-                                .select_sql(config.target.database())
-                                .map_err(failed)?;
-                            self.preflight_read_grants(&sql, &config.history).await?;
-                        }
                     }
                     OperationShape::Alter(alter) => {
                         self.bound
@@ -323,15 +322,6 @@ impl HeldMarker<'_> {
                             )
                             .await
                             .map_err(failed)?;
-                        if alter.reads_sources {
-                            let sql = format!(
-                                "ALTER TABLE {}.{} {}",
-                                backquoted(config.target.database()),
-                                backquoted(&alter.table),
-                                alter.action
-                            );
-                            self.preflight_read_grants(&sql, &config.history).await?;
-                        }
                     }
                     OperationShape::Comment(comment) => {
                         self.bound
@@ -372,16 +362,8 @@ impl HeldMarker<'_> {
                     }
                     OperationShape::Object(change) => {
                         self.check_object_grants(&change).await?;
-                        if change.create
-                            && matches!(
-                                change.kind,
-                                ObjectKind::View
-                                    | ObjectKind::MaterializedView
-                                    | ObjectKind::Dictionary
-                            )
-                        {
-                            self.preflight_read_grants(&change.sql, &config.history)
-                                .await?;
+                        if change.create {
+                            self.preflight_dictionary_credentials(&change)?;
                         }
                     }
                     OperationShape::Drop(syntax)
@@ -421,6 +403,7 @@ impl HeldMarker<'_> {
     async fn fresh_plan(
         &mut self,
         config: &ClickHouseMigrator,
+        read_grants: &BTreeSet<ReadGrant>,
         cancel: &CancelToken,
     ) -> Result<Vec<Object>, SchemalaneError> {
         let repeat_safe = local_sql_files(&config.migrations)?
@@ -449,7 +432,7 @@ impl HeldMarker<'_> {
             .require_history_read_settings(0)
             .await
             .map_err(failed)?;
-        self.preflight_migration_grants(config).await?;
+        self.preflight_migration_grants(config, read_grants).await?;
         if repeat_safe {
             self.bound
                 .require_storage_write_grant(&config.history, StoragePrivilege::AlterComment, 0)
@@ -564,7 +547,7 @@ pub(in crate::clickhouse) async fn run_fresh(
     cancel: &CancelToken,
 ) -> Result<usize, SchemalaneError> {
     let files = local_sql_files(&config.migrations)?;
-    ensure_static_storage_execution(
+    let read_grants = ensure_static_storage_execution(
         files.iter().map(|file| file.source),
         config.target.database(),
         &config.history,
@@ -573,7 +556,7 @@ pub(in crate::clickhouse) async fn run_fresh(
     let mut marker = acquire_releasable_marker(config.connect(cancel).await?, cancel)
         .await
         .map_err(failed)?;
-    let plan = match marker.fresh_plan(config, cancel).await {
+    let plan = match marker.fresh_plan(config, &read_grants, cancel).await {
         Ok(plan) => plan,
         Err(error) => {
             if !cancel.is_cancelled() {
