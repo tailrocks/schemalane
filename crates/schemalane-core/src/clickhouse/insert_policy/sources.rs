@@ -388,8 +388,9 @@ fn read_sources_with(
                 return None;
             }
             _ if is_keyword(sql, &token, "IN") => {
-                // IN can read a table without a FROM clause.
-                if !is_symbol(sql, &lexer.clone().next_token().ok()??, "(") {
+                // IN can read a table without a FROM clause. Any other operand is an
+                // expression, which the call and registry checks already judge.
+                if in_operand_is_table_name(sql, &lexer)? {
                     saw_select = true;
                     position = Position::InSource;
                 }
@@ -408,6 +409,34 @@ fn read_sources_with(
     let complete = saw_select || has_scalar_reads;
     (complete && stack.is_empty() && !matches!(position, Position::Source | Position::InSource))
         .then_some(sources)
+}
+
+/// Whether the operand that follows `IN` names a table: a name, or `database.name`, that is
+/// not the start of a call. `IN tuple(1, 2)`, `IN [1, 2]` and `IN 1` are values.
+fn in_operand_is_table_name(sql: &str, lexer: &Scanner) -> Option<bool> {
+    let mut lookahead = lexer.clone();
+    let is_name = |token: &Token| {
+        matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+            && !["NULL", "TRUE", "FALSE"]
+                .iter()
+                .any(|literal| is_keyword(sql, token, literal))
+    };
+    let first = lookahead.next_token().ok()??;
+    if !is_name(&first) {
+        return Some(false);
+    }
+    let mut next = lookahead.next_token().ok()?;
+    if next
+        .as_ref()
+        .is_some_and(|token| is_symbol(sql, token, "."))
+    {
+        let second = lookahead.next_token().ok()??;
+        if !is_name(&second) {
+            return Some(false);
+        }
+        next = lookahead.next_token().ok()?;
+    }
+    Some(!next.is_some_and(|token| is_symbol(sql, &token, "(")))
 }
 
 /// Every identifier in a higher-order function's first argument, unless that
@@ -887,6 +916,40 @@ mod tests {
         HIGHER_ORDER_FUNCTIONS, IN_FAMILY, read_catalog_qualified_sources, read_catalog_sources,
         read_function_calls, read_qualified_sources, read_sources,
     };
+
+    #[test]
+    fn in_reads_a_table_only_for_a_bare_or_qualified_name() {
+        for (sql, expected) in [
+            ("SELECT 1 IN (1, 2)", vec![]),
+            ("SELECT 1 IN tuple(1, 2)", vec![]),
+            ("SELECT 1 NOT IN tuple(1, 2)", vec![]),
+            ("SELECT 1 GLOBAL IN tuple(1)", vec![]),
+            ("SELECT 1 IN [1, 2]", vec![]),
+            ("SELECT 1 IN array(1, 2)", vec![]),
+            ("SELECT 1 IN range(3)", vec![]),
+            ("SELECT 1 IN 1", vec![]),
+            ("SELECT 1 IN NULL", vec![]),
+            ("SELECT id FROM src WHERE id IN tuple(1, 2)", vec!["src"]),
+            ("SELECT 1 IN lookup", vec!["lookup"]),
+            ("SELECT 1 IN default.lookup", vec!["lookup"]),
+            (
+                "SELECT id FROM src WHERE id IN lookup",
+                vec!["src", "lookup"],
+            ),
+        ] {
+            assert_eq!(
+                read_sources(sql, "default", "history"),
+                Some(expected.into_iter().map(str::to_owned).collect()),
+                "{sql}"
+            );
+        }
+        // A table function is a call, which the registry denies wherever it appears.
+        assert!(
+            read_function_calls("SELECT 1 IN merge('db', '^t$')", false)
+                .unwrap()
+                .contains("merge")
+        );
+    }
 
     #[test]
     fn is_distinct_from_compares_values_and_reads_no_table() {
