@@ -11,6 +11,7 @@ use crate::{
         ClickHouseMigrator,
         execution_policy::{OperationShape, parse_known_write_shapes},
         failed,
+        insert_policy::InsertSource,
         object_policy::{ObjectChange, read_view_destination},
         reconciliation::{SelectedFile, local_sql_files, select_pending_files},
         rename_policy::MoveOperation,
@@ -290,6 +291,14 @@ impl HeldMarker<'_> {
                     .map_err(failed)?
             {
                 let ordinal = u32::try_from(shape.ordinal).map_err(failed)?;
+                // A literal row list is data the server reads at execution, not syntax.
+                if !matches!(
+                    &shape.operation,
+                    OperationShape::Insert(insert) if insert.data == InsertSource::Values
+                ) {
+                    self.check_statement_syntax(shape.statement, ordinal)
+                        .await?;
+                }
                 self.check_user_functions(shape.invocable, false, ordinal)
                     .await?;
                 self.check_mutation_pool(shape.mutation_pool_entries, ordinal)

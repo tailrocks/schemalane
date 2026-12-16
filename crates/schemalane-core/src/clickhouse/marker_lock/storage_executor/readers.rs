@@ -16,9 +16,13 @@ use crate::{
             read_catalog_dictionary_source, read_catalog_join_functions, read_dictionary_functions,
             read_dictionary_source, read_join_functions, read_view_destination,
         },
+        response::ResponseError,
         write_policy::{ReadRole, read_role_accepts_engine},
     },
 };
+
+/// The code the server reports for a statement it cannot parse.
+const SYNTAX_ERROR: u32 = 62;
 
 fn unsupported() -> SchemalaneError {
     SchemalaneError::Validation(
@@ -213,53 +217,76 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
-    /// `number_of_free_entries_in_pool_to_execute_mutation` may not exceed the server's
-    /// `background_pool_size * background_merges_mutations_concurrency_ratio` (code 36), a limit
-    /// its configuration sets. `0` needs no limit. A value above `0` is refused when the limit
-    /// cannot be read, since the statement could then fail after the work before it.
+    /// The server accepts the syntax of `sql`. The local grammars are closed for what they
+    /// read, but an expression or the tail of an action is the server's to parse, and a
+    /// statement it cannot parse fails only after the work before it. `EXPLAIN AST` parses
+    /// without running anything or reading a table, and needs no privilege.
+    pub(in crate::clickhouse::marker_lock) async fn check_statement_syntax(
+        &mut self,
+        sql: &str,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
+        let (response, id) = self
+            .bound
+            .prepare_checked(RequestClass::Control, ordinal)
+            .map_err(failed)?
+            .send(&format!("EXPLAIN AST {sql}"))
+            .await
+            .map_err(failed)?;
+        match response.completed().validate(&id) {
+            Ok(()) => Ok(()),
+            Err(ResponseError::QueryException { code: Some(code) })
+                if code.get() == SYNTAX_ERROR =>
+            {
+                Err(SchemalaneError::Validation(format!(
+                    "ClickHouse cannot parse migration statement {ordinal}"
+                )))
+            }
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// `number_of_free_entries_in_pool_to_execute_mutation` may not exceed the task limit of the
+    /// server's merge and mutation executor (code 36). `system.metrics` reports that limit as
+    /// `BackgroundMergesAndMutationsPoolSize`: it is `background_pool_size` times
+    /// `background_merges_mutations_concurrency_ratio` rounded down, and less when the server
+    /// lowers the pool (a container with little memory). `0` needs no limit. A value above `0`
+    /// is refused when the server refuses to report the limit, since the statement could then
+    /// fail after the work before it. A transport failure is an error, not a refusal.
     pub(in crate::clickhouse::marker_lock) async fn check_mutation_pool(
         &mut self,
         entries: Option<u64>,
         ordinal: u32,
     ) -> Result<(), SchemalaneError> {
         #[derive(Deserialize)]
-        struct Setting {
-            name: String,
+        struct Metric {
             value: String,
         }
 
         let Some(entries) = entries.filter(|entries| *entries > 0) else {
             return Ok(());
         };
-        let request = self.bound.prepare_checked(RequestClass::Control, ordinal);
-        let settings = match request {
-            Ok(request) => match request
-                .send(
-                    "SELECT name, toString(value) AS value FROM system.server_settings \
-                     WHERE name IN ('background_pool_size', \
-                     'background_merges_mutations_concurrency_ratio') FORMAT JSON",
-                )
-                .await
-            {
-                Ok((response, id)) => response
-                    .completed()
-                    .read_rows::<Setting>(&id, &[("name", "String"), ("value", "String")])
-                    .ok(),
-                Err(_) => None,
+        let (response, id) = self
+            .bound
+            .prepare_checked(RequestClass::Control, ordinal)
+            .map_err(failed)?
+            .send(
+                "SELECT toString(value) AS value FROM system.metrics \
+                 WHERE metric = 'BackgroundMergesAndMutationsPoolSize' FORMAT JSON",
+            )
+            .await
+            .map_err(failed)?;
+        let limit = match response
+            .completed()
+            .read_rows::<Metric>(&id, &[("value", "String")])
+        {
+            Ok(rows) => match rows.as_slice() {
+                [metric] => metric.value.parse::<u64>().ok(),
+                _ => None,
             },
+            Err(ResponseError::QueryException { .. } | ResponseError::Unexpected { .. }) => None,
             Err(error) => return Err(failed(error)),
         };
-        let read = |name: &str| {
-            let mut values = settings
-                .iter()
-                .flatten()
-                .filter(|setting| setting.name == name);
-            let value = values.next()?.value.parse::<u64>().ok();
-            values.next().is_none().then_some(value).flatten()
-        };
-        let limit = read("background_pool_size")
-            .zip(read("background_merges_mutations_concurrency_ratio"))
-            .and_then(|(size, ratio)| size.checked_mul(ratio));
         if limit.is_some_and(|limit| entries <= limit) {
             Ok(())
         } else {

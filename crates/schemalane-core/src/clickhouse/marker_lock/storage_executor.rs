@@ -65,6 +65,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
     for (file_index, source) in sources.into_iter().enumerate() {
         let shapes = parse_known_write_shapes(source, database, history)?;
         let isolated = shapes.len() == 1;
+        let mut reused = HashSet::new();
         for shape in shapes {
             let ordinal = u32::try_from(shape.ordinal)
                 .map_err(|_| StorageWriteError::Unsupported(shape.ordinal))?;
@@ -147,8 +148,12 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                         Some(ProjectedName::Created { .. })
                     ) || projected.changed.contains(create.table.as_ref());
                     if repeated {
+                        // Live planning projects each file on its own, and the first guarded
+                        // reuse of a table in the file puts it there, so a second one
+                        // repeats a table the file has already declared.
                         if !create.if_not_exists
                             || !projected.guarded_table_matches(&create, file_index)
+                            || !reused.insert(create.table.to_string())
                         {
                             return Err(StorageWriteError::Unsupported(shape.ordinal));
                         }
@@ -165,6 +170,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                     let change = ObjectChange::drop_object(&syntax, database)
                         .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
                     if !static_object_is_planned(&change, database, history, &projected, file_index)
+                        || !static_existing_object_is_inspectable(
+                            &change, database, history, &projected,
+                        )
                     {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
@@ -176,7 +184,8 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                             projected.get(name.as_ref()),
                             Some(ProjectedName::Created { kind, .. })
                                 if matches!(kind, ObjectKind::Dictionary)
-                        ) {
+                        ) || projected.is_dictionary_source(name.as_ref(), database, history)
+                        {
                             return Err(StorageWriteError::Unsupported(shape.ordinal));
                         }
                         projected.drop_table(name);
@@ -590,6 +599,42 @@ fn static_object_reads_are_planned(
         || static_reads_are_planned(&change.sql, database, history, projected, grants)
 }
 
+/// Whether live planning would inspect the existing object a `DROP` names: it validates the
+/// destination of a materialized view and the source of a dictionary whatever the statement
+/// does to the object, so a destination that has gained an index, or a source that is gone,
+/// refuses the `DROP` as it refuses a read.
+fn static_existing_object_is_inspectable(
+    change: &ObjectChange,
+    database: &str,
+    history: &str,
+    projected: &Projection<'_>,
+) -> bool {
+    let name = change.name.as_str();
+    match projected.get(name) {
+        Some(ProjectedName::Created {
+            kind: ObjectKind::MaterializedView,
+            ..
+        }) => projected.wiring.get(name).is_some_and(|wiring| {
+            static_destinations_admit(
+                projected,
+                &wiring.destination,
+                database,
+                history,
+                &mut ReadWalk::default(),
+            )
+        }),
+        Some(ProjectedName::Created {
+            kind: ObjectKind::Dictionary,
+            ..
+        }) => projected
+            .definitions
+            .get(name)
+            .and_then(|definition| read_dictionary_source(definition, database, history))
+            .is_some_and(|source| static_dictionary_source_is_planned(&source.table, projected)),
+        _ => true,
+    }
+}
+
 fn planned_read_sources(
     sql: &str,
     database: &str,
@@ -897,6 +942,24 @@ impl<'sql> Projection<'sql> {
 
     /// Whether a guarded CREATE repeats a table an earlier file created. The live
     /// planner confirms the same layout against the table it observes.
+    /// Whether a dictionary the migrations created reads `table`. The server refuses to drop
+    /// a table a dictionary loads from (code 630).
+    fn is_dictionary_source(&self, table: &str, database: &str, history: &str) -> bool {
+        self.names.iter().any(|(name, projected)| {
+            matches!(
+                projected,
+                ProjectedName::Created {
+                    kind: ObjectKind::Dictionary,
+                    ..
+                }
+            ) && self
+                .definitions
+                .get(name)
+                .and_then(|definition| read_dictionary_source(definition, database, history))
+                .is_some_and(|source| source.table == table)
+        })
+    }
+
     fn guarded_table_matches(&self, create: &PlainCreate<'sql>, file: usize) -> bool {
         let name = create.table.as_ref();
         matches!(
@@ -1408,7 +1471,7 @@ impl HeldMarker<'_> {
                 projected.orders.insert(table.clone(), order);
             }
             if !projected.change_columns(table.as_ref(), &change) {
-                return Err(StorageWriteError::TargetChanged {
+                return Err(StorageWriteError::AlterRefused {
                     ordinal,
                     name: table.into_owned(),
                 });

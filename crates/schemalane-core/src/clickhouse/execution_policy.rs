@@ -13,6 +13,8 @@ use super::{
 
 pub(super) struct StatementShape<'sql> {
     pub(super) ordinal: usize,
+    /// The statement as written, without a `;`.
+    pub(super) statement: &'sql str,
     /// The statement text that can invoke functions. Every migration statement is
     /// checked against the server function registry through this text, whatever its
     /// shape.
@@ -190,6 +192,7 @@ pub(super) fn parse_known_write_shapes<'sql>(
             };
             Ok(StatementShape {
                 ordinal,
+                statement: sql,
                 invocable,
                 operation,
                 mutation_pool_entries,
