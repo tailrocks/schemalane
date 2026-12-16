@@ -66,6 +66,26 @@ pub struct ClickHouseMigrator {
     root_certificates: Vec<CertificateDer<'static>>,
 }
 
+/// What `up` would apply, without writing anything.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClickHouseDryRun {
+    /// The pending files in the order they would run.
+    pub migrations: Vec<ClickHouseDryRunFile>,
+    /// Applied scripts newer than every local file, which a run ignores.
+    pub future: Vec<String>,
+}
+
+/// One pending file of a dry run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClickHouseDryRunFile {
+    /// The script name.
+    pub script: String,
+    /// The file's SQL text.
+    pub sql: String,
+    /// The number of statements the file holds.
+    pub statements: usize,
+}
+
 /// A history snapshot with optional active marker details.
 #[derive(serde::Serialize)]
 pub struct ClickHouseStatus {
@@ -220,12 +240,25 @@ impl ClickHouseMigrator {
             .report)
     }
 
-    /// Preview the pending statement boundaries without writing.
-    pub async fn dry_run(&self, cancel: &CancelToken) -> Result<Vec<Value>, SchemalaneError> {
+    /// Preview the pending statement boundaries without writing, and name the applied
+    /// scripts newer than every local file, as the shared dry run does.
+    pub async fn dry_run(&self, cancel: &CancelToken) -> Result<ClickHouseDryRun, SchemalaneError> {
         let observation = observe_read_only(self.connect(cancel).await?, &self.history, cancel)
             .await
             .map_err(read_error)?;
-        Ok(observation.dry_run(&self.migrations).map_err(read_error)?.into_iter().map(|file|json!({"script":file.script,"sql":file.sql,"statements":file.statements.len()})).collect())
+        let plan = observation.dry_run(&self.migrations).map_err(read_error)?;
+        Ok(ClickHouseDryRun {
+            migrations: plan
+                .files
+                .into_iter()
+                .map(|file| ClickHouseDryRunFile {
+                    script: file.script.to_owned(),
+                    sql: file.sql.to_owned(),
+                    statements: file.statements.len(),
+                })
+                .collect(),
+            future: plan.future,
+        })
     }
 
     /// Remove a reconciled trailing unsuccessful row, preserving all objects.

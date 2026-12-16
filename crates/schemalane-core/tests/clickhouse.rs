@@ -254,12 +254,38 @@ fn clickhouse_cancellation_interrupts_bootstrap() -> Result {
 
 #[test]
 #[ignore = "requires Docker"]
+fn clickhouse_dry_run_reports_applied_scripts_newer_than_the_local_set() -> Result {
+    let fixture = Fixture::new()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let cancel = CancelToken::new();
+    assert_eq!(runtime.block_on(fixture.migrator()?.up(&cancel))?, 3);
+    fs::remove_file(fixture.files.path().join("V2__seed.sql"))?;
+    fs::remove_file(fixture.files.path().join("V3__metadata.sql"))?;
+    let plan = runtime.block_on(fixture.migrator()?.dry_run(&cancel))?;
+    assert_eq!(plan.migrations, Vec::new());
+    assert_eq!(plan.future, ["V2__seed.sql", "V3__metadata.sql"]);
+    let json = serde_json::to_value(&plan)?;
+    assert_eq!(
+        json["future"],
+        serde_json::json!(["V2__seed.sql", "V3__metadata.sql"])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Docker"]
 fn clickhouse_up_is_idempotent() -> Result {
     let fixture = Fixture::new()?;
     let migrator = fixture.migrator()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let cancel = CancelToken::new();
-    assert_eq!(runtime.block_on(migrator.dry_run(&cancel))?.len(), 3);
+    assert_eq!(
+        runtime
+            .block_on(migrator.dry_run(&cancel))?
+            .migrations
+            .len(),
+        3
+    );
     assert_eq!(fixture.sql("SHOW TABLES")?, "");
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 3);
     assert_eq!(runtime.block_on(migrator.up(&cancel))?, 0);

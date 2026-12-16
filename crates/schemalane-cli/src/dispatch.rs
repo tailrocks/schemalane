@@ -215,11 +215,16 @@ async fn execute_clickhouse(
         } if !deferral.defer => {
             if dry_run {
                 let plan = migrator.dry_run(&cancel).await?;
+                crate::commands::warn_about_future_scripts(&plan.future);
                 match format {
                     StatusFormat::Json => println!("{}", serde_json::json!(plan)),
                     StatusFormat::Table => {
-                        for file in plan {
-                            println!("{} ({} statements)", file["script"], file["statements"]);
+                        for file in &plan.migrations {
+                            println!(
+                                "{} ({} statements)",
+                                sanitize_terminal(&file.script),
+                                file.statements
+                            );
                         }
                     }
                 }

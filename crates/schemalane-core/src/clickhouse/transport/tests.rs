@@ -6912,7 +6912,7 @@ fn assert_read_only_storage(
             assert!(status.marker_run.is_none());
             observation.validate(migrations).unwrap();
             let plan = observation.dry_run(migrations).unwrap();
-            let [file] = plan.as_slice() else {
+            let [file] = plan.files.as_slice() else {
                 panic!("expected one pending file")
             };
             assert_eq!(file.script, "V1__ready.sql");
@@ -7026,9 +7026,9 @@ fn assert_dry_run_insert_boundaries(
         Some(crate::checksum::calculate_checksum(&file.script, sql.as_bytes()).unwrap());
     let files = [file];
     let plan = observation.dry_run(&files).unwrap();
-    assert_eq!(plan[0].statements.len(), 1);
+    assert_eq!(plan.files[0].statements.len(), 1);
     assert_eq!(
-        &plan[0].sql[plan[0].statements[0].statement.range.clone()],
+        &plan.files[0].sql[plan.files[0].statements[0].statement.range.clone()],
         sql
     );
 }

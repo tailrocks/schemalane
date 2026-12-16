@@ -17,7 +17,7 @@ use super::{
 use crate::{
     CancelToken, SchemalaneError,
     discovery::DiscoveredMigration,
-    report::{MigrationState, StatusReport, build_status_report},
+    report::{MigrationState, StatusReport, build_status_report, future_scripts},
 };
 
 pub(super) struct ReadOnlyStatus {
@@ -36,6 +36,12 @@ pub(super) struct DryRunFile<'sql> {
     pub(super) script: &'sql str,
     pub(super) sql: &'sql str,
     pub(super) statements: Vec<ClassifiedStatement>,
+}
+
+/// The files a run would apply, and the applied scripts newer than every local file.
+pub(super) struct DryRunPlan<'sql> {
+    pub(super) files: Vec<DryRunFile<'sql>>,
+    pub(super) future: Vec<String>,
 }
 
 /// Catalog observations for status and validation. This conveys no write capability.
@@ -205,8 +211,11 @@ impl ReadOnlyObservation {
     pub(super) fn dry_run<'sql>(
         &self,
         migrations: &'sql [DiscoveredMigration],
-    ) -> Result<Vec<DryRunFile<'sql>>, ReadOnlyError> {
-        self.pending_files(migrations)?
+    ) -> Result<DryRunPlan<'sql>, ReadOnlyError> {
+        let pending = self.pending_files(migrations)?;
+        let history: Vec<_> = self.rows().iter().map(shared_history_row).collect();
+        let future = future_scripts(migrations, &history);
+        let files = pending
             .into_iter()
             .map(|file| {
                 let script = file.migration.script.as_str();
@@ -237,7 +246,8 @@ impl ReadOnlyObservation {
                     statements,
                 })
             })
-            .collect()
+            .collect::<Result<_, ReadOnlyError>>()?;
+        Ok(DryRunPlan { files, future })
     }
 
     fn pending_files<'sql>(

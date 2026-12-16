@@ -44,8 +44,10 @@ mod rust_migration;
 mod sql_analysis;
 mod terminal;
 
+pub use clickhouse::{
+    ClickHouseDryRun, ClickHouseDryRunFile, ClickHouseMigrator, ClickHouseStatus,
+};
 pub use clickhouse::{ClickHouseEndpoint, ClickHouseTarget, ClickHouseTargetError};
-pub use clickhouse::{ClickHouseMigrator, ClickHouseStatus};
 pub use config::SchemalaneConfig;
 pub use control::{BackendInfo, CancelToken, HookError, MigrationHooks, NoopMigrationHooks};
 pub use deferred::{

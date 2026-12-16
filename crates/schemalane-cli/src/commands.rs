@@ -210,22 +210,28 @@ fn print_json(encoded: serde_json::Result<String>) -> Result<(), SchemalaneError
     Ok(())
 }
 
+/// Name the applied scripts newer than every local migration, which a run ignores.
+pub(crate) fn warn_about_future_scripts(future: &[String]) {
+    if future.is_empty() {
+        return;
+    }
+    eprintln!(
+        "{}",
+        "Warning: applied migrations newer than the local set were ignored."
+            .if_supports_color(Stream::Stderr, |text| text.bright_yellow())
+    );
+    for script in future {
+        eprintln!("  - {}", sanitize_terminal(script));
+    }
+}
+
 async fn run_dry_run_command(
     migrator: &SchemalaneMigrator,
     pool: &Pool,
     format: StatusFormat,
 ) -> Result<(), SchemalaneError> {
     let plan = migrator.plan_up(pool).await?;
-    if !plan.future.is_empty() {
-        eprintln!(
-            "{}",
-            "Warning: applied migrations newer than the local set were ignored."
-                .if_supports_color(Stream::Stderr, |text| text.bright_yellow())
-        );
-        for script in &plan.future {
-            eprintln!("  - {}", sanitize_terminal(script));
-        }
-    }
+    warn_about_future_scripts(&plan.future);
     match format {
         StatusFormat::Json => print_json(serde_json::to_string_pretty(&plan))?,
         StatusFormat::Table => {
