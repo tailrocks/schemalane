@@ -9,6 +9,7 @@ mod execution_policy;
 mod history_contents;
 mod history_definition;
 mod insert_policy;
+mod key_type;
 mod literal_insert_layout;
 mod marker_catalog;
 mod marker_lock;

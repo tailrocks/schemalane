@@ -27,6 +27,7 @@ use crate::clickhouse::{
     insert_policy::{
         InsertPrefixError, InsertSource, LiteralInsert, LiteralTypeError, read_sources,
     },
+    key_type::key_type_change_is_safe,
     literal_insert_layout::PlainStorageOrder,
     marker_catalog::backquoted,
     object_policy::{
@@ -76,6 +77,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                 (database, history),
                 isolated,
                 file_index,
+                &mut grants,
             ) {
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
@@ -210,7 +212,7 @@ fn static_alter_is_planned(
             return Err(StorageWriteError::Unsupported(statement));
         }
     }
-    let target_changed = |name: Cow<'_, str>| StorageWriteError::TargetChanged {
+    let refused = |name: Cow<'_, str>| StorageWriteError::AlterRefused {
         ordinal,
         name: name.into_owned(),
     };
@@ -221,12 +223,12 @@ fn static_alter_is_planned(
             .or_default()
             .apply(change)
     {
-        return Err(target_changed(alter.table));
+        return Err(refused(alter.table));
     }
     if let Some(change) = &alter.column_change
         && !projected.change_columns(alter.table.as_ref(), change)
     {
-        return Err(target_changed(alter.table));
+        return Err(refused(alter.table));
     }
     Ok(())
 }
@@ -306,18 +308,26 @@ fn static_targets_are_planned(
     (database, history): (&str, &str),
     isolated: bool,
     file_index: usize,
+    grants: &mut BTreeSet<ReadGrant>,
 ) -> bool {
     match operation {
         OperationShape::Insert(insert) => {
-            static_write_is_admitted(projected, &insert.table, StoragePrivilege::Insert, false)
-                && (!projected.feeds_view(&insert.table)
-                    || static_destinations_admit(
-                        projected,
-                        &insert.table,
-                        database,
-                        history,
-                        &mut ReadWalk::default(),
-                    ))
+            if !static_write_is_admitted(projected, &insert.table, StoragePrivilege::Insert, false)
+            {
+                return false;
+            }
+            // The views the insert fires read tables of their own, which need their grants.
+            let mut walk = ReadWalk::default();
+            let admitted = !projected.feeds_view(&insert.table)
+                || static_destinations_admit(
+                    projected,
+                    &insert.table,
+                    database,
+                    history,
+                    &mut walk,
+                );
+            grants.extend(walk.grants);
+            admitted
         }
         OperationShape::Alter(alter) => {
             static_write_is_admitted(projected, &alter.table, StoragePrivilege::Alter, false)
@@ -823,6 +833,11 @@ impl<'sql> Projection<'sql> {
             self.columns.insert(name.clone(), layout.columns.clone());
             self.orders.insert(name.clone(), layout.order.clone());
             self.keys.insert(name.clone(), layout.key_columns.clone());
+            let mut structures = TableStructures::default();
+            for (column, reads) in &layout.column_ttls {
+                structures.set_column_ttl(column, Some(reads));
+            }
+            self.structures.insert(name.clone(), structures);
         }
         if let Some(destination) = &change.destination {
             self.wiring.insert(
@@ -963,36 +978,61 @@ impl<'sql> Projection<'sql> {
         }
     }
 
+    /// Apply a column change to the projection, and report whether the server accepts it. It
+    /// refuses to rename or drop a key column, to give one a `TTL`, or to change its type
+    /// except to one that stores the same bytes. It also refuses to drop a column that an
+    /// index, a projection or a `TTL` reads, and to rename one a projection reads.
     fn change_columns(&mut self, table: &str, change: &ColumnChange) -> bool {
         self.changed.insert(table.to_owned());
-        // The server refuses to rename or drop a key column, and to give one a TTL.
-        let key_column = match change {
-            ColumnChange::Rename { from: name, .. }
-            | ColumnChange::Drop { name }
-            | ColumnChange::Modify {
-                name, ttl: true, ..
-            } => Some(name),
-            _ => None,
+        let is_key = |name: &str| {
+            self.keys
+                .get(table)
+                .is_some_and(|keys| keys.iter().any(|key| key == name))
         };
-        if key_column
-            .is_some_and(|name| self.keys.get(table).is_some_and(|keys| keys.contains(name)))
+        let type_is_kept = |name: &str, new: &str| {
+            self.columns
+                .get(table)
+                .and_then(|columns| columns.iter().find(|column| column.name() == name))
+                .is_none_or(|old| key_type_change_is_safe(old.type_name(), new))
+        };
+        let refused = match change {
+            ColumnChange::Rename { from: name, .. } | ColumnChange::Drop { name } => is_key(name),
+            ColumnChange::Modify {
+                name,
+                type_name,
+                ttl,
+            } => is_key(name) && (ttl.is_some() || !type_is_kept(name, type_name)),
+            ColumnChange::Add { .. } => false,
+        };
+        if refused
+            || !self
+                .columns
+                .get_mut(table)
+                .is_none_or(|columns| apply_checked_column_change(change, columns))
         {
             return false;
         }
-        if !self
-            .columns
-            .get_mut(table)
-            .is_none_or(|columns| apply_checked_column_change(change, columns))
-        {
-            return false;
-        }
+        let structures = self
+            .structures
+            .entry(Cow::Owned(table.to_owned()))
+            .or_default();
+        let accepted = match change {
+            ColumnChange::Drop { name } => structures.drop_column(name),
+            ColumnChange::Rename { from, to } => structures.rename_column(from, to),
+            ColumnChange::Add { name, ttl, .. } | ColumnChange::Modify { name, ttl, .. } => {
+                if ttl.is_some() {
+                    structures.set_column_ttl(name, ttl.as_deref());
+                }
+                true
+            }
+        };
         if let ColumnChange::Rename { from, to } = change
             && let Some(order) = self.orders.get_mut(table)
             && matches!(order, PlainStorageOrder::Column(key) if key == from)
         {
             *order = PlainStorageOrder::Column(to.clone());
         }
-        true
+        accepted
     }
 
     fn drop_table(&mut self, name: Cow<'sql, str>) {
@@ -1199,6 +1239,8 @@ impl HeldMarker<'_> {
                 return Err(StorageWriteError::Unsupported(shape.ordinal));
             }
             self.check_user_functions(shape.invocable, false, ordinal)
+                .await?;
+            self.check_mutation_pool(shape.mutation_pool_entries, ordinal)
                 .await?;
             let statement = match shape.operation {
                 OperationShape::Object(change) if isolated => {
@@ -2377,6 +2419,10 @@ pub(in crate::clickhouse) enum StorageWriteError {
     },
     #[error("ClickHouse statement {ordinal} found an unexpected target {name:?}")]
     TargetChanged { ordinal: u32, name: String },
+    #[error(
+        "ClickHouse ALTER statement {ordinal} changes table {name:?} in a way the server refuses"
+    )]
+    AlterRefused { ordinal: u32, name: String },
     #[error("could not prepare durable ClickHouse history before a migration write")]
     Durability(#[source] HistoryDurabilityError),
     #[error("could not record pending ClickHouse history before a migration write")]
@@ -2642,10 +2688,15 @@ mod static_execution_tests {
                 "MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 0",
                 true,
             ),
+            // The server's limit for this one comes from its configuration, so the planner
+            // judges it where it can read the configuration.
             (
                 "MODIFY SETTING number_of_free_entries_in_pool_to_execute_mutation = 5",
-                false,
+                true,
             ),
+            ("MODIFY SETTING FSYNC_AFTER_INSERT = 1", false),
+            ("MODIFY SETTING Index_Granularity = 1", false),
+            ("RESET SETTING FSYNC_AFTER_INSERT", false),
             ("MODIFY SETTING max_parts_in_total = 5", false),
             ("RESET SETTING fsync_after_insert", true),
             ("RESET SETTING index_granularity", false),
@@ -2655,6 +2706,200 @@ mod static_execution_tests {
             let result = ensure_static_files([table, alter.as_str()], "e", "h");
             assert_eq!(result.is_ok(), accepted, "{alter}: {result:?}");
         }
+    }
+
+    #[test]
+    fn key_columns_change_type_only_as_the_server_allows() {
+        let create = |columns: &str, keys: &str| {
+            format!("CREATE TABLE t ({columns}) ENGINE = MergeTree {keys}")
+        };
+        for (columns, keys, alter, accepted) in [
+            (
+                "a UInt8, b UInt8",
+                "ORDER BY a",
+                "MODIFY COLUMN a UInt16",
+                false,
+            ),
+            (
+                "a UInt8, b UInt8",
+                "ORDER BY a",
+                "MODIFY COLUMN a UInt8",
+                true,
+            ),
+            (
+                "a UInt8, b UInt8",
+                "ORDER BY a",
+                "MODIFY COLUMN a UInt8 COMMENT 'x'",
+                true,
+            ),
+            (
+                "a UInt8, b UInt8",
+                "ORDER BY a",
+                "MODIFY COLUMN b UInt16",
+                true,
+            ),
+            (
+                "a UInt8, b UInt8",
+                "ORDER BY a PARTITION BY b",
+                "MODIFY COLUMN b UInt16",
+                false,
+            ),
+            (
+                "a UInt8, b UInt8",
+                "ORDER BY (a, b)",
+                "MODIFY COLUMN b UInt16",
+                false,
+            ),
+            (
+                "a UInt32",
+                "ORDER BY a SAMPLE BY a",
+                "MODIFY COLUMN a UInt64",
+                false,
+            ),
+            (
+                "a Enum8('x' = 1)",
+                "ORDER BY a",
+                "MODIFY COLUMN a Int8",
+                true,
+            ),
+            (
+                "a Enum8('x' = 1)",
+                "ORDER BY a",
+                "MODIFY COLUMN a UInt8",
+                false,
+            ),
+            ("a Int8", "ORDER BY a", "MODIFY COLUMN a Int16", false),
+            (
+                "a LowCardinality(String)",
+                "ORDER BY a",
+                "MODIFY COLUMN a String",
+                true,
+            ),
+            (
+                "a DateTime('UTC')",
+                "ORDER BY a",
+                "MODIFY COLUMN a DateTime",
+                true,
+            ),
+            ("a Bool", "ORDER BY a", "MODIFY COLUMN a UInt8", true),
+            ("a UInt8", "ORDER BY a", "MODIFY COLUMN a Bool", true),
+            (
+                "a Int32",
+                "ORDER BY a",
+                "MODIFY COLUMN a Nullable(Int32)",
+                false,
+            ),
+            ("a Int32", "ORDER BY tuple()", "MODIFY COLUMN a Int64", true),
+        ] {
+            let create = create(columns, keys);
+            let alter = format!("ALTER TABLE t {alter}");
+            let result = ensure_static_files([create.as_str(), alter.as_str()], "e", "h");
+            assert_eq!(result.is_ok(), accepted, "{create}; {alter}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn columns_that_a_structure_reads_cannot_be_dropped_or_renamed() {
+        let table = "CREATE TABLE t (a UInt8, b UInt8, d DateTime, v UInt8 TTL d + INTERVAL 1 DAY) \
+                     ENGINE = MergeTree ORDER BY a";
+        let index = "ALTER TABLE t ADD INDEX i b TYPE minmax GRANULARITY 1";
+        let projection = "ALTER TABLE t ADD PROJECTION p (SELECT b ORDER BY b)";
+        let ttl = "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY";
+        for (steps, accepted) in [
+            (vec!["ALTER TABLE t DROP COLUMN b"], true),
+            (vec![index, "ALTER TABLE t DROP COLUMN b"], false),
+            (
+                vec![
+                    index,
+                    "ALTER TABLE t DROP INDEX i",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                true,
+            ),
+            (vec![index, "ALTER TABLE t RENAME COLUMN b TO c"], true),
+            (
+                vec![
+                    index,
+                    "ALTER TABLE t RENAME COLUMN b TO c",
+                    "ALTER TABLE t DROP COLUMN c",
+                ],
+                false,
+            ),
+            (
+                vec![
+                    index,
+                    "ALTER TABLE t RENAME COLUMN b TO c",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                false,
+            ),
+            (vec![projection, "ALTER TABLE t DROP COLUMN b"], false),
+            (
+                vec![projection, "ALTER TABLE t RENAME COLUMN b TO c"],
+                false,
+            ),
+            (
+                vec![
+                    projection,
+                    "ALTER TABLE t DROP PROJECTION p",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                true,
+            ),
+            (vec!["ALTER TABLE t DROP COLUMN d"], false),
+            (
+                vec!["ALTER TABLE t DROP COLUMN v", "ALTER TABLE t DROP COLUMN d"],
+                true,
+            ),
+            (vec!["ALTER TABLE t RENAME COLUMN d TO e"], true),
+            (
+                vec![
+                    "ALTER TABLE t RENAME COLUMN d TO e",
+                    "ALTER TABLE t DROP COLUMN e",
+                ],
+                false,
+            ),
+            (
+                vec![
+                    ttl,
+                    "ALTER TABLE t REMOVE TTL",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "ALTER TABLE t ADD COLUMN w UInt8 TTL b + INTERVAL 1 DAY",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                false,
+            ),
+            (
+                vec![
+                    "ALTER TABLE t ADD COLUMN w UInt8 TTL b + INTERVAL 1 DAY",
+                    "ALTER TABLE t MODIFY COLUMN w UInt8",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                false,
+            ),
+            (
+                vec![
+                    "ALTER TABLE t ADD COLUMN w UInt8 TTL b + INTERVAL 1 DAY",
+                    "ALTER TABLE t MODIFY COLUMN w UInt8 TTL d + INTERVAL 1 DAY",
+                    "ALTER TABLE t DROP COLUMN b",
+                ],
+                true,
+            ),
+        ] {
+            let files: Vec<&str> = std::iter::once(table)
+                .chain(steps.iter().copied())
+                .collect();
+            let result = ensure_static_files(files, "e", "h");
+            assert_eq!(result.is_ok(), accepted, "{steps:?}: {result:?}");
+        }
+        let with_ttl = "CREATE TABLE t (a UInt8, d DateTime) ENGINE = MergeTree ORDER BY a";
+        let result = ensure_static_files([with_ttl, ttl, "ALTER TABLE t DROP COLUMN d"], "e", "h");
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]

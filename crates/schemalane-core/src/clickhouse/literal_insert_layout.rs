@@ -5,7 +5,7 @@ use super::{
     bootstrap::ProtocolUuid,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     scanner::TokenKind::{Number, QuotedIdentifier, StringLiteral, Symbol, Word},
-    storage_settings::is_storage_setting,
+    storage_settings::{SettingsClause, setting_is_admitted},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -375,7 +375,8 @@ fn check_storage_settings(mut tokens: &[Lexeme<'_>]) -> Option<()> {
         let [(Word, name), (Symbol, "="), (Number, value), rest @ ..] = tokens else {
             return None;
         };
-        if !is_storage_setting(name) || !seen.insert(*name) || value.parse::<u64>().ok().is_none() {
+        let value = value.parse::<u64>().ok()?;
+        if !setting_is_admitted(name, Some(value), SettingsClause::Create) || !seen.insert(*name) {
             return None;
         }
         if rest.is_empty() {

@@ -7,6 +7,7 @@
 //! then judges it with the verifier's own grammar.
 
 use super::{
+    alter_policy::column_ttl_reads,
     column_type::canonical_type,
     history_definition::{Lexeme, LiveHistoryColumn, identifier_is, lexemes},
     literal_insert_layout::{PlainStorageOrder, verify_declaration},
@@ -25,6 +26,9 @@ pub(super) struct DeclaredLayout {
     /// The columns of every key clause. The server refuses to rename or drop one, and to
     /// give one a `TTL`.
     pub(super) key_columns: Vec<String>,
+    /// The column each column `TTL` reads, by the column that carries it. The server refuses
+    /// to drop a column that a `TTL` reads.
+    pub(super) column_ttls: Vec<(String, String)>,
 }
 
 /// One token of a declaration being rewritten. A quoted identifier is already back-quoted
@@ -65,16 +69,22 @@ impl Tok {
 pub(super) fn declared_layout(declaration: &str, engine: &str) -> Option<DeclaredLayout> {
     let (mut tokens, columns_end, named_engine) = read_tokens(declaration)?;
     let storage = tokens.split_off(columns_end + 1);
-    let (mut canonical, columns, ttl_columns) = canonical_columns(&tokens)?;
+    let CanonicalColumns {
+        mut tokens,
+        columns,
+        ttl_columns,
+        column_ttls,
+    } = canonical_columns(&tokens)?;
     let (storage, keys) = canonical_storage(storage, named_engine, engine)?;
-    canonical.extend(storage);
-    let lexemes: Vec<Lexeme<'_>> = canonical.iter().map(Tok::lexeme).collect();
+    tokens.extend(storage);
+    let lexemes: Vec<Lexeme<'_>> = tokens.iter().map(Tok::lexeme).collect();
     let order = verify_declaration(lexemes.get(1..)?, engine, &columns)?;
     let key_columns = keys.checked_columns(&columns, &ttl_columns)?;
     Some(DeclaredLayout {
         columns,
         order,
         key_columns,
+        column_ttls,
     })
 }
 
@@ -122,12 +132,20 @@ fn read_tokens(declaration: &str) -> Option<(Vec<Tok>, usize, bool)> {
 }
 
 /// `( columns )` with every column type written as the server persists it, the columns
-/// themselves, and the names of those with a `TTL`.
-fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>, Vec<String>)> {
+/// themselves, the names of those with a `TTL`, and the column each such `TTL` reads.
+struct CanonicalColumns {
+    tokens: Vec<Tok>,
+    columns: Vec<LiveHistoryColumn>,
+    ttl_columns: Vec<String>,
+    column_ttls: Vec<(String, String)>,
+}
+
+fn canonical_columns(tokens: &[Tok]) -> Option<CanonicalColumns> {
     let inner = tokens.get(1..tokens.len().checked_sub(1)?)?;
     let mut canonical = vec![Tok::new(Symbol, "(")];
     let mut columns = Vec::new();
     let mut ttl_columns = Vec::new();
+    let mut column_ttls = Vec::new();
     let mut level = 0usize;
     let mut start = 0;
     let mut definitions = Vec::new();
@@ -171,6 +189,10 @@ fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>
         let column_name = name.name.clone().unwrap_or_else(|| name.text.clone());
         if clauses.iter().any(|token| token.is_word("TTL")) {
             ttl_columns.push(column_name.clone());
+            let clauses: Vec<Lexeme<'_>> = clauses.iter().map(Tok::lexeme).collect();
+            if let Some(reads) = column_ttl_reads(&clauses) {
+                column_ttls.push((column_name.clone(), reads));
+            }
         }
         columns.push(LiveHistoryColumn::new(
             column_name,
@@ -184,7 +206,12 @@ fn canonical_columns(tokens: &[Tok]) -> Option<(Vec<Tok>, Vec<LiveHistoryColumn>
         canonical.extend(clauses.iter().cloned());
     }
     canonical.push(Tok::new(Symbol, ")"));
-    Some((canonical, columns, ttl_columns))
+    Some(CanonicalColumns {
+        tokens: canonical,
+        columns,
+        ttl_columns,
+        column_ttls,
+    })
 }
 
 /// A key clause the server accepts in any order, and the place it prints it.
@@ -219,6 +246,7 @@ fn canonical_storage(
     if !engine.ends_with("MergeTree") {
         return Some((storage, KeyColumns::default()));
     }
+    let storage = empty_keys_as_tuple(&storage);
     let mut head = 3;
     if storage.get(head).is_some_and(|token| token.is_symbol("("))
         && storage
@@ -237,17 +265,20 @@ fn canonical_storage(
         .iter()
         .any(|(clause, _)| *clause == KeyClause::Order)
     {
+        // The sorting key is the primary key as written, and `tuple()` without one.
         let order = match clauses
             .iter()
             .find(|(clause, _)| *clause == KeyClause::Primary)
         {
-            Some((_, primary)) => primary.get(2)?.clone(),
-            None => Tok::new(Word, "tuple"),
+            Some((_, primary)) => primary.get(2..)?.to_vec(),
+            None => vec![
+                Tok::new(Word, "tuple"),
+                Tok::new(Symbol, "("),
+                Tok::new(Symbol, ")"),
+            ],
         };
-        let mut tokens = vec![Tok::new(Word, "ORDER"), Tok::new(Word, "BY"), order];
-        if tokens[2].text == "tuple" {
-            tokens.extend([Tok::new(Symbol, "("), Tok::new(Symbol, ")")]);
-        }
+        let mut tokens = vec![Tok::new(Word, "ORDER"), Tok::new(Word, "BY")];
+        tokens.extend(order);
         clauses.push((KeyClause::Order, tokens));
     }
     clauses.sort_by_key(|(clause, _)| *clause);
@@ -270,6 +301,40 @@ fn canonical_storage(
     canonical.extend(clauses.into_iter().flat_map(|(_, tokens)| tokens));
     canonical.extend(storage[end..].iter().cloned());
     Some((canonical, keys))
+}
+
+/// `PRIMARY KEY ()` and `PRIMARY KEY (tuple())` mean `PRIMARY KEY tuple()`, and so do the same
+/// forms of `ORDER BY`: the server prints all of them as `tuple()`.
+fn empty_keys_as_tuple(storage: &[Tok]) -> Vec<Tok> {
+    let mut rewritten = Vec::with_capacity(storage.len());
+    let mut index = 0;
+    while index < storage.len() {
+        let key = index >= 2
+            && (storage[index - 2].is_word("PRIMARY") && storage[index - 1].is_word("KEY")
+                || storage[index - 2].is_word("ORDER") && storage[index - 1].is_word("BY"));
+        let window: Vec<&Tok> = storage[index..].iter().take(6).collect();
+        let empty = |tokens: &[&Tok], shape: &[&str]| {
+            tokens.len() >= shape.len()
+                && shape.iter().zip(tokens).all(|(text, token)| {
+                    token.kind != TokenKind::QuotedIdentifier && token.text == *text
+                })
+        };
+        if key && empty(&window, &["(", ")"]) {
+            rewritten.extend([
+                Tok::new(Word, "tuple"),
+                Tok::new(Symbol, "("),
+                Tok::new(Symbol, ")"),
+            ]);
+            index += 2;
+        } else if key && empty(&window, &["(", "tuple", "(", ")", ")"]) {
+            rewritten.extend(storage[index + 1..index + 4].iter().cloned());
+            index += 5;
+        } else {
+            rewritten.push(storage[index].clone());
+            index += 1;
+        }
+    }
+    rewritten
 }
 
 /// The columns the key clauses of a `MergeTree` declaration name.
@@ -558,6 +623,26 @@ mod tests {
                 false,
             ),
             ("(a UInt8) ORDER BY a PRIMARY KEY tuple", false),
+            // The server reads `()` and `(tuple())` as `tuple()`, in either key clause.
+            ("(a UInt8) ORDER BY a PRIMARY KEY ()", true),
+            ("(a UInt8) ORDER BY a PRIMARY KEY (tuple())", true),
+            ("(a UInt8) PRIMARY KEY ()", true),
+            ("(a UInt8) PRIMARY KEY (tuple())", true),
+            ("(a UInt8) ORDER BY ()", true),
+            ("(a UInt8) ORDER BY (tuple())", true),
+            ("(a UInt8) ORDER BY () PRIMARY KEY ()", true),
+            ("(a UInt8, b UInt8) ORDER BY () PARTITION BY b", true),
+            ("(a UInt8) ORDER BY a PRIMARY KEY () SAMPLE BY a", false),
+            ("(a UInt8) ORDER BY a PRIMARY KEY (a)", false),
+            ("(a UInt8) ORDER BY a PRIMARY KEY (tuple(a))", false),
+            // A column may be named `tuple`, and the sorting key copies the primary key as
+            // the column and not as an empty tuple.
+            ("(tuple UInt64) PRIMARY KEY tuple", true),
+            ("(tuple UInt64) ORDER BY tuple", true),
+            ("(tuple UInt64) ORDER BY tuple PRIMARY KEY tuple", true),
+            ("(`tuple` UInt64) PRIMARY KEY `tuple`", true),
+            ("(tuple UInt64) ORDER BY tuple() PARTITION BY tuple", true),
+            ("(tuple UInt64) PRIMARY KEY tuple() SAMPLE BY tuple", false),
             ("(a Tuple(Variant(UInt8, String))) ORDER BY a", false),
             ("(a Float64) ORDER BY a", true),
             ("(a Float64) ORDER BY tuple() PARTITION BY a", false),
@@ -603,6 +688,23 @@ mod tests {
         );
         assert!(matches!(layout.order, PlainStorageOrder::Column(column) if column == "a"));
         assert_eq!(layout.key_columns, ["a"]);
+    }
+
+    #[test]
+    fn the_layout_records_the_column_each_column_ttl_reads() {
+        let layout = declared_layout(
+            "(a UInt8, d DateTime, e DateTime, `v` UInt8 TTL d + INTERVAL 1 DAY, \
+             w UInt8 TTL toDateTime(`e`) + toIntervalDay(2) COMMENT 'x') ORDER BY a",
+            "MergeTree",
+        )
+        .unwrap();
+        assert_eq!(
+            layout.column_ttls,
+            [
+                ("v".to_owned(), "d".to_owned()),
+                ("w".to_owned(), "e".to_owned())
+            ]
+        );
     }
 
     #[test]

@@ -18,6 +18,9 @@ pub(super) struct StatementShape<'sql> {
     /// shape.
     pub(super) invocable: &'sql str,
     pub(super) operation: OperationShape<'sql>,
+    /// The value the statement gives `number_of_free_entries_in_pool_to_execute_mutation`,
+    /// which the server accepts only up to a limit its configuration sets.
+    pub(super) mutation_pool_entries: Option<u64>,
 }
 
 pub(super) enum OperationShape<'sql> {
@@ -180,10 +183,16 @@ pub(super) fn parse_known_write_shapes<'sql>(
                 OperationShape::Insert(insert) => insert.data.invocable(sql),
                 _ => sql,
             };
+            let mutation_pool_entries = match &operation {
+                OperationShape::Object(change) => change.mutation_pool_entries,
+                OperationShape::Alter(alter) => alter.mutation_pool_entries,
+                _ => None,
+            };
             Ok(StatementShape {
                 ordinal,
                 invocable,
                 operation,
+                mutation_pool_entries,
             })
         })
         .collect()
@@ -211,6 +220,26 @@ mod tests {
         assert!(
             matches!(&rename.operation, OperationShape::Move(moves) if moves[0].destination == "main")
         );
+    }
+
+    #[test]
+    fn a_statement_exposes_the_mutation_pool_value_it_sets() {
+        let pool = "number_of_free_entries_in_pool_to_execute_mutation";
+        let script = format!(
+            "CREATE TABLE a (id UInt64) ORDER BY id SETTINGS {pool} = 3;\n\
+             ALTER TABLE a MODIFY SETTING {pool} = 9;\n\
+             ALTER TABLE a MODIFY SETTING fsync_after_insert = 1;\n\
+             ALTER TABLE a RESET SETTING {pool};\n\
+             INSERT INTO a VALUES (1)"
+        );
+        let values: Vec<_> = script
+            .split(";\n")
+            .map(|statement| {
+                let parsed = parse_known_write_shapes(statement, "events", "history").unwrap();
+                parsed[0].mutation_pool_entries
+            })
+            .collect();
+        assert_eq!(values, [Some(3), Some(9), None, None, None]);
     }
 
     #[test]

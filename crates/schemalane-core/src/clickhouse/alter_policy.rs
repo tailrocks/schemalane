@@ -1,4 +1,7 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use super::scanner::TokenKind::{Number, QuotedIdentifier, Symbol, Word};
 use super::{
@@ -98,28 +101,50 @@ pub(super) struct LocalAlter<'sql> {
     pub(super) reads_sources: bool,
     pub(super) column_change: Option<ColumnChange>,
     pub(super) structure: Option<StructureChange>,
+    /// The value a `MODIFY SETTING` gives `number_of_free_entries_in_pool_to_execute_mutation`,
+    /// which the server accepts only up to a limit its configuration sets.
+    pub(super) mutation_pool_entries: Option<u64>,
 }
 
 /// A change to the secondary structures a table carries beyond its columns and key: data
 /// skipping indexes, projections and a table TTL. A materialized view cannot write into a
 /// table that has any of them, so the projection of a migration set follows them by name.
-/// `guarded` is `IF NOT EXISTS` on an add and `IF EXISTS` on a drop.
+/// `guarded` is `IF NOT EXISTS` on an add and `IF EXISTS` on a drop. Each structure also
+/// names the columns it reads, which the server refuses to drop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum StructureChange {
-    AddIndex { name: String, guarded: bool },
-    DropIndex { name: String, guarded: bool },
-    AddProjection { name: String, guarded: bool },
-    DropProjection { name: String, guarded: bool },
-    SetTtl,
+    AddIndex {
+        name: String,
+        guarded: bool,
+        column: String,
+    },
+    DropIndex {
+        name: String,
+        guarded: bool,
+    },
+    AddProjection {
+        name: String,
+        guarded: bool,
+        columns: BTreeSet<String>,
+    },
+    DropProjection {
+        name: String,
+        guarded: bool,
+    },
+    SetTtl {
+        column: String,
+    },
     RemoveTtl,
 }
 
-/// The secondary structures a table carries.
+/// The secondary structures a table carries, and the columns each one reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TableStructures {
-    indexes: std::collections::BTreeSet<String>,
-    projections: std::collections::BTreeSet<String>,
-    ttl: bool,
+    indexes: BTreeMap<String, String>,
+    projections: BTreeMap<String, BTreeSet<String>>,
+    ttl: Option<String>,
+    /// The column each column `TTL` reads, by the column that carries it.
+    column_ttls: BTreeMap<String, String>,
 }
 
 impl TableStructures {
@@ -127,36 +152,88 @@ impl TableStructures {
     /// structure the table has, or to drop or remove one it lacks, unless the statement is
     /// guarded.
     pub(super) fn apply(&mut self, change: &StructureChange) -> bool {
-        let named = |set: &mut std::collections::BTreeSet<String>, name: &String, add: bool| {
-            if add {
-                set.insert(name.clone())
-            } else {
-                set.remove(name)
-            }
-        };
         match change {
-            StructureChange::AddIndex { name, guarded } => {
-                named(&mut self.indexes, name, true) || *guarded
-            }
-            StructureChange::DropIndex { name, guarded } => {
-                named(&mut self.indexes, name, false) || *guarded
-            }
-            StructureChange::AddProjection { name, guarded } => {
-                named(&mut self.projections, name, true) || *guarded
-            }
-            StructureChange::DropProjection { name, guarded } => {
-                named(&mut self.projections, name, false) || *guarded
-            }
-            StructureChange::SetTtl => {
-                self.ttl = true;
+            StructureChange::AddIndex {
+                name,
+                guarded,
+                column,
+            } => {
+                if self.indexes.contains_key(name) {
+                    return *guarded;
+                }
+                self.indexes.insert(name.clone(), column.clone());
                 true
             }
-            StructureChange::RemoveTtl => std::mem::take(&mut self.ttl),
+            StructureChange::DropIndex { name, guarded } => {
+                self.indexes.remove(name).is_some() || *guarded
+            }
+            StructureChange::AddProjection {
+                name,
+                guarded,
+                columns,
+            } => {
+                if self.projections.contains_key(name) {
+                    return *guarded;
+                }
+                self.projections.insert(name.clone(), columns.clone());
+                true
+            }
+            StructureChange::DropProjection { name, guarded } => {
+                self.projections.remove(name).is_some() || *guarded
+            }
+            StructureChange::SetTtl { column } => {
+                self.ttl = Some(column.clone());
+                true
+            }
+            StructureChange::RemoveTtl => self.ttl.take().is_some(),
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.indexes.is_empty() && self.projections.is_empty() && !self.ttl
+        self.indexes.is_empty() && self.projections.is_empty() && self.ttl.is_none()
+    }
+
+    /// Record the column `TTL` that `column` carries, or that it no longer carries.
+    pub(super) fn set_column_ttl(&mut self, column: &str, reads: Option<&str>) {
+        match reads {
+            Some(reads) => self.column_ttls.insert(column.to_owned(), reads.to_owned()),
+            None => self.column_ttls.remove(column),
+        };
+    }
+
+    /// Drop `column`, and report whether the server accepts it: it refuses to drop a column
+    /// that an index, a projection, the table `TTL` or another column's `TTL` reads (code 47).
+    pub(super) fn drop_column(&mut self, column: &str) -> bool {
+        self.column_ttls.remove(column);
+        let read = self.indexes.values().any(|read| read == column)
+            || self.projections.values().any(|read| read.contains(column))
+            || self.ttl.as_deref() == Some(column)
+            || self.column_ttls.values().any(|read| read == column);
+        !read
+    }
+
+    /// Rename `from` to `to`, and report whether the server accepts it: it refuses when a
+    /// projection reads the column (code 47) and rewrites every other reader.
+    pub(super) fn rename_column(&mut self, from: &str, to: &str) -> bool {
+        if self.projections.values().any(|read| read.contains(from)) {
+            return false;
+        }
+        let rename = |name: &mut String| {
+            if name == from {
+                to.clone_into(name);
+            }
+        };
+        self.indexes.values_mut().for_each(rename);
+        self.ttl.iter_mut().for_each(rename);
+        self.column_ttls = std::mem::take(&mut self.column_ttls)
+            .into_iter()
+            .map(|(mut owner, mut read)| {
+                rename(&mut owner);
+                rename(&mut read);
+                (owner, read)
+            })
+            .collect();
+        true
     }
 }
 
@@ -172,7 +249,11 @@ fn read_structure_change(
     let unsupported = || TableCommentError::Unsupported(start);
     if is_keyword(sql, second, "TTL") {
         return Ok(if is_keyword(sql, first, "MODIFY") {
-            Some(StructureChange::SetTtl)
+            let reads = &sql[second.range.end..];
+            let column = simple_ttl_column(&lexemes(reads)?)
+                .and_then(lexeme_name)
+                .ok_or(TableCommentError::Unsupported(second.range.end))?;
+            Some(StructureChange::SetTtl { column })
         } else if is_keyword(sql, first, "REMOVE") {
             Some(StructureChange::RemoveTtl)
         } else {
@@ -200,11 +281,62 @@ fn read_structure_change(
         .map_err(|_| unsupported())?
         .into_owned();
     Ok(Some(match (adding, index) {
-        (true, true) => StructureChange::AddIndex { name, guarded },
+        (true, true) => {
+            let read = lexer.next_token()?.ok_or_else(unsupported)?;
+            let column = super::sql_name::identifier(sql, &read)
+                .map_err(|_| unsupported())?
+                .into_owned();
+            StructureChange::AddIndex {
+                name,
+                guarded,
+                column,
+            }
+        }
         (false, true) => StructureChange::DropIndex { name, guarded },
-        (true, false) => StructureChange::AddProjection { name, guarded },
+        (true, false) => StructureChange::AddProjection {
+            name,
+            guarded,
+            columns: read_projection_columns(sql, lexer).ok_or_else(unsupported)?,
+        },
         (false, false) => StructureChange::DropProjection { name, guarded },
     }))
+}
+
+/// The columns a projection `(SELECT a, b ORDER BY c)` reads, with the lexer after its name.
+/// The declaration grammar allows only column names there.
+fn read_projection_columns(sql: &str, lexer: &mut Scanner<'_>) -> Option<BTreeSet<String>> {
+    let mut columns = BTreeSet::new();
+    for keyword in ["(", "SELECT"] {
+        let token = lexer.next_token().ok()??;
+        if !(is_symbol(sql, &token, keyword) || is_keyword(sql, &token, keyword)) {
+            return None;
+        }
+    }
+    while let Some(token) = lexer.next_token().ok()? {
+        if is_symbol(sql, &token, ")") {
+            return Some(columns);
+        }
+        if matches!(token.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+            && !is_keyword(sql, &token, "ORDER")
+            && !is_keyword(sql, &token, "BY")
+        {
+            columns.insert(super::sql_name::identifier(sql, &token).ok()?.into_owned());
+        }
+    }
+    None
+}
+
+/// The name a lexeme spells, without quotes.
+fn lexeme_name((kind, text): Lexeme<'_>) -> Option<String> {
+    let mut scanner = Scanner::new(text);
+    let token = scanner.next_token().ok()??;
+    (matches!(kind, Word | QuotedIdentifier) && token.range == (0..text.len()))
+        .then(|| {
+            super::sql_name::identifier(text, &token)
+                .ok()
+                .map(Cow::into_owned)
+        })
+        .flatten()
 }
 
 #[derive(Clone)]
@@ -212,6 +344,8 @@ pub(super) enum ColumnChange {
     Add {
         name: String,
         type_name: String,
+        /// The column the new column's `TTL` reads.
+        ttl: Option<String>,
     },
     Drop {
         name: String,
@@ -223,15 +357,18 @@ pub(super) enum ColumnChange {
     Modify {
         name: String,
         type_name: String,
-        /// The new definition carries a column `TTL`, which the server refuses on a key column.
-        ttl: bool,
+        /// The column the new definition's `TTL` reads. The server refuses a column `TTL` on a
+        /// key column, and keeps the existing one when the definition has none.
+        ttl: Option<String>,
     },
 }
 
 impl ColumnChange {
     pub(super) fn apply(&self, columns: &mut Vec<LiveHistoryColumn>) -> bool {
         match self {
-            Self::Add { name, type_name } => {
+            Self::Add {
+                name, type_name, ..
+            } => {
                 if columns.iter().any(|column| column.name() == name) {
                     return false;
                 }
@@ -459,18 +596,36 @@ fn read_column_change(
         return Err(TableCommentError::Unsupported(tail_start));
     }
     let name = name.into_owned();
+    let ttl = column_ttl_reads(&clauses);
     Ok(Some(if action == "ADD" {
-        ColumnChange::Add { name, type_name }
+        ColumnChange::Add {
+            name,
+            type_name,
+            ttl,
+        }
     } else {
-        let ttl = clauses
-            .iter()
-            .any(|(kind, text)| *kind == Word && text.eq_ignore_ascii_case("TTL"));
         ColumnChange::Modify {
             name,
             type_name,
             ttl,
         }
     }))
+}
+
+/// The column that the `TTL` among column `clauses` reads.
+pub(super) fn column_ttl_reads(clauses: &[Lexeme<'_>]) -> Option<String> {
+    let start = clauses
+        .iter()
+        .position(|(kind, text)| *kind == Word && text.eq_ignore_ascii_case("TTL"))?;
+    let tail = &clauses[start + 1..];
+    let end = tail
+        .iter()
+        .position(|(kind, text)| {
+            *kind == Word
+                && (text.eq_ignore_ascii_case("CODEC") || text.eq_ignore_ascii_case("COMMENT"))
+        })
+        .unwrap_or(tail.len());
+    simple_ttl_column(&tail[..end]).and_then(lexeme_name)
 }
 
 fn next_column_token(sql: &str, lexer: &mut Scanner<'_>) -> Result<Token, TableCommentError> {
@@ -572,18 +727,14 @@ pub(super) fn check_local_alter<'sql>(
             .ok_or(TableCommentError::Unsupported(start))?
             .is_empty();
     let modify = is_keyword(sql, &first, "MODIFY");
-    if modify && is_keyword(sql, &second, "TTL") {
-        let expression = &action[second.range.end - start..];
-        simple_ttl_column(&lexemes(expression)?)
-            .ok_or(TableCommentError::Unsupported(second.range.end))?;
-    }
     if (modify || is_keyword(sql, &first, "RESET")) && is_keyword(sql, &second, "SETTING") {
         let clause = if modify {
             SettingsClause::Modify
         } else {
             SettingsClause::Reset
         };
-        check_setting_list(sql, &mut lexer, clause)?;
+        let mutation_pool_entries =
+            read_settings_list(sql, &mut lexer, clause).map_err(TableCommentError::Unsupported)?;
         return Ok(LocalAlter {
             table,
             action,
@@ -591,6 +742,7 @@ pub(super) fn check_local_alter<'sql>(
             reads_sources: false,
             column_change: None,
             structure: None,
+            mutation_pool_entries,
         });
     }
     let mut lexer = Scanner::new(action);
@@ -646,15 +798,8 @@ pub(super) fn check_local_alter<'sql>(
         reads_sources,
         column_change,
         structure,
+        mutation_pool_entries: None,
     })
-}
-
-fn check_setting_list(
-    sql: &str,
-    lexer: &mut Scanner<'_>,
-    clause: SettingsClause,
-) -> Result<(), TableCommentError> {
-    read_settings_list(sql, lexer, clause).map_err(TableCommentError::Unsupported)
 }
 
 #[cfg(test)]

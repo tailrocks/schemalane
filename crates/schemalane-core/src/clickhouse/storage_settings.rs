@@ -21,18 +21,22 @@ pub(super) enum SettingsClause {
     Reset,
 }
 
+/// The setting whose upper bound the server's configuration sets.
+pub(super) const MUTATION_POOL_ENTRIES: &str = "number_of_free_entries_in_pool_to_execute_mutation";
+
 const NAMES: [&str; 6] = [
     "index_granularity",
-    "number_of_free_entries_in_pool_to_execute_mutation",
+    MUTATION_POOL_ENTRIES,
     "non_replicated_deduplication_window",
     "fsync_after_insert",
     "fsync_part_directory",
     "min_rows_to_fsync_after_merge",
 ];
 
-/// Whether `name` is a storage setting a migration may name.
-pub(super) fn is_storage_setting(name: &str) -> bool {
-    NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
+/// Whether `name` is a storage setting a migration may name. The server resolves setting
+/// names exactly: `INDEX_GRANULARITY` is an unknown setting (code 115).
+fn is_storage_setting(name: &str) -> bool {
+    NAMES.contains(&name)
 }
 
 /// Whether the server accepts `value` for `name` in `clause`; `None` is a `RESET`, which
@@ -43,10 +47,11 @@ pub(super) fn is_storage_setting(name: &str) -> bool {
 /// - `fsync_after_insert` and `fsync_part_directory` are booleans.
 /// - `number_of_free_entries_in_pool_to_execute_mutation` is refused above
 ///   `background_pool_size * background_merges_mutations_concurrency_ratio` (code 36), a
-///   limit that depends on the server's configuration and that a migration cannot read. Only
-///   `0`, the value of the history table, is valid on every configuration.
+///   limit that depends on the server's configuration. It is judged against the server, where
+///   a statement runs, and not here: this accepts any value, and `check_mutation_pool` holds
+///   the limit.
 pub(super) fn setting_is_admitted(name: &str, value: Option<u64>, clause: SettingsClause) -> bool {
-    let is = |known: &str| name.eq_ignore_ascii_case(known);
+    let is = |known: &str| name == known;
     if !is_storage_setting(name) {
         return false;
     }
@@ -59,8 +64,6 @@ pub(super) fn setting_is_admitted(name: &str, value: Option<u64>, clause: Settin
                 clause == SettingsClause::Create && value > 0
             } else if is("fsync_after_insert") || is("fsync_part_directory") {
                 value <= 1
-            } else if is("number_of_free_entries_in_pool_to_execute_mutation") {
-                value == 0
             } else {
                 true
             }
@@ -70,13 +73,15 @@ pub(super) fn setting_is_admitted(name: &str, value: Option<u64>, clause: Settin
 
 /// Consume a closed `name [= <number>], ...` list that runs to the end of the statement,
 /// judging each entry with `setting_is_admitted`. A refusal reports the byte offset of the
-/// token that caused it.
+/// token that caused it. The list names the value of `MUTATION_POOL_ENTRIES`, when it
+/// has one, for the server-side limit check.
 pub(super) fn read_settings_list(
     sql: &str,
     lexer: &mut Scanner<'_>,
     clause: SettingsClause,
-) -> Result<(), usize> {
+) -> Result<Option<u64>, usize> {
     let end = sql.len();
+    let mut pool_entries = None;
     let next = |lexer: &mut Scanner<'_>| lexer.next_token().map_err(|_| end)?.ok_or(end);
     loop {
         let setting = next(lexer)?;
@@ -97,8 +102,11 @@ pub(super) fn read_settings_list(
         if setting.kind != TokenKind::Word || !setting_is_admitted(name, value, clause) {
             return Err(setting.range.start);
         }
+        if name == MUTATION_POOL_ENTRIES {
+            pool_entries = value;
+        }
         let Some(separator) = lexer.next_token().map_err(|_| end)? else {
-            return Ok(());
+            return Ok(pool_entries);
         };
         if !is_symbol(sql, &separator, ",") {
             return Err(separator.range.start);
@@ -145,13 +153,17 @@ mod tests {
             (
                 "number_of_free_entries_in_pool_to_execute_mutation = 5",
                 Create,
-                false,
+                true,
             ),
             (
                 "number_of_free_entries_in_pool_to_execute_mutation = 5",
                 Modify,
-                false,
+                true,
             ),
+            // The server resolves setting names exactly.
+            ("INDEX_GRANULARITY = 4096", Create, false),
+            ("Fsync_After_Insert = 1", Modify, false),
+            ("FSYNC_AFTER_INSERT", Reset, false),
             (
                 "non_replicated_deduplication_window = 18446744073709551615",
                 Modify,
@@ -177,6 +189,17 @@ mod tests {
         ] {
             assert_eq!(list(sql, clause), accepted, "{clause:?}: {sql}");
         }
-        assert!(setting_is_admitted("FSYNC_AFTER_INSERT", Some(1), Create));
+        assert!(!setting_is_admitted("FSYNC_AFTER_INSERT", Some(1), Create));
+        assert!(setting_is_admitted("fsync_after_insert", Some(1), Create));
+    }
+
+    #[test]
+    fn the_list_reports_the_mutation_pool_value() {
+        let sql = "fsync_after_insert = 1, number_of_free_entries_in_pool_to_execute_mutation = 7";
+        let read = read_settings_list(sql, &mut Scanner::new(sql), SettingsClause::Create);
+        assert_eq!(read, Ok(Some(7)));
+        let sql = "fsync_after_insert = 1";
+        let read = read_settings_list(sql, &mut Scanner::new(sql), SettingsClause::Modify);
+        assert_eq!(read, Ok(None));
     }
 }

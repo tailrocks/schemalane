@@ -20,7 +20,7 @@ use super::{
     history_definition::{identifier_is, lexemes},
     marker_catalog::backquoted,
     policy::StatementFamily,
-    scanner::{Scanner, TokenKind},
+    scanner::{Scanner, Token, TokenKind},
     sql_name::{LocalTable, is_keyword, is_symbol, read_catalog_table, read_local_table},
     storage_settings::{SettingsClause, read_settings_list},
     write_policy::drop_kind,
@@ -96,6 +96,10 @@ pub(super) struct ObjectChange {
     pub(super) sql: String,
     /// The columns and sorting layout of a created table.
     pub(super) layout: Option<Box<DeclaredLayout>>,
+    /// The value a created table's `SETTINGS` gives
+    /// `number_of_free_entries_in_pool_to_execute_mutation`, which the server accepts only up
+    /// to a limit its configuration sets.
+    pub(super) mutation_pool_entries: Option<u64>,
 }
 
 fn read_create_header<'a>(
@@ -216,6 +220,7 @@ impl ObjectChange {
             definition: format!("{prefix} {suffix}"),
             sql,
             layout: None,
+            mutation_pool_entries: None,
         })
     }
 
@@ -245,6 +250,7 @@ impl ObjectChange {
             definition: String::new(),
             sql,
             layout: None,
+            mutation_pool_entries: None,
         })
     }
 
@@ -397,6 +403,44 @@ fn engine_arguments_are_empty(sql: &str, lexer: &mut Scanner<'_>) -> Option<()> 
     Some(())
 }
 
+/// Whether `key`, with the lexer after it, is an empty key: `tuple()`, `()` or `(tuple())`.
+/// The lexer is left after the key. A column named `tuple` is not one: it has no `(` after it.
+/// `None` is a malformed key.
+fn read_empty_tuple(sql: &str, key: &Token, lexer: &mut Scanner<'_>) -> Option<bool> {
+    let symbol = |lexer: &mut Scanner<'_>, expected: &str| {
+        let token = lexer.next_token().ok()??;
+        is_symbol(sql, &token, expected).then_some(())
+    };
+    if is_symbol(sql, key, "(") {
+        let mut lookahead = lexer.clone();
+        let next = lookahead.next_token().ok()??;
+        if is_symbol(sql, &next, ")") {
+            *lexer = lookahead;
+            return Some(true);
+        }
+        if !is_keyword(sql, &next, "tuple") {
+            return Some(false);
+        }
+        symbol(&mut lookahead, "(")?;
+        symbol(&mut lookahead, ")")?;
+        symbol(&mut lookahead, ")")?;
+        *lexer = lookahead;
+        return Some(true);
+    }
+    if is_keyword(sql, key, "tuple")
+        && lexer
+            .clone()
+            .next_token()
+            .ok()?
+            .is_some_and(|next| is_symbol(sql, &next, "("))
+    {
+        symbol(lexer, "(")?;
+        symbol(lexer, ")")?;
+        return Some(true);
+    }
+    Some(false)
+}
+
 pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool) -> Option<()> {
     let mut lexer = Scanner::new(sql);
     let mut depth = 0usize;
@@ -432,12 +476,7 @@ pub(in crate::clickhouse) fn merge_tree_keys_are_simple(sql: &str, catalog: bool
             return None;
         }
         let key = lexer.next_token().ok()??;
-        if (ordered || primary) && is_keyword(sql, &key, "tuple") {
-            if !super::sql_name::is_symbol(sql, &lexer.next_token().ok()??, "(")
-                || !super::sql_name::is_symbol(sql, &lexer.next_token().ok()??, ")")
-            {
-                return None;
-            }
+        if (ordered || primary) && read_empty_tuple(sql, &key, &mut lexer)? {
             if !key_tail_is_clause(sql, &lexer)? {
                 return None;
             }
@@ -500,6 +539,7 @@ impl ObjectChange {
         }
         let mut depth = 1usize;
         let mut engine = None;
+        let mut mutation_pool_entries = None;
         let mut names = std::collections::HashSet::new();
         let mut column_start = true;
         while let Some(token) = lexer.next_token().ok()? {
@@ -553,10 +593,12 @@ impl ObjectChange {
                 engine = Some(name);
                 engine_arguments_are_empty(sql, &mut lexer)?;
             } else if is_keyword(sql, &token, "SETTINGS") {
-                if depth != 0 || !engine?.ends_with("MergeTree") {
+                // The server's default engine, which bootstrap pins, is `MergeTree`.
+                if depth != 0 || !engine.unwrap_or("MergeTree").ends_with("MergeTree") {
                     return None;
                 }
-                read_settings_list(sql, &mut lexer, SettingsClause::Create).ok()?;
+                mutation_pool_entries =
+                    read_settings_list(sql, &mut lexer, SettingsClause::Create).ok()?;
                 break;
             } else if depth == 0
                 && ["AS", "SELECT", "EMPTY", "UUID"]
@@ -596,6 +638,7 @@ impl ObjectChange {
             destination: None,
             source: None,
             layout: Some(Box::new(layout)),
+            mutation_pool_entries,
         })
     }
 }
@@ -625,7 +668,7 @@ mod tests {
         }
     }
 
-    use super::{ObjectChange, StatementFamily};
+    use super::{ObjectChange, StatementFamily, merge_tree_keys_are_simple};
 
     #[test]
     fn required_grants_follow_the_statement_shape() {
@@ -672,6 +715,72 @@ mod tests {
                 ObjectChange::storage(&sql, "db", "history").is_some(),
                 accepted,
                 "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_settings_resolve_the_default_engine_and_exact_names() {
+        let create = |engine: &str, settings: &str| {
+            format!("CREATE TABLE t (id UInt64) {engine} ORDER BY id SETTINGS {settings}")
+        };
+        for (engine, settings, accepted) in [
+            // The bootstrap pins the default engine to MergeTree.
+            ("", "index_granularity = 8192", true),
+            ("ENGINE = MergeTree", "index_granularity = 8192", true),
+            (
+                "ENGINE = ReplacingMergeTree",
+                "index_granularity = 8192",
+                true,
+            ),
+            ("ENGINE = Log", "index_granularity = 8192", false),
+            ("", "INDEX_GRANULARITY = 8192", false),
+            ("", "Fsync_After_Insert = 1", false),
+        ] {
+            let sql = create(engine, settings);
+            assert_eq!(
+                ObjectChange::storage(&sql, "db", "history").is_some(),
+                accepted,
+                "{sql}"
+            );
+        }
+        let sql = create(
+            "",
+            "fsync_after_insert = 1, number_of_free_entries_in_pool_to_execute_mutation = 7",
+        );
+        let change = ObjectChange::storage(&sql, "db", "history").unwrap();
+        assert_eq!(change.mutation_pool_entries, Some(7));
+        let sql = create("", "fsync_after_insert = 1");
+        let change = ObjectChange::storage(&sql, "db", "history").unwrap();
+        assert_eq!(change.mutation_pool_entries, None);
+    }
+
+    #[test]
+    fn empty_keys_are_written_three_ways() {
+        for (keys, accepted) in [
+            ("ORDER BY tuple()", true),
+            ("ORDER BY ()", true),
+            ("ORDER BY (tuple())", true),
+            ("PRIMARY KEY tuple()", true),
+            ("PRIMARY KEY ()", true),
+            ("PRIMARY KEY (tuple())", true),
+            ("ORDER BY id PRIMARY KEY ()", true),
+            ("ORDER BY id PRIMARY KEY (tuple())", true),
+            ("ORDER BY () PRIMARY KEY (tuple())", true),
+            ("PARTITION BY ()", false),
+            ("ORDER BY (id)", false),
+            ("ORDER BY (tuple(id))", false),
+            ("ORDER BY (tuple()", false),
+            ("ORDER BY (tuple() PARTITION BY id", false),
+            // A column named `tuple` is a column, not an empty key.
+            ("PRIMARY KEY tuple", true),
+            ("ORDER BY tuple", true),
+        ] {
+            let sql = format!("CREATE TABLE t (tuple UInt64, id UInt64) ENGINE = MergeTree {keys}");
+            assert_eq!(
+                merge_tree_keys_are_simple(&sql, false).is_some(),
+                accepted,
+                "{sql}"
             );
         }
     }

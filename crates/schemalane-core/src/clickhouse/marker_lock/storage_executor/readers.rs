@@ -213,6 +213,60 @@ impl HeldMarker<'_> {
         Ok(())
     }
 
+    /// `number_of_free_entries_in_pool_to_execute_mutation` may not exceed the server's
+    /// `background_pool_size * background_merges_mutations_concurrency_ratio` (code 36), a limit
+    /// its configuration sets. `0` needs no limit. A value above `0` is refused when the limit
+    /// cannot be read, since the statement could then fail after the work before it.
+    pub(in crate::clickhouse::marker_lock) async fn check_mutation_pool(
+        &mut self,
+        entries: Option<u64>,
+        ordinal: u32,
+    ) -> Result<(), SchemalaneError> {
+        #[derive(Deserialize)]
+        struct Setting {
+            name: String,
+            value: String,
+        }
+
+        let Some(entries) = entries.filter(|entries| *entries > 0) else {
+            return Ok(());
+        };
+        let request = self.bound.prepare_checked(RequestClass::Control, ordinal);
+        let settings = match request {
+            Ok(request) => match request
+                .send(
+                    "SELECT name, toString(value) AS value FROM system.server_settings \
+                     WHERE name IN ('background_pool_size', \
+                     'background_merges_mutations_concurrency_ratio') FORMAT JSON",
+                )
+                .await
+            {
+                Ok((response, id)) => response
+                    .completed()
+                    .read_rows::<Setting>(&id, &[("name", "String"), ("value", "String")])
+                    .ok(),
+                Err(_) => None,
+            },
+            Err(error) => return Err(failed(error)),
+        };
+        let read = |name: &str| {
+            let mut values = settings
+                .iter()
+                .flatten()
+                .filter(|setting| setting.name == name);
+            let value = values.next()?.value.parse::<u64>().ok();
+            values.next().is_none().then_some(value).flatten()
+        };
+        let limit = read("background_pool_size")
+            .zip(read("background_merges_mutations_concurrency_ratio"))
+            .and_then(|(size, ratio)| size.checked_mul(ratio));
+        if limit.is_some_and(|limit| entries <= limit) {
+            Ok(())
+        } else {
+            Err(unsupported())
+        }
+    }
+
     pub(in crate::clickhouse::marker_lock) async fn check_dictionary_read(
         &mut self,
         name: &str,
