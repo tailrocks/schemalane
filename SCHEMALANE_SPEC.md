@@ -153,7 +153,7 @@ status report; JSON output is `{ "report": <status>, "validation": { "valid": <b
 `up --dry-run` runs the same discovery, executor-registration, history, drift,
 failed-history, SQL parsing, and transaction-mode gates as `up`, then outputs only
 pending migrations. Table output contains formatted SQL and each transaction mode;
-Rust source is reported as not previewable. JSON output serializes `UpPlan`. Dry-run
+Rust source is reported as not previewable. JSON output serializes `UpPlan`; for ClickHouse it serializes `ClickHouseDryRun`, `{ "migrations": [{ "script", "sql", "statement_count" }], "future": [...] }`, whose entries count statements instead of listing them. Dry-run
 does not acquire the advisory lock and may become stale if another runner migrates
 concurrently.
 
