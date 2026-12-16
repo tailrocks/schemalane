@@ -170,9 +170,7 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                     let change = ObjectChange::drop_object(&syntax, database)
                         .ok_or(StorageWriteError::Unsupported(shape.ordinal))?;
                     if !static_object_is_planned(&change, database, history, &projected, file_index)
-                        || !static_existing_object_is_inspectable(
-                            &change, database, history, &projected,
-                        )
+                        || !projected.object_is_inspectable(&change.name, database, history)
                     {
                         return Err(StorageWriteError::Unsupported(shape.ordinal));
                     }
@@ -191,7 +189,9 @@ pub(in crate::clickhouse) fn ensure_static_storage_execution<'sql>(
                         projected.drop_table(name);
                     }
                 }
-                OperationShape::Move(moves) => projected.apply_move(&moves, shape.ordinal)?,
+                OperationShape::Move(moves) => {
+                    projected.apply_move(&moves, database, history, shape.ordinal)?;
+                }
                 _ => {}
             }
             statement_index += 1;
@@ -302,12 +302,14 @@ fn static_write_is_admitted(
     projected: &Projection<'_>,
     name: &str,
     privilege: StoragePrivilege,
+    database: &str,
+    history: &str,
     vacant_is_planned: bool,
 ) -> bool {
-    match admit_write_target(privilege, &projected.observe(name, privilege)) {
-        Ok(Admission::Vacant) => vacant_is_planned,
-        Ok(_) => true,
-        Err(_) => false,
+    match projected.admit_target(name, privilege, database, history) {
+        Some((_, Admission::Vacant)) => vacant_is_planned,
+        Some((_, _)) => true,
+        None => false,
     }
 }
 
@@ -321,8 +323,14 @@ fn static_targets_are_planned(
 ) -> bool {
     match operation {
         OperationShape::Insert(insert) => {
-            if !static_write_is_admitted(projected, &insert.table, StoragePrivilege::Insert, false)
-            {
+            if !static_write_is_admitted(
+                projected,
+                &insert.table,
+                StoragePrivilege::Insert,
+                database,
+                history,
+                false,
+            ) {
                 return false;
             }
             // The views the insert fires read tables of their own, which need their grants.
@@ -339,20 +347,28 @@ fn static_targets_are_planned(
             admitted
         }
         OperationShape::Alter(alter) => {
-            static_write_is_admitted(projected, &alter.table, StoragePrivilege::Alter, false)
-                && (!alter.requires_merge_tree
-                    || matches!(
-                        projected.get(alter.table.as_ref()),
-                        Some(ProjectedName::Created {
-                            kind: ObjectKind::Table(engine),
-                            ..
-                        }) if is_merge_tree_engine(engine)
-                    ))
+            static_write_is_admitted(
+                projected,
+                &alter.table,
+                StoragePrivilege::Alter,
+                database,
+                history,
+                false,
+            ) && (!alter.requires_merge_tree
+                || matches!(
+                    projected.get(alter.table.as_ref()),
+                    Some(ProjectedName::Created {
+                        kind: ObjectKind::Table(engine),
+                        ..
+                    }) if is_merge_tree_engine(engine)
+                ))
         }
         OperationShape::Comment(comment) => static_write_is_admitted(
             projected,
             &comment.table,
             StoragePrivilege::AlterComment,
+            database,
+            history,
             false,
         ),
         OperationShape::Drop(syntax) => {
@@ -361,10 +377,16 @@ fn static_targets_are_planned(
                 DropOperation::Table => StoragePrivilege::DropTable,
                 DropOperation::View | DropOperation::Dictionary => return true,
             };
-            syntax
-                .targets
-                .iter()
-                .all(|name| static_write_is_admitted(projected, name, privilege, syntax.if_exists))
+            syntax.targets.iter().all(|name| {
+                static_write_is_admitted(
+                    projected,
+                    name,
+                    privilege,
+                    database,
+                    history,
+                    syntax.if_exists,
+                )
+            })
         }
         // A file with other statements can only rename a table it created itself.
         OperationShape::Move(moves) => {
@@ -516,18 +538,13 @@ fn ensure_dictionary_names_qualified(
     Ok(())
 }
 
-fn static_reads_are_planned_with_walk(
+fn static_scalar_reads_are_planned_with_walk(
     sql: &str,
     database: &str,
     history: &str,
     projected: &Projection<'_>,
     walk: &mut ReadWalk,
 ) -> bool {
-    let tables = read_sources(sql, database, history).is_some_and(|sources| {
-        sources.iter().all(|name| {
-            static_read_name_is_planned(ReadRole::Source, name, database, history, projected, walk)
-        })
-    });
     let dictionaries = read_dictionary_functions(sql).is_some_and(|sources| {
         sources.iter().all(|name| {
             qualified_dictionary_name(name, database).is_ok_and(|name| {
@@ -556,7 +573,22 @@ fn static_reads_are_planned_with_walk(
             })
         })
     });
-    tables && dictionaries && joins
+    dictionaries && joins
+}
+
+fn static_reads_are_planned_with_walk(
+    sql: &str,
+    database: &str,
+    history: &str,
+    projected: &Projection<'_>,
+    walk: &mut ReadWalk,
+) -> bool {
+    let tables = read_sources(sql, database, history).is_some_and(|sources| {
+        sources.iter().all(|name| {
+            static_read_name_is_planned(ReadRole::Source, name, database, history, projected, walk)
+        })
+    });
+    tables && static_scalar_reads_are_planned_with_walk(sql, database, history, projected, walk)
 }
 
 fn static_reads_are_planned(
@@ -592,47 +624,21 @@ fn static_object_reads_are_planned(
         }
     }
     if let Some(source) = read_dictionary_source(&change.sql, database, history) {
-        grants.insert(ReadGrant::Select(source.table.clone()));
-        return static_dictionary_source_is_planned(&source.table, projected);
+        let mut walk = ReadWalk::default();
+        walk.grants.insert(ReadGrant::Select(source.table.clone()));
+        let admitted = static_dictionary_source_is_planned(&source.table, projected)
+            && static_scalar_reads_are_planned_with_walk(
+                &change.sql,
+                database,
+                history,
+                projected,
+                &mut walk,
+            );
+        grants.extend(walk.grants);
+        return admitted;
     }
     !matches!(change.kind, ObjectKind::View | ObjectKind::MaterializedView)
         || static_reads_are_planned(&change.sql, database, history, projected, grants)
-}
-
-/// Whether live planning would inspect the existing object a `DROP` names: it validates the
-/// destination of a materialized view and the source of a dictionary whatever the statement
-/// does to the object, so a destination that has gained an index, or a source that is gone,
-/// refuses the `DROP` as it refuses a read.
-fn static_existing_object_is_inspectable(
-    change: &ObjectChange,
-    database: &str,
-    history: &str,
-    projected: &Projection<'_>,
-) -> bool {
-    let name = change.name.as_str();
-    match projected.get(name) {
-        Some(ProjectedName::Created {
-            kind: ObjectKind::MaterializedView,
-            ..
-        }) => projected.wiring.get(name).is_some_and(|wiring| {
-            static_destinations_admit(
-                projected,
-                &wiring.destination,
-                database,
-                history,
-                &mut ReadWalk::default(),
-            )
-        }),
-        Some(ProjectedName::Created {
-            kind: ObjectKind::Dictionary,
-            ..
-        }) => projected
-            .definitions
-            .get(name)
-            .and_then(|definition| read_dictionary_source(definition, database, history))
-            .is_some_and(|source| static_dictionary_source_is_planned(&source.table, projected)),
-        _ => true,
-    }
 }
 
 fn planned_read_sources(
@@ -976,11 +982,54 @@ impl<'sql> Projection<'sql> {
         )
     }
 
+    fn object_is_inspectable(&self, name: &str, database: &str, history: &str) -> bool {
+        match self.get(name) {
+            Some(ProjectedName::Created {
+                kind: ObjectKind::MaterializedView,
+                ..
+            }) => self.wiring.get(name).is_some_and(|wiring| {
+                static_destinations_admit(
+                    self,
+                    &wiring.destination,
+                    database,
+                    history,
+                    &mut ReadWalk::default(),
+                )
+            }),
+            Some(ProjectedName::Created {
+                kind: ObjectKind::Dictionary,
+                ..
+            }) => self
+                .definitions
+                .get(name)
+                .and_then(|definition| read_dictionary_source(definition, database, history))
+                .is_some_and(|source| static_dictionary_source_is_planned(&source.table, self)),
+            _ => true,
+        }
+    }
+
+    fn admit_target(
+        &self,
+        name: &str,
+        privilege: StoragePrivilege,
+        database: &str,
+        history: &str,
+    ) -> Option<(StorageObservation<()>, Admission)> {
+        let observation = self.observe(name, privilege);
+        let admission = admit_write_target(privilege, &observation).ok()?;
+        if admission == Admission::Object && !self.object_is_inspectable(name, database, history) {
+            return None;
+        }
+        Some((observation, admission))
+    }
+
     /// Apply table moves the way live planning predicts them: each name is observed,
     /// admitted for a rename, and the moves run over those observations.
     fn apply_move(
         &mut self,
         moves: &[TableMove<'_>],
+        database: &str,
+        history: &str,
         ordinal: usize,
     ) -> Result<(), StorageWriteError> {
         let mut states = HashMap::new();
@@ -988,9 +1037,9 @@ impl<'sql> Projection<'sql> {
             .iter()
             .flat_map(|movement| [movement.source.as_ref(), movement.destination.as_ref()])
         {
-            let observation = self.observe(name, StoragePrivilege::RenameSource);
-            admit_write_target(StoragePrivilege::RenameSource, &observation)
-                .map_err(|_| StorageWriteError::Unsupported(ordinal))?;
+            let (observation, _) = self
+                .admit_target(name, StoragePrivilege::RenameSource, database, history)
+                .ok_or(StorageWriteError::Unsupported(ordinal))?;
             let state = match &observation {
                 StorageObservation::Vacant => CatalogMoveName::Vacant,
                 StorageObservation::Local { engine, order, .. } => {
@@ -4038,5 +4087,200 @@ mod static_execution_tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn drop_table_and_moves_inspect_projected_object_dependencies() {
+        let index = "ALTER TABLE dest ADD INDEX p id TYPE minmax GRANULARITY 1";
+        let projection = "ALTER TABLE dest ADD PROJECTION p (SELECT id ORDER BY id)";
+        let ttl = "ALTER TABLE dest MODIFY TTL ts + INTERVAL 1 DAY";
+        let dest_ts = "CREATE TABLE dest (id UInt64, ts DateTime) ENGINE = MergeTree ORDER BY id";
+        let mv_ts = "CREATE MATERIALIZED VIEW mv TO dest AS SELECT id, id AS ts FROM src";
+
+        for statement in [
+            "DROP TABLE mv",
+            "DROP TABLE IF EXISTS mv",
+            "RENAME TABLE mv TO mv2",
+            "RENAME TABLE IF EXISTS mv TO mv2",
+            "EXCHANGE TABLES mv AND mv2",
+        ] {
+            let mv2 = "CREATE MATERIALIZED VIEW mv2 TO dest AS SELECT id FROM src";
+            let prefix = if statement.starts_with("EXCHANGE") {
+                vec![SRC, DEST, MV, mv2]
+            } else {
+                vec![SRC, DEST, MV]
+            };
+            let accepted = ensure_static_files(
+                prefix.iter().copied().chain([statement]),
+                "events",
+                "history",
+            );
+            assert!(accepted.is_ok(), "{statement}: {accepted:?}");
+
+            let indexed = ensure_static_files(
+                prefix.iter().copied().chain([index, statement]),
+                "events",
+                "history",
+            );
+            assert!(indexed.is_err(), "{statement} with index: {indexed:?}");
+
+            let projected_out = ensure_static_files(
+                prefix.iter().copied().chain([projection, statement]),
+                "events",
+                "history",
+            );
+            assert!(
+                projected_out.is_err(),
+                "{statement} with projection: {projected_out:?}"
+            );
+
+            let dropped_dest = ensure_static_files(
+                prefix.iter().copied().chain(["DROP TABLE dest", statement]),
+                "events",
+                "history",
+            );
+            assert!(
+                dropped_dest.is_err(),
+                "{statement} after drop dest: {dropped_dest:?}"
+            );
+
+            let with_ttl =
+                ensure_static_files([SRC, dest_ts, mv_ts, ttl, statement], "events", "history");
+            assert!(with_ttl.is_err(), "{statement} with ttl: {with_ttl:?}");
+        }
+
+        assert!(
+            ensure_static_files(
+                [
+                    SRC,
+                    DEST,
+                    MV,
+                    "DROP TABLE mv",
+                    "ALTER TABLE src ADD COLUMN x UInt64",
+                ],
+                "events",
+                "history",
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_static_files(
+                [
+                    SRC,
+                    DEST,
+                    MV,
+                    "RENAME TABLE mv TO mv2",
+                    index,
+                    "DROP TABLE mv2"
+                ],
+                "events",
+                "history",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn issue_161_regression_cases_match_live_policy() {
+        assert!(
+            ensure_static_files(
+                [
+                    "CREATE TABLE dest (x UInt8) ENGINE = MergeTree ORDER BY x",
+                    "INSERT INTO dest SELECT 1 AS apply",
+                ],
+                "events",
+                "history",
+            )
+            .is_ok()
+        );
+
+        let dim = "CREATE TABLE dim (id UInt64) ENGINE = MergeTree ORDER BY id";
+        let recursive_mv = "CREATE MATERIALIZED VIEW mv TO dest AS \
+                            WITH RECURSIVE c AS (SELECT id FROM src UNION ALL SELECT id FROM c) \
+                            SELECT id FROM c";
+        assert!(
+            ensure_static_files(
+                [
+                    SRC,
+                    dim,
+                    DEST,
+                    recursive_mv,
+                    "ALTER TABLE src ADD COLUMN x UInt64",
+                ],
+                "events",
+                "history",
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_static_files(
+                [
+                    SRC,
+                    dim,
+                    DEST,
+                    recursive_mv,
+                    "ALTER TABLE dim ADD COLUMN x UInt64",
+                ],
+                "events",
+                "history",
+            )
+            .is_ok()
+        );
+
+        assert!(
+            ensure_static_files(
+                [
+                    "CREATE TABLE t (e Enum8('error' = -1, 'ok' = 0)) ENGINE = MergeTree ORDER BY tuple()",
+                    "CREATE TABLE IF NOT EXISTS t (e Enum8('error' = -1, 'ok' = 0)) ENGINE = MergeTree ORDER BY tuple()",
+                ],
+                "events",
+                "history",
+            )
+            .is_ok()
+        );
+
+        let src_dict = "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id";
+        let local_dict = "CREATE DICTIONARY local_dict (id UInt64, v UInt64) PRIMARY KEY id \
+                          SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())";
+        assert!(
+            ensure_static_files(
+                [
+                    src_dict,
+                    "CREATE DICTIONARY d (id UInt64, v UInt64 DEFAULT dictGetUInt64('events.missing', 'v', id)) \
+                     PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                ],
+                "events",
+                "history",
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_static_files(
+                [
+                    src_dict,
+                    "CREATE DICTIONARY d (id UInt64, v UInt64 DEFAULT joinGet('missing', 'v', id)) \
+                     PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+                ],
+                "events",
+                "history",
+            )
+            .is_err()
+        );
+        let grants = ensure_static_files(
+            [
+                src_dict,
+                local_dict,
+                "CREATE DICTIONARY d (id UInt64, v UInt64 DEFAULT dictGetUInt64('events.local_dict', 'v', id)) \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(DB 'events' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED())",
+            ],
+            "events",
+            "history",
+        )
+        .expect("local dictionary default read should succeed");
+        assert!(
+            grants.contains(&crate::clickhouse::write_policy::ReadGrant::DictGet(
+                "local_dict".into()
+            ))
+        );
     }
 }

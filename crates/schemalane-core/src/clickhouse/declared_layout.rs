@@ -479,7 +479,8 @@ fn render_type(tokens: &[(TokenKind, String)]) -> String {
     let mut previous: Option<(TokenKind, &str)> = None;
     for (kind, text) in tokens {
         let tight = *kind == Symbol && matches!(text.as_str(), "(" | ")" | ",")
-            || previous == Some((Symbol, "("));
+            || previous == Some((Symbol, "("))
+            || (previous == Some((Symbol, "-")) && *kind == TokenKind::Number);
         if previous.is_some() && !tight {
             rendered.push(' ');
         }
@@ -726,5 +727,26 @@ mod tests {
         assert_eq!(layout.key_columns, ["a", "b"]);
         let layout = declared_layout("(a UInt8) ORDER BY tuple()", "MergeTree").unwrap();
         assert_eq!(layout.key_columns, Vec::<String>::new());
+    }
+
+    #[test]
+    fn signed_enum_column_types_round_trip_without_spaces() {
+        let layout = declared_layout(
+            "(e Enum8('error' = -1, 'ok' = 0), w Enum('a' = -200, 'b')) ENGINE = MergeTree ORDER BY tuple()",
+            "MergeTree",
+        )
+        .unwrap();
+        let columns: Vec<_> = layout
+            .columns
+            .iter()
+            .map(|column| (column.name(), column.type_name()))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("e", "Enum8('error' = -1, 'ok' = 0)"),
+                ("w", "Enum16('a' = -200, 'b' = -199)"),
+            ]
+        );
     }
 }

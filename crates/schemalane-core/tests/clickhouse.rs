@@ -5299,6 +5299,30 @@ fn view_read_cases() -> Vec<Differential> {
                 &[("V8__x.sql", "ALTER TABLE src ADD COLUMN y UInt64;")],
             ),
         ),
+        differential(
+            "ALTER of the source of a view over a WITH RECURSIVE CTE",
+            false,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS \
+                     WITH RECURSIVE c AS (SELECT id FROM src UNION ALL SELECT id FROM c) \
+                     SELECT id FROM c;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE src ADD COLUMN y UInt64;")],
+            ),
+        ),
+        differential(
+            "ALTER of a joined table when a view uses WITH RECURSIVE",
+            true,
+            &with_last(
+                &view_over(
+                    "CREATE MATERIALIZED VIEW mv TO dest AS \
+                     WITH RECURSIVE c AS (SELECT id FROM src UNION ALL SELECT id FROM c) \
+                     SELECT c.id AS id FROM c JOIN dim ON c.id = dim.id;",
+                ),
+                &[("V8__x.sql", "ALTER TABLE dim ADD COLUMN y UInt64;")],
+            ),
+        ),
     ]
 }
 
@@ -6497,6 +6521,104 @@ fn syntax_and_reuse_cases() -> Vec<Differential> {
                 ),
                 ("V8__y.sql", "DROP VIEW mv;"),
             ],
+        ),
+    ));
+    cases.push(differential(
+        "DROP TABLE of a materialized view over a destination without structures",
+        true,
+        &with_last(&MV_SOURCE, &[("V7__x.sql", "DROP TABLE mv;")]),
+    ));
+    cases.push(differential(
+        "DROP TABLE of a materialized view whose destination gained an index",
+        false,
+        &with_last(
+            &MV_SOURCE,
+            &[
+                (
+                    "V7__x.sql",
+                    "ALTER TABLE dest ADD INDEX p id TYPE minmax GRANULARITY 1;",
+                ),
+                ("V8__y.sql", "DROP TABLE mv;"),
+            ],
+        ),
+    ));
+    cases.push(differential(
+        "RENAME TABLE of a materialized view over a destination without structures",
+        true,
+        &with_last(&MV_SOURCE, &[("V7__x.sql", "RENAME TABLE mv TO mv2;")]),
+    ));
+    cases.push(differential(
+        "RENAME TABLE of a materialized view whose destination gained an index",
+        false,
+        &with_last(
+            &MV_SOURCE,
+            &[
+                (
+                    "V7__x.sql",
+                    "ALTER TABLE dest ADD INDEX p id TYPE minmax GRANULARITY 1;",
+                ),
+                ("V8__y.sql", "RENAME TABLE mv TO mv2;"),
+            ],
+        ),
+    ));
+    cases.push(differential(
+        "EXCHANGE TABLES of a materialized view whose destination gained an index",
+        false,
+        &with_last(
+            &MV_SOURCE,
+            &[
+                (
+                    "V7__mv2.sql",
+                    "CREATE MATERIALIZED VIEW mv2 TO dest AS SELECT id FROM src;",
+                ),
+                (
+                    "V8__x.sql",
+                    "ALTER TABLE dest ADD INDEX p id TYPE minmax GRANULARITY 1;",
+                ),
+                ("V9__y.sql", "EXCHANGE TABLES mv AND mv2;"),
+            ],
+        ),
+    ));
+    cases.push(differential(
+        "INSERT SELECT with AS apply alias",
+        true,
+        &[
+            (
+                "V4__dest.sql",
+                "CREATE TABLE dest (apply UInt8) ENGINE = MergeTree ORDER BY apply;",
+            ),
+            ("V5__i.sql", "INSERT INTO dest SELECT 1 AS apply;"),
+        ],
+    ));
+    cases.push(differential(
+        "generic CREATE with signed Enum8 values",
+        true,
+        &[
+            (
+                "V4__t.sql",
+                "CREATE TABLE t (e Enum8('error' = -1, 'ok' = 0)) ENGINE = MergeTree ORDER BY tuple();",
+            ),
+            (
+                "V5__g.sql",
+                "CREATE TABLE IF NOT EXISTS t (e Enum8('error' = -1, 'ok' = 0)) ENGINE = MergeTree ORDER BY tuple();",
+            ),
+        ],
+    ));
+    cases.push(differential(
+        "CREATE DICTIONARY with outside dictGet in attribute DEFAULT",
+        false,
+        &with_last(
+            &[
+                (
+                    "V4__src.sql",
+                    "CREATE TABLE src (id UInt64, v UInt64) ENGINE = MergeTree ORDER BY id;",
+                ),
+            ],
+            &[(
+                "V5__d.sql",
+                "CREATE DICTIONARY d (id UInt64, v UInt64 DEFAULT dictGetUInt64('outside.secret', 'v', id)) \
+                 PRIMARY KEY id SOURCE(CLICKHOUSE(DB '{db}' TABLE 'src')) LIFETIME(MIN 0 MAX 60) LAYOUT(HASHED());",
+            )],
         ),
     ));
     cases.push(differential(
