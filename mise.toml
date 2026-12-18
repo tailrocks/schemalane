@@ -29,7 +29,7 @@ shellcheck = "0.12.0"
 "github:tailrocks/velnor-new" = { version = "tools-v0.1.126", os = ["linux"], matching = "velnor-gen-" }
 "cargo:https://github.com/tailrocks/velnor-new" = { version = "rev:a9c2264ef598f31626bd4043dd04e09bcbe15a2a", crate = "velnor-gen", os = ["macos"] }
 # pg_query (the SQL parser behind schemalane) needs a system protoc
-protoc = "37.0"
+protoc = "37.1"
 
 [settings]
 cargo.binstall = true
