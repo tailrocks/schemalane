@@ -1,8 +1,12 @@
 mod history_initialization;
+mod repair;
 mod storage_executor;
 
 #[cfg(test)]
 pub(super) use history_initialization::HistoryInitializationError;
+pub(super) use repair::{
+    RepairConfirmation, RepairError, RepairFileAudit, RepairRepeatRisk, run_history_repair,
+};
 pub(super) use storage_executor::{StorageUpError, StorageWriteError, run_storage_up};
 
 use std::pin::pin;
@@ -21,6 +25,11 @@ use super::{
     response::ResponseError,
     transport::{BoundTransport, CheckedPost, TransportError},
 };
+
+enum HistoryWriteIntent {
+    Migration,
+    Repair,
+}
 
 pub(super) struct HeldMarker<'target> {
     bound: BoundTransport<'target>,
@@ -428,7 +437,9 @@ impl<'target> HeldMarker<'target> {
         history: &str,
         cancel: &CancelToken,
     ) -> Result<DurableHistory<'target>, HistoryDurabilityError> {
-        let before = self.preflight_history_durability(history, cancel).await?;
+        let before = self
+            .preflight_history_durability(history, HistoryWriteIntent::Migration, cancel)
+            .await?;
         self.reassert_history_durability(history, &before, cancel)
             .await
     }
@@ -436,6 +447,7 @@ impl<'target> HeldMarker<'target> {
     async fn preflight_history_durability(
         &mut self,
         history: &str,
+        intent: HistoryWriteIntent,
         cancel: &CancelToken,
     ) -> Result<VerifiedHistoryLayout, HistoryDurabilityError> {
         let before = inspect_history_until_cancelled(
@@ -457,12 +469,19 @@ impl<'target> HeldMarker<'target> {
             _ => return Err(HistoryDurabilityError::MarkerLost),
         }
 
-        match select(
-            pin!(cancel.cancelled()),
-            pin!(self.bound.require_history_migration_grants(history, 0)),
-        )
-        .await
-        {
+        let grants = async {
+            match intent {
+                HistoryWriteIntent::Migration => {
+                    self.bound
+                        .require_history_migration_grants(history, 0)
+                        .await
+                }
+                HistoryWriteIntent::Repair => {
+                    self.bound.require_history_repair_grants(history, 0).await
+                }
+            }
+        };
+        match select(pin!(cancel.cancelled()), pin!(grants)).await {
             Either::Right((result, _)) if !cancel.is_cancelled() => {
                 result.map_err(HistoryDurabilityError::Grants)?;
             }

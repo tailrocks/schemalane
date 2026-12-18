@@ -38,7 +38,7 @@ pub(super) struct HistoryContentRow {
     success: u8,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct HistoryRecord {
     pub(super) installed_rank: i32,
     pub(super) version: Option<String>,
@@ -213,6 +213,18 @@ impl HistorySnapshot {
                 .is_some_and(|((_, prior), (last, observed_prior))| {
                     last == expected && observed_prior == prior
                 })
+    }
+
+    pub(super) fn sole_trailing_failure(&self) -> Option<&HistoryRecord> {
+        let (last, earlier) = self.rows.split_last()?;
+        (!last.success && earlier.iter().all(|row| row.success)).then_some(last)
+    }
+
+    pub(super) fn confirms_trailing_failure_removed(&self, observed: &Self) -> bool {
+        self.table_uuid() == observed.table_uuid()
+            && self.rows.split_last().is_some_and(|(last, earlier)| {
+                !last.success && earlier.iter().all(|row| row.success) && observed.rows == earlier
+            })
     }
 
     pub(super) fn same_contents(&self, observed: &Self) -> bool {

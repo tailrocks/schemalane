@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use super::super::{
     AcquireError, CompletedReleaseError, HeldMarker, HistoryInitializationError,
-    LockedHistoryError, ProtocolUuid, RecordSuccessError, ReleaseError, VerifiedMigration,
-    acquire_releasable_marker,
+    HistoryWriteIntent, LockedHistoryError, ProtocolUuid, RecordSuccessError, ReleaseError,
+    VerifiedMigration, acquire_releasable_marker,
 };
 use super::{PendingStorageWrites, StorageWrite, StorageWriteError};
 use crate::{
@@ -97,7 +97,10 @@ pub(in crate::clickhouse) async fn run_storage_up(
         return Ok(0);
     };
     let start = Instant::now();
-    let before = match marker.preflight_history_durability(history, cancel).await {
+    let before = match marker
+        .preflight_history_durability(history, HistoryWriteIntent::Migration, cancel)
+        .await
+    {
         Ok(before) => before,
         Err(error) => {
             let failure = StorageWriteError::Durability(error).into();
