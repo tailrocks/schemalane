@@ -17,7 +17,7 @@ cargo-binstall = "1.30.0"
 cargo-deny = { version = "0.22.3", os = ["linux/arm64", "linux/x64", "macos/arm64", "windows/x64"] }
 rumdl = "v0.4.2"
 # jactionlint shells out to shellcheck for `run:` steps; shellcheck also lints the repo's shell scripts.
-jactionlint = "v2.7.2"
+arbitre = "v3.0.0"
 shellcheck = "0.12.0"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.149"
 # velnor-gen writes the CI workflows. Linux takes the release asset. The
